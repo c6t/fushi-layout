@@ -11,13 +11,15 @@ const families = JSON.parse(readFileSync(new URL('fonts.json', LOCKED_STYLESHEET
 const aliases = new Map([...css.matchAll(/(--fl-font-[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2]]));
 
 /**
- * 仅给静态页预热其直接引用的锁定字体栈。任意输入路径、URL 都不能成为预热的请求源。
- * 未在 HTML 里声明的其它字体仍由浏览器按需获取，照常接受平台字体守卫检查。
+ * 给不含嵌入文档的页面预热其直接引用的锁定字体栈。带 `<script>` 的页面同样需要预热（#138）：
+ * 否则解析期同步脚本触发布局时 @font-face 尚未就绪，会读到回退字体度量。
+ * 任意输入路径、URL 都不能成为预热的请求源；未在 HTML 里声明的其它字体仍由浏览器按需获取，
+ * 照常接受平台字体守卫检查。
  * @param {string} html
  * @returns {string[]}
  */
 export function lockedFontHints(html) {
-  if (/<(?:script|iframe|object)\b/i.test(html)) return [];
+  if (/<(?:iframe|object)\b/i.test(html)) return [];
   const stacks = [...html.matchAll(/var\(\s*(--fl-font-[\w-]+)/gi)].map((m) => aliases.get(m[1]) ?? '');
   return families
     .filter(({ family }) => html.includes(family) || stacks.some((value) => value.includes('"' + family + '"')))

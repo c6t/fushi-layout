@@ -406,4 +406,31 @@ for (const b of backends) {
     assert.equal(r.status, 1, r.stderr);
     assert.match(r.stderr, /导航到 .*animations\.html/);
   });
+
+  if (b.name === 'Chromium') {
+    test('Chromium：带脚本页面预热锁定字体，解析期同步布局读到锁定字体度量（#138）', { skip: b.skip }, async () => {
+      const files = [
+        join(corpusRoot, 'dict', 'mdx', 'dom-api-layout-batch.html'),
+        join(corpusRoot, 'dict', 'mdx', 'dom-api-scroll-origin.html'),
+      ];
+      const out = join(bdir, 'out-preload-script');
+      const r = await b.extract(out, files);
+      assert.equal(r.status, 0, r.stderr);
+      const readStep0 = (/** @type {string} */ file) => {
+        const entry = [...outputs(out, file)].find(([name]) => name.endsWith('.json') && !name.includes('-step'));
+        assert.ok(entry, `缺少初始态 JSON：${file}`);
+        return JSON.parse(entry[1].toString('utf8')).root;
+      };
+      const textOf = (/** @type {any} */ node) =>
+        (node.texts ?? []).flatMap((/** @type {any} */ t) => t.clusters.map((/** @type {any} */ c) => c.text)).join('');
+      const batchRoot = readStep0(files[0]);
+      assert.equal(find(batchRoot, '1/0/0').rect.height, 84, '锁定字体下三列对齐为 84px（回退字体会误读为 64px）');
+      const scrollRoot = readStep0(files[1]);
+      assert.equal(
+        textOf(find(scrollRoot, '1/3')),
+        'forms 0 / -68 of 160; ex -64 of 70; up -90 of 90, 0',
+        '锁定日语字体下竖排溢出应为 90px（回退字体会误读为 105px）',
+      );
+    });
+  }
 }

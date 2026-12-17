@@ -784,12 +784,14 @@ export async function extractCase(cdp, file, caseId, ctx) {
     /** @type {string[]} */
     const blockedUrls = [];
     let preloadError;
+    let preloaded = false;
     offFetch = cdp.on('Fetch.requestPaused', sid, (params) => {
       const url = params.request?.url ?? '';
       if (ALLOWED_LOCAL_SCHEMES.test(url)) {
         const resume = () => cdp.send('Fetch.continueRequest', { requestId: params.requestId }, sid).catch(() => {});
-        if (params.resourceType === 'Stylesheet' && url === LOCKED_STYLESHEET) {
-          // 只暂停声明字体的样式表；字体请求和并发的其它文档仍然正常通过。
+        if (params.resourceType === 'Stylesheet' && url === LOCKED_STYLESHEET && !preloaded) {
+          preloaded = true;
+          // 只暂停首次请求的锁定字体样式表；字体请求和并发的其它文档仍然正常通过。
           void preloadExpression(file).then((expression) => {
             if (expression) return evaluateOrThrow(cdp, sid, expression, '预热锁定字体');
           }).catch((error) => { preloadError = error; }).finally(resume);
