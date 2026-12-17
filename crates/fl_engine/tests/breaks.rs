@@ -325,3 +325,82 @@ fn break_all_follows_blink_class_pair_table() {
     assert_eq!(fragments("b.-1", WordBreak::BreakAll), ["b.", "-", "1"]);
     assert_eq!(fragments("b–-1", WordBreak::BreakAll), ["b–-", "1"]);
 }
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn myanmar_break_all_follows_blink_first_safe_short_circuit() {
+    // Blink `ShapingLineBreaker::ShapeLine`：折行后若行首不在安全断行点，先重整形
+    // `start..first_safe` 并按前后宽度差调整可用宽度；若 `first_safe >= break_opportunity`，
+    // 直接在该断点折行而不重检行尾宽度。1.4em 宽下整段应精确折为 24 行。
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
+    use std::path::Path;
+    let opts = RenderOptions {
+        case_id: "features/myanmar/shaping-break-all.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let case_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/corpus/features/myanmar/shaping-break-all.html");
+    let html = std::fs::read_to_string(&case_path).expect("读取 shaping-break-all.html");
+    let out = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&html, case_path.parent().unwrap(), &opts)
+    })
+    .unwrap();
+    let p_narrow = &out.layout_dump.root.children[1].children[1];
+    let mut ys: Vec<i64> = p_narrow.texts[0]
+        .clusters
+        .iter()
+        .flat_map(|c| c.rects.iter().map(|r| (r.y * 64.0).round() as i64))
+        .collect();
+    ys.sort_unstable();
+    ys.dedup();
+    assert_eq!(ys.len(), 24, "1.4em 宽缅甸文 break-all 应折为 24 行");
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn japanese_unsafe_end_reshape_and_autospace_preserve_blink_line_breaks() {
+    // 1. `text-autospace` 的行尾自动间距在折行时移除，不将后一项标为 `safe_to_break_before = false`：
+    //    8em 宽下 `かめる長めの文章`（恰好 8 字）应留在同一行，`xyz` 独自换行。
+    // 2. `チ|ャ` 等字距对在行尾不安全断点处按 `safe_width(LayoutUnit) + reshaped_tail(f32)` 判定。
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
+    use std::path::Path;
+    let opts = RenderOptions {
+        case_id: "unit/ja-breaking.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{margin:8px;font-family:var(--fl-font-japanese)}
+        .as{text-autospace:normal;width:8em}</style>
+        <body><p class="as">折り返し位置のABCDE間隔を確かめる長めの文章xyz</p></body>"#;
+    let out = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(html, &dir, &opts)
+    })
+    .unwrap();
+    let clusters = &out.layout_dump.root.children[1].children[0].texts[0].clusters;
+    // `章`（offset 23）应与 `か`（offset 16）在同一行，而 `x`（offset 24）在下一行。
+    assert_eq!(clusters[16].rects[0].y, clusters[23].rects[0].y);
+    assert!(clusters[24].rects[0].y > clusters[23].rects[0].y);
+}

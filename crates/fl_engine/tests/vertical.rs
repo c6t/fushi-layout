@@ -435,3 +435,50 @@ fn vertical_spacing_respects_ink_of_rotated_punctuation() {
     assert_eq!(clusters[2].rects[0].height, 16.);
     assert_eq!(clusters[5].rects[0].height, 8.);
 }
+
+#[test]
+fn vertical_nested_inline_ancestors_receive_bounds() {
+    // 竖排嵌套行内元素 `<span class="outer"><span class="inner">X</span></span>`：
+    // 外层行内盒不直接持有文本字形，也必须随字形归属向上累加并获得非零行内盒矩形。
+    let html = r#"<!doctype html><style>
+        @font-face{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}
+        body{margin:0;writing-mode:vertical-rl;font-family:Probe;font-size:16px;line-height:1}
+    </style><body><p><span id="outer"><span id="inner">XX</span></span></p></body>"#;
+    let out = render_html(html, Path::new(env!("CARGO_MANIFEST_DIR")), &options(1.0)).unwrap();
+    let body = &out.layout_dump.root.children[1];
+    let outer = &body.children[0].children[0];
+    let inner = &outer.children[0];
+    assert_eq!(outer.rect, inner.rect);
+    assert!(outer.rect.height >= 32.0 - 1. / 64.);
+    assert!(outer.rect.width >= 16.0 - 1. / 64.);
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn vertical_mixed_breaks_cross_element_kerning_and_fvs_fusion() {
+    // Blink `InlineNode::SegmentFontOrientation`：竖排 `text-orientation: mixed`
+    // 逐行内项独立分段，不跨元素合并整形（避免 `A<span>V</span>A` 跨元素字距与
+    // 蒙古文 `ᠨ<span>᠋ᠠ</span>` 跨元素 FVS1 融合）。
+    let node = body(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{writing-mode:vertical-rl;font-family:var(--fl-font-latin);font-size:20px}
+        p{margin:0}</style>
+        <body><p>AVA</p><p>A<span>V</span>A</p></body>"#,
+    );
+    let plain_h: f64 = node.children[0].texts[0]
+        .clusters
+        .iter()
+        .map(|c| c.rects[0].height)
+        .sum();
+    let split_h: f64 = node.children[1].texts[0]
+        .clusters
+        .iter()
+        .chain(node.children[1].children[0].texts[0].clusters.iter())
+        .chain(node.children[1].texts[1].clusters.iter())
+        .map(|c| c.rects[0].height)
+        .sum();
+    assert!(
+        split_h > plain_h + 0.5,
+        "vertical-rl mixed 下 A<span>V</span>A 不应跨元素字距压缩：plain={plain_h}, split={split_h}"
+    );
+}
