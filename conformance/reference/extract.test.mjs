@@ -301,8 +301,17 @@ test('字体预热覆盖栈中后备族、合并重复引用，仅从锁定清�
   assert.deepEqual(lockedFontHints('font-family: "FL Plangothic P1"'), []);
 });
 
-test('脚本与嵌入文档不提前请求字体', () => {
-  for (const tag of ['SCRIPT', 'iframe', 'object']) {
+test('带脚本的页面同样预热锁定字体，嵌入文档不提前请求字体（#138）', () => {
+  const latin = [new URL('../fonts/files/NotoSerif.ttf', import.meta.url).href];
+  assert.deepEqual(
+    lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><script>void 0</script>'),
+    latin,
+  );
+  assert.deepEqual(
+    lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><SCRIPT type="application/fl-steps">[]</SCRIPT>'),
+    latin,
+  );
+  for (const tag of ['iframe', 'object']) {
     assert.deepEqual(lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><' + tag + '>'), []);
   }
 });
