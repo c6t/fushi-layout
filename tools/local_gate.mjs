@@ -538,7 +538,7 @@ node --check conformance/reference/steps.mjs
 node --check conformance/reference/proc.mjs
 node --check conformance/reference/script_clock.mjs
 node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs conformance/reference/script_clock.test.mjs
-node --test conformance/reference/batch.test.mjs
+node --test conformance/reference/batch.test.mjs conformance/fonts/fetch_fonts.test.mjs
 for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
 node --test conformance/hosts/fushi/classify.test.mjs
 for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // 下载 fonts.json 里锁定的字体到 files/，逐个校验 sha256；已存在且哈希对的跳过。
-// 支持并发下载、超时重试与原子落盘，避免中断留下损坏文件。
+// 支持并发下载、停滞超时重试、跨检出缓存（FL_FONT_CACHE）与原子落盘，避免中断留下损坏文件。
 // 用法：node conformance/fonts/fetch_fonts.mjs
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +18,7 @@ const MAX_RETRIES = 3;
 // 但只要字节在持续到达就不该中止。连续 STALL_MS 没有新字节才中止；单次请求另设 MAX_MS 兜底。
 const STALL_MS = 60_000;
 const MAX_MS = 20 * 60_000;
+const cacheDir = process.env.FL_FONT_CACHE;
 
 /** @param {Uint8Array} bytes @returns {string} */
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -118,24 +119,61 @@ async function fetchWithRetry(url) {
   throw lastError;
 }
 
-/** @param {{ file: string, path: string, sha256: string, source?: string }} f */
+/**
+ * @param {string} path
+ * @param {string} hash
+ * @returns {Buffer | undefined}
+ */
+function verified(path, hash) {
+  try {
+    const bytes = readFileSync(path);
+    if (sha256(bytes) === hash) return bytes;
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.warn('字体读取失败', path, e.message);
+  }
+}
+
+/** @param {string} path @param {Uint8Array} bytes @returns {void} */
+function publish(path, bytes) {
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, bytes);
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * @param {{ file: string, path: string, sha256: string, source?: string }} f
+ * @returns {Promise<{ok: boolean, message: string}>}
+ */
 async function ensureFont(f) {
   const dest = join(outDir, f.file);
-  if (existsSync(dest) && sha256(readFileSync(dest)) === f.sha256) {
-    return { ok: true, message: `✓ ${f.file}（已存在）` };
-  }
-  const tmp = `${dest}.${process.pid}.tmp`;
+  // 跨 checkout 只复用通过本次清单校验的内容，不信任缓存文件名或上一次运行。
+  const cached = cacheDir && /^[0-9a-f]{64}$/.test(f.sha256) ? join(cacheDir, f.sha256) : null;
   try {
-    const bytes = await fetchWithRetry((f.source ?? manifest.source) + f.path);
-    const got = sha256(bytes);
-    if (got !== f.sha256) {
-      return { ok: false, message: `✗ ${f.file}：sha256 ${got} ≠ ${f.sha256}` };
+    const local = verified(dest, f.sha256);
+    const hit = cached ? verified(cached, f.sha256) : undefined;
+    const bytes = local ?? hit ?? await fetchWithRetry((f.source ?? manifest.source) + f.path);
+    if (!local && !hit) {
+      const got = sha256(bytes);
+      if (got !== f.sha256) {
+        return { ok: false, message: `✗ ${f.file}：sha256 ${got} ≠ ${f.sha256}` };
+      }
     }
-    writeFileSync(tmp, bytes);
-    renameSync(tmp, dest);
-    return { ok: true, message: `✓ ${f.file}（${bytes.length} 字节）` };
+    if (!local) publish(dest, bytes);
+    if (cached && !hit) {
+      try {
+        mkdirSync(dirname(cached), { recursive: true });
+        publish(cached, bytes);
+      } catch (e) {
+        console.warn('无法写入字体缓存', cached, e.message);
+      }
+    }
+    const source = local ? '已存在' : hit ? '本机缓存' : `${bytes.length} 字节`;
+    return { ok: true, message: `✓ ${f.file}（${source}）` };
   } catch (e) {
-    rmSync(tmp, { force: true });
     return { ok: false, message: `✗ ${f.file}：${e instanceof Error ? e.message : String(e)}` };
   }
 }
