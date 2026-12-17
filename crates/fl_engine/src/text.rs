@@ -3014,7 +3014,7 @@ fn shape_script_uncached(
         let hb = i32::from(face.ascender()) - i32::from(face.descender());
         (m.ascent + m.descent, hb)
     });
-    let windows_color = (!opts.vertical && !freetype)
+    let fontations_color = (!opts.vertical)
         .then(|| font.windows_color_face())
         .flatten();
     for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
@@ -3022,7 +3022,10 @@ fn shape_script_uncached(
         // 字体后端返回的标称前进先截断到 16.16，GPOS 字距则单独缩放、舍入后
         // 累加。在设计单位合并再缩放会让子像素相位临界点跨越一档。
         // 非默认变体轴的字距保留下方的插值余量；拆分其整数分量会额外舍入一次。
-        let mut x_adv = if let Some(color) = windows_color.as_ref().filter(|_| pos.x_advance > 0) {
+        let mut x_adv = if let Some(color) = fontations_color
+            .as_ref()
+            .filter(|_| !freetype && pos.x_advance > 0)
+        {
             let base = face
                 .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
                 .map_or(pos.x_advance, i32::from);
@@ -3035,6 +3038,16 @@ fn shape_script_uncached(
             )) + offset(pos.x_advance - base)
         } else if !opts.vertical && freetype && pos.x_advance > 0 && rewritten(idx) {
             offset(pos.x_advance)
+        } else if !opts.vertical && freetype && fontations_color.is_some() && pos.x_advance > 0 {
+            // Linux 上 Chrome 同样将 CBDT/CBLC、sbix、COLRv1 等彩色网页字体交给 Fontations
+            // （`WebFontTypefaceFactory::CreateTypeface`）。在 `--font-render-hinting=none` 下
+            // `SkFontationsScalerContext::generateMetrics` 取未微调的浮点线性前进
+            // `unhinted_advance_width_or_zero`，不经过 FreeType 的 26.6 字号截断。
+            let base = face
+                .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                .map_or(pos.x_advance, i32::from);
+            let kerning = pos.x_advance - base;
+            scaled(base) + if kerning == 0 { 0.0 } else { offset(kerning) }
         } else if !opts.vertical && freetype && pos.x_advance > 0 {
             // FreeType 后端：标称前进取 linearHoriAdvance（已是 16.16 定点），
             // HarfBuzz 在其上叠加按自身字号缩放的 GPOS 字距。

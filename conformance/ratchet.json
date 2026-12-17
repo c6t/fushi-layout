@@ -257,7 +257,7 @@
       "total": 6
     },
     "emoji/bitmap-glyphs": {
-      "pass": 0,
+      "pass": 3,
       "total": 3
     },
     "emoji/font-fallback": {
@@ -317,7 +317,7 @@
       "total": 18
     },
     "han-simplified/line-edge-trim": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "han-simplified/punctuation-trim": {
@@ -357,7 +357,7 @@
       "total": 6
     },
     "han-traditional/line-edge-trim": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "han-traditional/punctuation-centered": {
@@ -445,11 +445,11 @@
       "total": 3
     },
     "japanese/line-edge-trim": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "japanese/opentype-features": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "japanese/orthogonal-max-inline-size": {
@@ -457,7 +457,7 @@
       "total": 3
     },
     "japanese/punctuation-trim": {
-      "pass": 12,
+      "pass": 15,
       "total": 15
     },
     "japanese/ruby": {
@@ -497,7 +497,7 @@
       "total": 6
     },
     "japanese/vertical": {
-      "pass": 24,
+      "pass": 27,
       "total": 27
     },
     "japanese/vertical-decoration": {
@@ -533,7 +533,7 @@
       "total": 3
     },
     "latin/font-matching": {
-      "pass": 0,
+      "pass": 6,
       "total": 6
     },
     "latin/hyphens": {
@@ -545,7 +545,7 @@
       "total": 9
     },
     "latin/line-break": {
-      "pass": 21,
+      "pass": 33,
       "total": 33
     },
     "latin/line-clamp": {
@@ -605,7 +605,7 @@
       "total": 6
     },
     "mongolian/joining": {
-      "pass": 9,
+      "pass": 15,
       "total": 15
     },
     "mongolian/max-inline-size": {
@@ -613,7 +613,7 @@
       "total": 3
     },
     "mongolian/vertical": {
-      "pass": 6,
+      "pass": 12,
       "total": 12
     },
     "myanmar/dictionary-line-break": {
@@ -621,7 +621,7 @@
       "total": 9
     },
     "myanmar/shaping": {
-      "pass": 9,
+      "pass": 12,
       "total": 12
     },
     "persian-urdu/bidi": {

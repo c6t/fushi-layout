@@ -248,9 +248,11 @@ impl<'a> LayoutContext<'a> {
         raw[..offset].chars().rev().find(|&ch| strong(ch))
     }
 
-    /// CSS Text 的行末标点压缩。使用当前字体实际提供的 halt 调整量，
-    /// 不用固定的半个 em 猜测，也不在普通全宽标点放得下时触发。
+    /// CSS Text 的行末标点压缩。对齐 Blink `ShapingLineBreaker::ShapeLine`：
+    /// 用前缀到 `last_safe` 的 `LayoutUnit` 上取整宽度加上行末重整形（施加 `halt` / `vhal`）
+    /// 的未取整单精度宽度，与可用空间（含 1/64 px 容差）比较，不在普通全宽标点放得下时触发。
     /// 竖排时直立的收尾标点改用 `vhal`（Blink `HanKerning` 按缓冲区方向选特性）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn end_trim(
         &self,
         items: &[InlineItem],
@@ -258,6 +260,7 @@ impl<'a> LayoutContext<'a> {
         measured: Option<f64>,
         available: f64,
         vertical: bool,
+        trim_start: bool,
     ) -> bool {
         let Some(last) = items.last() else {
             return false;
@@ -302,8 +305,8 @@ impl<'a> LayoutContext<'a> {
         if !crate::text::allows_end_trim(ch, font, opts) {
             return false;
         }
-        let width =
-            measured.unwrap_or_else(|| self.measure_line_inline_size(items, vertical, para));
+        let width = measured
+            .unwrap_or_else(|| self.measure_line_inline_size_at(items, vertical, para, trim_start));
         if width <= available + 1. / 64. || width > available + style.font_size {
             return false;
         }
@@ -312,7 +315,6 @@ impl<'a> LayoutContext<'a> {
             1,
             ..,
         )];
-        let full = shape_run(&last.shaped_text, font, opts).total_advance;
         let compressed = shape_run(
             &last.shaped_text,
             font,
@@ -321,8 +323,68 @@ impl<'a> LayoutContext<'a> {
                 ..opts
             },
         )
-        .total_advance;
-        width - full + compressed <= available + 1. / 64.
+        .total_advance as f32;
+        let last_edges: f64 = last.edges.iter().map(|e| e.advance).sum();
+        let prefix_width = if items.len() > 1 {
+            let prefix_para = ParagraphContext {
+                before: para.before,
+                after: &items[items.len() - 1..],
+                tab_origin: para.tab_origin,
+            };
+            let w = self.measure_line_inline_size_at(
+                &items[..items.len() - 1],
+                vertical,
+                prefix_para,
+                trim_start,
+            );
+            if vertical {
+                ceil_layout_unit(w)
+            } else {
+                w
+            }
+        } else {
+            0.0
+        };
+        let available_space = (available + 1. / 64. - last_edges) as f32;
+        (prefix_width as f32) + compressed <= available_space
+    }
+
+    /// 测量行尾重整形切片的未取整宽度（Blink `ShapeResult::Width()`，单精度 `f32`）。
+    pub(super) fn measure_unsnapped_text_slice(
+        &self,
+        slice: &[InlineItem],
+        para: ParagraphContext<'_>,
+        trim_start: bool,
+    ) -> f32 {
+        if slice.is_empty() {
+            return 0.0;
+        }
+        let indices: Vec<usize> = (0..slice.len()).collect();
+        let mut total = 0.0;
+        for sub in self.split_indexed_style_font_runs(slice, &indices, false) {
+            let first = sub.item_indices[0];
+            let end = *sub.item_indices.last().expect("子段非空") + 1;
+            let (before, after) = line_shape_context(slice, first, end, para);
+            let mut shaped = self.measure_subrun(
+                &sub,
+                false,
+                prev_line_char(slice, first),
+                next_line_char(slice, end),
+                &slice[first],
+                (&before, &after),
+                trim_start && first == 0,
+            );
+            self.apply_text_autospace(
+                &mut shaped,
+                &sub,
+                slice,
+                end,
+                false,
+                self.style(sub.owner_elem).direction == Direction::Rtl,
+            );
+            total += shaped.total_advance;
+        }
+        total as f32
     }
 
     #[allow(clippy::too_many_arguments)]

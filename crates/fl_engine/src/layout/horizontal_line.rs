@@ -107,6 +107,7 @@ impl<'a> LayoutContext<'a> {
             Some(self.measure_line_inline_size_at(line_items, false, para, trim_start)),
             max_width,
             false,
+            trim_start,
         );
         // 制表符前进量随行内位置变化，整行一趟求齐。
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);

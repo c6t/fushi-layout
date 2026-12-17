@@ -263,6 +263,8 @@ impl<'a> LayoutContext<'a> {
             subruns.reverse();
         }
         let mut local_y = start_y;
+        let col_text_x = text_x;
+        let col_box_w = box_w;
         let mut prev_owner: Option<NodeId> = None;
         let pass_sides = vertical_pass_sides(root_style);
 
@@ -272,7 +274,7 @@ impl<'a> LayoutContext<'a> {
                 continue;
             };
             // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
-            let (text_x, box_w) = self.vertical_text_box(&style, root_style, text_x, box_w);
+            let (text_x, box_w) = self.vertical_text_box(&style, root_style, col_text_x, col_box_w);
             let lang = self.dom.effective_lang(sub.owner_elem);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
@@ -427,7 +429,14 @@ impl<'a> LayoutContext<'a> {
                         .insert((text_node_id, cluster_idx), caret_start);
                     self.cluster_caret_end
                         .insert((text_node_id, cluster_idx), caret_end);
-                    record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
+                    self.record_vertical_inline_bounds(
+                        inline_elem_bounds,
+                        it.owner_elem,
+                        rect,
+                        root_style,
+                        col_text_x,
+                        col_box_w,
+                    );
                     local_y += adv;
                     local_y = self.vertical_inline_edges(
                         it,
@@ -440,6 +449,43 @@ impl<'a> LayoutContext<'a> {
             }
         }
         local_y
+    }
+
+    /// 记录竖排文本片段所属行内元素及其外层 `display: inline` 祖先的盒边界。
+    fn record_vertical_inline_bounds(
+        &self,
+        bounds: &mut BTreeMap<NodeId, Rect>,
+        owner: NodeId,
+        rect: Rect,
+        root_style: &ComputedStyle,
+        col_text_x: f64,
+        col_box_w: f64,
+    ) {
+        record_inline_bound(bounds, owner, rect);
+        let mut cur = self.dom.node(owner).parent;
+        while let Some(elem) = cur {
+            let Some(style) = self.styles.get(&elem) else {
+                break;
+            };
+            match style.display {
+                Display::Inline => {
+                    let (ax, aw) = self.vertical_text_box(style, root_style, col_text_x, col_box_w);
+                    record_inline_bound(
+                        bounds,
+                        elem,
+                        Rect {
+                            x: ax,
+                            y: rect.y,
+                            width: aw,
+                            height: rect.height,
+                        },
+                    );
+                }
+                Display::Contents => {}
+                _ => break,
+            }
+            cur = self.dom.node(elem).parent;
+        }
     }
 
     /// 正文、基文和注音共享竖排字形原点。分散对齐的 ruby 在字素边界重设笔位置，

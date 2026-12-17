@@ -308,8 +308,14 @@ impl<'a> LayoutContext<'a> {
             let col_para = ParagraphContext::around(&items, range.start, trim_end);
             let col_height =
                 self.measure_line_inline_size_at(col_items, true, col_para, line.trim_start);
-            let compress_end =
-                self.end_trim(col_items, col_para, Some(col_height), max_height, true);
+            let compress_end = self.end_trim(
+                col_items,
+                col_para,
+                Some(col_height),
+                max_height,
+                true,
+                line.trim_start,
+            );
             let justify_extra = if !justify_slots.is_empty() && max_height > col_height {
                 max_height - col_height
             } else {

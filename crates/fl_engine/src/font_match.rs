@@ -436,6 +436,64 @@ pub struct FontInstance {
     pub synthetic_italic: bool,
 }
 
+/// 按 OpenType `fvar` / FreeType / HarfBuzz / Skrifa 口径四舍五入 F2Dot14 后设置变体轴。
+///
+/// `ttf-parser` 0.25 的 `NormalizedCoordinate::from(f32)` 向零截断 `(n * 16384.0) as i16`，
+/// 例如 `NotoSerif` 的 `wdth=75`（`n = -2/3`）会截成 `-10922` 而非 `-10923`，使 `avar`
+/// 与 `HVAR` 偏移 1 档。补足半档偏移让 `ttf-parser` 落到正确的四舍五入 F2Dot14 坐标。
+/// 对齐 HarfBuzz / Skia 的 `fvar` 归一化坐标 F2Dot14 四舍五入，补偿 `ttf-parser` 0.25 截断。
+fn compensate_fvar_truncation(min: f32, def: f32, max: f32, value: f32) -> f32 {
+    let v = value.clamp(min, max);
+    if v == def {
+        return v;
+    }
+    let (norm, span) = if v < def {
+        let s = def - min;
+        if s <= 0.0 {
+            return v;
+        }
+        ((v - def) / s, s)
+    } else {
+        let s = max - def;
+        if s <= 0.0 {
+            return v;
+        }
+        ((v - def) / s, s)
+    };
+    let norm = norm.clamp(-1.0, 1.0);
+    let target = libm::roundf(norm * 16384.0) as i16;
+    let truncated = (norm * 16384.0) as i16;
+    if target == truncated {
+        return v;
+    }
+    if target <= -16384 {
+        min
+    } else if target >= 16384 {
+        max
+    } else if target < 0 {
+        let n_adj = ((f32::from(target) - 0.5) / 16384.0).clamp(-1.0, 0.0);
+        (def + n_adj * span).clamp(min, def)
+    } else {
+        let n_adj = ((f32::from(target) + 0.5) / 16384.0).clamp(0.0, 1.0);
+        (def + n_adj * span).clamp(def, max)
+    }
+}
+
+pub(crate) fn set_rounded_variation(
+    face: &mut rustybuzz::Face<'_>,
+    tag: ttf_parser::Tag,
+    value: f32,
+) {
+    let adjusted = face
+        .variation_axes()
+        .into_iter()
+        .find(|a| a.tag == tag)
+        .map_or(value, |a| {
+            compensate_fvar_truncation(a.min_value, a.def_value, a.max_value, value)
+        });
+    let _ = face.set_variation(tag, adjusted);
+}
+
 impl FontInstance {
     /// 把坐标写进整形用的字体。每个轴只写最后一次出现的值，轴范围外的值由
     /// `ttf_parser` 归一化时钳制（与 Skia 一致）。
@@ -447,7 +505,7 @@ impl FontInstance {
             if self.variations[i + 1..].iter().any(|(t, _)| t == tag) {
                 continue;
             }
-            let _ = face.set_variation(ttf_parser::Tag::from_bytes(tag), *value);
+            set_rounded_variation(face, ttf_parser::Tag::from_bytes(tag), *value);
         }
     }
 
@@ -834,7 +892,8 @@ fn equivalent_to_legacy(font: &LoadedFont, instance: &FontInstance, legacy_weigh
     if !a.is_variable() {
         return true;
     }
-    let _ = a.set_variation(
+    set_rounded_variation(
+        &mut a,
         ttf_parser::Tag::from_bytes(b"wght"),
         f32::from(legacy_weight),
     );
@@ -1132,5 +1191,21 @@ mod tests {
             instance.resolved_variations(),
             vec![(*b"wdth", 80.), (*b"wght", 600.5)]
         );
+    }
+
+    #[test]
+    fn fvar_f2dot14_rounding_compensates_truncation() {
+        // NotoSerif wdth 轴 [62.5, 100, 100] 在 75% 处归一化坐标为 -2/3：
+        // 截断得 -10922，四舍五入得 -10923；补偿后的用户坐标经 ttf-parser 截断必须落回 -10923。
+        let adj = compensate_fvar_truncation(62.5, 100.0, 100.0, 75.0);
+        let norm_after = (adj - 100.0) / (100.0 - 62.5);
+        assert_eq!((norm_after * 16384.0) as i16, -10923);
+        // 正向同理：2/3 经截断为 +10922，四舍五入应落到 +10923。
+        let adj_pos = compensate_fvar_truncation(100.0, 100.0, 137.5, 125.0);
+        let norm_pos = (adj_pos - 100.0) / (137.5 - 100.0);
+        assert_eq!((norm_pos * 16384.0) as i16, 10923);
+        // 端点与默认值不变。
+        assert_eq!(compensate_fvar_truncation(62.5, 100.0, 100.0, 100.0), 100.0);
+        assert_eq!(compensate_fvar_truncation(62.5, 100.0, 100.0, 62.5), 62.5);
     }
 }

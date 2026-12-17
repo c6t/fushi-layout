@@ -117,3 +117,44 @@ fn glyph_pen_accumulates_the_backend_fixed_point_advance() {
         vec![0., 10., 20., 30.]
     );
 }
+
+#[test]
+fn freetype_color_bitmap_font_uses_fontations_unhinted_advance() {
+    // Linux Skia 将带 CBDT/CBLC 表的网页字体路由到 SkFontationsScalerContext，
+    // 在 kNone hinting 下使用 unhinted_advance_width_or_zero（hmtx * size / upem），
+    // 不经过 FreeType 26.6 截断；16.4px 处 1000 upem 位图字形前进应精确为 16.4，空格为 4.1。
+    let case_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/corpus/features/emoji/bitmap-glyphs.html");
+    let html = std::fs::read_to_string(&case_path).expect("读取 bitmap-glyphs.html");
+    let opts = RenderOptions {
+        case_id: "features/emoji/bitmap-glyphs.html".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 2.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let out = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&html, case_path.parent().unwrap(), &opts)
+    })
+    .unwrap();
+    let body = &out.layout_dump.root.children[1];
+    // 第 2 个 <p>：`font-size: 16.4px`，文本 "ABCD BA"。
+    let clusters = &body.children[1].texts[0].clusters;
+    let first_width = clusters[0].rects[0].width;
+    let space_width = clusters[4].rects[0].width;
+    assert!(
+        (first_width - 16.40625).abs() <= 1. / 64.,
+        "width={first_width}"
+    );
+    assert!(
+        (space_width - 4.109375).abs() <= 1. / 64.,
+        "space={space_width}"
+    );
+}

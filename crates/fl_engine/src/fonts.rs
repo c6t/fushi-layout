@@ -268,8 +268,11 @@ impl AdvanceProbe {
             match instance {
                 Some(instance) => instance.apply(&mut face),
                 None => {
-                    let _ =
-                        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+                    font_match::set_rounded_variation(
+                        &mut face,
+                        ttf_parser::Tag::from_bytes(b"wght"),
+                        f32::from(weight),
+                    );
                 }
             }
         }
@@ -709,7 +712,11 @@ impl LoadedFont {
         match &self.instance {
             Some(instance) => instance.apply(face),
             None => {
-                let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+                font_match::set_rounded_variation(
+                    face,
+                    ttf_parser::Tag::from_bytes(b"wght"),
+                    f32::from(weight),
+                );
             }
         }
     }

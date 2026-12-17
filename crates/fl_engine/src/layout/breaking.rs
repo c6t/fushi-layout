@@ -177,6 +177,11 @@ impl<'a> LayoutContext<'a> {
             }
             return lines;
         }
+        let shape_data = if !vertical && !for_min_content && max_inline_size.is_finite() {
+            Some(self.paragraph_shape_data(items))
+        } else {
+            None
+        };
         let mut line_start: usize = 0;
         // CSS Text 的原子行内盒边界有独立断行机会；UAX #14 在 U+FFFC 与标点
         // 相邻时会漏掉它们。空行内盒边距的占位项不属于原子对象。
@@ -292,15 +297,66 @@ impl<'a> LayoutContext<'a> {
                             &logical_buf[items[idx].buf_end..],
                         ))
             };
-            let mut idx = line_start;
-            while idx < items.len() {
+            let forced_after = |idx: usize| {
                 let next_idx = idx + 1;
-                let forced = items[idx].is_forced_break()
+                items[idx].is_forced_break()
                     || items[idx].ends_line_in_ruby()
                     // 接续排版在上一段排版的行首处断行（固有尺寸的测量不受影响）。
                     || (max_inline_size.is_finite()
                         && !for_min_content
-                        && self.resumes_line_at(container_id, items, next_idx));
+                        && self.resumes_line_at(container_id, items, next_idx))
+            };
+            let prev_line_forced = lines
+                .last()
+                .is_some_and(|l| l.range.end > 0 && items[l.range.end - 1].is_forced_break());
+            if let Some(shape_data) = shape_data
+                .as_ref()
+                .filter(|_| !lines.is_empty() && !prev_line_forced)
+            {
+                if let Some(bo) = self.unsafe_line_start_break(
+                    items,
+                    shape_data,
+                    line_start,
+                    max_inline_size,
+                    tab_origin,
+                    trim_start,
+                    |idx| {
+                        let next_idx = idx + 1;
+                        let hyphen = hyphen_after(line_start, idx);
+                        let is_break = next_idx == items.len()
+                            || atomic_break(&items[idx], &items[next_idx])
+                            || soft_break_after(idx)
+                            || hyphen.is_some();
+                        is_break.then_some(hyphen)
+                    },
+                    forced_after,
+                ) {
+                    if let Some(probe) = probe.as_deref_mut() {
+                        for idx in line_start..bo {
+                            let next_idx = idx + 1;
+                            let hyphen = hyphen_after(line_start, idx);
+                            let is_break = next_idx == items.len()
+                                || atomic_break(&items[idx], &items[next_idx])
+                                || soft_break_after(idx)
+                                || hyphen.is_some();
+                            let candidate_hyphen = hyphen.or_else(|| hyphen_candidate(idx));
+                            if is_break || candidate_hyphen.is_some() {
+                                probe.candidates.insert(next_idx, candidate_hyphen);
+                            }
+                        }
+                    }
+                    best = Some((bo, None));
+                    overflowed = true;
+                }
+            }
+            let mut idx = if best.is_some() {
+                items.len()
+            } else {
+                line_start
+            };
+            while idx < items.len() {
+                let next_idx = idx + 1;
+                let forced = forced_after(idx);
                 let hyphen = hyphen_after(line_start, idx);
                 // anywhere 可在 SHY 前断行，但已有更早合法断点时，应先把连字符的
                 // 宽度计入当前候选。放不下就退回前一断点，不把零宽 SHY 推到行首。
@@ -347,15 +403,69 @@ impl<'a> LayoutContext<'a> {
                     if let Some(owner) = hyphen {
                         w += self.hyphen_advance(owner);
                     }
-                    if fits(w)
+                    let mut candidate_fits = fits(w);
+                    // 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行尾重整形校验：
+                    // 断点落在同一文本节点内部且后一项带 `unsafe_to_break` 时，回退到前一个安全点，
+                    // 检查 `safe_width(LayoutUnit) + reshaped_tail(f32) <= available_space`。
+                    if candidate_fits
+                        && !forced
+                        && hyphen.is_none()
+                        && fit_end == next_idx
+                        && next_idx < items.len()
+                        && !items[fit_end - 1].is_space()
+                        && same_text_node(&items[fit_end - 1], &items[fit_end])
+                    {
+                        if let Some(shape_data) = shape_data.as_ref() {
+                            let safe = &shape_data.safe_before;
+                            if !safe[fit_end] {
+                                let mut last_safe = fit_end;
+                                while last_safe > line_start && !safe[last_safe] {
+                                    last_safe -= 1;
+                                }
+                                if last_safe > line_start {
+                                    let safe_width = self.measure_line_inline_size_at(
+                                        &items[line_start..last_safe],
+                                        false,
+                                        ParagraphContext {
+                                            before: &items[..line_start],
+                                            after: &items[last_safe..],
+                                            tab_origin,
+                                        },
+                                        trim_start,
+                                    );
+                                    let tail_width = self.measure_unsnapped_text_slice(
+                                        &items[last_safe..fit_end],
+                                        ParagraphContext {
+                                            before: &items[..last_safe],
+                                            after: &[],
+                                            tab_origin: 0.0,
+                                        },
+                                        false,
+                                    );
+                                    let tail_edges: f64 = items[last_safe..fit_end]
+                                        .iter()
+                                        .flat_map(|it| it.edges.iter())
+                                        .map(|e| e.advance)
+                                        .sum();
+                                    let available_space =
+                                        max_inline_size + (1.0 / 64.0) - tail_edges;
+                                    candidate_fits =
+                                        tail_width <= (available_space - safe_width) as f32;
+                                }
+                            }
+                        }
+                    }
+                    if candidate_fits
                         || (!for_min_content
                             && hyphen.is_none()
                             && self.end_trim(
                                 &items[line_start..fit_end],
-                                ParagraphContext::around(items, line_start, fit_end),
+                                ParagraphContext::around(items, line_start, fit_end)
+                                    .with_tab_origin(tab_origin),
                                 Some(w),
                                 max_inline_size,
                                 vertical,
+                                trim_start,
                             ))
                     {
                         best = Some((next_idx, hyphen));
@@ -457,6 +567,357 @@ impl<'a> LayoutContext<'a> {
         lines
     }
 
+    /// 整段不折行时的字符位置与安全断行表（对齐 Blink `ShapeResult::ComputePositionData`）。
+    fn paragraph_shape_data(&self, items: &[InlineItem]) -> ParagraphShapeData {
+        let mut safe_before = vec![true; items.len()];
+        let mut autospace_after = vec![0.0_f64; items.len()];
+        let mut runs: Vec<TextNodePositions> = Vec::new();
+        let mut open: Option<TextNodePositions> = None;
+        let finish_open = |open: &mut Option<TextNodePositions>,
+                           runs: &mut Vec<TextNodePositions>,
+                           end_advance: f64| {
+            if let Some(mut cur) = open.take() {
+                cur.total_advance = end_advance;
+                cur.item_x.push(ceil_layout_unit(end_advance));
+                runs.push(cur);
+            }
+        };
+        let para = ParagraphContext::around(items, 0, items.len());
+        let mut i = 0;
+        while i < items.len() {
+            if !items[i].is_plain_text() || tab_stops::is_preserved_tab(&items[i]) {
+                if let Some(cur) = open.as_ref() {
+                    let end_adv = cur.total_advance;
+                    finish_open(&mut open, &mut runs, end_adv);
+                }
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < items.len()
+                && items[i].is_plain_text()
+                && !tab_stops::is_preserved_tab(&items[i])
+            {
+                i += 1;
+            }
+            let indices: Vec<usize> = (start..i).collect();
+            for sub in self.split_indexed_style_font_runs(items, &indices, false) {
+                let first = sub.item_indices[0];
+                let end = *sub.item_indices.last().expect("子段非空") + 1;
+                let (before, after) = line_shape_context(items, first, end, para);
+                let mut shaped = self.measure_subrun(
+                    &sub,
+                    false,
+                    prev_line_char(items, first),
+                    next_line_char(items, end),
+                    &items[first],
+                    (&before, &after),
+                    first == 0 && self.line_start_trim(items, 0),
+                );
+                let is_rtl = self.style(sub.owner_elem).direction == Direction::Rtl;
+                // Blink `ShapeResult::ApplyTextAutoSpacing` 只记录 `has_auto_spacing_after`，
+                // 不把后一项标为 `safe_to_break_before = false`（折行时由 `UnapplyAutoSpacing`
+                // 去掉行尾间距，不触发行尾重整形校验），因此 `safe_before` 在加自动间距前采样。
+                let mut has_start_glyph = vec![false; sub.item_indices.len()];
+                for g in &shaped.glyphs {
+                    let local = sub
+                        .local_ranges
+                        .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+                    if let (Some(&li), Some(&(lo, _))) =
+                        (sub.item_indices.get(local), sub.local_ranges.get(local))
+                    {
+                        if g.cluster_byte == lo {
+                            has_start_glyph[local] = true;
+                            if g.unsafe_to_break {
+                                safe_before[li] = false;
+                            }
+                        }
+                    }
+                }
+                for (local, &has_glyph) in has_start_glyph.iter().enumerate() {
+                    let (lo, hi) = sub.local_ranges[local];
+                    if lo < hi && !has_glyph {
+                        safe_before[sub.item_indices[local]] = false;
+                    }
+                }
+                let track_autospace = !is_rtl
+                    && self.style(sub.owner_elem).text_autospace
+                        == crate::style::TextAutospace::Normal;
+                let before_autospace: Vec<(f64, f64)> = if track_autospace {
+                    shaped
+                        .glyphs
+                        .iter()
+                        .map(|g| (g.x_advance, g.x_offset))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.apply_text_autospace(&mut shaped, &sub, items, end, false, is_rtl);
+                if track_autospace {
+                    for (g, &(old_adv, old_off)) in
+                        shaped.glyphs.iter().zip(before_autospace.iter())
+                    {
+                        let delta = g.x_advance - old_adv;
+                        if delta > 0.0 && (g.x_offset - old_off).abs() < 1e-6 {
+                            let local = sub
+                                .local_ranges
+                                .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+                            if let Some(&li) = sub.item_indices.get(local) {
+                                autospace_after[li] += delta;
+                            }
+                        }
+                    }
+                }
+                if is_rtl {
+                    if let Some(cur) = open.as_ref() {
+                        let end_adv = cur.total_advance;
+                        finish_open(&mut open, &mut runs, end_adv);
+                    }
+                    continue;
+                }
+                let continues = open.as_ref().is_some_and(|cur| {
+                    cur.range.end == first && same_text_node(&items[cur.range.start], &items[first])
+                });
+                let mut total = if continues {
+                    open.as_ref().map_or(0.0, |cur| cur.total_advance)
+                } else {
+                    if let Some(cur) = open.as_ref() {
+                        let end_adv = cur.total_advance;
+                        finish_open(&mut open, &mut runs, end_adv);
+                    }
+                    0.0
+                };
+                let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
+                let mut xs = vec![0.0_f64; starts.len()];
+                let mut last_x = ceil_layout_unit(total);
+                let mut next = 0usize;
+                let mut monotonic = true;
+                for glyph in &shaped.glyphs {
+                    let ci = starts.partition_point(|&at| at < glyph.cluster_byte);
+                    if ci >= starts.len() {
+                        continue;
+                    }
+                    if ci + 1 < next {
+                        monotonic = false;
+                        break;
+                    }
+                    if next <= ci {
+                        for x in &mut xs[next..ci] {
+                            *x = last_x;
+                        }
+                        last_x = ceil_layout_unit(total);
+                        xs[ci] = last_x;
+                    }
+                    total += glyph.x_advance;
+                    next = ci + 1;
+                }
+                if !monotonic {
+                    if let Some(cur) = open.as_ref() {
+                        let end_adv = cur.total_advance;
+                        finish_open(&mut open, &mut runs, end_adv);
+                    }
+                    continue;
+                }
+                for x in xs.iter_mut().skip(next) {
+                    *x = last_x;
+                }
+                // 把本子段的字符与行内项起点 x 写入对应 DOM 文本节点的位置表。
+                let mut char_cursor = 0usize;
+                for (local, &item_idx) in sub.item_indices.iter().enumerate() {
+                    let (lo, hi) = sub.local_ranges[local];
+                    while char_cursor < starts.len() && starts[char_cursor] < lo {
+                        char_cursor += 1;
+                    }
+                    let item_start_x = if char_cursor < starts.len() && starts[char_cursor] < hi {
+                        xs[char_cursor]
+                    } else if let Some(cur) = open.as_ref() {
+                        cur.item_x.last().copied().unwrap_or(last_x)
+                    } else {
+                        last_x
+                    };
+                    if let Some(cur) = open.as_ref() {
+                        if cur.range.end != item_idx
+                            || !same_text_node(&items[cur.range.start], &items[item_idx])
+                        {
+                            finish_open(&mut open, &mut runs, item_start_x);
+                        }
+                    }
+                    let cur = open.get_or_insert_with(|| TextNodePositions {
+                        range: item_idx..item_idx,
+                        item_x: Vec::new(),
+                        chars: Vec::new(),
+                        total_advance: total,
+                    });
+                    cur.range.end = item_idx + 1;
+                    cur.item_x.push(item_start_x);
+                    while char_cursor < starts.len() && starts[char_cursor] < hi {
+                        cur.chars
+                            .push((item_idx, starts[char_cursor] - lo, xs[char_cursor]));
+                        char_cursor += 1;
+                    }
+                    cur.total_advance = total;
+                }
+            }
+        }
+        if let Some(cur) = open.as_ref() {
+            let end_adv = cur.total_advance;
+            finish_open(&mut open, &mut runs, end_adv);
+        }
+        ParagraphShapeData {
+            safe_before,
+            autospace_after,
+            runs,
+        }
+    }
+
+    /// 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行首短路路径：
+    /// 折行后的行首若不在安全断行点（`first_safe > line_start`），Blink 会先重整形
+    /// `line_start..first_safe`，按前后宽度差修正可用宽度，再在整段字符位置表上取
+    /// `candidate_break` 与不大于它的最后一个合法断点 `break_opportunity`；若
+    /// `first_safe >= break_opportunity`，则不逐个检验行尾重整形宽度，直接在该处断行。
+    #[allow(clippy::too_many_arguments)]
+    fn unsafe_line_start_break(
+        &self,
+        items: &[InlineItem],
+        shape_data: &ParagraphShapeData,
+        line_start: usize,
+        max_inline_size: f64,
+        tab_origin: f64,
+        trim_start: bool,
+        is_break_after: impl Fn(usize) -> Option<Option<NodeId>>,
+        is_forced_after: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        if shape_data.safe_before[line_start] || items[line_start].is_space() {
+            return None;
+        }
+        let run = shape_data.run_containing(line_start)?;
+        if line_start <= run.range.start {
+            return None;
+        }
+        let mut first_safe = line_start + 1;
+        while first_safe < run.range.end && !shape_data.safe_before[first_safe] {
+            first_safe += 1;
+        }
+        if items[line_start..first_safe]
+            .iter()
+            .any(|it| !it.edges.is_empty() || it.is_space() || it.is_soft_hyphen())
+        {
+            return None;
+        }
+        let start_x = run.item_x[line_start - run.range.start];
+        let first_safe_x = run.item_x[first_safe - run.range.start];
+        let old_width = first_safe_x - start_x;
+        let line_start_width = self.measure_line_inline_size_at(
+            &items[line_start..first_safe],
+            false,
+            ParagraphContext::around(items, line_start, first_safe).with_tab_origin(tab_origin),
+            trim_start,
+        );
+        let diff = old_width - line_start_width;
+        let available = (max_inline_size + 1.0 / 64.0 + diff).max(0.0);
+        let end_position = start_x + available;
+        if end_position >= run.total_advance {
+            return None;
+        }
+        let mut candidate_item = run
+            .chars
+            .iter()
+            .rev()
+            .find(|&&(_, _, x)| x <= end_position)
+            .map_or(run.range.start, |&(item, _, _)| item)
+            .max(line_start);
+        // 对齐 Blink `ShapingLineBreaker::ShapeLine` + `ShapeResult::AdjustOffsetForAutoSpacing`：
+        // 候选断点处带有行内自动间距时，折行会移除行尾自动间距；若去掉该间距后该字符
+        // 仍可放下，则将候选断点前移一项。
+        if candidate_item < run.range.end {
+            let spacing = shape_data.autospace_after[candidate_item];
+            if spacing > 0.0 {
+                let next_x = run.item_x[candidate_item + 1 - run.range.start];
+                if next_x <= end_position + spacing {
+                    candidate_item += 1;
+                }
+            }
+        }
+        if candidate_item >= run.range.end || items[candidate_item].is_space() {
+            return None;
+        }
+        if self.end_trim(
+            &items[line_start..=candidate_item],
+            ParagraphContext::around(items, line_start, candidate_item + 1)
+                .with_tab_origin(tab_origin),
+            None,
+            max_inline_size,
+            false,
+            trim_start,
+        ) {
+            return None;
+        }
+        // `PreviousBreakOpportunity(candidate_break, start)`：找不超过 `candidate_item`
+        // 的最后一个合法断行机会（断在 `idx` 之后，即 `next_idx = idx + 1 <= candidate_item`）。
+        let mut break_opportunity: Option<usize> = None;
+        for idx in (line_start..candidate_item).rev() {
+            if is_forced_after(idx) {
+                return None;
+            }
+            if let Some(hyphen) = is_break_after(idx) {
+                if hyphen.is_some() {
+                    return None;
+                }
+                break_opportunity = Some(idx + 1);
+                break;
+            }
+        }
+        let bo = break_opportunity?;
+        if bo > first_safe || (line_start..bo).any(&is_forced_after) {
+            return None;
+        }
+        Some(bo)
+    }
+}
+
+/// 整段不折行时的字符位置与安全断行表（对齐 Blink `ShapeResult::ComputePositionData`）。
+struct ParagraphShapeData {
+    /// 每一行内项起点处是否可安全断行（`ShapeResultCharacterData::safe_to_break_before`）。
+    safe_before: Vec<bool>,
+    /// 每一行内项后方因 `text-autospace` 附加的行内间距（`HasAutoSpacingAfter`）。
+    autospace_after: Vec<f64>,
+    /// 各从左到右 DOM 文本节点的字符 x 位置表。
+    runs: Vec<TextNodePositions>,
+}
+
+impl ParagraphShapeData {
+    fn run_containing(&self, item_idx: usize) -> Option<&TextNodePositions> {
+        let idx = self.runs.partition_point(|r| r.range.end <= item_idx);
+        let run = self.runs.get(idx)?;
+        (run.range.start <= item_idx && item_idx < run.range.end).then_some(run)
+    }
+}
+
+struct TextNodePositions {
+    range: std::ops::Range<usize>,
+    item_x: Vec<f64>,
+    chars: Vec<(usize, usize, f64)>,
+    total_advance: f64,
+}
+
+/// 两项是否属于同一 DOM 文本节点（对应 Blink 单个文本 `InlineItem` 的 `range_start..range_end`）。
+fn same_text_node(a: &InlineItem, b: &InlineItem) -> bool {
+    matches!(
+        (&a.payload, &b.payload),
+        (
+            InlinePayload::Text {
+                text_node_id: lhs,
+                ..
+            },
+            InlinePayload::Text {
+                text_node_id: rhs,
+                ..
+            },
+        ) if lhs == rhs
+    )
+}
+
+impl<'a> LayoutContext<'a> {
     /// Blink `ShapingLineBreaker::ShapeLine` 溢出时的断点下限：返回允许在其后断行的最小行内项下标。
     ///
     /// Blink 先取候选断点 `candidate_break = ShapeResult::CachedOffsetForPosition(行首 x + 可用宽度)`，

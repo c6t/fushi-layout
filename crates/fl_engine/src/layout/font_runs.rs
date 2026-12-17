@@ -41,6 +41,18 @@ impl<'a> LayoutContext<'a> {
             (true, false) => (2, 0),
             (true, true) => (0, 2),
         };
+        // 对齐 Blink `InlineNode::SegmentFontOrientation` + `InlineItemSegments::PopulateItemsFromFontOrientation`：
+        // 竖排 `text-orientation: mixed` 下，Blink 按每个 `InlineItem` 切分朝向段（不合并相邻同朝向段），
+        // `HarfBuzzShaper::Shape` 逐段调用 `ShapeSegment`——保留整段前后文用于连写和标点挤压，
+        // 但字偶距与连字不跨元素边界。
+        if vertical
+            && (crate::writing_modes::font_orientation(a)
+                == crate::writing_modes::FontOrientation::VerticalMixed
+                || crate::writing_modes::font_orientation(b)
+                    == crate::writing_modes::FontOrientation::VerticalMixed)
+        {
+            return false;
+        }
         a.font_size == b.font_size
             && a.font_weight == b.font_weight
             && a.font_skew == b.font_skew
@@ -108,12 +120,19 @@ impl<'a> LayoutContext<'a> {
 
             let can_merge = !std::mem::take(&mut barrier)
                 && out.last().is_some_and(|prev: &StyledFontSubrun| {
-                    let left = line_items[*prev.item_indices.last().expect("非空子段")].owner_elem;
+                    let prev_item = &line_items[*prev.item_indices.last().expect("非空子段")];
+                    let left = prev_item.owner_elem;
+                    let (end_edge, start_edge) =
+                        match (vertical, self.style(left).direction == Direction::Rtl) {
+                            (false, false) => (1, 3),
+                            (false, true) => (3, 1),
+                            (true, false) => (2, 0),
+                            (true, true) => (0, 2),
+                        };
                     prev.font_family == font_family
                         && prev.upright == upright
-                        && line_items[*prev.item_indices.last().expect("非空子段")].edge_width(1)
-                            == 0.0
-                        && it.edge_width(3) == 0.0
+                        && prev_item.edge_width(end_edge) == 0.0
+                        && it.edge_width(start_edge) == 0.0
                         && (left == it.owner_elem
                             || self.can_shape_across(left, it.owner_elem, vertical))
                 });
