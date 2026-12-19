@@ -1,6 +1,6 @@
-# D1–D7 治理变更草案
+# D1–D7 治理变更裁定（已批准）
 
-本稿供 Maintainer 逐项裁定。以下条文在批准并同步到各规则文件之前不生效。现行 [治理](../GOVERNANCE.md)、[对照标准](conformance.md) 和 CI 要求继续执行。
+状态：**已于 2026-12-19 由 Maintainer 按草案批准**（涵盖 D1–D7 及 [#144](https://github.com/hajisensai/fushi-layout/issues/144)、[#145](https://github.com/hajisensai/fushi-layout/issues/145)），已由 G1 同步至 [GOVERNANCE.md](../GOVERNANCE.md)、[README.md](../README.md)、[docs/conformance.md](conformance.md)、[docs/architecture.md](architecture.md)、[CONTRIBUTING.md](../CONTRIBUTING.md) 与 [CLAUDE.md](../CLAUDE.md)。在 G7 关键回归清单获批并验证前，CI 仍保留全部现行必需检查。
 
 ## 拟替换 GOVERNANCE.md 的切换门槛
 
