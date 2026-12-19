@@ -16,11 +16,13 @@
 
 不和浏览器做「整张截图逐像素全等」：那条标准永远是红的，也说明不了任何问题。
 
-## 路线图几何诊断
+## 四层交付判据与几何诊断（D3、D4）
+
+按 2026-12-19 批准的治理规则（[GOVERNANCE.md](../GOVERNANCE.md#切换门槛)），工程验证保留 L1 / L2 / L3，生产切换按四层判据验收：Q0（预算内可渲染与正文完整）、Q1（同构正文与断点一致且矩形误差 `≤ 1 CSS px`）、Q2（沿用 L1 的 `≤ 1/64 CSS px` 与逐格只升不降 ratchet）、Q3（真机 Flutter 最终帧无阻断缺陷）。全量 L2 / L3 用于诊断，关键清单（G7）禁止回退与漏跑；G7 验收前继续保留全部现行 CI 检查。
 
 `fl-conformance diff <参考.json> <被测.json> --quality` 只输出布尔值 `q1_geometry` 和 `q2`，退出码仍依据严格 L1（0 通过、1 差异、2 工具错误）。默认 diff 的标准输出保留差异数组。batch 新增 `q1_geometry_runs` 和 `q2_passed_runs`，不随自定义容差改变。输入缺失两项均不计通过。
 
-Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。fl-tree/2 未记录实际行号和栏号，候选仍须结合断点证据才可验收。Q2 固定使用 1/64 CSS px。现有治理和 ratchet 口径不变。
+Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。`fl-tree/2` 未记录实际行号和栏号，候选仍须结合断点证据才可验收。Q2 固定使用 1/64 CSS px。`ratchet.json` 只升不降口径不变。
 
 ## L1 转储格式
 
@@ -280,4 +282,4 @@ GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conforma
 
 ## 切换门槛
 
-见 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛)：某类内容的语料 × 全矩阵 × 全 T0 格子三层 100% 才切换。
+见 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛)：按六类内容分别以 Q0 = 100%、Q1 ≥ 95%、Q3 真机关键场景通过、交互/无障碍/沙箱/同设备性能达标放行，默认启用后保留整类回退开关一个完整发布周期。

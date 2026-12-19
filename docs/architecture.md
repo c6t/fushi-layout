@@ -1,6 +1,6 @@
 # 架构（草案）
 
-当前工作区有八个 crate。[fl_host](host-api.md) 是静态会话原型。fl_engine 负责解析与排版，fl_tree 定义对照格式，fl_conformance 负责矩阵、差异与覆盖，fl_script 在单独的 QuickJS 运行时处理离线词典脚本，fl_selectors 是样式系统与脚本 DOM 共用的 CSS 选择器解析与匹配，fl_blur 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它；另含复现参考端 C 库单精度超越函数的 `glibc_mathf`），fl_aaa 是从 Skia 移植的路径光栅化（解析式抗锯齿扫描器、裁剪栈、描边与虚线，内置 tiny-skia 也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
+当前工作区有九个 crate。[`fl_host`](host-api.md)（[#144](https://github.com/hajisensai/fushi-layout/issues/144)）提供有状态文档会话，[`fl_ffi`](host-api.md#h5-句柄与结果所有权)（[#145](https://github.com/hajisensai/fushi-layout/issues/145)）提供 C ABI 与句柄/缓冲所有权边界，`fl_engine` 负责解析与排版，`fl_tree` 定义对照格式，`fl_conformance` 负责矩阵、差异与覆盖，`fl_script` 在单独的 QuickJS 运行时处理离线词典脚本，`fl_selectors` 是样式系统与脚本 DOM 共用的 CSS 选择器解析与匹配，`fl_blur` 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它；另含复现参考端 C 库单精度超越函数的 `glibc_mathf`），`fl_aaa` 是从 Skia 移植的路径光栅化（解析式抗锯齿扫描器、裁剪栈、描边与虚线，内置 tiny-skia 也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
 
 ## Crate 划分与依赖（Issue #8）
 
@@ -8,9 +8,10 @@
 |---|---|---|
 | `fl_tree` | 对照格式 `fl-tree/2`（公共契约，改动须同步参考端 `extract.mjs` 并升 `SCHEMA`） | serde、serde_json |
 | `fl_engine` | HTML 解析、样式级联与计算值、盒树、块 / 行内 / 弹性 / 网格 / 表格 / 定位 / 浮动布局、文本切分与整形、显示列表、CPU 绘制 | html5ever、ICU4X（`icu_segmenter` / `icu_properties`）、unicode-bidi、rustybuzz、tiny-skia、resvg、libm |
-| `fl_host` | 静态文档会话、版本化快照、字素范围和命中查询（评审中） | fl_engine、fl_tree |
-| `fl_conformance` | 矩阵展开、L1 差异、L2 像素判据、ratchet 与覆盖守卫、fuzz 缩减 | fl_tree、png、toml、encoding_rs |
-| `fl_script` | 词典脚本的 QuickJS 沙箱与 DOM 子集（选型见[脚本引擎](script-engine.md)） | rquickjs、html5ever |
+| `fl_host` | 有状态文档会话、版本化快照、字素范围、命中查询、分页与语义（公共契约 [#144](https://github.com/hajisensai/fushi-layout/issues/144)） | fl_engine、fl_tree、fl_script |
+| `fl_ffi` | `fl_host` 的 C ABI 包装、句柄/缓冲所有权与跨线程隔离（D5 / [#145](https://github.com/hajisensai/fushi-layout/issues/145)，仅在 C 边界局部允许 `unsafe`） | fl_host、serde_json |
+| `fl_conformance` | 矩阵展开、L1/Q1/Q2 差异、L2 像素判据、ratchet 与覆盖守卫、fuzz 缩减 | fl_tree、png、toml、encoding_rs |
+| `fl_script` | 词典与卡面脚本的 QuickJS 沙箱与 DOM 子集（选型见[脚本引擎](script-engine.md)） | rquickjs、html5ever |
 | `fl_selectors` | 样式系统与脚本 DOM 共用的 CSS 选择器解析器、AST 与与树无关的匹配谓词 | unicode-bidi |
 | `fl_blur` | 移植自 Skia 的模糊核（no_std）；`glibc_mathf`：复现参考端 C 库单精度超越函数（Arm optimized-routines 同源算法） | libm、pxfm（可选） |
 | `fl_aaa` | 移植自 Skia 的路径光栅化：解析式抗锯齿扫描器、裁剪栈、描边、虚线与路径测量 | tiny-skia-path、libm、fl_blur |

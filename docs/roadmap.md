@@ -1,6 +1,6 @@
 # 路线图：目标重定与可并行执行计划
 
-状态：**提案**，2026-12-15 起草，待 Maintainer 裁定[第 3 节](#3-待裁定事项)。裁定并由 G1 落地前，现行治理、CI、切换门槛和认领规则继续有效。标为「可先做」的任务可开展调研、原型或独立验证，不得据此冻结其他 PR、降低门槛或切换生产路径。
+状态：**已批准执行**（2026-12-15 起草，2026-12-19 由 Maintainer 按草案批准 D1–D7 及 [#144](https://github.com/hajisensai/fushi-layout/issues/144)、[#145](https://github.com/hajisensai/fushi-layout/issues/145)）。治理条文已由 G1 同步到 [GOVERNANCE.md](../GOVERNANCE.md) 及配套文档；在 G7 关键回归清单与 G6 CI 分层验收前，继续保留现行 CI 必需检查。
 
 本文是执行清单：每个工作包写明做什么、动哪些文件、依赖什么、怎样算完成。认领方式沿用 [CONTRIBUTING.md](../CONTRIBUTING.md)，一个工作包同时只有一个认领人。
 
