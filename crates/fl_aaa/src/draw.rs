@@ -159,10 +159,13 @@ pub(super) fn map_rect(ts: &Transform, r: [f32; 4]) -> [f32; 4] {
     b
 }
 
-/// 设备上的光栅裁剪（`SkRasterClip`）。`mask` 为整幅 `w × h` 的覆盖率，`None` 表示裁剪恰为
-/// `bounds` 这个矩形（内部全为 0xFF）。`bw` 区分 `fBW`（区域）与 `fAA`（覆盖率）两种表示。
+/// 设备上的光栅裁剪（`SkRasterClip`）。`mask` 为 `[ox..ox+w, oy..oy+h)` 范围内 `w × h` 的
+/// 覆盖率，`None` 表示裁剪恰为 `bounds` 这个矩形（内部全为 0xFF）。`bw` 区分 `fBW`（区域）与
+/// `fAA`（覆盖率）两种表示。
 #[derive(Clone, Debug)]
 pub struct RasterClip {
+    ox: i32,
+    oy: i32,
     w: i32,
     h: i32,
     mask: Option<Vec<u8>>,
@@ -173,18 +176,25 @@ pub struct RasterClip {
 impl RasterClip {
     /// 设备整幅的矩形裁剪（`SkRasterClip(SkIRect)`）。
     pub fn device(width: u32, height: u32) -> RasterClip {
+        Self::device_at(0, 0, width, height)
+    }
+
+    /// 以整数设备像素 `(ox, oy)` 为左上角的子设备矩形裁剪：所有几何与裁剪仍在整帧设备坐标系
+    /// 中运算，仅在读写 `width × height` 缓冲时减去 `(ox, oy)`。
+    pub fn device_at(ox: i32, oy: i32, width: u32, height: u32) -> RasterClip {
         let w = i32::try_from(width).unwrap_or(i32::MAX);
         let h = i32::try_from(height).unwrap_or(i32::MAX);
+        let r = ox.saturating_add(w);
+        let b = oy.saturating_add(h);
+        let w = r.saturating_sub(ox).max(0);
+        let h = b.saturating_sub(oy).max(0);
         RasterClip {
+            ox,
+            oy,
             w,
             h,
             mask: None,
-            bounds: IRect {
-                l: 0,
-                t: 0,
-                r: w,
-                b: h,
-            },
+            bounds: IRect { l: ox, t: oy, r, b },
             bw: true,
         }
     }
@@ -242,10 +252,10 @@ impl RasterClip {
 
     fn device_rect(&self) -> IRect {
         IRect {
-            l: 0,
-            t: 0,
-            r: self.w,
-            b: self.h,
+            l: self.ox,
+            t: self.oy,
+            r: self.ox.saturating_add(self.w),
+            b: self.oy.saturating_add(self.h),
         }
     }
 
@@ -256,20 +266,20 @@ impl RasterClip {
         }
         match &self.mask {
             None => 0xFF,
-            Some(m) => m[y as usize * self.w as usize + x as usize],
+            Some(m) => m[(y - self.oy) as usize * self.w as usize + (x - self.ox) as usize],
         }
     }
 
-    /// 当前裁剪展开成整幅掩码。
+    /// 当前裁剪展开成缓冲范围的掩码。
     fn expanded(&self) -> Vec<u8> {
         if let Some(m) = &self.mask {
             return m.clone();
         }
         let mut m = vec![0_u8; self.w.max(0) as usize * self.h.max(0) as usize];
         for y in self.bounds.t..self.bounds.b {
-            let row = y as usize * self.w as usize;
+            let row = (y - self.oy) as usize * self.w as usize;
             for x in self.bounds.l..self.bounds.r {
-                m[row + x as usize] = 0xFF;
+                m[row + (x - self.ox) as usize] = 0xFF;
             }
         }
         m
@@ -278,18 +288,19 @@ impl RasterClip {
     /// 以新掩码更新：重算紧包围盒（`trimBounds` / 区域包围盒），整块 0xFF 的矩形退回
     /// 无掩码表示；AA 表示下这正是 `updateCacheAndReturnNonEmpty` 的退回 BW。
     fn set_mask(&mut self, m: Vec<u8>, detect_aa_rect: bool) {
-        let (w, h) = (self.w, self.h);
+        let (ox, oy, w, h) = (self.ox, self.oy, self.w, self.h);
         let mut b = IRect {
             l: i32::MAX,
             t: i32::MAX,
             r: i32::MIN,
             b: i32::MIN,
         };
-        for y in 0..h {
-            let row = &m[y as usize * w as usize..(y as usize + 1) * w as usize];
-            for (x, &v) in row.iter().enumerate() {
+        for ly in 0..h {
+            let row = &m[ly as usize * w as usize..(ly as usize + 1) * w as usize];
+            for (lx, &v) in row.iter().enumerate() {
                 if v != 0 {
-                    let x = x as i32;
+                    let x = ox + lx as i32;
+                    let y = oy + ly;
                     b.l = b.l.min(x);
                     b.r = b.r.max(x + 1);
                     b.t = b.t.min(y);
@@ -299,10 +310,10 @@ impl RasterClip {
         }
         if b.l > b.r {
             self.bounds = IRect {
-                l: 0,
-                t: 0,
-                r: 0,
-                b: 0,
+                l: ox,
+                t: oy,
+                r: ox,
+                b: oy,
             };
             self.mask = None;
             // 空裁剪：`computeIsEmpty`，表示无关紧要。
@@ -310,8 +321,9 @@ impl RasterClip {
         }
         let mut full = true;
         'outer: for y in b.t..b.b {
+            let row = (y - oy) as usize * w as usize;
             for x in b.l..b.r {
-                if m[y as usize * w as usize + x as usize] != 0xFF {
+                if m[row + (x - ox) as usize] != 0xFF {
                     full = false;
                     break 'outer;
                 }
@@ -351,9 +363,9 @@ impl RasterClip {
         let mut m = vec![0_u8; self.w.max(0) as usize * self.h.max(0) as usize];
         if let Some(c) = r.intersect(&self.device_rect()) {
             for y in c.t..c.b {
-                let row = y as usize * self.w as usize;
+                let row = (y - self.oy) as usize * self.w as usize;
                 for x in c.l..c.r {
-                    m[row + x as usize] = 0xFF;
+                    m[row + (x - self.ox) as usize] = 0xFF;
                 }
             }
         }
@@ -725,7 +737,7 @@ fn draw_path_pre(
         return;
     }
     let (w, h) = (clip.w, clip.h);
-    let mut argb = blit::Argb::new(pixmap, w, h, color);
+    let mut argb = blit::Argb::new_at(pixmap, clip.ox, clip.oy, w, h, color);
     if do_fill {
         with_clip(clip, &mut argb, |c, s, rle| {
             anti_fill_path(&raw, *c, s, rle)
@@ -848,7 +860,7 @@ fn draw_rect_impl(
         return;
     }
     let (w, h) = (clip.w, clip.h);
-    let mut argb = blit::Argb::new(pixmap, w, h, paint.color);
+    let mut argb = blit::Argb::new_at(pixmap, clip.ox, clip.oy, w, h, paint.color);
     match rtype {
         RectType::Fill => with_clip(clip, &mut argb, |c, s, _| blit::anti_fill_rect(dev, c, s)),
         RectType::Stroke(ss) => {
@@ -941,7 +953,7 @@ fn draw_line_impl(
                 return;
             }
             let (w, h) = (clip.w, clip.h);
-            let mut argb = blit::Argb::new(pixmap, w, h, paint.color);
+            let mut argb = blit::Argb::new_at(pixmap, clip.ox, clip.oy, w, h, paint.color);
             if clip.bw {
                 anti_hair_lines(clip, &mut argb, &dev);
             } else {
@@ -1438,5 +1450,90 @@ mod tests {
         // 90° 旋转：一般仿射的 double 行列式求逆。
         let inv = invert_matrix(&Transform::from_row(0., 1., -1., 0., 0., 0.)).unwrap();
         assert_eq!((inv.sx, inv.ky, inv.kx, inv.sy), (0., -1., 1., 0.));
+    }
+
+    #[test]
+    fn device_at_matches_full_canvas_slice() {
+        // 整帧 80×60，旋转斜切后的图元位于 [36..64, 31..56)；子画布只分配 36×34，原点 (31, 23)。
+        let (fw, fh) = (80_u32, 60_u32);
+        let (ox, oy, sw, sh) = (31_i32, 23_i32, 36_u32, 34_u32);
+        let ts = Transform::from_row(1.5, 0.2, -0.15, 1.5, 10.25, 6.75);
+        let rr = RRect::new([20.3, 14.7, 36.1, 26.4], [[3.5, 2.5]; 4]);
+        let mut stroke = StrokeStyle::new(2.25);
+        stroke.cap = Cap::Round;
+        let dashed = Paint {
+            color: [255, 255, 255, 255],
+            stroke: Some(stroke),
+            path_effect: Dash::new(&[4.0, 2.5], 0.0),
+        };
+        let fill = Paint::solid([255, 255, 255, 255], None);
+
+        let mut full = crate::test_pixmap::Pixmap::new(fw, fh).unwrap();
+        let mut sub = crate::test_pixmap::Pixmap::new(sw, sh).unwrap();
+
+        let mut fc = RasterClip::device(fw, fh);
+        let mut sc = RasterClip::device_at(ox, oy, sw, sh);
+        fc.clip_rrect(&rr, ts, ClipOp::Intersect, true);
+        sc.clip_rrect(&rr, ts, ClipOp::Intersect, true);
+        draw_rect(full.data_mut(), &fc, [18.0, 12.0, 40.0, 30.0], &fill, ts).unwrap();
+        draw_rect(sub.data_mut(), &sc, [18.0, 12.0, 40.0, 30.0], &fill, ts).unwrap();
+
+        let fc_open = RasterClip::device(fw, fh);
+        let sc_open = RasterClip::device_at(ox, oy, sw, sh);
+        let path = Path::rrect(&rr);
+        draw_path(
+            full.data_mut(),
+            &fc_open,
+            &path,
+            FillType::WINDING,
+            &dashed,
+            ts,
+        )
+        .unwrap();
+        draw_path(
+            sub.data_mut(),
+            &sc_open,
+            &path,
+            FillType::WINDING,
+            &dashed,
+            ts,
+        )
+        .unwrap();
+
+        crate::fill_path_rgba(
+            full.data_mut(),
+            fw,
+            fh,
+            &path,
+            FillType::WINDING,
+            ts,
+            [200, 100, 50, 180],
+        )
+        .unwrap();
+        crate::fill_path_rgba_at(
+            sub.data_mut(),
+            [ox, oy],
+            sw,
+            sh,
+            &path,
+            FillType::WINDING,
+            ts,
+            [200, 100, 50, 180],
+        )
+        .unwrap();
+
+        for y in 0..sh {
+            let fy = oy as u32 + y;
+            for x in 0..sw {
+                let fx = ox as u32 + x;
+                let fi = (fy * fw + fx) as usize * 4;
+                let si = (y * sw + x) as usize * 4;
+                assert_eq!(
+                    &sub.data()[si..si + 4],
+                    &full.data()[fi..fi + 4],
+                    "pixel ({fx}, {fy}) mismatch"
+                );
+            }
+        }
     }
 }
