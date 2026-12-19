@@ -1,5 +1,7 @@
-//! 宿主 ABI 的安全 Rust 内核。导出符号、指针借用与外部回调等待 #145 评审。
-//! 调用只传值或借用切片，回复由会话保存，调用者分段复制后显式释放。
+//! 宿主 ABI 的安全 Rust 内核与最小 C ABI 边界（D5 / #145）。
+//! 句柄表、状态机与错误映射保持 100% 安全 Rust；仅 [`c_api`] 模块在必要导出符号与指针转换处
+//! 局部允许 `unsafe`，并逐处记录安全前提。
+pub mod c_api;
 use fl_host::{
     endpoint::{Endpoint, PROTOCOL},
     Error, ResourceProvider,
