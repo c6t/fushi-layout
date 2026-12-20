@@ -1725,11 +1725,64 @@ fn shim_eval_options() -> EvalOptions {
     options
 }
 
+/// 压缩内置垫片源码：进程内仅执行一次，删去空行、行首尾缩进以及纯整行 `//` 与块注释
+/// （保留 `/* HOST_* */` 占位符与换行符以保证 ASI 语义不变）。QuickJS 在 `SHIM_FILENAME`
+/// 下本就不保留源码与行号表（PATCHES.md P16），因此对 GC 时机、错误栈和 `toString()` 均不可观察，
+/// 但可减少 QuickJS 词法扫描与输入复制的字节量。
+fn compact_shim_js(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_block = false;
+    for raw_line in src.lines() {
+        let mut s = raw_line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if in_block {
+            if let Some(end) = s.find("*/") {
+                in_block = false;
+                s = s[end + 2..].trim();
+                if s.is_empty() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if s.starts_with("//") {
+            continue;
+        }
+        if s.starts_with("/*") && !s.starts_with("/* HOST_") {
+            if let Some(end) = s.find("*/") {
+                s = s[end + 2..].trim();
+                if s.is_empty() {
+                    continue;
+                }
+            } else {
+                in_block = true;
+                continue;
+            }
+        }
+        out.push_str(s);
+        out.push('\n');
+    }
+    out
+}
+
+fn compact_dom_shim() -> &'static str {
+    static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMPACT.get_or_init(|| compact_shim_js(DOM_SHIM_JS))
+}
+
+fn compact_anim_shim() -> &'static str {
+    static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMPACT.get_or_init(|| compact_shim_js(ANIM_SHIM_JS))
+}
+
 /// DOM 垫片源码。测试构建可以在垫片里注入只含注释与空白的填充（[`ScriptConfig::shim_padding`]），
-/// 验证页面可观察的 GC 时机与垫片源码文本无关；产品构建恒为 [`DOM_SHIM_JS`]。
+/// 验证页面可观察的 GC 时机与垫片源码文本无关；产品构建复用压缩后的 [`DOM_SHIM_JS`]。
 #[cfg(not(test))]
 fn dom_shim_source(_config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
-    std::borrow::Cow::Borrowed(DOM_SHIM_JS)
+    std::borrow::Cow::Borrowed(compact_dom_shim())
 }
 
 /// 见上。填充插在三处：外层闭包里 `return (` 之后（只在外层闭包之内，安装完即随外层闭包释放）、
@@ -1739,7 +1792,7 @@ fn dom_shim_source(_config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
 fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
     let n = config.shim_padding;
     if n == 0 {
-        return std::borrow::Cow::Borrowed(DOM_SHIM_JS);
+        return std::borrow::Cow::Borrowed(compact_dom_shim());
     }
     let pad = format!("\n/* {} */\n{}\n", "x".repeat(n), " \n".repeat(n / 16 + 1));
     let ret = DOM_SHIM_JS
@@ -3469,13 +3522,14 @@ fn install_shim<'js>(
     let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
     let hooks: Object = entry.get("animationHooks")?;
     let realtime = shared.state.borrow().config.realtime;
+    let anim_base = compact_anim_shim();
     let animation_source = if realtime {
-        std::borrow::Cow::Owned(ANIM_SHIM_JS.replace(
+        std::borrow::Cow::Owned(anim_base.replace(
             "/* HOST_ANIMATION_FRAME */",
             concat!("sample:", include_str!("frame_sample.js"), ","),
         ))
     } else {
-        std::borrow::Cow::Borrowed(ANIM_SHIM_JS)
+        std::borrow::Cow::Borrowed(anim_base)
     };
     let anim_init: Function = ctx.eval_with_options(&*animation_source, shim_eval_options())?;
     let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;

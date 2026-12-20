@@ -41,7 +41,7 @@ use skrifa::raw::types::F2Dot14;
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tiny_skia::Pixmap;
 
 /// 字形光栅化平台参数：决定 Fontations 字形的 hinting、蒙版格式与文字 gamma / 对比度。
@@ -56,6 +56,90 @@ pub(crate) enum Platform {
     /// 只有 windows-skia 绘制端构造，所以只在该 feature 下编译。
     #[cfg(feature = "windows-skia")]
     Windows,
+}
+
+impl Platform {
+    #[inline]
+    fn as_u8(self) -> u8 {
+        match self {
+            Platform::Publication => 0,
+            Platform::Linux => 1,
+            #[cfg(feature = "windows-skia")]
+            Platform::Windows => 2,
+        }
+    }
+}
+
+/// `FL_GLYPH_CACHE=0` 关闭字形蒙版缓存（供确定性逐字节比对）。
+#[inline]
+fn glyph_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FL_GLYPH_CACHE").is_none_or(|v| v != "0"))
+}
+
+/// 预 gamma 字形覆盖率蒙版（颜色无关，只依赖字体字节、轴坐标、平台、字号、剩余矩阵与次像素相位）。
+#[derive(Debug)]
+pub(crate) enum CachedGlyphMask {
+    Empty,
+    A8 {
+        bounds: [i32; 4],
+        width: usize,
+        data: Vec<u8>,
+    },
+    Lcd {
+        bounds: [i32; 4],
+        width: usize,
+        data: Vec<[u8; 3]>,
+    },
+}
+
+impl CachedGlyphMask {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::A8 { data, .. } => data.capacity(),
+            Self::Lcd { data, .. } => data.capacity() * 3,
+        }
+    }
+}
+
+/// 跨帧字形蒙版缓存键（挂在 [`crate::fonts::FaceCaches`] 上，按字体字节共享）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphMaskKey {
+    pub(crate) face_index: u32,
+    pub(crate) coords: Arc<[i16]>,
+    pub(crate) platform: u8,
+    pub(crate) ppem_bits: u32,
+    pub(crate) remaining_bits: [u32; 4],
+    pub(crate) glyph_id: u16,
+    pub(crate) subpixel: u8,
+    pub(crate) lcd: bool,
+}
+
+impl GlyphMaskKey {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.coords.len() * std::mem::size_of::<i16>()
+    }
+}
+
+/// 跨帧直立竖排字形顶边修正缓存键。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct VerticalInkKey {
+    pub(crate) face_index: u32,
+    pub(crate) coords: Arc<[i16]>,
+    pub(crate) platform: u8,
+    pub(crate) css_size_bits: u32,
+    pub(crate) glyph_id: u16,
+}
+
+/// 帧内 L1 字形蒙版缓存键（同一 `FaceState` 内字体、轴坐标与平台已固定）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LocalMaskKey {
+    ppem_bits: u32,
+    remaining_bits: [u32; 4],
+    glyph_id: u16,
+    subpixel: u8,
+    lcd: bool,
 }
 
 /// `SkColorSpaceLuminance`：gamma 为 0 时是 sRGB 传递函数，否则是幂函数。
@@ -165,6 +249,8 @@ struct Placement {
     origin: [i64; 2],
     /// 设备像素中的次像素平移（1/4 像素的倍数）。
     offset: [f32; 2],
+    /// 次像素相位紧凑编码：0 = (0,0)，1..=3 = X 轴 1/4..3/4，4..=6 = Y 轴 1/4..3/4。
+    subpixel: u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -180,24 +266,24 @@ fn place(x: f64, y: f64, axis: Axis) -> Placement {
     let phase = |v: f64| {
         let v = v + 0.125;
         let whole = libm::floor(v);
-        (
-            whole as i64,
-            (libm::floor((v - whole) * 4.) as i64).clamp(0, 3) as f32 * 0.25,
-        )
+        let idx = (libm::floor((v - whole) * 4.) as i64).clamp(0, 3) as u8;
+        (whole as i64, idx, f32::from(idx) * 0.25)
     };
     match axis {
         Axis::X => {
-            let (ix, sub) = phase(x);
+            let (ix, idx, sub) = phase(x);
             Placement {
                 origin: [ix, round(y)],
                 offset: [sub, 0.],
+                subpixel: idx,
             }
         }
         Axis::Y => {
-            let (iy, sub) = phase(y);
+            let (iy, idx, sub) = phase(y);
             Placement {
                 origin: [round(x), iy],
                 offset: [0., sub],
+                subpixel: if idx == 0 { 0 } else { 3 + idx },
             }
         }
     }
@@ -269,12 +355,28 @@ impl OutlinePen for Pen {
     }
 }
 
-/// 一个字体（含字重对应的可变轴坐标）在本帧内复用的 skrifa 状态。
+/// 一个字体（含字重对应的可变轴坐标）在本帧内复用的 skrifa 状态与表探测结果。
 struct FaceState<'a> {
+    font: FontRef<'a>,
     outlines: OutlineGlyphCollection<'a>,
     coords: Vec<F2Dot14>,
+    coords_bits: Arc<[i16]>,
+    upem: u16,
+    num_glyphs: u16,
+    /// `head` 表全局字形包围盒最大绝对坐标，用于屏外字形保守早退裁剪。
+    head_max_extent: i32,
+    bitmaps: bool,
+    has_outlines: bool,
+    has_colr: bool,
+    has_upright_vertical_tables: bool,
     styles: OnceLock<GlyphStyles>,
     instances: HashMap<u32, Option<HintingInstance>>,
+    /// 直立竖排 `glyf+vmtx` 无 `VORG` 时按需构建的轻量 `ttf_parser::Face`（避免解析 GSUB/GPOS）。
+    design_face: OnceLock<Option<rustybuzz::ttf_parser::Face<'a>>>,
+    /// 帧内无锁 L1 预 gamma 字形蒙版缓存。
+    l1_masks: HashMap<LocalMaskKey, Arc<CachedGlyphMask>>,
+    /// 帧内无锁 L1 竖排顶边修正缓存 `(css_size_bits, glyph_id) -> shift`。
+    l1_ink_shifts: HashMap<(u32, u16), f64>,
 }
 
 /// 一帧内按 (字体下标, 字重) 缓存的 skrifa 状态。平台在一帧内固定。
@@ -290,6 +392,61 @@ impl Cache<'_> {
             platform,
         }
     }
+}
+
+/// `make_hinting_instance`（Linux slight / Windows normal）或依赖指令的字体的 `make_mono_hinting_instance`。
+/// `Platform::Publication` 保持无微调线性轮廓（`DrawSettings::unhinted`），仅在字体强制要求解释器时保留 `HintingMode::Strong`。
+fn hinting_instance<'i>(
+    outlines: &OutlineGlyphCollection<'_>,
+    coords: &[F2Dot14],
+    styles: &OnceLock<GlyphStyles>,
+    instances: &'i mut HashMap<u32, Option<HintingInstance>>,
+    size: f32,
+    platform: Platform,
+) -> Option<&'i HintingInstance> {
+    if platform == Platform::Publication && !outlines.require_interpreter() {
+        return None;
+    }
+    let coords = LocationRef::new(coords);
+    instances
+        .entry(size.to_bits())
+        .or_insert_with(|| {
+            if outlines.require_interpreter() {
+                return HintingInstance::new(
+                    outlines,
+                    Size::new(size),
+                    coords,
+                    HintingMode::Strong,
+                )
+                .ok();
+            }
+            // kSlight 对 glyf 强制自动 hinting（`AutoHintingControl::ForceForGlyf`）；
+            // kNormal 保持 `Fallback`：有 fpgm / prep 指令的 TrueType 走解释器，否则自动 hinting。
+            let (engine, mode) = match platform {
+                Platform::Publication => unreachable!("出版模式非强制解释器字体已提前返回"),
+                Platform::Linux => (
+                    match outlines.format() {
+                        Some(skrifa::outline::OutlineGlyphFormat::Glyf) => Engine::Auto(Some(
+                            styles.get_or_init(|| GlyphStyles::new(outlines)).clone(),
+                        )),
+                        _ => Engine::AutoFallback,
+                    },
+                    SmoothMode::Light,
+                ),
+                #[cfg(feature = "windows-skia")]
+                Platform::Windows => (Engine::AutoFallback, SmoothMode::Normal),
+            };
+            let options = HintingOptions {
+                engine,
+                target: Target::Smooth {
+                    mode,
+                    symmetric_rendering: true,
+                    preserve_linear_metrics: false,
+                },
+            };
+            HintingInstance::new(outlines, Size::new(size), coords, options).ok()
+        })
+        .as_ref()
 }
 
 impl<'a> FaceState<'a> {
@@ -311,62 +468,53 @@ impl<'a> FaceState<'a> {
             ),
             None => font.axes().location([("wght", f32::from(weight))]),
         };
+        let outlines = font.outline_glyphs();
+        let coords = location.coords().to_vec();
+        let coords_bits: Arc<[i16]> = coords.iter().map(|c| c.to_bits()).collect();
+        let upem = font.head().map(|h| h.units_per_em()).unwrap_or(0);
+        let num_glyphs = font.maxp().map(|m| m.num_glyphs()).unwrap_or(0);
+        let head_max_extent = font
+            .head()
+            .map(|h| {
+                i32::from(h.x_min())
+                    .abs()
+                    .max(i32::from(h.x_max()).abs())
+                    .max(i32::from(h.y_min()).abs())
+                    .max(i32::from(h.y_max()).abs())
+            })
+            .unwrap_or(0);
+        let bitmaps = crate::bitmap_glyph::has_bitmap_tables(&font);
+        let has_outlines = outlines.format().is_some();
+        let has_colr = font
+            .table_data(skrifa::raw::types::Tag::new(b"COLR"))
+            .is_some();
+        let has_upright_vertical_tables = font
+            .table_data(skrifa::raw::types::Tag::new(b"glyf"))
+            .is_some()
+            && font
+                .table_data(skrifa::raw::types::Tag::new(b"vmtx"))
+                .is_some()
+            && font
+                .table_data(skrifa::raw::types::Tag::new(b"VORG"))
+                .is_none();
         Some(FaceState {
-            outlines: font.outline_glyphs(),
-            coords: location.coords().to_vec(),
+            font,
+            outlines,
+            coords,
+            coords_bits,
+            upem,
+            num_glyphs,
+            head_max_extent,
+            bitmaps,
+            has_outlines,
+            has_colr,
+            has_upright_vertical_tables,
             styles: OnceLock::new(),
             instances: HashMap::new(),
+            design_face: OnceLock::new(),
+            l1_masks: HashMap::new(),
+            l1_ink_shifts: HashMap::new(),
         })
-    }
-
-    /// `make_hinting_instance`（Linux slight / Windows normal）或依赖指令的字体的 `make_mono_hinting_instance`。
-    /// `Platform::Publication` 保持无微调线性轮廓（`DrawSettings::unhinted`），仅在字体强制要求解释器时保留 `HintingMode::Strong`。
-    fn instance(&mut self, size: f32, platform: Platform) -> Option<&HintingInstance> {
-        if platform == Platform::Publication && !self.outlines.require_interpreter() {
-            return None;
-        }
-        let outlines = &self.outlines;
-        let coords = LocationRef::new(&self.coords);
-        let styles = &self.styles;
-        self.instances
-            .entry(size.to_bits())
-            .or_insert_with(|| {
-                if outlines.require_interpreter() {
-                    return HintingInstance::new(
-                        outlines,
-                        Size::new(size),
-                        coords,
-                        HintingMode::Strong,
-                    )
-                    .ok();
-                }
-                // kSlight 对 glyf 强制自动 hinting（`AutoHintingControl::ForceForGlyf`）；
-                // kNormal 保持 `Fallback`：有 fpgm / prep 指令的 TrueType 走解释器，否则自动 hinting。
-                let (engine, mode) = match platform {
-                    Platform::Publication => unreachable!("出版模式非强制解释器字体已提前返回"),
-                    Platform::Linux => (
-                        match outlines.format() {
-                            Some(skrifa::outline::OutlineGlyphFormat::Glyf) => Engine::Auto(Some(
-                                styles.get_or_init(|| GlyphStyles::new(outlines)).clone(),
-                            )),
-                            _ => Engine::AutoFallback,
-                        },
-                        SmoothMode::Light,
-                    ),
-                    #[cfg(feature = "windows-skia")]
-                    Platform::Windows => (Engine::AutoFallback, SmoothMode::Normal),
-                };
-                let options = HintingOptions {
-                    engine,
-                    target: Target::Smooth {
-                        mode,
-                        symmetric_rendering: true,
-                        preserve_linear_metrics: false,
-                    },
-                };
-                HintingInstance::new(outlines, Size::new(size), coords, options).ok()
-            })
-            .as_ref()
     }
 }
 
@@ -479,7 +627,7 @@ fn coverage(path: &DevicePath, scale_x: i32) -> (Vec<u8>, usize) {
 /// `top` 是 CSS 字号、次像素偏移 0 时 `SkGlyph` 的整数顶边（轮廓、COLR 字形图或位图各自的 roundOut）。
 /// windows-skia 的 DirectWrite 字体走 `skia_painter::align_vertical_ink`，两处共用同一公式。
 fn ink_shift_from_top(
-    design: &rustybuzz::Face<'_>,
+    design: &rustybuzz::ttf_parser::Face<'_>,
     glyph_id: u16,
     css_size: f32,
     top: f32,
@@ -491,16 +639,18 @@ fn ink_shift_from_top(
 
 /// 轮廓字形在 CSS 字号下的整数顶边：与绘制同一平台的 hinting，路径包围盒 roundOut 的上沿。
 fn outline_top(
-    state: &mut FaceState<'_>,
+    outlines: &OutlineGlyphCollection<'_>,
+    coords: &[F2Dot14],
+    styles: &OnceLock<GlyphStyles>,
+    instances: &mut HashMap<u32, Option<HintingInstance>>,
     glyph_id: u16,
     css_size: f32,
     platform: Platform,
 ) -> Option<f32> {
-    let outline = state.outlines.get(GlyphId::new(u32::from(glyph_id)))?;
-    let coords = state.coords.clone();
-    let settings = match state.instance(css_size, platform) {
+    let outline = outlines.get(GlyphId::new(u32::from(glyph_id)))?;
+    let settings = match hinting_instance(outlines, coords, styles, instances, css_size, platform) {
         Some(instance) => DrawSettings::hinted(instance, false),
-        None => DrawSettings::unhinted(Size::new(css_size), LocationRef::new(&coords)),
+        None => DrawSettings::unhinted(Size::new(css_size), LocationRef::new(coords)),
     };
     let mut pen = Pen::new();
     outline.draw(settings, &mut pen).ok()?;
@@ -561,6 +711,29 @@ pub(crate) trait MaskSink {
         masks: &[[u32; 3]],
         color: [u8; 4],
     ) -> Result<(), String>;
+    /// LCD16：直接从预 gamma 的 `[u8; 3]` 覆盖率查表混合（默认实现退回到 [`Self::lcd`]）。
+    fn lcd_lut(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        raw_rgb: &[[u8; 3]],
+        luts: [&[u8; 256]; 3],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        let [lut_r, lut_g, lut_b] = luts;
+        let masks: Vec<[u32; 3]> = raw_rgb
+            .iter()
+            .map(|rgb| {
+                [
+                    u32::from(lut_r[usize::from(rgb[0])] >> 3),
+                    u32::from(lut_g[usize::from(rgb[1])] >> 2) >> 1,
+                    u32::from(lut_b[usize::from(rgb[2])] >> 3),
+                ]
+            })
+            .collect();
+        self.lcd(left, top, width, &masks, color)
+    }
     /// A8 覆盖率，以文字颜色经 `blit_mask_d32_a8` 混合。
     fn a8(
         &mut self,
@@ -570,6 +743,22 @@ pub(crate) trait MaskSink {
         coverage: &[u8],
         color: [u8; 4],
     ) -> Result<(), String>;
+    /// A8：直接从预 gamma 的覆盖率查表混合（默认实现退回到 [`Self::a8`]）。
+    fn a8_lut(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        raw_coverage: &[u8],
+        lut: &[u8; 256],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        let cover: Vec<u8> = raw_coverage
+            .iter()
+            .map(|&aa| lut[usize::from(aa)])
+            .collect();
+        self.a8(left, top, width, &cover, color)
+    }
     /// 预乘 RGBA 字形图（COLR、PNG 位图），整张以 paint alpha 调制后 SrcOver。
     fn argb(&mut self, image: &crate::colr::ColorImage, paint_alpha: u8) -> Result<(), String>;
     /// 画一枚位图字形：按 Skia 的 `generateBitmapImage` 缩放进字形图（`bitmap_scale`，两端共用），
@@ -618,6 +807,79 @@ pub(crate) struct BitmapPlace {
     pub(crate) color: [u8; 4],
 }
 
+/// 把一维源区间 `[origin, origin + len)` 裁剪到目标 `[0, limit)`，返回 `(src_start, dst_start, count)`。
+#[inline]
+fn clip_span(origin: i64, len: usize, limit: i64) -> Option<(usize, usize, usize)> {
+    if len == 0 || limit <= 0 {
+        return None;
+    }
+    let end = origin.saturating_add(len as i64);
+    let dst_start = origin.max(0);
+    let dst_end = end.min(limit);
+    if dst_start >= dst_end {
+        return None;
+    }
+    Some((
+        (dst_start - origin) as usize,
+        dst_start as usize,
+        (dst_end - dst_start) as usize,
+    ))
+}
+
+#[inline]
+fn blend_a8_premul(dst: &mut [u8], src: [u32; 4], opaque: bool, aa: u32) {
+    if opaque {
+        if aa == 255 {
+            dst[0] = src[0] as u8;
+            dst[1] = src[1] as u8;
+            dst[2] = src[2] as u8;
+            dst[3] = 255;
+        } else {
+            let inv = 255 - aa;
+            dst[0] = (mul_div255(src[0], aa) + mul_div255(u32::from(dst[0]), inv)) as u8;
+            dst[1] = (mul_div255(src[1], aa) + mul_div255(u32::from(dst[1]), inv)) as u8;
+            dst[2] = (mul_div255(src[2], aa) + mul_div255(u32::from(dst[2]), inv)) as u8;
+            dst[3] = (mul_div255(255, aa) + mul_div255(u32::from(dst[3]), inv)) as u8;
+        }
+    } else {
+        let l0 = mul_div255(src[0], aa);
+        let l1 = mul_div255(src[1], aa);
+        let l2 = mul_div255(src[2], aa);
+        let l3 = mul_div255(src[3], aa);
+        let inv = 255 - l3;
+        dst[0] = (l0 + mul_div255(u32::from(dst[0]), inv)) as u8;
+        dst[1] = (l1 + mul_div255(u32::from(dst[1]), inv)) as u8;
+        dst[2] = (l2 + mul_div255(u32::from(dst[2]), inv)) as u8;
+        dst[3] = (l3 + mul_div255(u32::from(dst[3]), inv)) as u8;
+    }
+}
+
+#[inline]
+fn premul_color(color: [u8; 4]) -> ([u32; 4], bool) {
+    let alpha = u32::from(color[3]);
+    if alpha == 255 {
+        (
+            [
+                u32::from(color[0]),
+                u32::from(color[1]),
+                u32::from(color[2]),
+                255,
+            ],
+            true,
+        )
+    } else {
+        (
+            [
+                mul_div255_round(u32::from(color[0]), alpha),
+                mul_div255_round(u32::from(color[1]), alpha),
+                mul_div255_round(u32::from(color[2]), alpha),
+                alpha,
+            ],
+            false,
+        )
+    }
+}
+
 impl MaskSink for Pixmap {
     fn pixel_extent(&self) -> Option<[u32; 2]> {
         Some([self.width(), self.height()])
@@ -631,20 +893,75 @@ impl MaskSink for Pixmap {
         masks: &[[u32; 3]],
         color: [u8; 4],
     ) -> Result<(), String> {
+        if width == 0 {
+            return Ok(());
+        }
         let w = i64::from(self.width());
         let h = i64::from(self.height());
-        for (row, line) in masks.chunks_exact(width.max(1)).enumerate() {
-            let dy = top + row as i64;
-            if dy < 0 || dy >= h {
-                continue;
+        let rows = masks.len() / width;
+        let Some((src_r0, dst_r0, r_cnt)) = clip_span(top, rows, h) else {
+            return Ok(());
+        };
+        let Some((src_c0, dst_c0, c_cnt)) = clip_span(left, width, w) else {
+            return Ok(());
+        };
+        let dst_w = self.width() as usize;
+        let dst_data = self.data_mut();
+        for r in 0..r_cnt {
+            let src_off = (src_r0 + r) * width + src_c0;
+            let dst_off = ((dst_r0 + r) * dst_w + dst_c0) * 4;
+            let src_line = &masks[src_off..src_off + c_cnt];
+            let dst_line = &mut dst_data[dst_off..dst_off + c_cnt * 4];
+            for (&mask, dst) in src_line.iter().zip(dst_line.chunks_exact_mut(4)) {
+                if mask != [0; 3] {
+                    blend_lcd(dst, color, mask);
+                }
             }
-            for (col, &mask) in line.iter().enumerate() {
-                let dx = left + col as i64;
-                if mask == [0; 3] || dx < 0 || dx >= w {
+        }
+        Ok(())
+    }
+
+    fn lcd_lut(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        raw_rgb: &[[u8; 3]],
+        luts: [&[u8; 256]; 3],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        if width == 0 {
+            return Ok(());
+        }
+        let w = i64::from(self.width());
+        let h = i64::from(self.height());
+        let rows = raw_rgb.len() / width;
+        let Some((src_r0, dst_r0, r_cnt)) = clip_span(top, rows, h) else {
+            return Ok(());
+        };
+        let Some((src_c0, dst_c0, c_cnt)) = clip_span(left, width, w) else {
+            return Ok(());
+        };
+        let [lut_r, lut_g, lut_b] = luts;
+        let dst_w = self.width() as usize;
+        let dst_data = self.data_mut();
+        for r in 0..r_cnt {
+            let src_off = (src_r0 + r) * width + src_c0;
+            let dst_off = ((dst_r0 + r) * dst_w + dst_c0) * 4;
+            let src_line = &raw_rgb[src_off..src_off + c_cnt];
+            let dst_line = &mut dst_data[dst_off..dst_off + c_cnt * 4];
+            for (&rgb, dst) in src_line.iter().zip(dst_line.chunks_exact_mut(4)) {
+                if rgb == [0; 3] {
                     continue;
                 }
-                let i = (dy * w + dx) as usize * 4;
-                blend_lcd(&mut self.data_mut()[i..i + 4], color, mask);
+                let mask = [
+                    u32::from(lut_r[usize::from(rgb[0])] >> 3),
+                    u32::from(lut_g[usize::from(rgb[1])] >> 2) >> 1,
+                    u32::from(lut_b[usize::from(rgb[2])] >> 3),
+                ];
+                if mask != [0; 3] {
+                    blend_lcd(dst, color, mask);
+                }
             }
         }
         Ok(())
@@ -658,20 +975,72 @@ impl MaskSink for Pixmap {
         coverage: &[u8],
         color: [u8; 4],
     ) -> Result<(), String> {
+        if width == 0 {
+            return Ok(());
+        }
         let w = i64::from(self.width());
         let h = i64::from(self.height());
-        for (row, line) in coverage.chunks_exact(width.max(1)).enumerate() {
-            let dy = top + row as i64;
-            if dy < 0 || dy >= h {
-                continue;
+        let rows = coverage.len() / width;
+        let Some((src_r0, dst_r0, r_cnt)) = clip_span(top, rows, h) else {
+            return Ok(());
+        };
+        let Some((src_c0, dst_c0, c_cnt)) = clip_span(left, width, w) else {
+            return Ok(());
+        };
+        let (src, opaque) = premul_color(color);
+        let dst_w = self.width() as usize;
+        let dst_data = self.data_mut();
+        for r in 0..r_cnt {
+            let src_off = (src_r0 + r) * width + src_c0;
+            let dst_off = ((dst_r0 + r) * dst_w + dst_c0) * 4;
+            let src_line = &coverage[src_off..src_off + c_cnt];
+            let dst_line = &mut dst_data[dst_off..dst_off + c_cnt * 4];
+            for (&aa, dst) in src_line.iter().zip(dst_line.chunks_exact_mut(4)) {
+                if aa != 0 {
+                    blend_a8_premul(dst, src, opaque, u32::from(aa));
+                }
             }
-            for (col, &aa) in line.iter().enumerate() {
-                let dx = left + col as i64;
-                if aa == 0 || dx < 0 || dx >= w {
+        }
+        Ok(())
+    }
+
+    fn a8_lut(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        raw_coverage: &[u8],
+        lut: &[u8; 256],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        if width == 0 {
+            return Ok(());
+        }
+        let w = i64::from(self.width());
+        let h = i64::from(self.height());
+        let rows = raw_coverage.len() / width;
+        let Some((src_r0, dst_r0, r_cnt)) = clip_span(top, rows, h) else {
+            return Ok(());
+        };
+        let Some((src_c0, dst_c0, c_cnt)) = clip_span(left, width, w) else {
+            return Ok(());
+        };
+        let (src, opaque) = premul_color(color);
+        let dst_w = self.width() as usize;
+        let dst_data = self.data_mut();
+        for r in 0..r_cnt {
+            let src_off = (src_r0 + r) * width + src_c0;
+            let dst_off = ((dst_r0 + r) * dst_w + dst_c0) * 4;
+            let src_line = &raw_coverage[src_off..src_off + c_cnt];
+            let dst_line = &mut dst_data[dst_off..dst_off + c_cnt * 4];
+            for (&raw_aa, dst) in src_line.iter().zip(dst_line.chunks_exact_mut(4)) {
+                if raw_aa == 0 {
                     continue;
                 }
-                let i = (dy * w + dx) as usize * 4;
-                blend_a8(&mut self.data_mut()[i..i + 4], color, u32::from(aa));
+                let aa = u32::from(lut[usize::from(raw_aa)]);
+                if aa != 0 {
+                    blend_a8_premul(dst, src, opaque, aa);
+                }
             }
         }
         Ok(())
@@ -745,6 +1114,25 @@ impl MaskSink for OffsetPixmap<'_> {
         )
     }
 
+    fn lcd_lut(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        raw_rgb: &[[u8; 3]],
+        luts: [&[u8; 256]; 3],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        self.surface.lcd_lut(
+            left - i64::from(self.origin[0]),
+            top - i64::from(self.origin[1]),
+            width,
+            raw_rgb,
+            luts,
+            color,
+        )
+    }
+
     fn a8(
         &mut self,
         left: i64,
@@ -758,6 +1146,25 @@ impl MaskSink for OffsetPixmap<'_> {
             top - i64::from(self.origin[1]),
             width,
             coverage,
+            color,
+        )
+    }
+
+    fn a8_lut(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        raw_coverage: &[u8],
+        lut: &[u8; 256],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        self.surface.a8_lut(
+            left - i64::from(self.origin[0]),
+            top - i64::from(self.origin[1]),
+            width,
+            raw_coverage,
+            lut,
             color,
         )
     }
@@ -838,15 +1245,12 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     else {
         return Ok(Outcome::Unsupported);
     };
-    let font =
-        FontRef::from_index(&run.font.data, run.font.face_index).map_err(|e| e.to_string())?;
+    let font = state.font.clone();
     // 位图字形（CBDT / sbix / EBDT）按 Fontations 的取舍逐个走 `bitmap_scale`；COLR 字形逐个走 colr 模块。
-    let bitmaps = crate::bitmap_glyph::has_bitmap_tables(&font);
-    let has_outlines = state.outlines.format().is_some();
-    let upem = font.head().map(|h| h.units_per_em()).unwrap_or(0);
-    let has_colr = font
-        .table_data(skrifa::raw::types::Tag::new(b"COLR"))
-        .is_some();
+    let bitmaps = state.bitmaps;
+    let has_outlines = state.has_outlines;
+    let upem = state.upem;
+    let has_colr = state.has_colr;
     let ppem = size * dpr * sy;
     if ppem <= 0. {
         return Ok(Outcome::Drawn);
@@ -871,24 +1275,61 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     // 直立竖排：Blink 的竖排原点（`OpenTypeVerticalData::GetVerticalTranslationsForGlyphs`，无 VORG 时）
     // 取 `SkFontGetBoundsForGlyph` 的顶边，即 CSS 字号下 `SkGlyph` 的整数边界；布局只能按设计轮廓
     // yMax 估计整数顶边（仅 glyf 字体），这里换成 Fontations 的实际顶边。
-    let upright_vertical = run.glyphs.iter().all(|g| g.x_advance == 0.)
-        && run.glyphs.iter().any(|g| g.y_advance < 0.)
-        && font
-            .table_data(skrifa::raw::types::Tag::new(b"glyf"))
-            .is_some()
-        && font
-            .table_data(skrifa::raw::types::Tag::new(b"vmtx"))
-            .is_some()
-        && font
-            .table_data(skrifa::raw::types::Tag::new(b"VORG"))
-            .is_none();
-    let design = if upright_vertical {
-        run.font.rustybuzz_face(run.font_weight)
+    let upright_vertical = state.has_upright_vertical_tables
+        && run.glyphs.iter().all(|g| g.x_advance == 0.)
+        && run.glyphs.iter().any(|g| g.y_advance < 0.);
+    let css_size = libm::floorf(run.font_size as f32 * 100.) / 100.;
+    let css_size_bits = css_size.to_bits();
+    let ppem_bits = ppem.to_bits();
+    let remaining_bits = remaining.map(f32::to_bits);
+    let platform_id = platform.as_u8();
+    let cache_on = glyph_cache_enabled();
+    let sink_bounds = sink.pixel_bounds();
+    let num_glyphs = state.num_glyphs;
+    // 保守屏外字形早退范围：按字体 head 全局包围盒加充裕安全余量（含竖排修正、次像素与 LCD
+    // 滤波外扩），在查缓存与轮廓光栅化之前直接跳过完全不可见的屏外字形，同时保留越界编号报错。
+    let cull_bounds = if !as_path && !has_colr && !bitmaps && has_outlines {
+        sink_bounds.map(|[tl, tt, tr, tb]| {
+            let scale_factor = f64::from(
+                remaining[0]
+                    .abs()
+                    .max(remaining[1].abs())
+                    .max(remaining[2].abs())
+                    .max(remaining[3].abs()),
+            );
+            let font_pad = if upem > 0 {
+                f64::from(state.head_max_extent) * f64::from(ppem) / f64::from(upem)
+            } else {
+                0.0
+            };
+            let vertical_pad = if upright_vertical {
+                f64::from(ppem) * 2.0 + 4.0
+            } else {
+                0.0
+            };
+            let margin =
+                (font_pad * scale_factor + f64::from(ppem) * 2.0 + vertical_pad + 16.0).ceil();
+            [
+                tl as f64 - margin,
+                tt as f64 - margin,
+                tr as f64 + margin,
+                tb as f64 + margin,
+            ]
+        })
     } else {
         None
     };
-    let css_size = libm::floorf(run.font_size as f32 * 100.) / 100.;
     for glyph in run.glyphs {
+        if let Some([cl, ct, cr, cb]) = cull_bounds {
+            let gx = glyph.x * run.dpr;
+            let gy = glyph.y * run.dpr;
+            if gx < cl || gx > cr || gy < ct || gy > cb {
+                if glyph.glyph_id >= num_glyphs {
+                    return Err("字形编号越界".into());
+                }
+                continue;
+            }
+        }
         let glyph_id = GlyphId::new(u32::from(glyph.glyph_id));
         // 竖排修正（CSS px，字形局部 y 向）换成设备像素中的字形原点。
         let at = |shift: f64, axis: Axis| {
@@ -896,8 +1337,15 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
             place((glyph.x + sx) * run.dpr, (glyph.y + sy) * run.dpr, axis)
         };
         if has_colr && crate::colr::has_color_glyph(&font, glyph_id) {
+            let design = upright_vertical
+                .then(|| {
+                    state
+                        .design_face
+                        .get_or_init(|| run.font.ttf_face(run.font_weight))
+                        .as_ref()
+                })
+                .flatten();
             let ink_shift = design
-                .as_ref()
                 .and_then(|design| {
                     let top = crate::colr::ink_top(
                         &font,
@@ -933,8 +1381,15 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
             if let Some(bitmap) =
                 crate::bitmap_glyph::select(&font, glyph_id, ppem, has_outlines, true)
             {
+                let design = upright_vertical
+                    .then(|| {
+                        state
+                            .design_face
+                            .get_or_init(|| run.font.ttf_face(run.font_weight))
+                            .as_ref()
+                    })
+                    .flatten();
                 let ink_shift = design
-                    .as_ref()
                     .and_then(|design| {
                         let at_css = crate::bitmap_glyph::select(
                             &font,
@@ -962,32 +1417,190 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
                 continue;
             }
         }
-        let Some(outline) = state.outlines.get(glyph_id) else {
-            return Err("字形编号越界".into());
-        };
         if as_path {
+            if state.outlines.get(glyph_id).is_none() {
+                return Err("字形编号越界".into());
+            }
             paths.push(glyph.clone());
             continue;
         }
-        let coords = state.coords.clone();
-        let settings = match state.instance(ppem, platform) {
+        let ink_shift = if upright_vertical {
+            if cache_on {
+                if let Some(&cached) = state.l1_ink_shifts.get(&(css_size_bits, glyph.glyph_id)) {
+                    cached
+                } else {
+                    let l2_key = VerticalInkKey {
+                        face_index: run.font.face_index,
+                        coords: Arc::clone(&state.coords_bits),
+                        platform: platform_id,
+                        css_size_bits,
+                        glyph_id: glyph.glyph_id,
+                    };
+                    let shift = if let Some(hit) = run.font.cached_vertical_ink_shift(&l2_key) {
+                        hit
+                    } else {
+                        let design = state
+                            .design_face
+                            .get_or_init(|| run.font.ttf_face(run.font_weight))
+                            .as_ref();
+                        let computed = design
+                            .and_then(|design| {
+                                let top = outline_top(
+                                    &state.outlines,
+                                    &state.coords,
+                                    &state.styles,
+                                    &mut state.instances,
+                                    glyph.glyph_id,
+                                    css_size,
+                                    platform,
+                                )?;
+                                ink_shift_from_top(design, glyph.glyph_id, css_size, top)
+                            })
+                            .unwrap_or(0.);
+                        run.font.store_vertical_ink_shift(l2_key, computed);
+                        computed
+                    };
+                    state
+                        .l1_ink_shifts
+                        .insert((css_size_bits, glyph.glyph_id), shift);
+                    shift
+                }
+            } else {
+                let design = state
+                    .design_face
+                    .get_or_init(|| run.font.ttf_face(run.font_weight))
+                    .as_ref();
+                design
+                    .and_then(|design| {
+                        let top = outline_top(
+                            &state.outlines,
+                            &state.coords,
+                            &state.styles,
+                            &mut state.instances,
+                            glyph.glyph_id,
+                            css_size,
+                            platform,
+                        )?;
+                        ink_shift_from_top(design, glyph.glyph_id, css_size, top)
+                    })
+                    .unwrap_or(0.)
+            }
+        } else {
+            0.
+        };
+        let placement = at(ink_shift, axis);
+        let [ox, oy] = placement.origin;
+        let local_key = LocalMaskKey {
+            ppem_bits,
+            remaining_bits,
+            glyph_id: glyph.glyph_id,
+            subpixel: placement.subpixel,
+            lcd,
+        };
+        let cached = if cache_on {
+            if let Some(hit) = state.l1_masks.get(&local_key) {
+                Some(Arc::clone(hit))
+            } else {
+                let l2_key = GlyphMaskKey {
+                    face_index: run.font.face_index,
+                    coords: Arc::clone(&state.coords_bits),
+                    platform: platform_id,
+                    ppem_bits,
+                    remaining_bits,
+                    glyph_id: glyph.glyph_id,
+                    subpixel: placement.subpixel,
+                    lcd,
+                };
+                if let Some(hit) = run.font.cached_glyph_mask(&l2_key) {
+                    state.l1_masks.insert(local_key, Arc::clone(&hit));
+                    Some(hit)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(mask) = cached {
+            match mask.as_ref() {
+                CachedGlyphMask::Empty => {}
+                CachedGlyphMask::A8 {
+                    bounds,
+                    width,
+                    data,
+                } => {
+                    if sink_bounds.is_none_or(|b| mask_visible(*bounds, placement.origin, b, false))
+                    {
+                        sink.a8_lut(
+                            ox + i64::from(bounds[0]),
+                            oy + i64::from(bounds[1]),
+                            *width,
+                            data,
+                            lut_a8,
+                            color,
+                        )?;
+                    }
+                }
+                CachedGlyphMask::Lcd {
+                    bounds,
+                    width,
+                    data,
+                } => {
+                    if sink_bounds.is_none_or(|b| mask_visible(*bounds, placement.origin, b, true))
+                    {
+                        sink.lcd_lut(
+                            ox + i64::from(bounds[0]) - 1,
+                            oy + i64::from(bounds[1]),
+                            *width,
+                            data,
+                            [lut_r, lut_g, lut_b],
+                            color,
+                        )?;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(outline) = state.outlines.get(glyph_id) else {
+            return Err("字形编号越界".into());
+        };
+        let settings = match hinting_instance(
+            &state.outlines,
+            &state.coords,
+            &state.styles,
+            &mut state.instances,
+            ppem,
+            platform,
+        ) {
             Some(instance) => DrawSettings::hinted(instance, false),
-            None => DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&coords)),
+            None => DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&state.coords)),
         };
         let mut pen = Pen::new();
+        let store_empty = |state: &mut FaceState<'_>| {
+            if cache_on {
+                let empty = Arc::new(CachedGlyphMask::Empty);
+                let l2_key = GlyphMaskKey {
+                    face_index: run.font.face_index,
+                    coords: Arc::clone(&state.coords_bits),
+                    platform: platform_id,
+                    ppem_bits,
+                    remaining_bits,
+                    glyph_id: glyph.glyph_id,
+                    subpixel: placement.subpixel,
+                    lcd,
+                };
+                run.font.store_glyph_mask(l2_key, Arc::clone(&empty));
+                state.l1_masks.insert(local_key, empty);
+            }
+        };
         if outline.draw(settings, &mut pen).is_err() {
+            store_empty(state);
             continue;
         }
         let Some(path) = pen.finish() else {
+            store_empty(state);
             continue;
         };
-        let ink_shift = match &design {
-            Some(design) => outline_top(state, glyph.glyph_id, css_size, platform)
-                .and_then(|top| ink_shift_from_top(design, glyph.glyph_id, css_size, top))
-                .unwrap_or(0.),
-            None => 0.,
-        };
-        let placement = at(ink_shift, axis);
         let [m0, m1, m2, m3] = remaining;
         let [dx, dy] = placement.offset;
         let path = if remaining == [1., 0., 0., 1.] {
@@ -995,7 +1608,10 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
         } else {
             match path.transform(tiny_skia::Transform::from_row(m0, m1, m2, m3, 0., 0.)) {
                 Some(p) => p,
-                None => continue,
+                None => {
+                    store_empty(state);
+                    continue;
+                }
             }
         };
         let path = if dx == 0. && dy == 0. {
@@ -1003,48 +1619,90 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
         } else {
             match path.transform(tiny_skia::Transform::from_translate(dx, dy)) {
                 Some(p) => p,
-                None => continue,
+                None => {
+                    store_empty(state);
+                    continue;
+                }
             }
         };
         let Some(path) = device_path(path) else {
+            store_empty(state);
             continue;
         };
-        if sink
-            .pixel_bounds()
+        if sink_bounds
             .is_some_and(|bounds| !mask_visible(path.bounds, placement.origin, bounds, lcd))
         {
             continue;
         }
-        let [ox, oy] = placement.origin;
         let [l, top, _, _] = path.bounds;
         if lcd {
             let (samples, sample_width) = coverage(&path, 4);
-            // 预混表 → RGB565；blend_lcd16：绿色 6 位右移成 5 位。
-            let masks: Vec<[u32; 3]> = pack_4x(&samples, sample_width)
-                .iter()
-                .map(|rgb| {
-                    [
-                        u32::from(lut_r[usize::from(rgb[0])] >> 3),
-                        u32::from(lut_g[usize::from(rgb[1])] >> 2) >> 1,
-                        u32::from(lut_b[usize::from(rgb[2])] >> 3),
-                    ]
-                })
-                .collect();
+            if sample_width == 0 {
+                store_empty(state);
+                continue;
+            }
+            let packed = pack_4x(&samples, sample_width);
             let cols = sample_width / 4 + 2;
-            sink.lcd(
+            sink.lcd_lut(
                 ox + i64::from(l) - 1,
                 oy + i64::from(top),
                 cols,
-                &masks,
+                &packed,
+                [lut_r, lut_g, lut_b],
                 color,
             )?;
+            if cache_on {
+                let entry = Arc::new(CachedGlyphMask::Lcd {
+                    bounds: path.bounds,
+                    width: cols,
+                    data: packed,
+                });
+                let l2_key = GlyphMaskKey {
+                    face_index: run.font.face_index,
+                    coords: Arc::clone(&state.coords_bits),
+                    platform: platform_id,
+                    ppem_bits,
+                    remaining_bits,
+                    glyph_id: glyph.glyph_id,
+                    subpixel: placement.subpixel,
+                    lcd,
+                };
+                run.font.store_glyph_mask(l2_key, Arc::clone(&entry));
+                state.l1_masks.insert(local_key, entry);
+            }
         } else {
             let (cover, cols) = coverage(&path, 1);
             if cols == 0 {
+                store_empty(state);
                 continue;
             }
-            let cover: Vec<u8> = cover.iter().map(|&aa| lut_a8[usize::from(aa)]).collect();
-            sink.a8(ox + i64::from(l), oy + i64::from(top), cols, &cover, color)?;
+            sink.a8_lut(
+                ox + i64::from(l),
+                oy + i64::from(top),
+                cols,
+                &cover,
+                lut_a8,
+                color,
+            )?;
+            if cache_on {
+                let entry = Arc::new(CachedGlyphMask::A8 {
+                    bounds: path.bounds,
+                    width: cols,
+                    data: cover,
+                });
+                let l2_key = GlyphMaskKey {
+                    face_index: run.font.face_index,
+                    coords: Arc::clone(&state.coords_bits),
+                    platform: platform_id,
+                    ppem_bits,
+                    remaining_bits,
+                    glyph_id: glyph.glyph_id,
+                    subpixel: placement.subpixel,
+                    lcd,
+                };
+                run.font.store_glyph_mask(l2_key, Arc::clone(&entry));
+                state.l1_masks.insert(local_key, entry);
+            }
         }
     }
     Ok(if paths.is_empty() {
@@ -1075,27 +1733,6 @@ pub(crate) fn blend_lcd(dst: &mut [u8], color: [u8; 4], mask: [u32; 3]) {
         dst[ch] = blend(i32::from(color[ch]), i32::from(dst[ch]), m[ch]);
     }
     dst[3] = blend(255, i32::from(dst[3]), mask_a);
-}
-
-/// `blit_mask_d32_a8`：不透明颜色走 `s·aa + d·(1−aa)`，半透明颜色先预乘。
-fn blend_a8(dst: &mut [u8], color: [u8; 4], aa: u32) {
-    let alpha = u32::from(color[3]);
-    let src = [
-        mul_div255_round(u32::from(color[0]), alpha),
-        mul_div255_round(u32::from(color[1]), alpha),
-        mul_div255_round(u32::from(color[2]), alpha),
-        alpha,
-    ];
-    if alpha == 255 {
-        for ch in 0..4 {
-            dst[ch] = (mul_div255(src[ch], aa) + mul_div255(u32::from(dst[ch]), 255 - aa)) as u8;
-        }
-    } else {
-        let left = src.map(|s| mul_div255(s, aa));
-        for ch in 0..4 {
-            dst[ch] = (left[ch] + mul_div255(u32::from(dst[ch]), 255 - left[3])) as u8;
-        }
-    }
 }
 
 #[cfg(test)]

@@ -475,6 +475,32 @@ impl<'a> FontContext<'a> {
         }
     }
 
+    /// 默认特性的零分配静态切片快速路径（`variant == NORMAL`、`caps == Normal`、`letter_spacing == 0`）。
+    pub(crate) fn fast_default_features(
+        &self,
+        caps: Caps,
+        letter_spacing: f64,
+        shaping_vertical: bool,
+    ) -> Option<&'static [Feature]> {
+        if *self.variant != FontVariantStyle::NORMAL
+            || caps != Caps::Normal
+            || letter_spacing != 0.0
+        {
+            return None;
+        }
+        static CHWS: std::sync::OnceLock<[Feature; 1]> = std::sync::OnceLock::new();
+        static VCHW: std::sync::OnceLock<[Feature; 1]> = std::sync::OnceLock::new();
+        if !self.trim_adjacent {
+            return Some(&[]);
+        }
+        let horizontal = !self.vertical_writing.unwrap_or(shaping_vertical);
+        Some(if horizontal {
+            CHWS.get_or_init(|| [global(*b"chws", 1)]).as_slice()
+        } else {
+            VCHW.get_or_init(|| [global(*b"vchw", 1)]).as_slice()
+        })
+    }
+
     /// 生成 `ShapeRange` 实际传给 HarfBuzz 的前段：alternates、大小写叠加、FromFontDescription。
     /// 返回值第二项表示是否允许 HanKerning（Blink：已有非零的互斥字宽特性时不再追加 halt）。
     pub(crate) fn features(
@@ -487,6 +513,7 @@ impl<'a> FontContext<'a> {
         let horizontal = !self.vertical_writing.unwrap_or(shaping_vertical);
         let values = self
             .values
+            .filter(|map| !map.is_empty())
             .and_then(|map| map.get(&crate::fonts::source_family_key(&font.family)));
         let mut out = self.variant.alternates.resolve(values);
         let skip = out.len();
@@ -1008,6 +1035,24 @@ pub(crate) fn apply(
     key: &str,
     val: &str,
 ) -> bool {
+    if !matches!(
+        key,
+        "font-kerning"
+            | "font-variant-ligatures"
+            | "font-variant-caps"
+            | "font-variant-numeric"
+            | "font-variant-east-asian"
+            | "font-variant-position"
+            | "font-variant-alternates"
+            | "font-variant-emoji"
+            | "font-variant"
+            | "font-feature-settings"
+            | "font-language-override"
+            | "text-rendering"
+            | "font-synthesis-small-caps"
+    ) {
+        return false;
+    }
     let lower = val.trim().to_ascii_lowercase();
     let wide = match lower.as_str() {
         "inherit" | "unset" | "revert" | "revert-layer" => Some(true),

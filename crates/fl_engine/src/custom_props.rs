@@ -405,27 +405,44 @@ pub(super) type CustomDecl<'a> = (u8, u32, &'a str, &'a str);
 /// 计算元素的自定义属性表，返回本元素声明、且需要在字号确定后做长度绝对化的注册属性名。
 pub(super) fn cascade(
     decls: &[CustomDecl<'_>],
-    parent: &BTreeMap<String, String>,
+    parent: &std::sync::Arc<BTreeMap<String, String>>,
     registry: &PropertyRegistry,
-    out: &mut BTreeMap<String, String>,
+    out: &mut std::sync::Arc<BTreeMap<String, String>>,
 ) -> Vec<String> {
-    // 常见情形：本元素没有自定义属性声明、文档也没有注册属性，直接继承父表。
+    // 常见情形：本元素没有自定义属性声明、文档也没有注册属性，写时复制共享父表零拷贝。
     if decls.is_empty() && registry.map.is_empty() {
-        if out != parent {
-            *out = parent.clone();
+        if !std::sync::Arc::ptr_eq(out, parent) {
+            *out = std::sync::Arc::clone(parent);
         }
         return Vec::new();
     }
     // 基准：未注册与可继承的注册属性取父值，不继承的注册属性取初始值。
-    *out = parent.clone();
-    for (name, reg) in &registry.map {
-        if !reg.inherits || !parent.contains_key(name) {
-            match &reg.initial {
-                Some(v) => {
-                    out.insert(name.clone(), v.clone());
+    if !std::sync::Arc::ptr_eq(out, parent) {
+        *out = std::sync::Arc::clone(parent);
+    }
+    if !registry.map.is_empty() {
+        let mut modified = false;
+        for (name, reg) in &registry.map {
+            if !reg.inherits || !parent.contains_key(name) {
+                let target = reg.initial.as_deref();
+                if out.get(name).map(String::as_str) != target {
+                    modified = true;
+                    break;
                 }
-                None => {
-                    out.remove(name);
+            }
+        }
+        if modified {
+            let out_map = std::sync::Arc::make_mut(out);
+            for (name, reg) in &registry.map {
+                if !reg.inherits || !parent.contains_key(name) {
+                    match &reg.initial {
+                        Some(v) => {
+                            out_map.insert(name.clone(), v.clone());
+                        }
+                        None => {
+                            out_map.remove(name);
+                        }
+                    }
                 }
             }
         }
@@ -433,6 +450,7 @@ pub(super) fn cascade(
     if decls.is_empty() {
         return Vec::new();
     }
+    let out = std::sync::Arc::make_mut(out);
     // 每个属性按回滚规则取级联值。
     let mut by_name: BTreeMap<&str, Vec<(u8, u32, &str)>> = BTreeMap::new();
     for &(band, rank, name, value) in decls {
@@ -690,13 +708,15 @@ mod tests {
         registry: &PropertyRegistry,
     ) -> BTreeMap<String, String> {
         let decls: Vec<CustomDecl<'_>> = decls.iter().map(|(k, v)| (1u8, 0u32, *k, *v)).collect();
-        let parent: BTreeMap<String, String> = parent
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        let mut out = BTreeMap::new();
+        let parent = std::sync::Arc::new(
+            parent
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<String, String>>(),
+        );
+        let mut out = std::sync::Arc::default();
         cascade(&decls, &parent, registry, &mut out);
-        out
+        (*out).clone()
     }
 
     #[test]

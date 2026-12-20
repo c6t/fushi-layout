@@ -10,6 +10,7 @@ impl<'a> LayoutContext<'a> {
             dom,
             styles: env.styles,
             fonts: env.fonts,
+            face_pool: crate::text::FacePool::default(),
             hyphenation: env.hyphenation,
             paint_extent: Rect {
                 x: 0.,

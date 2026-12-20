@@ -416,6 +416,36 @@ pub(super) fn apply(
     val: &str,
     ctx: LengthContext,
 ) -> bool {
+    if !matches!(
+        key,
+        "filter"
+            | "backdrop-filter"
+            | "-webkit-backdrop-filter"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "perspective"
+            | "offset-path"
+            | "transform-style"
+            | "will-change"
+            | "text-overflow"
+            | "-webkit-line-clamp"
+            | "line-clamp"
+            | "-webkit-box-orient"
+            | "box-orient"
+            | "-webkit-box-direction"
+            | "-webkit-box-flex"
+            | "-webkit-box-pack"
+            | "-webkit-box-align"
+            | "contain"
+            | "content-visibility"
+            | "scrollbar-gutter"
+            | "scrollbar-width"
+            | "overflow-clip-margin"
+    ) && !key.starts_with("contain-intrinsic-")
+    {
+        return false;
+    }
     let lower = val.trim().to_ascii_lowercase();
     let reset = matches!(lower.as_str(), "initial" | "unset");
     let inherit = lower == "inherit";

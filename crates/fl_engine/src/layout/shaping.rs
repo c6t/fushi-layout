@@ -313,8 +313,12 @@ impl<'a> LayoutContext<'a> {
         {
             return false;
         }
-        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &last.shaped_text)
-        else {
+        let Some(font) = crate::text::pick_font_for_cluster_with_pool(
+            self.fonts,
+            &style.font_family,
+            &last.shaped_text,
+            Some(&self.face_pool),
+        ) else {
             return false;
         };
         let lang = self.dom.effective_lang(last.owner_elem);
@@ -347,13 +351,14 @@ impl<'a> LayoutContext<'a> {
             1,
             ..,
         )];
-        let compressed = shape_run(
+        let compressed = crate::text::shape_run_with_pool(
             &last.shaped_text,
             font,
             ShapeOptions {
                 extra_features: &features,
                 ..opts
             },
+            &self.face_pool,
         )
         .total_advance as f32;
         let last_edges: f64 = last.edges.iter().map(|e| e.advance).sum();
@@ -466,7 +471,7 @@ impl<'a> LayoutContext<'a> {
             } else {
                 base_features
             };
-            let mut shaped = crate::text::shape_context_run_within(
+            let mut shaped = crate::text::shape_context_run_within_with_pool(
                 text,
                 font,
                 ShapeOptions {
@@ -487,6 +492,7 @@ impl<'a> LayoutContext<'a> {
                 script,
                 before,
                 after,
+                Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
                 style,
@@ -502,6 +508,18 @@ impl<'a> LayoutContext<'a> {
         // 直立文字恒自上而下整形，与双向层级无关；侧转文字与横排一样按层级方向整形
         // （竖排列排布时按视觉段整形，见 `place_vertical_text_slice`）。
         if shape_vert {
+            return shape(
+                &sub.text,
+                false,
+                prev_char,
+                next_char,
+                context.0,
+                context.1,
+                start_feature.as_slice(),
+            );
+        }
+        // 横排纯 LTR 文本免去 `bidi_visual_runs` 分配与 UAX #9 扫描。
+        if !base_rtl && crate::text::is_pure_ltr_text(&sub.text) {
             return shape(
                 &sub.text,
                 false,
@@ -600,7 +618,7 @@ impl<'a> LayoutContext<'a> {
             let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
             let mut features: Vec<rustybuzz::Feature> = Vec::new();
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
-            let mut shaped = shape_run(
+            let mut shaped = crate::text::shape_run_with_pool(
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -618,6 +636,7 @@ impl<'a> LayoutContext<'a> {
                     extra_features: features.as_slice(),
                     font: self.font_context_for_style(style),
                 },
+                &self.face_pool,
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
                 style,

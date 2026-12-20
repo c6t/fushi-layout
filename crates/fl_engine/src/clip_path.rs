@@ -274,7 +274,7 @@ pub(super) fn apply(
         "inherit" => style.clip_path.clone_from(&parent.clip_path),
         _ => {
             if let Some(value) = parse(val.trim(), ctx) {
-                style.clip_path = value;
+                style.clip_path = value.map(Box::new);
             }
         }
     }

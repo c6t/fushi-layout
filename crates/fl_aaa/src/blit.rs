@@ -427,30 +427,87 @@ impl<'a> Argb<'a> {
 impl Sink for Argb<'_> {
     /// `SkARGB32_Blitter::blitH`。
     fn blit_h(&mut self, x: i32, y: i32, width: i32) {
+        if width <= 0 || self.src_a == 0 {
+            return;
+        }
+        let Some(ly) = y.checked_sub(self.oy) else {
+            return;
+        };
+        if ly < 0 || ly >= self.h {
+            return;
+        }
+        let x0 = x.max(self.ox);
+        let x1 = x.saturating_add(width).min(self.ox.saturating_add(self.w));
+        if x0 >= x1 {
+            return;
+        }
+        let start = (ly as usize * self.w as usize + (x0 - self.ox) as usize) * 4;
+        let len = (x1 - x0) as usize * 4;
+        let row = &mut self.px[start..start + len];
         let pm = self.pm;
-        for i in 0..width.max(0) {
-            self.apply(x.wrapping_add(i), y, |d| color32(d, pm));
+        if self.src_a == 255 {
+            let rgba = [(pm >> 16) as u8, (pm >> 8) as u8, pm as u8, 255];
+            for p in row.chunks_exact_mut(4) {
+                p.copy_from_slice(&rgba);
+            }
+        } else {
+            for p in row.chunks_exact_mut(4) {
+                let d = (u32::from(p[3]) << 24)
+                    | (u32::from(p[0]) << 16)
+                    | (u32::from(p[1]) << 8)
+                    | u32::from(p[2]);
+                let v = color32(d, pm);
+                p[0] = (v >> 16) as u8;
+                p[1] = (v >> 8) as u8;
+                p[2] = v as u8;
+                p[3] = (v >> 24) as u8;
+            }
         }
     }
 
     /// `SkARGB32_Opaque_Blitter::blitAntiH` / `SkARGB32_Blitter::blitAntiH`
     /// （黑色版本与不透明版本逐位相同：`SkAlphaMulQ(黑, aa + 1)` 的 alpha 恰为 aa）。
     fn blit_anti_h(&mut self, x: i32, y: i32, aa: &[u8]) {
-        if self.kind == Kind::General && self.src_a == 0 {
+        if (self.kind == Kind::General && self.src_a == 0) || aa.is_empty() {
             return;
         }
+        let Some(ly) = y.checked_sub(self.oy) else {
+            return;
+        };
+        if ly < 0 || ly >= self.h {
+            return;
+        }
+        let x0 = x.max(self.ox);
+        let x1 = x
+            .saturating_add(i32::try_from(aa.len()).unwrap_or(i32::MAX))
+            .min(self.ox.saturating_add(self.w));
+        if x0 >= x1 {
+            return;
+        }
+        let skip = (x0 - x) as usize;
+        let count = (x1 - x0) as usize;
+        let start = (ly as usize * self.w as usize + (x0 - self.ox) as usize) * 4;
+        let row = &mut self.px[start..start + count * 4];
         let (pm, kind) = (self.pm, self.kind);
-        for (i, &a) in aa.iter().enumerate() {
+        let opaque_rgba = [(pm >> 16) as u8, (pm >> 8) as u8, pm as u8, 255];
+        for (&a, p) in aa[skip..skip + count].iter().zip(row.chunks_exact_mut(4)) {
             let a = u32::from(a);
             if a == 0 {
                 continue;
             }
-            let xi = x.wrapping_add(i as i32);
             if a == 255 && kind != Kind::General {
-                self.apply(xi, y, |_| pm);
+                p.copy_from_slice(&opaque_rgba);
             } else {
                 let sc = alpha_mul_q(pm, a + 1);
-                self.apply(xi, y, |d| color32(d, sc));
+                let d = (u32::from(p[3]) << 24)
+                    | (u32::from(p[0]) << 16)
+                    | (u32::from(p[1]) << 8)
+                    | u32::from(p[2]);
+                let v = color32(d, sc);
+                p[0] = (v >> 16) as u8;
+                p[1] = (v >> 8) as u8;
+                p[2] = v as u8;
+                p[3] = (v >> 24) as u8;
             }
         }
     }
@@ -474,13 +531,43 @@ impl Sink for Argb<'_> {
 
     /// `SkARGB32_Blitter::blitRect`。
     fn blit_rect(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        if self.src_a == 0 {
+        if self.src_a == 0 || width <= 0 || height <= 0 {
             return;
         }
+        let x0 = x.max(self.ox);
+        let y0 = y.max(self.oy);
+        let x1 = x.saturating_add(width).min(self.ox.saturating_add(self.w));
+        let y1 = y.saturating_add(height).min(self.oy.saturating_add(self.h));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let row_px = (x1 - x0) as usize;
+        let row_bytes = row_px * 4;
+        let stride = self.w as usize * 4;
+        let x_off = (x0 - self.ox) as usize * 4;
         let pm = self.pm;
-        for j in 0..height.max(0) {
-            for i in 0..width.max(0) {
-                self.apply(x.wrapping_add(i), y.wrapping_add(j), |d| color32(d, pm));
+        if self.src_a == 255 {
+            let rgba = [(pm >> 16) as u8, (pm >> 8) as u8, pm as u8, 255];
+            for py in y0..y1 {
+                let start = (py - self.oy) as usize * stride + x_off;
+                for p in self.px[start..start + row_bytes].chunks_exact_mut(4) {
+                    p.copy_from_slice(&rgba);
+                }
+            }
+        } else {
+            for py in y0..y1 {
+                let start = (py - self.oy) as usize * stride + x_off;
+                for p in self.px[start..start + row_bytes].chunks_exact_mut(4) {
+                    let d = (u32::from(p[3]) << 24)
+                        | (u32::from(p[0]) << 16)
+                        | (u32::from(p[1]) << 8)
+                        | u32::from(p[2]);
+                    let v = color32(d, pm);
+                    p[0] = (v >> 16) as u8;
+                    p[1] = (v >> 8) as u8;
+                    p[2] = v as u8;
+                    p[3] = (v >> 24) as u8;
+                }
             }
         }
     }

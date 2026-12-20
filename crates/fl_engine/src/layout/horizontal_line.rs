@@ -101,14 +101,7 @@ impl<'a> LayoutContext<'a> {
             total_advance: f64,
         }
 
-        let compress_end = self.end_trim(
-            line_items,
-            para,
-            Some(self.measure_line_inline_size_at(line_items, false, para, trim_start)),
-            max_width,
-            false,
-            trim_start,
-        );
+        let compress_end = self.end_trim(line_items, para, None, max_width, false, trim_start);
         // 制表符前进量随行内位置变化，整行一趟求齐。
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);
         let mut pieces: Vec<(bool, bool, PlacedVisualPiece)> = Vec::new();
@@ -120,7 +113,7 @@ impl<'a> LayoutContext<'a> {
             // 文本项按样式/字体分段；原子盒与 `<br>` 各自成段（逻辑顺序）。
             let mut run_pieces: Vec<PlacedVisualPiece> = Vec::new();
             let mut text_group: Vec<usize> = Vec::new();
-            let flush_text = |ctx: &mut Self,
+            let flush_text = |ctx: &Self,
                               group: &mut Vec<usize>,
                               out: &mut Vec<PlacedVisualPiece>| {
                 if group.is_empty() {
@@ -129,13 +122,13 @@ impl<'a> LayoutContext<'a> {
                 let subruns = ctx.split_indexed_style_font_runs(line_items, group, false);
                 group.clear();
                 for sub in subruns {
-                    let style = ctx.style(sub.owner_elem).clone();
+                    let style = ctx.style(sub.owner_elem);
                     let Some(font) = ctx.fonts.get(&sub.font_family) else {
                         continue;
                     };
                     let lang = ctx.dom.effective_lang(sub.owner_elem);
                     let effective_font_size =
-                        ctx.subrun_effective_font_size(&style, &sub.font_family);
+                        ctx.subrun_effective_font_size(style, &sub.font_family);
                     let first_li = sub.item_indices[0];
                     let last_li = *sub.item_indices.last().expect("非空");
                     let mut feature: Vec<rustybuzz::Feature> = Vec::new();
@@ -152,14 +145,14 @@ impl<'a> LayoutContext<'a> {
                         ));
                     }
                     cjk_spacing_layout::push_kaiming_features(
-                        &style,
+                        style,
                         &sub.text,
                         false,
                         &mut feature,
                     );
                     let (before, after) =
                         line_shape_context(line_items, first_li, last_li + 1, para);
-                    let mut shaped = crate::text::shape_context_run_within(
+                    let mut shaped = crate::text::shape_context_run_within_with_pool(
                         &sub.text,
                         font,
                         ShapeOptions {
@@ -170,18 +163,19 @@ impl<'a> LayoutContext<'a> {
                             lang: lang.as_deref(),
                             letter_spacing: style.letter_spacing,
                             word_spacing: style.word_spacing,
-                            han_kerning: cjk_spacing_layout::should_trim_adjacent_for_style(&style),
+                            han_kerning: cjk_spacing_layout::should_trim_adjacent_for_style(style),
                             prev_char: prev_line_char(line_items, first_li),
                             next_char: next_line_char(line_items, last_li + 1),
                             extra_features: feature.as_slice(),
-                            font: ctx.font_context_for_style(&style),
+                            font: ctx.font_context_for_style(style),
                         },
                         ctx.script_context(&line_items[first_li]),
                         &before,
                         &after,
+                        Some(&ctx.face_pool),
                     );
                     cjk_spacing_layout::apply_kaiming_punctuation(
-                        &style,
+                        style,
                         &sub.text,
                         font,
                         effective_font_size,
@@ -1466,57 +1460,59 @@ impl<'a> LayoutContext<'a> {
             can_tile: bool,
             band: Option<(f64, f64)>,
         }
-        let style = self.style(owner).clone();
         let lang = self.dom.effective_lang(owner);
-        let tatweel = self
-            .fonts
-            .get(font_family)
-            .filter(|font| font.has_glyph('\u{0640}'))
-            .and_then(|font| {
-                let shaped = shape_run(
-                    "\u{0640}",
-                    font,
-                    ShapeOptions {
-                        font_size,
-                        font_weight,
-                        rtl: true,
-                        vertical: false,
-                        lang: lang.as_deref(),
-                        letter_spacing: 0.0,
-                        word_spacing: 0.0,
-                        han_kerning: false,
-                        prev_char: None,
-                        next_char: None,
-                        extra_features: &[],
-                        font: crate::font_features::FontContext::new(&style, self.fonts),
-                    },
-                );
-                let g = shaped.glyphs.first()?;
-                if g.glyph_id == 0 || g.x_advance <= 0.5 {
-                    return None;
-                }
-                let face = font.rustybuzz_face(font_weight)?;
-                let upem = f64::from(face.units_per_em()).max(1.0);
-                let scale = crate::fonts::cached_font_size(font_size) / upem;
-                let bbox = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id));
-                let can_tile = bbox.is_some_and(|b| {
-                    f64::from(b.x_min) * scale <= 0.5
-                        && f64::from(b.x_max) * scale >= g.x_advance - 0.5
-                });
-                let band = bbox.filter(|b| b.y_max > b.y_min).map(|b| {
-                    let y_top = baseline_y - g.y_offset - f64::from(b.y_max) * scale;
-                    let height = (f64::from(b.y_max - b.y_min) * scale).max(0.5);
-                    (y_top, height)
-                });
-                Some(TatweelMetrics {
-                    gid: g.glyph_id,
-                    advance: g.x_advance,
-                    x_offset: g.x_offset,
-                    y_offset: g.y_offset,
-                    can_tile,
-                    band,
+        let tatweel = {
+            let style = self.style(owner);
+            self.fonts
+                .get(font_family)
+                .filter(|font| font.has_glyph('\u{0640}'))
+                .and_then(|font| {
+                    let shaped = crate::text::shape_run_with_pool(
+                        "\u{0640}",
+                        font,
+                        ShapeOptions {
+                            font_size,
+                            font_weight,
+                            rtl: true,
+                            vertical: false,
+                            lang: lang.as_deref(),
+                            letter_spacing: 0.0,
+                            word_spacing: 0.0,
+                            han_kerning: false,
+                            prev_char: None,
+                            next_char: None,
+                            extra_features: &[],
+                            font: crate::font_features::FontContext::new(style, self.fonts),
+                        },
+                        &self.face_pool,
+                    );
+                    let g = shaped.glyphs.first()?;
+                    if g.glyph_id == 0 || g.x_advance <= 0.5 {
+                        return None;
+                    }
+                    let face = font.ttf_face(font_weight)?;
+                    let upem = f64::from(face.units_per_em()).max(1.0);
+                    let scale = crate::fonts::cached_font_size(font_size) / upem;
+                    let bbox = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id));
+                    let can_tile = bbox.is_some_and(|b| {
+                        f64::from(b.x_min) * scale <= 0.5
+                            && f64::from(b.x_max) * scale >= g.x_advance - 0.5
+                    });
+                    let band = bbox.filter(|b| b.y_max > b.y_min).map(|b| {
+                        let y_top = baseline_y - g.y_offset - f64::from(b.y_max) * scale;
+                        let height = (f64::from(b.y_max - b.y_min) * scale).max(0.5);
+                        (y_top, height)
+                    });
+                    Some(TatweelMetrics {
+                        gid: g.glyph_id,
+                        advance: g.x_advance,
+                        x_offset: g.x_offset,
+                        y_offset: g.y_offset,
+                        can_tile,
+                        band,
+                    })
                 })
-            });
+        };
 
         let mut tiled_glyphs: Vec<PositionedGlyph> = Vec::new();
         let bleed = (font_size * 0.015).min(0.35);
@@ -1569,10 +1565,11 @@ impl<'a> LayoutContext<'a> {
         }
 
         if !tiled_glyphs.is_empty() {
+            let style = self.style(owner);
             let source = (style.glyph_color() == color)
                 .then(|| style.glyph_paint().source)
                 .flatten();
-            let linear = self.glyph_transform(&style, font_family, IDENTITY);
+            let linear = self.glyph_transform(style, font_family, IDENTITY);
             self.display_items.push_linear(
                 paint_owner,
                 linear,

@@ -550,12 +550,20 @@ pub enum MaxSize {
     FitContent,
 }
 
+/// 装箱的 `<length-percentage>` 数学表达式负载，避免把 `String + LengthContext` 内联到每个
+/// `LengthPercentage`（`ComputedStyle` 含 28+ 处该枚举，装箱可缩小约 2 KB）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LengthExpr {
+    pub raw: String,
+    pub ctx: LengthContext,
+}
+
 /// CSS `<length-percentage>`（支持确定长度、百分比与含百分比的数学表达式）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LengthPercentage {
     Px(f64),
     Percent(f64),
-    Expr { raw: String, ctx: LengthContext },
+    Expr(Box<LengthExpr>),
 }
 
 impl LengthPercentage {
@@ -566,12 +574,12 @@ impl LengthPercentage {
         match self {
             Self::Px(v) => *v,
             Self::Percent(p) => percent_base.map_or(0.0, |b| b * p / 100.0),
-            Self::Expr { raw, ctx } => {
+            Self::Expr(expr) => {
                 let eval_ctx = LengthContext {
                     percent_base: Some(percent_base.unwrap_or(0.0)),
-                    ..*ctx
+                    ..expr.ctx
                 };
-                eval_length_px(raw, eval_ctx).unwrap_or(0.0)
+                eval_length_px(&expr.raw, eval_ctx).unwrap_or(0.0)
             }
         }
     }
@@ -1021,7 +1029,7 @@ pub struct ComputedStyle {
     /// 继承属性 `text-shadow` 的计算值。
     pub(crate) text_shadows: Vec<text_shadow::TextShadow>,
     /// 非继承属性 `clip-path`；`None` 即 none。
-    pub(crate) clip_path: Option<clip_path::ClipPath>,
+    pub(crate) clip_path: Option<Box<clip_path::ClipPath>>,
     pub(crate) color_filters: Vec<svg_color::Matrix>,
     /// 非继承属性 `filter` / `backdrop-filter` / `mix-blend-mode` / `isolation`。
     pub(crate) fx: fx_style::Effects,
@@ -1044,7 +1052,7 @@ pub struct ComputedStyle {
     pub(crate) stacking: stacking_style::Triggers,
     /// 溢出、包含与旧式弹性盒等不继承的计算值（见 `overflow_style`）。
     pub(crate) overflow_ext: overflow_style::Extras,
-    pub custom_props: BTreeMap<String, String>,
+    pub custom_props: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 impl ComputedStyle {
@@ -1204,7 +1212,7 @@ impl ComputedStyle {
             transform3d: None,
             stacking: stacking_style::Triggers::default(),
             overflow_ext: Default::default(),
-            custom_props: BTreeMap::new(),
+            custom_props: std::sync::Arc::default(),
         }
     }
 
@@ -1474,12 +1482,12 @@ struct PageRule {
 }
 
 #[derive(Debug, Clone)]
+/// 单条样式规则。
 struct StyleRule {
     /// 外层条件规则（`@media`、`@container`）在 [`StyleEngine::conditions`] 里的编号，全部成立才生效。
     conds: Vec<usize>,
     /// 所在 `@scope`（[`StyleEngine::scopes`] 下标）。
     scope: Option<usize>,
-    pseudo: Option<Pseudo>,
     origin: Origin,
     /// 级联层 id（[`cascade_layers::LayerTree`]；未分层为 [`UNLAYERED`]），级联时换成层序。
     layer: u32,
@@ -1549,6 +1557,195 @@ fn first_line_in_flow(style: &ComputedStyle) -> bool {
         && !style.position.out_of_flow()
 }
 
+/// 按主体复合选择器（`#id` / `.class` / `tag` / 通用）分桶的规则下标索引（对齐 Blink `RuleSet`）。
+/// 所有键按 ASCII 小写存放，兼容 quirks 模式下 `#id` / `.class` 的大小写不敏感匹配。
+#[derive(Debug, Clone, Default)]
+struct RuleBucket {
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+    count: usize,
+}
+
+#[inline]
+fn lookup_lower_bucket<'a>(map: &'a HashMap<String, Vec<usize>>, raw: &str) -> Option<&'a [usize]> {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        return map.get(raw).map(Vec::as_slice);
+    }
+    if raw.len() <= 128 && raw.is_ascii() {
+        let mut buf = [0_u8; 128];
+        for (dst, &src) in buf.iter_mut().zip(raw.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(key) = std::str::from_utf8(&buf[..raw.len()]) {
+            return map.get(key).map(Vec::as_slice);
+        }
+    }
+    map.get(&raw.to_ascii_lowercase()).map(Vec::as_slice)
+}
+
+impl RuleBucket {
+    fn add(&mut self, rule_idx: usize, selector: &Complex) {
+        self.count += 1;
+        let Some((_, subject)) = selector.parts.last() else {
+            self.universal.push(rule_idx);
+            return;
+        };
+        if let Some(id) = subject.ids.first() {
+            self.by_id
+                .entry(id.to_ascii_lowercase())
+                .or_default()
+                .push(rule_idx);
+        } else if let Some(class) = subject.classes.first() {
+            self.by_class
+                .entry(class.to_ascii_lowercase())
+                .or_default()
+                .push(rule_idx);
+        } else if let Some(tag) = subject.tag.as_deref() {
+            self.by_tag
+                .entry(tag.to_owned())
+                .or_default()
+                .push(rule_idx);
+        } else {
+            self.universal.push(rule_idx);
+        }
+    }
+
+    fn visit_candidates(&self, dom: &DomTree, id: NodeId, mut f: impl FnMut(usize) -> bool) {
+        if self.count == 0 {
+            return;
+        }
+        if !self.by_id.is_empty() {
+            if let Some(elem_id) = dom.attr(id, "id") {
+                if let Some(list) = lookup_lower_bucket(&self.by_id, elem_id) {
+                    for &idx in list {
+                        if !f(idx) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.by_class.is_empty() {
+            if let Some(class_attr) = dom.attr(id, "class") {
+                let mut offset = 0usize;
+                for tok in class_attr.split([' ', '\t', '\n', '\x0C', '\r']) {
+                    let tok_start = offset;
+                    offset += tok.len() + 1;
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    // 跳过元素 `class` 属性中的重复类名，保证同一条规则不会入流两次。
+                    let dup = class_attr[..tok_start]
+                        .split([' ', '\t', '\n', '\x0C', '\r'])
+                        .any(|prev| prev.eq_ignore_ascii_case(tok));
+                    if dup {
+                        continue;
+                    }
+                    if let Some(list) = lookup_lower_bucket(&self.by_class, tok) {
+                        for &idx in list {
+                            if !f(idx) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.by_tag.is_empty() {
+            if let Some(tag) = dom.tag_name(id) {
+                if let Some(list) = lookup_lower_bucket(&self.by_tag, tag) {
+                    for &idx in list {
+                        if !f(idx) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        for &idx in &self.universal {
+            if !f(idx) {
+                return;
+            }
+        }
+    }
+}
+
+/// 按伪元素类别分槽的规则索引（0 = 普通元素，1..=8 = 各伪元素）。
+#[derive(Debug, Clone, Default)]
+struct RuleIndex {
+    slots: [RuleBucket; 9],
+}
+
+impl RuleIndex {
+    #[inline]
+    fn slot(pseudo: Option<Pseudo>) -> Option<usize> {
+        Some(match pseudo {
+            None => 0,
+            Some(Pseudo::Before) => 1,
+            Some(Pseudo::After) => 2,
+            Some(Pseudo::Marker) => 3,
+            Some(Pseudo::FileSelectorButton) => 4,
+            Some(Pseudo::FirstLine) => 5,
+            Some(Pseudo::FirstLetter) => 6,
+            Some(Pseudo::Placeholder) => 7,
+            Some(Pseudo::Selection) => 8,
+            Some(Pseudo::FirstLineInherited) => return None,
+        })
+    }
+
+    fn add(&mut self, pseudo: Option<Pseudo>, rule_idx: usize, selector: &Complex) {
+        if let Some(s) = Self::slot(pseudo) {
+            self.slots[s].add(rule_idx, selector);
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, pseudo: Option<Pseudo>) -> Option<&RuleBucket> {
+        Self::slot(pseudo).map(|s| &self.slots[s])
+    }
+}
+
+/// 进程内仅解析一次 `UA_STYLESHEET`，避免每次渲染重跑 CSS 语法与选择器解析。
+fn ua_rules_template() -> &'static (Vec<StyleRule>, RuleIndex) {
+    static UA: std::sync::OnceLock<(Vec<StyleRule>, RuleIndex)> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let mut engine = StyleEngine {
+            resource_root: crate::local_resource::ResourceRoot::new(Path::new("")),
+            image_urls: Vec::new(),
+            imports_left: 0,
+            sheet_cache: HashMap::new(),
+            verified_dirs: std::collections::HashSet::new(),
+            quirks: false,
+            scripting: true,
+            rules: Vec::new(),
+            rule_index: RuleIndex::default(),
+            page_rules: Vec::new(),
+            keyframes: Vec::new(),
+            fonts: FontRegistry::new(),
+            next_order: 0,
+            counter_styles: Vec::new(),
+            layers: cascade_layers::LayerTree::default(),
+            conditions: Vec::new(),
+            scopes: Vec::new(),
+            registry: custom_props::PropertyRegistry::default(),
+            container_dependent: std::cell::Cell::new(false),
+            device_pixel_ratio: 1.0,
+            pointers: Pointers::NONE,
+        };
+        let mut fonts = FontRegistry::new();
+        engine.parse_stylesheet(
+            UA_STYLESHEET,
+            Origin::Ua,
+            UNLAYERED,
+            Path::new(""),
+            &mut fonts,
+        );
+        (engine.rules, engine.rule_index)
+    })
+}
+
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
 pub struct StyleEngine {
     pub(crate) quirks: bool,
@@ -1556,6 +1753,7 @@ pub struct StyleEngine {
     /// html.css 里没有 noscript 规则、由元素自己处理），禁用时与普通元素一样按层叠结果生成盒。
     pub(crate) scripting: bool,
     rules: Vec<StyleRule>,
+    rule_index: RuleIndex,
     /// `@page` 规则（css-page-3）。只在原生分页时用来求页盒尺寸与页边距。
     page_rules: Vec<PageRule>,
     /// `@keyframes` 规则（文档顺序；同名取最后一条媒体条件成立的）。
@@ -1585,6 +1783,8 @@ pub struct StyleEngine {
     /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
     /// `StyleSheetContents`）。读取失败也缓存（`None`）。
     pub(crate) sheet_cache: HashMap<PathBuf, Option<std::rc::Rc<str>>>,
+    /// 同一次样式加载期间已确认位于 `resource_root` 下且非重解析点的中间目录缓存。
+    pub(crate) verified_dirs: std::collections::HashSet<PathBuf>,
 }
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
@@ -1613,18 +1813,21 @@ pub fn load_document_styles_in(
     adopted: Option<&AdoptedSheet>,
     fonts: &mut FontRegistry,
 ) -> Result<StyleEngine, String> {
+    let (ua_rules, ua_index) = ua_rules_template();
     let mut engine = StyleEngine {
         resource_root: root.clone(),
         image_urls: Vec::new(),
         imports_left: stylesheet::MAX_IMPORTS,
         sheet_cache: HashMap::new(),
+        verified_dirs: std::collections::HashSet::new(),
         quirks: false,
         scripting: true,
-        rules: Vec::new(),
+        rules: ua_rules.clone(),
+        rule_index: ua_index.clone(),
         page_rules: Vec::new(),
         keyframes: Vec::new(),
         fonts: FontRegistry::new(),
-        next_order: 0,
+        next_order: ua_rules.len(),
         counter_styles: Vec::new(),
         layers: cascade_layers::LayerTree::default(),
         conditions: Vec::new(),
@@ -1634,9 +1837,6 @@ pub fn load_document_styles_in(
         device_pixel_ratio: 1.0,
         pointers: Pointers::NONE,
     };
-
-    // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
-    engine.parse_stylesheet(UA_STYLESHEET, Origin::Ua, UNLAYERED, base_dir, fonts);
 
     // docs/matrix-injection.md §1：参考端在 <head> 首位声明的注入层，先于作者全部层登记。
     if let Some(layer) = adopted.and_then(|a| a.predeclared_layer) {
@@ -1722,10 +1922,11 @@ impl StyleEngine {
             };
             let order = self.next_order;
             self.next_order += 1;
+            let rule_idx = self.rules.len();
+            self.rule_index.add(pseudo, rule_idx, &sel);
             self.rules.push(StyleRule {
                 conds: ctx.conds.clone(),
                 scope: ctx.scope,
-                pseudo,
                 origin: ctx.origin,
                 layer: ctx.layer,
                 order,
@@ -1733,6 +1934,20 @@ impl StyleEngine {
                 decls: decls.clone(),
             });
         }
+    }
+
+    /// 沿 [`RuleIndex`] 遍历当前元素在 `pseudo` 槽下可能命中的候选规则；回调返回 `false` 时提前终止。
+    fn visit_candidate_rules<'s>(
+        &'s self,
+        dom: &DomTree,
+        id: NodeId,
+        pseudo: Option<Pseudo>,
+        mut f: impl FnMut(&'s StyleRule) -> bool,
+    ) {
+        let Some(bucket) = self.rule_index.bucket(pseudo) else {
+            return;
+        };
+        bucket.visit_candidates(dom, id, |idx| f(&self.rules[idx]));
     }
 
     /// 规则是否作用于元素（伪元素规则由调用方按 `pseudo` 分流）。命中时返回作用域接近度键：
@@ -2020,12 +2235,7 @@ impl StyleEngine {
                     if kind == Pseudo::Marker && style.display != Display::ListItem {
                         continue;
                     }
-                    if self.rules.iter().any(|r| {
-                        r.pseudo == Some(kind)
-                            && self
-                                .rule_applies(tree, id, r, &style.custom_props)
-                                .is_some()
-                    }) {
+                    if self.has_pseudo_rule(tree, id, kind, &style.custom_props) {
                         if let Some((text, computed)) =
                             self.compute_pseudo(tree, id, &style, cur_root_fs, kind)
                         {
@@ -2174,10 +2384,7 @@ impl StyleEngine {
                 value.as_str(),
             ));
         }
-        for rule in &self.rules {
-            if rule.pseudo != pseudo {
-                continue;
-            }
+        self.visit_candidate_rules(dom, id, pseudo, |rule| {
             if let Some(proximity) = self.rule_applies(tree, id, rule, &parent_style.custom_props) {
                 let sp = rule.selector.specificity;
                 let rank = cascade_layers::LayerTree::rank_of(tree.layer_ranks, rule.layer);
@@ -2197,7 +2404,8 @@ impl StyleEngine {
                     ));
                 }
             }
-        }
+            true
+        });
         let inline_decls = dom
             .attr(id, "style")
             .filter(|_| pseudo.is_none())
@@ -2322,7 +2530,7 @@ impl StyleEngine {
         );
         for (i, (band, k, v)) in animated.iter().enumerate() {
             if k.starts_with("--") {
-                style.custom_props.insert(k.clone(), v.clone());
+                std::sync::Arc::make_mut(&mut style.custom_props).insert(k.clone(), v.clone());
             } else {
                 decl_stream.push((
                     (*band, UNLAYERED, (0, 0, 0), 0, usize::MAX, i),
@@ -2466,8 +2674,10 @@ impl StyleEngine {
             match k {
                 "font-size" => {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
-                    let resolved = if has_metric_unit(&resolved) {
-                        FontUnits::new(parent_style, &self.fonts).resolve(&resolved)
+                    let resolved: std::borrow::Cow<'_, str> = if has_metric_unit(&resolved) {
+                        std::borrow::Cow::Owned(
+                            FontUnits::new(parent_style, &self.fonts).resolve(&resolved),
+                        )
                     } else {
                         resolved
                     };
@@ -2581,12 +2791,14 @@ impl StyleEngine {
             percent_base: None,
         };
         // 注册为长度类语法的自定义属性：字号确定后把相对长度换成 px 计算值，再向下继承。
-        custom_props::absolutize(
-            &mut style.custom_props,
-            &registered_lengths,
-            &self.registry,
-            len_ctx,
-        );
+        if !registered_lengths.is_empty() {
+            custom_props::absolutize(
+                std::sync::Arc::make_mut(&mut style.custom_props),
+                &registered_lengths,
+                &self.registry,
+                len_ctx,
+            );
+        }
 
         // 第三遍：先用字体度量换算 ch/ex，再求值边距、宽度和数学表达式。
         let mut units = None;
@@ -2608,10 +2820,10 @@ impl StyleEngine {
                 let mut resolved = resolve_vars(raw_v, &style.custom_props);
                 if has_metric_unit(&resolved) {
                     let metrics = units.get_or_insert_with(|| FontUnits::new(&style, &self.fonts));
-                    resolved = metrics.resolve(&resolved);
+                    resolved = std::borrow::Cow::Owned(metrics.resolve(&resolved));
                 }
                 // 容器查询单位按最近的合格容器换成 px（container_query.rs）。
-                resolved = tree
+                let resolved = tree
                     .containers
                     .resolve_units(&resolved, !style.writing_mode.is_vertical());
                 apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
@@ -2724,7 +2936,7 @@ impl StyleEngine {
             generated::text(&raw, dom, id, &mut generated::Pending)?
         };
         if generated::needs_resolution(&raw) {
-            style.counter_content = Some(raw);
+            style.counter_content = Some(raw.into_owned());
         }
         Some((text, style))
     }
@@ -2777,7 +2989,7 @@ impl StyleEngine {
         }
         let cascaded: Vec<(u8, &str, String)> = decl_stream
             .iter()
-            .map(|&((band, ..), k, v)| (band, k, resolve_vars(v, &style.custom_props)))
+            .map(|&((band, ..), k, v)| (band, k, resolve_vars(v, &style.custom_props).into_owned()))
             .collect();
         let el = animation::Element {
             node: id,
@@ -2850,6 +3062,7 @@ fn load_font_face_rule(
     body: &str,
     css_dir: &Path,
     root: &crate::local_resource::ResourceRoot,
+    verified_dirs: &mut std::collections::HashSet<PathBuf>,
     fonts: &mut FontRegistry,
 ) {
     let decls = parse_declarations(body);
@@ -2920,12 +3133,16 @@ fn load_font_face_rule(
             }
             continue;
         }
-        let Some(font_path) = root.resolve(css_dir, &url, crate::local_resource::MAX_FONT_BYTES)
-        else {
+        let Some((font_path, len, modified)) = root.resolve_with_meta_cached(
+            css_dir,
+            &url,
+            crate::local_resource::MAX_FONT_BYTES,
+            verified_dirs,
+        ) else {
             continue;
         };
         if fonts
-            .load_file_with_capabilities(&fam, &font_path, &ranges, caps)
+            .load_canonical_file_with_capabilities(&fam, font_path, len, modified, &ranges, caps)
             .is_ok()
         {
             return;
@@ -5019,10 +5236,10 @@ fn parse_non_neg_length_percentage(raw: &str, ctx: LengthContext) -> Option<Leng
         ..ctx
     };
     eval_length_px(val, probe_ctx)?;
-    Some(LengthPercentage::Expr {
+    Some(LengthPercentage::Expr(Box::new(LengthExpr {
         raw: val.to_owned(),
         ctx,
-    })
+    })))
 }
 
 fn parse_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercentage> {
@@ -5046,10 +5263,10 @@ fn parse_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercen
         ..ctx
     };
     eval_length_px(val, probe_ctx)?;
-    Some(LengthPercentage::Expr {
+    Some(LengthPercentage::Expr(Box::new(LengthExpr {
         raw: val.to_owned(),
         ctx,
-    })
+    })))
 }
 
 fn parse_scale_factor(raw: &str) -> Option<f64> {
@@ -5535,7 +5752,14 @@ fn parse_margin_edges(raw: &str, ctx: LengthContext) -> Option<[MarginValue; 4]>
 }
 
 /// 按配对的括号展开 `var(--name, fallback)`（支持任意嵌套如 `var(--a, var(--b, 12px))`）。
-fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String {
+/// 无 `var(` 时零堆分配直接借用原串。
+fn resolve_vars<'a>(
+    value: &'a str,
+    custom_props: &BTreeMap<String, String>,
+) -> std::borrow::Cow<'a, str> {
+    if first_var(value).is_none() {
+        return std::borrow::Cow::Borrowed(value);
+    }
     let mut cur = value.to_owned();
     for _depth in 0..16 {
         let Some((start, open, close)) = first_var(&cur) else {
@@ -5550,7 +5774,7 @@ fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String 
             .unwrap_or("");
         cur = format!("{}{replacement}{}", &cur[..start], &cur[close + 1..]);
     }
-    cur
+    std::borrow::Cow::Owned(cur)
 }
 
 /// 找到第一个独立 var() 的函数名、参数起点和闭括号。先决定是否需要回退，

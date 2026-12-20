@@ -103,6 +103,9 @@ pub(super) fn apply(
     key: &str,
     val: &str,
 ) -> bool {
+    if !key.starts_with("hyphenate-") && key != "-webkit-hyphenate-character" {
+        return false;
+    }
     let lower = val.trim().to_ascii_lowercase();
     // 本模块全部属性均继承：`unset` 等同 `inherit`。
     let inherit = matches!(lower.as_str(), "inherit" | "unset");

@@ -468,7 +468,7 @@ fn length_percentage(v: &LengthPercentage) -> String {
     match v {
         LengthPercentage::Px(p) => px(*p),
         LengthPercentage::Percent(p) => format!("{}%", css_number(*p)),
-        LengthPercentage::Expr { raw, .. } => raw.clone(),
+        LengthPercentage::Expr(expr) => expr.raw.clone(),
     }
 }
 
@@ -969,7 +969,7 @@ fn resolved_style(
             put("height", length_or_auto(s.height));
         }
     }
-    for (k, v) in &s.custom_props {
+    for (k, v) in s.custom_props.iter() {
         let key = if k.starts_with("--") {
             k.clone()
         } else {

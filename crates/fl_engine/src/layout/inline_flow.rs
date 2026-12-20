@@ -553,7 +553,7 @@ impl<'a> LayoutContext<'a> {
             .primary_font(&style.font_family)
             .filter(|font| font.has_glyph('\u{6C34}'))
             .map(|font| {
-                shape_run(
+                crate::text::shape_run_with_pool(
                     "\u{6C34}",
                     font,
                     ShapeOptions {
@@ -570,6 +570,7 @@ impl<'a> LayoutContext<'a> {
                         extra_features: &[],
                         font: crate::font_features::FontContext::normal(),
                     },
+                    &self.face_pool,
                 )
                 .total_advance
             })
@@ -672,9 +673,12 @@ impl<'a> LayoutContext<'a> {
                     unite_owner(it.owner_elem, &mut ext);
                     let style = self.style(it.owner_elem);
                     if style.line_height == LineHeight::Normal {
-                        if let Some(f) =
-                            pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
-                        {
+                        if let Some(f) = crate::text::pick_font_for_cluster_with_pool(
+                            self.fonts,
+                            &style.font_family,
+                            &it.shaped_text,
+                            Some(&self.face_pool),
+                        ) {
                             let (a, d) = typo_extent(f.metrics(style.font_size));
                             let shift = self.inline_shift(it.owner_elem, container_id, None);
                             ext.unite(VExtent {

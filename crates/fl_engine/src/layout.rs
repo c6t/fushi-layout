@@ -347,6 +347,7 @@ struct LayoutContext<'a> {
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
     fonts: &'a FontRegistry,
+    face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
     viewport_width: f64,
     viewport_height: f64,

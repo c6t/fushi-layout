@@ -463,6 +463,13 @@ pub(super) fn apply(
     val: &str,
     ctx: LengthContext,
 ) -> bool {
+    if !matches!(
+        key,
+        "object-fit" | "object-position" | "image-rendering" | "aspect-ratio"
+    ) && !key.starts_with("border-image")
+    {
+        return false;
+    }
     let v = lower(val);
     let reset = matches!(v.as_str(), "initial" | "unset" | "revert" | "revert-layer");
     let inherit = v == "inherit";
