@@ -10,9 +10,11 @@ English contributions are welcome; maintainers reply in the language you write i
 
 ## 2. 一个 PR 只做一类事
 
-- 修对照失败时，修的是**产生这类失败的机制**，不是只让报上来的那个用例变绿。PR 描述里写清：根因在哪、同类还有哪些用例因此变绿。
+- 修对照失败时，修的是**产生这类失败的机制**，不是只让报上来的那个用例变绿。PR 描述里写清：根因在哪、同类还有哪些用例因此变绿，以及本 PR 推进了 [docs/roadmap.md](docs/roadmap.md) 中的哪个工作包与哪类内容的切换门槛。
+- **先查规范和上游**：PR 写明规范条款、参考文件与版本、差异原因。移植前逐文件核实许可并登记到 `THIRD_PARTY_NOTICES` 第 4 节；不明许可的代码不得复制，AGPL / GPL 项目（如 Vivliostyle、KOReader）只看行为、不抄代码。能用现成 crate 就不手写，新依赖须通过 `third_party/dependency_audit.json` 审计。
+- **止损规则**：以对照通过数为目标的工作包连续三轮没有让通过数上升时，停下来写清现象、已排除的原因与怀疑的上游差异，交回认领人或请审查者定根因，不继续盲试。
 - 禁止：为某个用例写特例分支、放宽容差、删用例、改参考答案来让对照变绿。容差与参考答案只能通过 [GOVERNANCE.md](GOVERNANCE.md) 的决策流程改。
-- 公共契约（`crates/fl_tree` 的转储格式、引擎对外 API）的修改必须先开 issue 讨论。
+- 公共契约（`crates/fl_tree` 的转储格式、`fl_host` / `fl_ffi` 对外 API、显示帧协议）的修改必须先开 issue 讨论。工作区默认 `unsafe_code = "deny"`，仅按 D5 / [#145](https://github.com/hajisensai/fushi-layout/issues/145) 在 `crates/fl_ffi` 的 C ABI 最小边界局部允许 `unsafe`（逐处说明安全前提）。
 
 ## 3. 本地必须通过
 
