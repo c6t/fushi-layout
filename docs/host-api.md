@@ -113,23 +113,23 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 加载、重排和滚动在绘制、PNG 编码成功后才发布快照。返回元数据和 PNG，搜索、点击与选区只回传覆盖层，减少重复绘制。搜索按字素边界匹配，不跨语义段。桌面试验用一行一条 JSON 的标准流传输，PNG 经 Base64 包装。正式 C ABI 的句柄、所有权、错误码和跨端测试仍需按 #145 实施。进程桥不计作 ABI 通过。
 
-## H5 句柄与结果所有权（评审草案）
+## H5 句柄与结果所有权（D5 / #145）
 
-[`fl_ffi`](../crates/fl_ffi/src/lib.rs) 目前只提供安全 Rust 内核。工作区仍禁止 `unsafe`。下面的数值和签名用于评审，不承诺二进制兼容性。
+[`fl_ffi`](../crates/fl_ffi/src/lib.rs) 同时产出 `rlib`、`cdylib` 与 `staticlib`。句柄表、状态机与消息派发保持 100% 安全 Rust；按 2026-12-19 批准的 D5 / [#145](https://github.com/hajisensai/fushi-layout/issues/145)，仅在 [`crates/fl_ffi/src/c_api.rs`](../crates/fl_ffi/src/c_api.rs) 的 C ABI 导出符号、外部回调与指针/切片转换处局部允许 `unsafe`（每处逐条写明安全前提），其余 crate 继续 `unsafe_code = "deny"`。C99/C11 头文件见 [`crates/fl_ffi/include/fushi_layout_ffi.h`](../crates/fl_ffi/include/fushi_layout_ffi.h)。
 
-| 调用 | 输入和结果 | 失败时 |
+| 调用（Rust / C ABI） | 输入和结果 | 失败时 |
 | --- | --- | --- |
-| `open` | 主版本必须相等，所需次版本不能高于实现版本。当前 1.0。宿主提供资源和脚本授权，返回非零 32 位会话号 | 版本不符返回 Version。不超过 32 个同时存活或正在创建、销毁的会话。名额或编号用尽返回 Capacity |
-| `send` | 另验 Endpoint 消息协议。复制 1 至 1,048,576 字节的 JSON 请求。返回非零 64 位结果号及元数据和 PNG 各自的字节长度 | 每个会话至多保留一个结果，未释放时返回 Pending。请求失败不分配结果号 |
-| `read` | 指定会话号、结果号、分区、字节偏移和目标切片。元数据为 UTF-8 JSON，PNG 为原始字节，允许空 PNG | 先验证整段范围，再复制。越界不改写目标。跨会话返回 WrongOwner，已释放或旧号返回 InvalidBuffer |
-| `release` | 同时释放两个分区 | 重复释放返回 InvalidBuffer，不影响后续结果 |
-| `destroy` | 放弃未读结果，同步等待工作线程退出。消息层的 close 只关闭文档，仍须销毁句柄 | 无效或已销毁的会话返回 InvalidSession。与并发读写冲突时返回 Busy，调用方稍后重试 |
+| `open` / `fl_session_open` | 主版本必须相等，所需次版本不能高于实现版本（当前 1.0）。`scripts` 仅接受 `0`/`1`，宿主可选提供 `FlResourceCallbacks`（同步 `FlWriteBytesFn` 复制资源字节，不跨分配器释放），返回非零 32 位会话号 | 版本不符返回 Version（`1`）；空指针或非法标志返回 InvalidRequest（`19`）；失败时不调用 `drop_data`，所有权归还调用方。不超过 32 个同时存活或正在创建、销毁的会话，名额或编号用尽返回 Capacity（`7`） |
+| `send` / `fl_session_send` | 另验 Endpoint 消息协议（`FL_PROTOCOL_VERSION = 1`）。借用并立即复制 1 至 1,048,576 字节的 UTF-8 JSON 请求。返回非零 64 位结果号及元数据和 PNG 各自的字节长度（`FlOutput`） | 每个会话至多保留一个结果，未释放时返回 Pending（`6`）。空指针、空输入、超长输入返回 InvalidRequest（`19`）。请求失败不分配结果号且清零 `out_output` |
+| `read` / `fl_session_read` | 指定会话号、结果号、分区（`FL_PART_METADATA = 0` / `FL_PART_PNG = 1`）、字节偏移和目标缓冲。`dst_len == 0` 时允许 `dst == NULL` | 先验证整段范围，再复制。越界返回 OutOfBounds（`8`）且不改写目标。跨会话返回 WrongOwner（`4`），已释放或旧号返回 InvalidBuffer（`3`） |
+| `release` / `fl_session_release` | 同时释放两个分区 | 重复释放返回 InvalidBuffer（`3`），不影响后续结果 |
+| `destroy` / `fl_session_destroy` | 放弃未读结果，同步等待工作线程退出并触发一次 `drop_data`（若已登记） | 无效或已销毁的会话返回 InvalidSession（`2`）。与并发读写冲突时返回 Busy（`5`），调用方稍后重试 |
 
 会话号在库实例内单调递增。结果号的高 32 位为会话号，低 32 位为成功请求的序号，溢出时停止分配。编号用于检查生命周期，不能据此向不可信页面授予能力。
 
-调用方可以在线程间交接会话。每个端点及 QuickJS 实例始终由同一个工作线程构造、使用和销毁。查表后释放全局锁，独占当前会话直到本次操作结束。资源回调必须及时返回，不得同步重入内核或等待正在请求它的调用线程。直接从工作线程重入返回 Busy。回调中的可展开 panic 让该会话停止，首次观察到异常返回 Panic。内存耗尽、进程终止、栈溢出和阻塞不返回的外部回调不在恢复范围内。
+调用方可以在线程间交接会话。每个端点及 QuickJS 实例始终由同一个工作线程构造、使用和销毁。查表后释放全局锁，独占当前会话直到本次操作结束。资源回调必须及时返回，不得同步重入内核或等待正在请求它的调用线程。直接从工作线程重入返回 Busy。全部 `extern "C"` 导出函数均在 `catch_unwind` 边界内执行，panic 不会展开穿越 C 边界；回调中的可展开 panic 让该会话停止，首次观察到异常返回 Panic（`9`）。内存耗尽、进程终止、栈溢出和阻塞不返回的外部回调不在恢复范围内。
 
-正式 C 导出、指针有效性约束、外部资源回调、自动头文件和 C 端链接测试仍待 [#145](https://github.com/hajisensai/fushi-layout/issues/145) 评审后实施。Rust 的 Output 和 Part 不得直接作为 C 布局使用。
+C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证；移动端静态链接与 Flutter 真机 FFI 切换由 H6 / H11 接续完成。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
 
 ## 滚动请求的可选复用字段
 
