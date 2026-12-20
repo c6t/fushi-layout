@@ -545,10 +545,24 @@ impl Scene {
             std::mem::take(&mut other.vertical_marks),
         );
         let legacy = std::mem::take(&mut other.legacy);
-        let commands = std::mem::take(&mut other.commands);
+        let mut commands = std::mem::take(&mut other.commands);
         let images = std::mem::take(&mut other.images);
         let families = std::mem::take(&mut other.families);
         let rasters = std::mem::take(&mut other.rasters);
+        let foreign_fonts = std::mem::take(&mut other.foreign_fonts);
+        let prefix = other.canvas_prefix.min(commands.len());
+        if prefix > 0 {
+            let backdrop: Vec<Command> = commands.drain(..prefix).collect();
+            if self.commands.is_empty() {
+                self.canvas_prefix = backdrop.len();
+                self.commands.extend(backdrop);
+            }
+        }
+        for (key, font) in foreign_fonts {
+            if !self.foreign_fonts.iter().any(|(k, _)| k == &key) {
+                self.foreign_fonts.push((key, font));
+            }
+        }
         self.commands.push(Command::Push {
             opacity: 1.,
             clip: Some(clip),
@@ -556,29 +570,29 @@ impl Scene {
             transformed: false,
         });
         let base = self.commands.len();
+        let remap_font = |dst: &mut Vec<String>, src: &[String], font: &mut usize| {
+            let family = &src[*font];
+            *font = dst.iter().position(|f| f == family).unwrap_or_else(|| {
+                dst.push(family.clone());
+                dst.len() - 1
+            });
+        };
+        let remap_image = |dst: &mut Vec<String>, src: &[String], resource: &mut usize| {
+            let uri = &src[*resource];
+            *resource = dst.iter().position(|s| s == uri).unwrap_or_else(|| {
+                dst.push(uri.clone());
+                dst.len() - 1
+            });
+        };
         for mut command in commands {
             match &mut command {
-                Command::GlyphRun { font, .. } => {
-                    let family = &families[*font];
-                    *font = self
-                        .families
-                        .iter()
-                        .position(|f| f == family)
-                        .unwrap_or_else(|| {
-                            self.families.push(family.clone());
-                            self.families.len() - 1
-                        });
+                Command::GlyphRun { font, .. } | Command::GlyphStroke { font, .. } => {
+                    remap_font(&mut self.families, &families, font);
                 }
-                Command::Image { resource, .. } => {
-                    let src = &images[*resource];
-                    *resource = self
-                        .images
-                        .iter()
-                        .position(|s| s == src)
-                        .unwrap_or_else(|| {
-                            self.images.push(src.clone());
-                            self.images.len() - 1
-                        });
+                Command::Image { resource, .. }
+                | Command::ImageRect { resource, .. }
+                | Command::ImagePattern { resource, .. } => {
+                    remap_image(&mut self.images, &images, resource);
                 }
                 _ => {}
             }
@@ -587,14 +601,14 @@ impl Scene {
         self.rasters.extend(
             rasters
                 .into_iter()
-                .map(|(index, task)| (index + base, task)),
+                .map(|(index, task)| (index.saturating_sub(prefix) + base, task)),
         );
         #[cfg(all(windows, feature = "windows-skia"))]
         {
             self.vertical_marks.extend(
                 vertical_marks
                     .into_iter()
-                    .map(|(index, center)| (index + base, center)),
+                    .map(|(index, center)| (index.saturating_sub(prefix) + base, center)),
             );
             self.isolate_scroll |= isolate_scroll;
         }

@@ -229,6 +229,42 @@ fn parse_namespace_prefix(prelude: &str) -> Option<String> {
     Some(prefix.to_owned())
 }
 
+/// 按 CSS Syntax 3 §3.2 识别外部样式表的 UTF-8 / UTF-16 LE / UTF-16 BE BOM 并解码。
+fn decode_css_bytes(bytes: Vec<u8>) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(rest.to_vec()).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let mut units = Vec::with_capacity(rest.len() / 2);
+        let mut chunks = rest.chunks_exact(2);
+        for pair in &mut chunks {
+            units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        let mut out: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !chunks.remainder().is_empty() {
+            out.push('\u{FFFD}');
+        }
+        return Some(out);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let mut units = Vec::with_capacity(rest.len() / 2);
+        let mut chunks = rest.chunks_exact(2);
+        for pair in &mut chunks {
+            units.push(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        let mut out: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !chunks.remainder().is_empty() {
+            out.push('\u{FFFD}');
+        }
+        return Some(out);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 impl StyleEngine {
     /// 按 `<link>` 的离线规则取样式表文本：`data:` 需为 `text/css`，远程地址视为加载失败，本地文件
     /// 相对 `base_dir` 解析并限定在资源根之下（[`crate::local_resource`]）。返回文本、它所在目录（解析
@@ -267,9 +303,10 @@ impl StyleEngine {
                         crate::local_resource::MAX_DOCUMENT_BYTES,
                     )
                     .and_then(|bytes| {
-                        String::from_utf8(bytes)
-                            .map_err(|_| super::unsupported::resource_error())
-                            .ok()
+                        decode_css_bytes(bytes).or_else(|| {
+                            super::unsupported::resource_error();
+                            None
+                        })
                     })
                     .map(Rc::from);
                 self.sheet_cache.insert(canonical.clone(), text.clone());
@@ -282,6 +319,7 @@ impl StyleEngine {
 
     /// 解析一整张样式表。
     pub(super) fn parse_sheet(&mut self, css: &str, ctx: &SheetCtx<'_>, fonts: &mut FontRegistry) {
+        let css = css.strip_prefix('\u{FEFF}').unwrap_or(css);
         let cleaned = strip_css_comments(css);
         // CSS Namespaces 3 §3：`@namespace` 仅作用于声明它所在的单张样式表，不跨 `@import` 继承。
         let mut sheet_ctx = ctx.clone();

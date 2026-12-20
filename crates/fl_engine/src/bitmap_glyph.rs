@@ -72,18 +72,39 @@ struct SbixGlyph<'a> {
     ppem: u16,
 }
 
+/// 解析 `sbix` 字形数据，并按 OpenType `sbix` 规范追踪 `dupe` 重定向字形（最多 4 跳防环）。
+fn resolve_sbix_data<'a>(
+    strike: &skrifa::raw::tables::sbix::Strike<'a>,
+    mut glyph: GlyphId,
+) -> Option<skrifa::raw::tables::sbix::GlyphData<'a>> {
+    let dupe = skrifa::Tag::new(b"dupe");
+    for _ in 0..4 {
+        let data = strike.glyph_data(glyph).ok()??;
+        if data.graphic_type() != dupe {
+            return Some(data);
+        }
+        let raw = data.data();
+        if raw.len() < 2 {
+            return None;
+        }
+        let target = u16::from_be_bytes([raw[0], raw[1]]);
+        glyph = GlyphId::new(u32::from(target));
+    }
+    None
+}
+
 fn sbix_glyph<'a>(font: &FontRef<'a>, glyph: GlyphId, size: Option<f32>) -> Option<SbixGlyph<'a>> {
     let sbix = font.sbix().ok()?;
     let strikes = sbix.strikes();
-    let mut iter = strikes.iter().filter_map(|s| s.ok());
-    let strike = match size {
-        Some(size) => best_strike(iter, size, |s| f32::from(s.ppem())),
-        None => iter.next(),
+    let iter = strikes.iter().filter_map(|s| s.ok()).filter_map(|s| {
+        let data = resolve_sbix_data(&s, glyph)?;
+        Some((s.ppem(), data))
+    });
+    let (ppem, data) = match size {
+        Some(size) => best_strike(iter, size, |(ppem, _)| f32::from(*ppem)),
+        None => iter.into_iter().next(),
     }?;
-    Some(SbixGlyph {
-        ppem: strike.ppem(),
-        data: strike.glyph_data(glyph).ok()??,
-    })
+    Some(SbixGlyph { ppem, data })
 }
 
 struct TableGlyph<'a> {
@@ -96,30 +117,38 @@ fn cblc_glyph<'a>(font: &FontRef<'a>, glyph: GlyphId, size: Option<f32>) -> Opti
     let cblc = font.cblc().ok()?;
     let cbdt = font.cbdt().ok()?;
     let strikes = cblc.bitmap_sizes();
-    let strike = size
-        .and_then(|size| best_strike(strikes.iter(), size, |s| f32::from(s.ppem_y)))
-        .or(strikes.first())?;
-    let location = strike.location(cblc.offset_data(), glyph).ok()?;
-    Some(TableGlyph {
-        data: cbdt.data(&location).ok()?,
-        ppem_y: strike.ppem_y,
-        bit_depth: strike.bit_depth,
-    })
+    let available = strikes.iter().filter_map(|s| {
+        let loc = s.location(cblc.offset_data(), glyph).ok()?;
+        let data = cbdt.data(&loc).ok()?;
+        Some(TableGlyph {
+            data,
+            ppem_y: s.ppem_y,
+            bit_depth: s.bit_depth,
+        })
+    });
+    match size {
+        Some(size) => best_strike(available, size, |g| f32::from(g.ppem_y)),
+        None => available.into_iter().next(),
+    }
 }
 
 fn eblc_glyph<'a>(font: &FontRef<'a>, glyph: GlyphId, size: Option<f32>) -> Option<TableGlyph<'a>> {
     let eblc = font.eblc().ok()?;
     let ebdt = font.ebdt().ok()?;
     let strikes = eblc.bitmap_sizes();
-    let strike = size
-        .and_then(|size| best_strike(strikes.iter(), size, |s| f32::from(s.ppem_y)))
-        .or(strikes.first())?;
-    let location = strike.location(eblc.offset_data(), glyph).ok()?;
-    Some(TableGlyph {
-        data: ebdt.data(&location).ok()?,
-        ppem_y: strike.ppem_y,
-        bit_depth: strike.bit_depth,
-    })
+    let available = strikes.iter().filter_map(|s| {
+        let loc = s.location(eblc.offset_data(), glyph).ok()?;
+        let data = ebdt.data(&loc).ok()?;
+        Some(TableGlyph {
+            data,
+            ppem_y: s.ppem_y,
+            bit_depth: s.bit_depth,
+        })
+    });
+    match size {
+        Some(size) => best_strike(available, size, |g| f32::from(g.ppem_y)),
+        None => available.into_iter().next(),
+    }
 }
 
 fn table_glyph<'a>(

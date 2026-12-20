@@ -154,13 +154,20 @@ impl LayoutContext<'_> {
             width: (rect.width - l - r).max(0.),
             height: (rect.height - t - b).max(0.),
         };
+        // 单轴溢出裁剪时，未裁剪轴不能被首屏视口截断，否则长文档滚动或经 CSS 变换移入视口的
+        // 内容会在局部坐标里被误裁。扩到覆盖全部页盒与足够大的局部安全范围，再由光栅端裁到画布。
+        const UNBOUNDED_CLIP_HALF: f64 = 1_000_000.0;
         if !cx {
-            bounds.x = self.paint_extent.x;
-            bounds.width = self.paint_extent.width;
+            let x0 = self.paint_extent.x.min(-UNBOUNDED_CLIP_HALF);
+            let x1 = (self.paint_extent.x + self.paint_extent.width).max(UNBOUNDED_CLIP_HALF);
+            bounds.x = x0;
+            bounds.width = x1 - x0;
         }
         if !cy {
-            bounds.y = self.paint_extent.y;
-            bounds.height = self.paint_extent.height;
+            let y0 = self.paint_extent.y.min(-UNBOUNDED_CLIP_HALF);
+            let y1 = (self.paint_extent.y + self.paint_extent.height).max(UNBOUNDED_CLIP_HALF);
+            bounds.y = y0;
+            bounds.height = y1 - y0;
         }
         let mut radii = if cx && cy {
             crate::style::inset_radii(scale.radii(style, rect), scaled_widths)

@@ -100,10 +100,14 @@ impl<'a> LayoutContext<'a> {
         }
 
         // 实际布局前以确定的可用高度排版原子子树。断行和最终定位共享这次排版结果。
+        let saved_hang_clearance = self
+            .active_hang_clearance
+            .replace(self.compute_hang_clearance(container_id, content_y, max_height, true));
         for item in &items {
             if let InlinePayload::Atomic { elem_id } = item.payload {
                 let mut style = self.style(elem_id).clone();
                 style.resolve_box_percentages(max_height);
+                self.record_resolved_insets(elem_id, &style);
                 let [mt, mr, mb, ml] = style.margin;
                 if style.writing_mode == WritingMode::HorizontalTb {
                     self.layout_orthogonal_horizontal_block(elem_id, 0., 0., &style);
@@ -225,6 +229,7 @@ impl<'a> LayoutContext<'a> {
                         self.vertical_text_height(st, ifc_baseline)
                     }
                 };
+                let mut shifts = Vec::with_capacity(col_count);
                 for (col_idx, line) in lines.iter().enumerate() {
                     let (mut nat_over, mut nat_under) = text_em_extent(&container_style);
                     let mut ann_over = 0.0_f64;
@@ -271,6 +276,9 @@ impl<'a> LayoutContext<'a> {
                                 rtc_items,
                                 ..
                             } => {
+                                let (ro, ru) = text_em_extent(self.style(*ruby_elem));
+                                nat_over = nat_over.max(ro);
+                                nat_under = nat_under.max(ru);
                                 let (rt_under, rtc_side) =
                                     self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
                                 // 计入基文自身字号与同侧着重号，与 `vertical_annotation_overflow` 保持一致。
@@ -345,6 +353,11 @@ impl<'a> LayoutContext<'a> {
                                 ann_over = ann_over.max(col_over);
                                 ann_under = ann_under.max(col_under);
                             }
+                            InlinePayload::TextCombine { elem_id, .. } => {
+                                let (o, u) = text_em_extent(self.style(*elem_id));
+                                nat_over = nat_over.max(o);
+                                nat_under = nat_under.max(u);
+                            }
                             InlinePayload::Atomic { elem_id } => {
                                 if let Some(atom) = self.atomic_boxes.get(elem_id) {
                                     let w = atom.margin_width;
@@ -366,11 +379,6 @@ impl<'a> LayoutContext<'a> {
                             _ => {}
                         }
                     }
-                    if is_lr {
-                        ann_under = ann_under.max(annotations[col_idx].fragment_lead);
-                    } else {
-                        ann_over = ann_over.max(annotations[col_idx].fragment_lead);
-                    }
                     let (snapped_over, snapped_under) = crate::line_grid::snap_line_box_to_grid(
                         nat_over,
                         nat_under,
@@ -379,12 +387,33 @@ impl<'a> LayoutContext<'a> {
                         grid_step,
                         container_style.line_snap,
                     );
+                    // 网格已按两侧注音总宽取整。记录基线在格内可移动的范围，
+                    // 不把半行留白以外的注音再次加到列宽上。
+                    let min_shift = nat_over + ann_over - snapped_over;
+                    let max_shift = (snapped_under - nat_under - ann_under).max(min_shift);
+                    shifts.push((min_shift, max_shift));
                     column_extents[col_idx] = vertical_line_box::ColumnExtent {
                         over: snapped_over,
                         under: snapped_under,
                     };
-                    annotations[col_idx].gap_before = 0.0;
                     annotations[col_idx].fragment_lead = 0.0;
+                    annotations[col_idx].gap_before = 0.0;
+                }
+                // 整段共用离居中最近的偏移，令有注音和无注音的列保持等距。
+                // 两侧约束不可兼容时才分别调整，保证每列的字面与注音都在格内。
+                if container_style.line_snap == crate::style::LineSnap::Baseline {
+                    let lower = shifts.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+                    let upper = shifts.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+                    let common = if lower <= upper {
+                        0.0_f64.clamp(lower, upper)
+                    } else {
+                        0.0
+                    };
+                    for (extent, (lo, hi)) in column_extents.iter_mut().zip(shifts) {
+                        let shift = common.clamp(lo, hi);
+                        extent.over += shift;
+                        extent.under -= shift;
+                    }
                 }
                 if let Some(last) = annotations.get_mut(col_count) {
                     last.gap_before = 0.0;
@@ -592,6 +621,10 @@ impl<'a> LayoutContext<'a> {
                 );
                 shaped.total_advance
             };
+            let (hang_start_clear, hang_end_clear) =
+                self.active_hang_clearance.unwrap_or_else(|| {
+                    self.compute_hang_clearance(container_id, content_y, max_height, true)
+                });
             let mut hang_first = 0.0_f64;
             let mut hang_first_idx: Option<usize> = None;
             if hang.first && is_para_start {
@@ -604,7 +637,7 @@ impl<'a> LayoutContext<'a> {
                             .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
                     {
                         let adv = measure_vertical_item_advance(0, false);
-                        if adv > 0.0 {
+                        if adv > 0.0 && adv <= hang_start_clear + 0.5 {
                             hang_first = adv;
                             hang_first_idx = Some(0);
                         }
@@ -621,10 +654,12 @@ impl<'a> LayoutContext<'a> {
                 {
                     if let Some(ch) = col_items[last_li].shaped_text.chars().next() {
                         let height_without_first = (col_height - hang_first).max(0.0);
-                        let should_hang = if is_last {
-                            hang.last
-                                && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
-                                    || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                        let should_hang = if is_last
+                            && hang.last
+                            && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                                || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                        {
+                            true
                         } else if hang.force_end {
                             crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
                                 || crate::text::cjk_spacing::is_hanging_close_punct(ch)
@@ -635,7 +670,7 @@ impl<'a> LayoutContext<'a> {
                         };
                         if should_hang {
                             let adv = measure_vertical_item_advance(last_li, compress_end);
-                            if adv > 0.0 {
+                            if adv > 0.0 && adv <= hang_end_clear + 0.5 {
                                 hang_end = adv;
                                 hang_end_idx = Some(last_li);
                             }
@@ -728,6 +763,7 @@ impl<'a> LayoutContext<'a> {
                 line_left: content_y,
                 line_width: max_height,
                 edges: (col_y, col_end),
+                hung_inline: hang_first + hang_end,
                 line_items: col_items,
                 more_lines: col_idx + 1 < col_count,
                 last_child: self.dom.node(container_id).children.last().copied(),
@@ -824,6 +860,7 @@ impl<'a> LayoutContext<'a> {
                 self.vertical_baselines.remove(&container_id);
             }
         }
+        self.active_hang_clearance = saved_hang_clearance;
         natural_w
     }
 

@@ -36,4 +36,44 @@ void main() {
     await expectLater(FlDeviceFont.enumerate(roots: [Directory('relative')]),
         throwsArgumentError);
   });
+
+  test('多语种回退链分离拉丁与阿拉伯语并覆盖韩语、天城文、符号与表情', () async {
+    final dir = await Directory.systemTemp.createTemp('font-multilingual-');
+    addTearDown(() => dir.delete(recursive: true));
+    final sfntHeader = ByteData(12)..setUint32(0, 0x00010000);
+    final bytes = sfntHeader.buffer.asUint8List();
+    for (final name in [
+      'msyh.ttc',
+      'Meiryo.ttc',
+      'malgun.ttf',
+      'Arial.ttf',
+      'NotoNaskhArabic-Regular.ttf',
+      'Nirmala.ttf',
+      'LeelawUI.ttf',
+      'seguisym.ttf',
+      'seguiemj.ttf',
+    ]) {
+      final header = name.endsWith('.ttc')
+          ? (ByteData(12)
+            ..setUint32(0, 0x74746366)
+            ..setUint32(8, 1))
+              .buffer
+              .asUint8List()
+          : bytes;
+      await File('${dir.path}/$name').writeAsBytes(header);
+    }
+    final all = await FlDeviceFont.enumerate(roots: [dir]);
+    final chain = FlDeviceFont.fallback(all);
+    final names = chain.map((f) => f.name.toLowerCase()).toList();
+    expect(names, contains('msyh.ttc'));
+    expect(names, contains('meiryo.ttc'));
+    expect(names, contains('malgun.ttf'));
+    expect(names, contains('arial.ttf'));
+    expect(names, contains('notonaskharabic-regular.ttf'));
+    expect(names, contains('nirmala.ttf'));
+    expect(names, contains('leelawui.ttf'));
+    expect(names, contains('seguisym.ttf'));
+    expect(names, contains('seguiemj.ttf'));
+    expect(chain.length, lessThanOrEqualTo(FlDeviceFont.maxCount));
+  });
 }

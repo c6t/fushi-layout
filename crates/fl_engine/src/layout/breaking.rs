@@ -82,12 +82,34 @@ impl<'a> LayoutContext<'a> {
         // 各求一份整段断点底稿（逐元素过滤之前，容器取值排第一），再按各行内元素的样式
         // 过滤。行首重切词典段时只改底稿，再对受影响的区间重新过滤，过滤规则只有一处。
         use crate::style::WordBreak;
+        let has_wrappable_child = items.iter().any(|it| {
+            !matches!(
+                self.style(it.owner_elem).white_space,
+                WhiteSpace::Nowrap | WhiteSpace::Pre
+            )
+        });
+        let effective_ws = if matches!(
+            container_style.white_space,
+            WhiteSpace::Nowrap | WhiteSpace::Pre
+        ) && has_wrappable_child
+        {
+            if items
+                .iter()
+                .any(|it| self.style(it.owner_elem).white_space == WhiteSpace::BreakSpaces)
+            {
+                WhiteSpace::BreakSpaces
+            } else {
+                WhiteSpace::Normal
+            }
+        } else {
+            container_style.white_space
+        };
         let opportunities = |mode: WordBreak| {
             line_break_opportunities_with_white_space(
                 logical_buf,
                 container_style.line_break,
                 mode,
-                container_style.white_space,
+                effective_ws,
                 lang.as_deref(),
             )
         };
@@ -223,11 +245,18 @@ impl<'a> LayoutContext<'a> {
         };
 
         let mut lines: Vec<LineInfo> = Vec::new();
-        // CSS Text 3 §5：`white-space: nowrap` 禁止软断行，只按强制 `<br>` 分行。
+        // CSS Text 3 §5：`white-space: nowrap | pre` 仅当行内没有子元素覆盖为可折行空白模式时禁止软断行。
+        let has_wrappable_child = items.iter().any(|it| {
+            !matches!(
+                self.style(it.owner_elem).white_space,
+                WhiteSpace::Nowrap | WhiteSpace::Pre
+            )
+        });
         if matches!(
             container_style.white_space,
             WhiteSpace::Nowrap | WhiteSpace::Pre
-        ) {
+        ) && !has_wrappable_child
+        {
             let mut s: usize = 0;
             while s < items.len() {
                 while s < items.len() && items[s].is_space() {
@@ -570,6 +599,9 @@ impl<'a> LayoutContext<'a> {
                                                 ch,
                                             ));
                                 let font_size = self.style(last.owner_elem).font_size;
+                                let end_clear = self
+                                    .active_hang_clearance
+                                    .map_or(f64::INFINITY, |(_, end)| end);
                                 if hangable && w <= max_inline_size + font_size + (1.0 / 64.0) {
                                     let w_without_hang = self.measure_line_inline_size_at(
                                         &items[line_start..fit_end - 1],
@@ -578,7 +610,8 @@ impl<'a> LayoutContext<'a> {
                                             .with_tab_origin(tab_origin),
                                         trim_start,
                                     );
-                                    if fits(w_without_hang) {
+                                    let hang_overflow = (w - max_inline_size).max(0.0);
+                                    if fits(w_without_hang) && hang_overflow <= end_clear + 0.5 {
                                         candidate_fits = true;
                                     }
                                 }
@@ -626,8 +659,20 @@ impl<'a> LayoutContext<'a> {
                         probe.overflow_starts.insert(line_start);
                     }
                     // 第一个合法断点就超宽：`overflow-wrap: break-word / anywhere` 时在词内
-                    // 按字素簇截断，否则整个不可断词放进本行（溢出）。
-                    let allow_midword = match container_style.overflow_wrap {
+                    // 按字素簇截断（同时尊重行内子元素覆盖的 `overflow-wrap`），否则整个不可断词放进本行。
+                    let item_wrap = items.get(line_start).map_or(OverflowWrap::Normal, |it| {
+                        self.style(it.owner_elem).overflow_wrap
+                    });
+                    let effective_wrap = match (container_style.overflow_wrap, item_wrap) {
+                        (OverflowWrap::Anywhere, _) | (_, OverflowWrap::Anywhere) => {
+                            OverflowWrap::Anywhere
+                        }
+                        (OverflowWrap::BreakWord, _) | (_, OverflowWrap::BreakWord) => {
+                            OverflowWrap::BreakWord
+                        }
+                        _ => OverflowWrap::Normal,
+                    };
+                    let allow_midword = match effective_wrap {
                         OverflowWrap::Anywhere => true,
                         OverflowWrap::BreakWord => !for_min_content,
                         OverflowWrap::Normal => false,
@@ -1246,10 +1291,17 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        let has_wrappable_child = items.iter().any(|item| {
+            !matches!(
+                self.style(item.owner_elem).white_space,
+                WhiteSpace::Nowrap | WhiteSpace::Pre
+            )
+        });
         if matches!(
             container_style.white_space,
             WhiteSpace::Nowrap | WhiteSpace::Pre
-        ) {
+        ) && !has_wrappable_child
+        {
             return;
         }
         for pair in items[first..(end + 1).min(items.len())].windows(2) {

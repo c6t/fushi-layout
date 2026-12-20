@@ -628,18 +628,6 @@ fn insert_attrs(map: &mut BTreeMap<String, String>, attrs: Vec<Attribute>) {
     }
 }
 
-/// 按 UTF-8 字符边界截取最多 `max_bytes` 字节的前缀，避免跨多字节字符截断触发 panic。
-fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -713,12 +701,11 @@ fn html_start_tag_has_xhtml_xmlns(attrs_slice: &str) -> bool {
     false
 }
 
-/// 判断文档头部（去前导 BOM / 空白后的前 4096 字节内）是否为 XHTML 文档。
-/// 普通 HTML5 文档返回 `false`，保持字节级零改动。
+/// 判断文档头部（去前导 BOM / 空白，跳过任意长度注释、处理指令与 DOCTYPE）是否为 XHTML 文档。
+/// 普通 HTML5 文档在首个起始标签处即返回 `false`，保持字节级零改动。
 fn is_xhtml_document(html: &str) -> bool {
     let trimmed = html.strip_prefix('\u{FEFF}').unwrap_or(html).trim_start();
-    let head = utf8_prefix(trimmed, 4096);
-    let bytes = head.as_bytes();
+    let bytes = trimmed.as_bytes();
     if bytes
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"<?xml"))
@@ -810,7 +797,7 @@ fn is_xhtml_document(html: &str) -> bool {
                 }
                 j += 1;
             }
-            return html_start_tag_has_xhtml_xmlns(&head[i + 5..j]);
+            return html_start_tag_has_xhtml_xmlns(&trimmed[i + 5..j]);
         }
         return false;
     }
@@ -891,12 +878,29 @@ fn expand_xhtml_self_closing_tags(html: &str) -> Cow<'_, str> {
             i += 4 + rel + 3;
             continue;
         }
-        // CDATA `<![CDATA[ ... ]]>`
+        // CDATA `<![CDATA[ ... ]]>`：`<svg>` / `<math>` 外会被 HTML5 解析器当成错误注释丢弃，
+        // 需在非外部内容中转义为普通文本保留原内容。
         if bytes[i..].starts_with(b"<![CDATA[") {
             let Some(rel) = find_subslice(&bytes[i + 9..], b"]]>") else {
                 break;
             };
-            i += 9 + rel + 3;
+            let cdata_start = i + 9;
+            let cdata_end = cdata_start + rel;
+            let end = cdata_end + 3;
+            if svg_depth == 0 && math_depth == 0 {
+                let buf = out.get_or_insert_with(|| String::with_capacity(html.len() + 64));
+                buf.push_str(&html[copy_from..i]);
+                for ch in html[cdata_start..cdata_end].chars() {
+                    match ch {
+                        '&' => buf.push_str("&amp;"),
+                        '<' => buf.push_str("&lt;"),
+                        '>' => buf.push_str("&gt;"),
+                        _ => buf.push(ch),
+                    }
+                }
+                copy_from = end;
+            }
+            i = end;
             continue;
         }
         // 处理指令 `<? ... ?>`
@@ -1038,7 +1042,29 @@ fn expand_xhtml_self_closing_tags(html: &str) -> Cow<'_, str> {
 
         i = gt + 1;
         if !self_closing && (tag_lower == "script" || tag_lower == "style") {
-            i = find_raw_text_end(bytes, i, tag_lower.as_bytes());
+            let raw_start = i;
+            let raw_end = find_raw_text_end(bytes, raw_start, tag_lower.as_bytes());
+            if !in_foreign {
+                let mut k = raw_start;
+                while k < raw_end {
+                    let Some(rel) = find_subslice(&bytes[k..raw_end], b"<![CDATA[") else {
+                        break;
+                    };
+                    let marker = k + rel;
+                    let content_start = marker + 9;
+                    let Some(close_rel) = find_subslice(&bytes[content_start..raw_end], b"]]>")
+                    else {
+                        break;
+                    };
+                    let content_end = content_start + close_rel;
+                    let buf = out.get_or_insert_with(|| String::with_capacity(html.len() + 64));
+                    buf.push_str(&html[copy_from..marker]);
+                    buf.push_str(&html[content_start..content_end]);
+                    copy_from = content_end + 3;
+                    k = copy_from;
+                }
+            }
+            i = raw_end;
         }
     }
 

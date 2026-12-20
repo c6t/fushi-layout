@@ -22,7 +22,10 @@ impl<'a> LayoutContext<'a> {
             dpr: env.dpr,
             inline_block_baseline: false,
             container_inline_width: viewport[0],
+            active_hang_clearance: None,
+            last_line_hung_inline: 0.0,
             box_rects: BTreeMap::new(),
+            resolved_insets: BTreeMap::new(),
             paint_boxes: BTreeMap::new(),
             marker_edges: BTreeMap::new(),
             vector_images: BTreeMap::new(),
@@ -93,6 +96,118 @@ impl<'a> LayoutContext<'a> {
             .overlay
             .get(&id)
             .unwrap_or_else(|| &self.styles[&id])
+    }
+
+    /// 记录盒在流式排版中已按包含块行内尺寸解析出的物理内边距与外边距（供分页与滚动阶段读取）。
+    pub(super) fn record_resolved_insets(&mut self, id: NodeId, style: &ComputedStyle) {
+        self.resolved_insets
+            .insert(id, (style.padding, style.margin));
+    }
+
+    /// 盒的已解析物理内边距 `[上, 右, 下, 左]`（未经历独立解析时回落至计算样式）。
+    pub(super) fn resolved_padding(&self, id: NodeId) -> [f64; 4] {
+        self.resolved_insets
+            .get(&id)
+            .map(|&(padding, _)| padding)
+            .unwrap_or_else(|| self.style(id).padding)
+    }
+
+    /// 盒的已解析物理外边距 `[上, 右, 下, 左]`（未经历独立解析时回落至计算样式）。
+    pub(super) fn resolved_margin(&self, id: NodeId) -> [f64; 4] {
+        self.resolved_insets
+            .get(&id)
+            .map(|&(_, margin)| margin)
+            .unwrap_or_else(|| self.style(id).margin)
+    }
+
+    /// 计算当前行内容器在行内轴逻辑起止两端可安全悬挂标点的可见留白 `(start_clear, end_clear)`。
+    /// 若本容器或任意非根祖先在行内轴裁剪（`overflow: hidden|clip|scroll|auto`），则标点不得挂出
+    /// 该裁剪内边距盒之外；同时也不得挂出视口 `[0, viewport_inline]` 边界之外导致文字被裁切。
+    pub(super) fn compute_hang_clearance(
+        &self,
+        container_id: NodeId,
+        origin_inline: f64,
+        max_inline: f64,
+        vertical: bool,
+    ) -> (f64, f64) {
+        let style = self.style(container_id);
+        let (start_side, end_side) = if vertical { (0, 2) } else { (3, 1) };
+        let mut lo = 0.0_f64;
+        let mut hi = if max_inline.is_finite() {
+            if vertical {
+                self.viewport_height
+            } else {
+                self.viewport_width
+            }
+        } else {
+            f64::INFINITY
+        };
+        let pad = self.resolved_padding(container_id);
+        let mut room_start = pad[start_side].max(0.0);
+        let mut room_end = pad[end_side].max(0.0);
+        let clips_axis = |st: &ComputedStyle| -> bool {
+            if vertical {
+                st.overflow_y.clips()
+            } else {
+                st.overflow_x.clips()
+            }
+        };
+        let mut clipped_axis = false;
+        if clips_axis(style) {
+            clipped_axis = true;
+            lo = lo.max(origin_inline - room_start);
+            if max_inline.is_finite() {
+                hi = hi.min(origin_inline + max_inline + room_end);
+            }
+        }
+        let m = self.resolved_margin(container_id);
+        room_start += style.border_width[start_side] + m[start_side].max(0.0);
+        room_end += style.border_width[end_side] + m[end_side].max(0.0);
+        let root_id = self.dom.document_element();
+        let mut cur = self.dom.node(container_id).parent;
+        while let Some(anc) = cur {
+            let is_vp_root = Some(anc) == root_id || self.dom.tag_name(anc) == Some("body");
+            if let Some(st) = self.styles.get(&anc) {
+                let ap = self.resolved_padding(anc);
+                room_start += ap[start_side].max(0.0);
+                room_end += ap[end_side].max(0.0);
+                if !is_vp_root && clips_axis(st) {
+                    clipped_axis = true;
+                    lo = lo.max(origin_inline - room_start);
+                    if max_inline.is_finite() {
+                        hi = hi.min(origin_inline + max_inline + room_end);
+                    }
+                }
+                let am = self.resolved_margin(anc);
+                room_start += st.border_width[start_side] + am[start_side].max(0.0);
+                room_end += st.border_width[end_side] + am[end_side].max(0.0);
+            }
+            cur = self.dom.node(anc).parent;
+        }
+        let phys_start_clear = (origin_inline - lo).max(0.0);
+        let phys_end_clear = if max_inline.is_finite() {
+            (hi - (origin_inline + max_inline)).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        // 显式 `overflow: hidden/clip` 裁剪盒内必须严格不超过可见余量；无裁剪盒时，只要相对视口
+        // 边缘存在正余白（如 kihon-hanmen 留白，CJK 全角标点墨迹位于半宽内）即按 CSS Text 4 正常悬挂，
+        // 仅当紧贴 0px 视口硬边（整枚标点将完全落出画布）时禁止悬挂。
+        let allow = |clear: f64| -> f64 {
+            if clipped_axis {
+                clear
+            } else if clear > 0.5 {
+                f64::INFINITY
+            } else {
+                0.0
+            }
+        };
+        let (start_allowed, end_allowed) = (allow(phys_start_clear), allow(phys_end_clear));
+        if style.direction == Direction::Rtl {
+            (end_allowed, start_allowed)
+        } else {
+            (start_allowed, end_allowed)
+        }
     }
 
     /// 按树序逐个处理 `<iframe>`：Blink `LayoutEmbeddedContent::UpdateGeometry` 把子框架的

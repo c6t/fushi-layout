@@ -926,7 +926,7 @@ impl LoadedFont {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *glyphs.entry(ch).or_insert_with(|| {
             ttf_parser::Face::parse(&self.data, self.face_index)
-                .is_ok_and(|face| face.glyph_index(ch).is_some())
+                .is_ok_and(|face| face.glyph_index(ch).is_some_and(|id| id.0 != 0))
         })
     }
 
@@ -996,7 +996,7 @@ impl LoadedFont {
         {
             return true;
         }
-        face.glyph_index(base).is_some()
+        face.glyph_index(base).is_some_and(|id| id.0 != 0)
             && self.has_color_table() == (presentation == EmojiPresentation::Emoji)
     }
 

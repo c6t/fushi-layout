@@ -283,9 +283,33 @@ impl LayoutContext<'_> {
                     if !used.insert((it.owner_elem, font.family.clone())) {
                         continue;
                     }
-                    let m = font.metrics(style.font_size);
+                    let eff_size = self.subrun_effective_font_size(style, &font.family);
+                    let m = font.metrics(eff_size);
                     let own = font_height(m.ascent, m.descent, font_baseline(style));
                     ext.unite(with_leading(own, m.line_height_normal));
+                }
+                InlinePayload::RubyColumn {
+                    ruby_elem,
+                    base_items,
+                    ..
+                } => {
+                    if boxes.insert(*ruby_elem) {
+                        ext.unite(self.vertical_box_height(self.style(*ruby_elem), baseline));
+                    }
+                    for b in base_items {
+                        if b.is_plain_text()
+                            && !b.is_space()
+                            && !b.shaped_text.is_empty()
+                            && boxes.insert(b.owner_elem)
+                        {
+                            ext.unite(self.vertical_box_height(self.style(b.owner_elem), baseline));
+                        }
+                    }
+                }
+                InlinePayload::TextCombine { elem_id, .. } => {
+                    if boxes.insert(*elem_id) {
+                        ext.unite(self.vertical_box_height(self.style(*elem_id), baseline));
+                    }
                 }
                 InlinePayload::Atomic { elem_id } => {
                     let w = self.atomic_boxes[elem_id].margin_width;

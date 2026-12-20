@@ -43,11 +43,21 @@ pub(crate) struct Geometry {
     caret_edges: Vec<f64>,
 }
 
+/// 文档排版实际生效的主书写模式（CSS Writing Modes 3 §8），避免作者 CSS 书写方向与宿主
+/// 请求的 `view.writing_mode` 不一致时读错滚动轴而将连续滚动截断为 1 屏。
+fn effective_writing_mode(s: &Snapshot) -> &'static str {
+    match s.layout.script_geometry.principal_writing_mode {
+        fl_engine::style::WritingMode::VerticalRl => "vertical-rl",
+        fl_engine::style::WritingMode::VerticalLr => "vertical-lr",
+        fl_engine::style::WritingMode::HorizontalTb => "horizontal-tb",
+    }
+}
+
 fn axis(s: &Snapshot) -> (f64, f64, f64, bool) {
     let [x, y] = s.layout.script_geometry.viewport_scroll;
     let [[min_x, max_x], [_, max_y]] = s.layout.script_geometry.viewport_scroll_range;
     let [top, right, _, left] = s.text.body_padding;
-    match s.view.writing_mode.as_str() {
+    match effective_writing_mode(s) {
         "vertical-rl" => (-x, s.view.width, right, x <= min_x + 1.),
         "vertical-lr" => (x, s.view.width, left, x >= max_x - 1.),
         _ => (y, s.view.height, top, y >= max_y - 1.),
@@ -97,7 +107,7 @@ impl Geometry {
             let Some(r) = tail.rects.iter().find(|r| r.width > 0. && r.height > 0.) else {
                 continue;
             };
-            let end = match s.view.writing_mode.as_str() {
+            let end = match effective_writing_mode(s) {
                 "vertical-rl" => s.view.width - r.x,
                 "vertical-lr" => r.x + r.width,
                 _ => r.y + r.height,
@@ -348,11 +358,19 @@ impl Endpoint {
     fn logical_extent(s: &Snapshot) -> f64 {
         let (scroll, viewport, _, _) = axis(s);
         let [[min_x, max_x], [_, max_y]] = s.layout.script_geometry.viewport_scroll_range;
-        let mode = s.view.writing_mode.as_str();
+        let mode = effective_writing_mode(s);
         let limit = match mode {
             "vertical-rl" => -min_x,
             "vertical-lr" => max_x,
             _ => max_y,
+        };
+        let edge_of = |r: fl_tree::Rect| -> f64 {
+            scroll
+                + match mode {
+                    "vertical-rl" => s.view.width - r.x,
+                    "vertical-lr" => r.x + r.width,
+                    _ => r.y + r.height,
+                }
         };
         let body = s
             .layout
@@ -361,16 +379,33 @@ impl Endpoint {
             .children
             .iter()
             .find(|n| n.tag == "body");
-        let natural = body
-            .map(|b| {
-                let r = b.rect;
-                scroll
-                    + match mode {
-                        "vertical-rl" => s.view.width - r.x,
-                        "vertical-lr" => r.x + r.width,
-                        _ => r.y + r.height,
+        // 短章（limit == 0）扫描 body 子树所有盒与字素簇的最远边界，避免浮动或溢出子元素
+        // 超出 body 自身边框盒时在连续拼接模式下被下一章裁切覆盖。
+        fn subtree_max_edge(
+            node: &fl_tree::BoxNode,
+            edge_of: &impl Fn(fl_tree::Rect) -> f64,
+        ) -> f64 {
+            let mut best = if node.rect.width > 0. || node.rect.height > 0. {
+                edge_of(node.rect)
+            } else {
+                0.
+            };
+            for t in &node.texts {
+                for c in &t.clusters {
+                    for &r in &c.rects {
+                        if r.width > 0. || r.height > 0. {
+                            best = best.max(edge_of(r));
+                        }
                     }
-            })
+                }
+            }
+            for child in &node.children {
+                best = best.max(subtree_max_edge(child, edge_of));
+            }
+            best
+        }
+        let natural = body
+            .map(|b| subtree_max_edge(b, &edge_of))
             .unwrap_or(viewport);
         if limit > 0. {
             viewport + limit
@@ -392,7 +427,7 @@ impl Endpoint {
 
     pub(super) fn band_rect(s: &Snapshot, visible: [f64; 2]) -> Result<fl_tree::Rect, Error> {
         let [from, to] = Self::visible_band(s, Some(visible))?;
-        let (x, y, width, height) = match s.view.writing_mode.as_str() {
+        let (x, y, width, height) = match effective_writing_mode(s) {
             "vertical-rl" => (s.view.width - to, 0., to - from, s.view.height),
             "vertical-lr" => (from, 0., to - from, s.view.height),
             _ => (0., from, s.view.width, to - from),
@@ -455,7 +490,7 @@ impl Endpoint {
             Some(i) => {
                 let span = index.span(s, i)?;
                 if span.rects.iter().any(|r| {
-                    let (a, b) = match s.view.writing_mode.as_str() {
+                    let (a, b) = match effective_writing_mode(s) {
                         "vertical-rl" => (s.view.width - r.x - r.width, s.view.width - r.x),
                         "vertical-lr" => (r.x, r.x + r.width),
                         _ => (r.y, r.y + r.height),
@@ -552,7 +587,7 @@ impl Endpoint {
             }
             let r = &parent.rect;
             if r.width > 0. && r.height > 0. {
-                match s.view.writing_mode.as_str() {
+                match effective_writing_mode(s) {
                     "vertical-rl" => target[0] += r.x + r.width - s.view.width,
                     "vertical-lr" => target[0] += r.x,
                     _ => target[1] += r.y,

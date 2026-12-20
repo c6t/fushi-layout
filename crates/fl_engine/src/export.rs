@@ -46,6 +46,8 @@ pub struct ScriptGeometry {
     pub viewport_scroll: [f64; 2],
     /// 视口的滚动位置取值区间。
     pub viewport_scroll_range: [[f64; 2]; 2],
+    /// 根元素传播后的实际主书写模式（CSS Writing Modes 3 §8），供宿主连续滚动与章节度量使用。
+    pub principal_writing_mode: crate::style::WritingMode,
 }
 
 impl From<Rect> for fl_tree::Rect {
