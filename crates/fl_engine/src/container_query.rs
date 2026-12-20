@@ -92,6 +92,9 @@ fn parse_names(v: &str) -> Option<Vec<String>> {
 
 /// 应用 `container-type` / `container-name` / `container`。返回 `key` 是否属于本类。
 pub(super) fn apply(style: &mut ComputedStyle, key: &str, val: &str) -> bool {
+    if !matches!(key, "container-type" | "container-name" | "container") {
+        return false;
+    }
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
     let reset = matches!(lower.as_str(), "initial" | "unset" | "inherit");
@@ -265,7 +268,7 @@ pub(super) struct Frame {
     font_size: f64,
     /// 能否作尺寸容器（`display: none` / `contents` / 非原子行内盒不能建立尺寸包含）。
     size_capable: bool,
-    custom_props: BTreeMap<String, String>,
+    custom_props: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 impl Frame {
@@ -365,7 +368,7 @@ impl<'a> CascadeContainers<'a> {
             parent_props
         } else {
             match container {
-                Some(f) => &f.custom_props,
+                Some(f) => f.custom_props.as_ref(),
                 None => return false,
             }
         };
@@ -410,9 +413,13 @@ impl<'a> CascadeContainers<'a> {
     }
 
     /// 把值里的容器查询单位换成 px。`horizontal` 为使用单位的元素是否横排。
-    pub(super) fn resolve_units(&self, value: &str, horizontal: bool) -> String {
+    pub(super) fn resolve_units<'s>(
+        &self,
+        value: &'s str,
+        horizontal: bool,
+    ) -> std::borrow::Cow<'s, str> {
         if !has_cq_unit(value) {
-            return value.to_owned();
+            return std::borrow::Cow::Borrowed(value);
         }
         self.used.set(true);
         let stack = self.stack.borrow();
@@ -434,7 +441,7 @@ impl<'a> CascadeContainers<'a> {
         let w = axis(true);
         let h = axis(false);
         let (i, b) = if horizontal { (w, h) } else { (h, w) };
-        replace_units(value, |unit| match unit {
+        std::borrow::Cow::Owned(replace_units(value, |unit| match unit {
             "cqw" => w,
             "cqh" => h,
             "cqi" => i,
@@ -442,7 +449,7 @@ impl<'a> CascadeContainers<'a> {
             "cqmin" => i.zip(b).map(|(i, b)| i.min(b)),
             "cqmax" => i.zip(b).map(|(i, b)| i.max(b)),
             _ => None,
-        })
+        }))
     }
 }
 

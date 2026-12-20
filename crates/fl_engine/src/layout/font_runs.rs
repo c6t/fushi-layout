@@ -86,6 +86,8 @@ impl<'a> LayoutContext<'a> {
         let mut out: Vec<StyledFontSubrun> = Vec::new();
         // 横排保留的制表符不整形（见 `tab_stops`），前后的文本也不跨它合并整形。
         let mut barrier = false;
+        // 按 owner 缓存回退栈首个无 `unicode-range` 限制的字体面，单标量直接走无锁 BMP cmap 检查。
+        let mut cached_owner: Option<(NodeId, Option<&'a LoadedFont>)> = None;
         for &li in indices {
             let it = &line_items[li];
             let is_shy = it.is_soft_hyphen();
@@ -97,19 +99,43 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             let style = self.style(it.owner_elem);
-            let font_family = if is_shy {
+            let font_family: &str = if is_shy {
                 out.last()
-                    .map(|prev| prev.font_family.clone())
+                    .map(|prev| prev.font_family.as_str())
                     .or_else(|| {
                         self.fonts
                             .primary_font(&style.font_family)
-                            .map(|f| f.family.clone())
+                            .map(|f| f.family.as_str())
                     })
-                    .unwrap_or_default()
+                    .unwrap_or("")
             } else {
-                pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
-                    .map(|f| f.family.clone())
-                    .unwrap_or_default()
+                let fast_first = match cached_owner {
+                    Some((owner, f)) if owner == it.owner_elem => f,
+                    _ => {
+                        let f = self.fonts.single_unconditional_first(&style.font_family);
+                        cached_owner = Some((it.owner_elem, f));
+                        f
+                    }
+                };
+                let mut picked: Option<&'a LoadedFont> = None;
+                if let Some(first) = fast_first {
+                    let mut chars = it.shaped_text.chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next()) {
+                        if first.has_glyph(ch) {
+                            picked = Some(first);
+                        }
+                    }
+                }
+                picked
+                    .or_else(|| {
+                        crate::text::pick_font_for_cluster_with_pool(
+                            self.fonts,
+                            &style.font_family,
+                            &it.shaped_text,
+                            Some(&self.face_pool),
+                        )
+                    })
+                    .map_or("", |f| f.family.as_str())
             };
             let upright = if vertical {
                 // text-orientation 与 sideways-* 决定直立还是侧转（Blink `ComputeFontOrientation`）。
@@ -150,7 +176,7 @@ impl<'a> LayoutContext<'a> {
                 let end = it.shaped_text.len();
                 out.push(StyledFontSubrun {
                     owner_elem: it.owner_elem,
-                    font_family,
+                    font_family: font_family.to_owned(),
                     upright,
                     text: it.shaped_text.clone(),
                     item_indices: vec![li],

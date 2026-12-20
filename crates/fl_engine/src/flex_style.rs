@@ -153,6 +153,22 @@ pub(super) fn apply(
     val: &str,
     ctx: LengthContext,
 ) -> bool {
+    if !matches!(
+        key,
+        "flex-wrap"
+            | "flex-flow"
+            | "justify-content"
+            | "align-content"
+            | "place-content"
+            | "align-items"
+            | "align-self"
+            | "place-items"
+            | "place-self"
+            | "flex-basis"
+            | "flex"
+    ) {
+        return false;
+    }
     let lower = val.trim().to_ascii_lowercase();
     // 对齐属性都不继承：inherit 取父值，其余全局关键字取初始值（见 `box_align::wide`）。
     let wide = box_align::wide(&lower);

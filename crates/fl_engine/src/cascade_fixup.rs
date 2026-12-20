@@ -97,6 +97,13 @@ pub(super) fn finalize<'a, K: Copy>(
     arena: &'a mut Vec<String>,
     group: impl Fn(&K) -> (u8, u32),
 ) -> Vec<(K, &'a str, &'a str)> {
+    // 快路径：绝大多数元素不含任何 `var()` 或 `revert`/`revert-layer`，直接跳过 BTreeMap 与回滚扫描。
+    let needs_fixup = stream.iter().any(|&(_, k, v)| {
+        !k.starts_with("--") && (super::first_var(v).is_some() || rollback_kw(v).is_some())
+    });
+    if !needs_fixup {
+        return stream.to_vec();
+    }
     let subs: Vec<Subst> = stream
         .iter()
         .map(|&(_, k, v)| {

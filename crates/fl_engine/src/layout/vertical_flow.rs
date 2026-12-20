@@ -551,9 +551,12 @@ impl<'a> LayoutContext<'a> {
             let measure_vertical_item_advance = |target_idx: usize, compress_last: bool| -> f64 {
                 let it = &col_items[target_idx];
                 let style = self.style(it.owner_elem);
-                let Some(font) =
-                    pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
-                else {
+                let Some(font) = crate::text::pick_font_for_cluster_with_pool(
+                    self.fonts,
+                    &style.font_family,
+                    &it.shaped_text,
+                    Some(&self.face_pool),
+                ) else {
                     return 0.0;
                 };
                 let upright = it
@@ -589,7 +592,7 @@ impl<'a> LayoutContext<'a> {
                 );
                 let (before, after) =
                     line_shape_context(col_items, target_idx, target_idx + 1, col_para);
-                let mut shaped = crate::text::shape_context_run_within(
+                let mut shaped = crate::text::shape_context_run_within_with_pool(
                     &it.shaped_text,
                     font,
                     ShapeOptions {
@@ -610,6 +613,7 @@ impl<'a> LayoutContext<'a> {
                     None,
                     &before,
                     &after,
+                    Some(&self.face_pool),
                 );
                 cjk_spacing_layout::apply_kaiming_punctuation(
                     style,

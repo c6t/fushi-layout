@@ -396,16 +396,23 @@ fn adjust_first_letter(style: &mut ComputedStyle, writing_rtl: bool) {
 
 impl StyleEngine {
     /// 是否有命中宿主的 `kind` 伪元素规则；媒体 / 容器 / `@scope` 条件统一经 `rule_applies` 判定。
-    fn has_pseudo_rule(
+    pub(super) fn has_pseudo_rule(
         &self,
         tree: &CascadeTree<'_>,
         id: NodeId,
         kind: Pseudo,
         props: &BTreeMap<String, String>,
     ) -> bool {
-        self.rules
-            .iter()
-            .any(|r| r.pseudo == Some(kind) && self.rule_applies(tree, id, r, props).is_some())
+        let mut matched = false;
+        self.visit_candidate_rules(tree.dom, id, Some(kind), |rule| {
+            if self.rule_applies(tree, id, rule, props).is_some() {
+                matched = true;
+                false
+            } else {
+                true
+            }
+        });
+        matched
     }
 
     /// 在 `compute_branch` 计算完元素自身与子树之后调用：补上 `::placeholder`、`::first-line`

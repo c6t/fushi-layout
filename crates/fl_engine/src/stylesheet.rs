@@ -552,9 +552,13 @@ impl StyleEngine {
                 sub.scope = Some(self.scopes.len() - 1);
                 self.body(body, Mode::Scoped, &sub, fonts);
             }
-            AtRule::FontFace if !nested => {
-                load_font_face_rule(body, ctx.css_dir, &self.resource_root, fonts)
-            }
+            AtRule::FontFace if !nested => load_font_face_rule(
+                body,
+                ctx.css_dir,
+                &self.resource_root,
+                &mut self.verified_dirs,
+                fonts,
+            ),
             AtRule::Property if !nested => self.registry.register(rest, body),
             AtRule::FontFeatureValues if !nested => fonts.add_feature_values(rest, body),
             AtRule::CounterStyle if !nested => self.counter_style_rule(rest, body, ctx),

@@ -864,16 +864,64 @@ pub(crate) fn render(
         return Err(format!("不可分配的画布尺寸 {w}×{h}"));
     }
     let blank = || Pixmap::new(w, h).ok_or("创建画布失败");
-    let mut surface = blank()?;
-    if let Some(color) = background {
-        surface.fill(color);
-    }
+    // 首条命令若是覆盖整幅画布的实色无圆角矩形，直接合并为一次画布初始化，省去全屏白底
+    // 再整屏覆写的双倍 8.3 MB 写入。
+    let full_opaque_first = (origin == [0, 0])
+        .then(|| {
+            if let Some(Command::Box {
+                rect: r,
+                radii,
+                widths: None,
+                color,
+                bleed: None,
+                transformed: false,
+                source: None,
+            }) = commands.first()
+            {
+                if color[3] == 255
+                    && *radii == [[0.0; 2]; 4]
+                    && r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.x * dpr <= 0.0
+                    && r.y * dpr <= 0.0
+                    && (r.x + r.width) * dpr >= f64::from(w)
+                    && (r.y + r.height) * dpr >= f64::from(h)
+                {
+                    return Some(*color);
+                }
+            }
+            None
+        })
+        .flatten();
+    let (mut surface, mut skip_to) = if let Some(rgba) = full_opaque_first {
+        let pm = if rgba == [255, 255, 255, 255] {
+            let size = tiny_skia::IntSize::from_wh(w, h).ok_or("创建画布失败")?;
+            Pixmap::from_vec(vec![255u8; (pixels * 4) as usize], size).ok_or("创建画布失败")?
+        } else {
+            let mut pm = blank()?;
+            pm.fill(Color::from_rgba8(rgba[0], rgba[1], rgba[2], 255));
+            pm
+        };
+        (pm, 1)
+    } else if background == Some(Color::WHITE) {
+        let size = tiny_skia::IntSize::from_wh(w, h).ok_or("创建画布失败")?;
+        let pm =
+            Pixmap::from_vec(vec![255u8; (pixels * 4) as usize], size).ok_or("创建画布失败")?;
+        (pm, 0)
+    } else {
+        let mut pm = blank()?;
+        if let Some(color) = background {
+            pm.fill(color);
+        }
+        (pm, 0)
+    };
     let mut stack: Vec<Entry> = Vec::new();
     let mut space = Space::IDENTITY;
     // Skia 只在不透明、未进入透明图层的画布上出 LCD 文字；合成层的透明画布不算。
     let opaque_canvas = background.is_some_and(|c| c.is_opaque());
     let faces = target.faces;
-    let mut skip_to = 0;
     // 默认精确度量后端启用出版级 sRGB 线性光灰阶渲染；归档浏览器对照后端保持 Linux LCD 路径。
     let platform = match crate::glyph_metrics::backend() {
         crate::glyph_metrics::GlyphMetricsBackend::Exact => glyph_mask::Platform::Publication,
@@ -1142,6 +1190,29 @@ pub(crate) fn render(
                 transformed,
                 source: None,
             } => {
+                // 简单轴对齐盒完全落在当前画布之外时直接跳过，避免无用路径构造与光栅裁剪。
+                if xf.is_identity()
+                    && !*transformed
+                    && bleed.is_none()
+                    && r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.width >= 0.0
+                    && r.height >= 0.0
+                {
+                    let ox = f64::from(origin[0]);
+                    let oy = f64::from(origin[1]);
+                    let sw = f64::from(surface.width());
+                    let sh = f64::from(surface.height());
+                    if (r.x + r.width) * dpr <= ox - 2.0
+                        || r.x * dpr >= ox + sw + 2.0
+                        || (r.y + r.height) * dpr <= oy - 2.0
+                        || r.y * dpr >= oy + sh + 2.0
+                    {
+                        continue;
+                    }
+                }
                 // Blink 的背景（BoxPainterBase）与边框（BoxBorderPainter）是两次独立绘制，
                 // 各自经 Skia 扫描器与下层做 source-over，不合并成一次覆盖。
                 // 渗色规避由 frame 端按 ComputeBleedAvoidance 写进 `bleed`（轴对齐映射已缩放内缩
@@ -1331,46 +1402,41 @@ pub(crate) fn render(
                 linear,
                 source: None,
             } => {
-                let face = faces
-                    .get(*font)
-                    .and_then(|f| f.rustybuzz_face(*font_weight))
-                    .ok_or("未注册的字体")?;
+                let loaded = *faces.get(*font).ok_or("未注册的字体")?;
                 if color[3] == 0 {
                     continue;
                 }
-                let upem = f64::from(face.units_per_em());
-                let scale = (*font_size * dpr / upem) as f32;
-                // 合成粗体：Skia 在只含字号的字形空间里描边并填充（`kStrokeAndFill_Style`），
-                // 描边宽度 = 字号 × fake_bold_scale(字号)；换算到字体单位即 upem × 比例。
-                // 之后再施加切变、压缩与 DPR，所以描边放在轮廓的局部坐标中，与填充同一变换。
                 let embolden = target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
-                let bold_width = embolden.then(|| {
-                    face.units_per_em() as f32
-                        * crate::fonts::font_match::fake_bold_scale(crate::fonts::cached_font_size(
-                            *font_size,
-                        )
-                            as f32)
-                });
-                // 加粗描边画在填充之上（同一颜色、同一变换）。
-                let embolden_glyph = |surface: &mut Pixmap, gid: GlyphId, transform: Transform| {
-                    if let Some(stroke_width) = bold_width {
-                        let mut outline = StrokeOutline::default();
-                        face.outline_glyph(gid, &mut outline);
-                        if let Some(path) = outline.0.finish() {
-                            stroke_glyph_path(
-                                surface,
-                                origin,
-                                &path,
-                                *color,
-                                stroke_width,
-                                transform,
-                            );
-                        }
-                    }
-                };
-                let loaded_font = *faces.get(*font).ok_or("未注册的字体")?;
-                let [a, b, c, d] = linear.map(|k| k as f32 * scale);
+                let outlines: &[crate::display_list::PositionedGlyph];
+                let paths_storage: Vec<crate::display_list::PositionedGlyph>;
                 if let Mode::General(xf) = mode {
+                    let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
+                    let upem = f64::from(face.units_per_em());
+                    let scale = (*font_size * dpr / upem) as f32;
+                    let bold_width = embolden.then(|| {
+                        face.units_per_em() as f32
+                            * crate::fonts::font_match::fake_bold_scale(
+                                crate::fonts::cached_font_size(*font_size) as f32,
+                            )
+                    });
+                    let embolden_glyph =
+                        |surface: &mut Pixmap, gid: GlyphId, transform: Transform| {
+                            if let Some(stroke_width) = bold_width {
+                                let mut outline = StrokeOutline::default();
+                                face.outline_glyph(gid, &mut outline);
+                                if let Some(path) = outline.0.finish() {
+                                    stroke_glyph_path(
+                                        surface,
+                                        origin,
+                                        &path,
+                                        *color,
+                                        stroke_width,
+                                        transform,
+                                    );
+                                }
+                            }
+                        };
+                    let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                     // 带旋转、斜切的矩阵下，字形按 Skia 的规则栅格化：不做 hinting
                     // （`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting；轮廓本来就未 hinting），
                     // 设备原点两个轴都量化到四分之一像素相位；字形过大改画路径时不量化。
@@ -1407,7 +1473,7 @@ pub(crate) fn render(
                             &mut surface,
                             origin,
                             &mut text,
-                            loaded_font,
+                            loaded,
                             *font,
                             *font_weight,
                             glyph.glyph_id,
@@ -1419,7 +1485,7 @@ pub(crate) fn render(
                         }
                         if let Some(hinted) = glyph_mask::tricky_hinted_outline(
                             &mut text,
-                            loaded_font,
+                            loaded,
                             *font,
                             *font_weight,
                             glyph.glyph_id,
@@ -1477,8 +1543,9 @@ pub(crate) fn render(
                     continue;
                 }
                 // 参考端 Chrome Linux 经 Skia 的 Fontations 后端出字形蒙版；能覆盖的字体与变换都按同一管线绘制。
+                // 延迟到轮廓回退时再解析 `rustybuzz::Face`，避免每条 GlyphRun 重复解析数 MB 字体表。
                 let run = glyph_mask::Run {
-                    font: loaded_font,
+                    font: loaded,
                     font_index: *font,
                     font_weight: *font_weight,
                     font_size: *font_size,
@@ -1495,11 +1562,47 @@ pub(crate) fn render(
                 } else {
                     glyph_mask::draw_at(&mut surface, origin, &mut text, &run)?
                 };
-                let outlines = match &outcome {
+                match outcome {
                     glyph_mask::Outcome::Drawn => continue,
-                    glyph_mask::Outcome::Unsupported => glyphs.as_slice(),
-                    glyph_mask::Outcome::Paths(rest) => rest.as_slice(),
+                    glyph_mask::Outcome::Unsupported => {
+                        outlines = glyphs.as_slice();
+                    }
+                    glyph_mask::Outcome::Paths(rest) => {
+                        paths_storage = rest;
+                        outlines = paths_storage.as_slice();
+                    }
+                }
+                let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
+                let upem = f64::from(face.units_per_em());
+                let scale = (*font_size * dpr / upem) as f32;
+                // 合成粗体：Skia 在只含字号的字形空间里描边并填充（`kStrokeAndFill_Style`），
+                // 描边宽度 = 字号 × fake_bold_scale(字号)；换算到字体单位即 upem × 比例。
+                // 之后再施加切变、压缩与 DPR，所以描边放在轮廓的局部坐标中，与填充同一变换。
+                let bold_width = embolden.then(|| {
+                    face.units_per_em() as f32
+                        * crate::fonts::font_match::fake_bold_scale(crate::fonts::cached_font_size(
+                            *font_size,
+                        )
+                            as f32)
+                });
+                // 加粗描边画在填充之上（同一颜色、同一变换）。
+                let embolden_glyph = |surface: &mut Pixmap, gid: GlyphId, transform: Transform| {
+                    if let Some(stroke_width) = bold_width {
+                        let mut outline = StrokeOutline::default();
+                        face.outline_glyph(gid, &mut outline);
+                        if let Some(path) = outline.0.finish() {
+                            stroke_glyph_path(
+                                surface,
+                                origin,
+                                &path,
+                                *color,
+                                stroke_width,
+                                transform,
+                            );
+                        }
+                    }
                 };
+                let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 let rounding = glyph_position_rounding(*linear, *font_size * dpr);
                 let em_matrix_y_down = [
                     (f64::from(a) * upem) as f32,
@@ -1519,7 +1622,7 @@ pub(crate) fn render(
                         &mut surface,
                         origin,
                         &mut text,
-                        loaded_font,
+                        loaded,
                         *font,
                         *font_weight,
                         glyph.glyph_id,
@@ -1531,7 +1634,7 @@ pub(crate) fn render(
                     }
                     if let Some(hinted) = glyph_mask::tricky_hinted_outline(
                         &mut text,
-                        loaded_font,
+                        loaded,
                         *font,
                         *font_weight,
                         glyph.glyph_id,

@@ -60,8 +60,19 @@ impl<'a> LayoutContext<'a> {
         buf: &mut String,
         prev_was_space: &mut bool,
     ) {
-        let style = self.style(elem_id).clone();
-        let lang = self.dom.effective_lang(elem_id);
+        let (text_transform, white_space, word_break, line_break, hyphens) = {
+            let s = self.style(elem_id);
+            (
+                s.text_transform,
+                s.white_space,
+                s.word_break,
+                s.line_break,
+                s.hyphens,
+            )
+        };
+        let lang = (text_transform != TextTransform::None)
+            .then(|| self.dom.effective_lang(elem_id))
+            .flatten();
         for &child in children {
             if self.is_out_of_flow(child) {
                 if !vertical && self.style(child).original_display_inline {
@@ -86,10 +97,31 @@ impl<'a> LayoutContext<'a> {
                 NodeKind::Element { tag, .. } => {
                     let is_br = tag == "br";
                     let is_replaced = crate::images::is_replaced(Some(tag.as_str()));
-                    let cstyle = self.style(child).clone();
-                    if cstyle.display == Display::None {
+                    let (
+                        c_display,
+                        c_tcu,
+                        c_horiz_typo,
+                        c_pass_sides,
+                        c_dir,
+                        c_margin,
+                        c_padding,
+                        c_border,
+                    ) = {
+                        let cs = self.style(child);
+                        (
+                            cs.display,
+                            cs.text_combine_upright,
+                            crate::writing_modes::is_horizontal_typographic(cs),
+                            vertical_pass_sides(cs),
+                            cs.direction,
+                            cs.margin,
+                            cs.padding,
+                            cs.border_width,
+                        )
+                    };
+                    if c_display == Display::None {
                         self.box_rects.insert(child, zero_rect());
-                    } else if cstyle.display == Display::Contents {
+                    } else if c_display == Display::Contents {
                         self.box_rects.insert(child, zero_rect());
                         let grand = self.dom.node(child).children.clone();
                         self.collect_inline_children_raw(
@@ -152,7 +184,7 @@ impl<'a> LayoutContext<'a> {
                             },
                         });
                         *prev_was_space = true;
-                    } else if matches!(cstyle.display, Display::InlineBlock | Display::InlineFlex)
+                    } else if matches!(c_display, Display::InlineBlock | Display::InlineFlex)
                         || is_replaced
                         || (!vertical && self.ruby_base_depth > 0 && self.is_block_box(child))
                     {
@@ -168,7 +200,7 @@ impl<'a> LayoutContext<'a> {
                             payload: InlinePayload::Atomic { elem_id: child },
                         });
                         *prev_was_space = false;
-                    } else if cstyle.display == Display::Ruby {
+                    } else if c_display == Display::Ruby {
                         let before = items.len();
                         self.collect_ruby_columns(child, vertical, items, buf, prev_was_space);
                         if items.len() == before {
@@ -176,31 +208,26 @@ impl<'a> LayoutContext<'a> {
                             // 行内盒生成盒片段），它和其中同样为空的 `<rb>` 等取光标位置。
                             self.log_empty_inline_tree(child, before.checked_sub(1));
                         }
-                    } else if vertical
-                        && cstyle.text_combine_upright == TextCombineUpright::All
-                        && !crate::writing_modes::is_horizontal_typographic(&cstyle)
-                    {
+                    } else if vertical && c_tcu == TextCombineUpright::All && !c_horiz_typo {
                         // Blink `LayoutTextCombine::IsSupportedMode`：sideways-* 是横排排版模式，不做纵中横。
                         self.collect_text_combine(child, items, buf, prev_was_space);
                     } else {
                         let before = items.len();
                         self.collect_inline_items_raw(child, vertical, items, buf, prev_was_space);
-                        if vertical && cstyle.display == Display::Inline && items.len() > before {
+                        if vertical && c_display == Display::Inline && items.len() > before {
                             // 竖排行内盒的行内轴边缘（物理上下边）：与横排相同按盒的方向分到
                             // 逻辑首末片段——排版时的上边（行左）对 LTR 盒是起始边、对 RTL 盒是
                             // 结束边；`sideways-lr` 先自上而下排再镜像，排版时的上边是物理下边。
                             // 双向重排后再挂到盒在列内视觉范围的两端（`place_vertical_edges_visually`）。
                             let end = items.len() - 1;
-                            let [pass_top, pass_bottom] = vertical_pass_sides(&cstyle);
-                            let (first, last) = if cstyle.direction == Direction::Ltr {
+                            let [pass_top, pass_bottom] = c_pass_sides;
+                            let (first, last) = if c_dir == Direction::Ltr {
                                 (before, end)
                             } else {
                                 (end, before)
                             };
                             for (side, at) in [(pass_top, first), (pass_bottom, last)] {
-                                let advance = cstyle.margin[side]
-                                    + cstyle.padding[side]
-                                    + cstyle.border_width[side];
+                                let advance = c_margin[side] + c_padding[side] + c_border[side];
                                 if advance != 0.0 {
                                     items[at].edges.push(InlineEdge {
                                         elem: child,
@@ -210,16 +237,14 @@ impl<'a> LayoutContext<'a> {
                                 }
                             }
                         }
-                        if !vertical && cstyle.display == Display::Inline && items.len() > before {
+                        if !vertical && c_display == Display::Inline && items.len() > before {
                             // CSS Inline §2：外边距参与行进，边框与内边距另计入 getBoundingClientRect。
                             // 这里按逻辑方向分配，后续 bidi 重排时盒边与对应字素一起排列。
                             let end = items.len() - 1;
                             for side in [3, 1] {
-                                let advance = cstyle.margin[side]
-                                    + cstyle.padding[side]
-                                    + cstyle.border_width[side];
-                                if advance != 0.0 || cstyle.margin[side] != 0.0 {
-                                    let first = (side == 3) == (cstyle.direction == Direction::Ltr);
+                                let advance = c_margin[side] + c_padding[side] + c_border[side];
+                                if advance != 0.0 || c_margin[side] != 0.0 {
+                                    let first = (side == 3) == (c_dir == Direction::Ltr);
                                     items[if first { before } else { end }].edges.push(
                                         InlineEdge {
                                             elem: child,
@@ -232,11 +257,11 @@ impl<'a> LayoutContext<'a> {
                         }
                         if !vertical
                             && items.len() == before
-                            && cstyle.display == Display::Inline
+                            && c_display == Display::Inline
                             && [1, 3].iter().any(|&side| {
-                                cstyle.margin[side] != 0.
-                                    || cstyle.padding[side] != 0.
-                                    || cstyle.border_width[side] != 0.
+                                c_margin[side] != 0.
+                                    || c_padding[side] != 0.
+                                    || c_border[side] != 0.
                             })
                         {
                             // 空行内盒也有两个实体边缘。用无断点的占位符参与行内测量，
@@ -283,30 +308,29 @@ impl<'a> LayoutContext<'a> {
                             continue;
                         }
                     }
-                    let boundaries =
-                        (style.text_transform == TextTransform::Capitalize).then(|| {
-                            let previous = match items.last().map(|item| &item.payload) {
-                                Some(InlinePayload::Atomic { elem_id }) => {
-                                    self.trailing_text_char(*elem_id)
-                                }
-                                _ => buf.chars().next_back(),
-                            };
-                            capitalize_boundaries(text, previous)
-                        });
-                    let slices = match self.text_clusters.get_mut(&child) {
-                        Some(tc) => {
-                            // 每次重新排版前清空上一轮（如内在尺寸测量）留下的矩形。
-                            tc.rects.iter_mut().for_each(Vec::clear);
-                            tc.slices.clone()
-                        }
-                        None => continue,
+                    let boundaries = (text_transform == TextTransform::Capitalize).then(|| {
+                        let previous = match items.last().map(|item| &item.payload) {
+                            Some(InlinePayload::Atomic { elem_id }) => {
+                                self.trailing_text_char(*elem_id)
+                            }
+                            _ => buf.chars().next_back(),
+                        };
+                        capitalize_boundaries(text, previous)
+                    });
+                    let Some(tc) = self.text_clusters.get_mut(&child) else {
+                        continue;
                     };
+                    // 每次重新排版前清空上一轮（如内在尺寸测量）留下的矩形。
+                    tc.rects.iter_mut().for_each(Vec::clear);
+                    let slices = &tc.slices;
                     // 大小写映射有跨字素簇的上下文（Final_Sigma、希腊语大写），按整个文本节点映射。
-                    let mut mapped = if boundaries.is_some() {
-                        Vec::new()
-                    } else {
-                        transform_text_node(&slices, style.text_transform, lang.as_deref())
-                    };
+                    // 无大小写变换时直接借用原始字素文本，省去整节点 Vec<String> 分配。
+                    let mut mapped =
+                        if boundaries.is_some() || text_transform == TextTransform::None {
+                            Vec::new()
+                        } else {
+                            transform_text_node(slices, text_transform, lang.as_deref())
+                        };
                     for (cluster_idx, slice) in slices.iter().enumerate() {
                         let is_ws = slice
                             .text
@@ -314,7 +338,7 @@ impl<'a> LayoutContext<'a> {
                             .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
                         if is_ws
                             && slice.text == "\n"
-                            && !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
+                            && !matches!(white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
                         {
                             // 保留换行符本身的零宽 Range；连续换行各自占一行。
                             let buf_start = buf.len();
@@ -336,7 +360,7 @@ impl<'a> LayoutContext<'a> {
                         // 保留的空格作为普通字素整形，不能被块首、行首和行末的折叠逻辑吞掉。
                         if is_ws
                             && matches!(
-                                style.white_space,
+                                white_space,
                                 WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
                             )
                         {
@@ -373,24 +397,31 @@ impl<'a> LayoutContext<'a> {
                         }
                         *prev_was_space = false;
                         let is_shy = slice.text == "\u{00AD}";
-                        let transformed = if let Some(starts) = &boundaries {
-                            let is_start = starts.contains(&slice.byte_start)
-                                || crate::case_map::is_dutch_ij_second(
-                                    &slices,
-                                    cluster_idx,
-                                    starts,
+                        let transformed: std::borrow::Cow<'_, str> =
+                            if let Some(starts) = &boundaries {
+                                let is_start = starts.contains(&slice.byte_start)
+                                    || crate::case_map::is_dutch_ij_second(
+                                        slices,
+                                        cluster_idx,
+                                        starts,
+                                        lang.as_deref(),
+                                    );
+                                std::borrow::Cow::Owned(capitalize_cluster(
+                                    &slice.text,
+                                    !is_start,
                                     lang.as_deref(),
-                                );
-                            capitalize_cluster(&slice.text, !is_start, lang.as_deref())
-                        } else {
-                            std::mem::take(&mut mapped[cluster_idx])
-                        };
+                                ))
+                            } else if text_transform == TextTransform::None {
+                                std::borrow::Cow::Borrowed(slice.text.as_str())
+                            } else {
+                                std::borrow::Cow::Owned(std::mem::take(&mut mapped[cluster_idx]))
+                            };
                         // break-all 下 SA 字素簇内每个标量前都是断行机会（Blink 类对表）。
                         // 拆成多个行内项，同一行上的片段仍合并整形；窄行里取用哪一个由
                         // `overflow_break_floor` 按字形簇判定。
                         let split = if !vertical
-                            && style.word_break == crate::style::WordBreak::BreakAll
-                            && style.line_break != crate::style::LineBreak::Anywhere
+                            && word_break == crate::style::WordBreak::BreakAll
+                            && line_break != crate::style::LineBreak::Anywhere
                         {
                             crate::text::complex_break_offsets(&transformed)
                         } else {
@@ -404,7 +435,7 @@ impl<'a> LayoutContext<'a> {
                             // U+00AD 本身没有墨迹，但断行算法必须看见它。抹掉它会使前一个字母
                             // 与软连字符共用 buf_end，从而凭空多出一个不计连字符宽度的断点。
                             // hyphens:none 仍按未插入过软连字符的单词断行。
-                            if is_shy && style.hyphens != Hyphens::None {
+                            if is_shy && hyphens != Hyphens::None {
                                 buf.push('\u{00ad}');
                             } else {
                                 buf.push_str(fragment);
