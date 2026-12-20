@@ -567,3 +567,159 @@ fn c_abi_propagates_multilingual_typography_view_controls_and_rejects_invalid_se
     assert_eq!(fl_session_destroy(id), FL_OK);
     assert_eq!(state.drops.load(Ordering::Acquire), 1);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn c_abi_drop_data_runs_on_worker_thread_before_destroy_returns() {
+    use std::sync::{atomic::AtomicBool, Mutex};
+    use std::time::Duration;
+
+    struct AffinityState {
+        read_thread: Mutex<Option<thread::ThreadId>>,
+        drop_thread: Mutex<Option<thread::ThreadId>>,
+        drop_completed: AtomicBool,
+        drops: AtomicU32,
+    }
+
+    unsafe extern "C" fn read_affinity_cb(
+        user_data: *mut c_void,
+        kind: u32,
+        key: *const u8,
+        key_len: usize,
+        max_bytes: u64,
+        write: FlWriteBytesFn,
+        writer_ctx: *mut c_void,
+    ) -> u32 {
+        if user_data.is_null() {
+            return 0;
+        }
+        // SAFETY: 测试把 `Arc::into_raw` 传入 `user_data`，会话销毁前保持存活。
+        let state = unsafe { &*user_data.cast::<AffinityState>() };
+        *state.read_thread.lock().unwrap() = Some(thread::current().id());
+        if kind != FL_RESOURCE_FONT || key.is_null() {
+            return 0;
+        }
+        let name = unsafe { slice::from_raw_parts(key, key_len) };
+        if name != b"a.woff" || (AHEM_WOFF.len() as u64) > max_bytes {
+            return 0;
+        }
+        unsafe { write(writer_ctx, AHEM_WOFF.as_ptr(), AHEM_WOFF.len()) }
+    }
+
+    unsafe extern "C" fn drop_affinity_cb(user_data: *mut c_void) {
+        if user_data.is_null() {
+            return;
+        }
+        // 故意延迟一小段时间，若 `fl_session_destroy` 未等待工作线程完成析构即可暴露竞态。
+        thread::sleep(Duration::from_millis(15));
+        // SAFETY: `open` 成功后接管一次 `Arc::into_raw` 计数，此处只归还一次。
+        let arc = unsafe { Arc::from_raw(user_data.cast::<AffinityState>()) };
+        *arc.drop_thread.lock().unwrap() = Some(thread::current().id());
+        arc.drops.fetch_add(1, Ordering::Release);
+        arc.drop_completed.store(true, Ordering::Release);
+    }
+
+    let caller_tid = thread::current().id();
+
+    // 1. 正常加载并触发资源读取后销毁：drop_data 必须与 read 落在同一工作线程，且早于 destroy 返回完成。
+    let state = Arc::new(AffinityState {
+        read_thread: Mutex::new(None),
+        drop_thread: Mutex::new(None),
+        drop_completed: AtomicBool::new(false),
+        drops: AtomicU32::new(0),
+    });
+    let raw = Arc::into_raw(Arc::clone(&state))
+        .cast_mut()
+        .cast::<c_void>();
+    let cb = FlResourceCallbacks {
+        user_data: raw,
+        read: Some(read_affinity_cb),
+        drop_data: Some(drop_affinity_cb),
+    };
+    let mut id = 0_u32;
+    assert_eq!(
+        unsafe { fl_session_open(fl_abi_major(), fl_abi_minor(), 0, &cb, &mut id) },
+        FL_OK
+    );
+    let req = load_json(false);
+    let mut out = FlOutput::default();
+    assert_eq!(
+        unsafe { fl_session_send(id, fl_protocol_version(), req.as_ptr(), req.len(), &mut out) },
+        FL_OK
+    );
+    assert_eq!(fl_session_release(id, out.handle), FL_OK);
+    assert!(!state.drop_completed.load(Ordering::Acquire));
+
+    assert_eq!(fl_session_destroy(id), FL_OK);
+    assert!(
+        state.drop_completed.load(Ordering::Acquire),
+        "drop_data 必须在 fl_session_destroy 返回 FL_OK 前完成"
+    );
+    assert_eq!(state.drops.load(Ordering::Acquire), 1);
+    let read_tid = state.read_thread.lock().unwrap().expect("应触发过资源读取");
+    let drop_tid = state
+        .drop_thread
+        .lock()
+        .unwrap()
+        .expect("应执行过 drop_data");
+    assert_ne!(drop_tid, caller_tid, "drop_data 不得落在调用线程");
+    assert_eq!(
+        drop_tid, read_tid,
+        "drop_data 必须与资源读取回调运行在同一会话工作线程"
+    );
+
+    // 2. 打开后立即销毁（未发送任何命令）：drop_data 仍必须在工作线程完成且早于 destroy 返回。
+    let immediate = Arc::new(AffinityState {
+        read_thread: Mutex::new(None),
+        drop_thread: Mutex::new(None),
+        drop_completed: AtomicBool::new(false),
+        drops: AtomicU32::new(0),
+    });
+    let raw2 = Arc::into_raw(Arc::clone(&immediate))
+        .cast_mut()
+        .cast::<c_void>();
+    let cb2 = FlResourceCallbacks {
+        user_data: raw2,
+        read: Some(read_affinity_cb),
+        drop_data: Some(drop_affinity_cb),
+    };
+    let mut id2 = 0_u32;
+    assert_eq!(
+        unsafe { fl_session_open(fl_abi_major(), fl_abi_minor(), 0, &cb2, &mut id2) },
+        FL_OK
+    );
+    assert_eq!(fl_session_destroy(id2), FL_OK);
+    assert!(immediate.drop_completed.load(Ordering::Acquire));
+    assert_eq!(immediate.drops.load(Ordering::Acquire), 1);
+    let drop_tid2 = immediate
+        .drop_thread
+        .lock()
+        .unwrap()
+        .expect("立即销毁也应执行 drop_data");
+    assert_ne!(drop_tid2, caller_tid);
+
+    // 3. 打开失败（版本不兼容 / scripts 非法）：绝不调用 drop_data。
+    let failed = Arc::new(AffinityState {
+        read_thread: Mutex::new(None),
+        drop_thread: Mutex::new(None),
+        drop_completed: AtomicBool::new(false),
+        drops: AtomicU32::new(0),
+    });
+    let raw3 = Arc::into_raw(Arc::clone(&failed))
+        .cast_mut()
+        .cast::<c_void>();
+    let cb3 = FlResourceCallbacks {
+        user_data: raw3,
+        read: Some(read_affinity_cb),
+        drop_data: Some(drop_affinity_cb),
+    };
+    let mut bad_id = 777_u32;
+    assert_eq!(
+        unsafe { fl_session_open(fl_abi_major() + 1, 0, 0, &cb3, &mut bad_id) },
+        Failure::Version as u32
+    );
+    assert_eq!(bad_id, 0);
+    assert_eq!(failed.drops.load(Ordering::Acquire), 0);
+    // SAFETY: 打开失败不会调用 drop_data，调用方回收自己的引用。
+    let _ = unsafe { Arc::from_raw(raw3.cast::<AffinityState>()) };
+}

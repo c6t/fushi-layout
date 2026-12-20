@@ -750,10 +750,7 @@ pub fn tibetan_allows_line_break_at(text: &str, byte_offset: usize) -> Option<bo
 /// - `U+180B..=U+180D`、`U+180F`：蒙古文自由变体选择符（FVS1–FVS4）。
 #[inline]
 pub fn is_mongolian_formatting_joiner(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{202F}' | '\u{180E}' | '\u{180B}'..='\u{180D}' | '\u{180F}'
-    )
+    matches!(ch, '\u{202F}' | '\u{180B}'..='\u{180F}')
 }
 
 /// 判断字符对 `(prev, next)` 是否因传统蒙古文格式连接规范（W3C MLREQ）而禁止断行或两端对齐拉伸。
@@ -761,7 +758,7 @@ pub fn is_mongolian_formatting_joiner(ch: char) -> bool {
 /// 当任一侧为 `U+180E`（MVS）或自由变体选择符 `FVS1–FVS4`，或任一侧为 `U+202F`（NNBS）且
 /// 邻接蒙古文（`Script::Mongolian`）时返回 `true`，以保护格后缀整体性与上下文变形。
 pub fn mongolian_forbids_break_or_spacing(prev: char, next: char) -> bool {
-    let is_mvs_or_fvs = |ch: char| matches!(ch, '\u{180E}' | '\u{180B}'..='\u{180D}' | '\u{180F}');
+    let is_mvs_or_fvs = |ch: char| matches!(ch, '\u{180B}'..='\u{180F}');
     if is_mvs_or_fvs(prev) || is_mvs_or_fvs(next) {
         return true;
     }
@@ -930,7 +927,7 @@ pub fn find_arabic_kashida_opportunity(word: &str) -> Option<KashidaOpportunity>
             continue;
         }
 
-        let priority = if matches!(cur.ch, '\u{0633}' | '\u{0634}' | '\u{0635}' | '\u{0636}') {
+        let priority = if matches!(cur.ch, '\u{0633}'..='\u{0636}') {
             // 优先级 2：Seen / Sheen / Sad / Dad 之后。
             2
         } else if idx + 1 == last_letter_idx && is_alreq_priority3_final(next.ch) {

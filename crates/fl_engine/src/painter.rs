@@ -494,7 +494,7 @@ fn stroke_glyph_path(
     width: f32,
     transform: Transform,
 ) {
-    if width < 0. {
+    if !width.is_finite() || width < 0. {
         return;
     }
     let mut style = fl_aaa::stroke::StrokeStyle::new(width);

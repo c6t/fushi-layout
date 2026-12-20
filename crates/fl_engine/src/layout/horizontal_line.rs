@@ -1505,7 +1505,7 @@ impl<'a> LayoutContext<'a> {
                 });
                 let band = bbox.filter(|b| b.y_max > b.y_min).map(|b| {
                     let y_top = baseline_y - g.y_offset - f64::from(b.y_max) * scale;
-                    let height = (f64::from(b.y_max - b.y_min) * scale).max(0.5);
+                    let height = ((f64::from(b.y_max) - f64::from(b.y_min)) * scale).max(0.5);
                     (y_top, height)
                 });
                 Some(TatweelMetrics {
@@ -1518,41 +1518,54 @@ impl<'a> LayoutContext<'a> {
                 })
             });
 
+        let source = (style.glyph_color() == color)
+            .then(|| style.glyph_paint().source)
+            .flatten();
+        // 半透明文字（alpha < 1）下若以重叠步长平铺 U+0640 字形或外扩 bleed，SrcOver 会在重叠处
+        // 双重叠加变暗；改走无重叠的连续基线带并完整保留广色域 `source`。
+        let opaque = color[3] == 255 && source.is_none_or(|s| s[3] >= 1.0);
         let mut tiled_glyphs: Vec<PositionedGlyph> = Vec::new();
-        let bleed = (font_size * 0.015).min(0.35);
+        let bleed = if opaque {
+            (font_size * 0.015).min(0.35)
+        } else {
+            0.0
+        };
         for &(_, seam_x, kashida_w) in seams {
             if !kashida_w.is_finite() || kashida_w <= 0.0 {
                 continue;
             }
-            if let Some(m) = tatweel {
-                if m.can_tile && kashida_w >= m.advance {
-                    let step = (m.advance * 0.85).max(0.5);
-                    let mut pos = seam_x;
-                    while pos + m.advance < seam_x + kashida_w - 1e-6 {
+            if opaque {
+                if let Some(m) = tatweel {
+                    if m.can_tile && kashida_w >= m.advance {
+                        let step = (m.advance * 0.85).max(0.5);
+                        let mut pos = seam_x;
+                        while pos + m.advance < seam_x + kashida_w - 1e-6 {
+                            tiled_glyphs.push(PositionedGlyph {
+                                glyph_id: m.gid,
+                                x: pos + m.x_offset,
+                                y: baseline_y - m.y_offset,
+                                x_advance: step,
+                                y_advance: 0.0,
+                            });
+                            pos += step;
+                        }
+                        let end_pos = seam_x + kashida_w - m.advance;
                         tiled_glyphs.push(PositionedGlyph {
                             glyph_id: m.gid,
-                            x: pos + m.x_offset,
+                            x: end_pos + m.x_offset,
                             y: baseline_y - m.y_offset,
-                            x_advance: step,
+                            x_advance: m.advance,
                             y_advance: 0.0,
                         });
-                        pos += step;
+                        continue;
                     }
-                    let end_pos = seam_x + kashida_w - m.advance;
-                    tiled_glyphs.push(PositionedGlyph {
-                        glyph_id: m.gid,
-                        x: end_pos + m.x_offset,
-                        y: baseline_y - m.y_offset,
-                        x_advance: m.advance,
-                        y_advance: 0.0,
-                    });
-                    continue;
                 }
             }
             let (band_y, band_h) = tatweel.and_then(|m| m.band).unwrap_or_else(|| {
                 let h = (font_size * 0.085).max(0.75);
                 (baseline_y - h, h)
             });
+            let idx = self.display_items.len();
             self.display_items.push_linear(
                 paint_owner,
                 IDENTITY,
@@ -1566,12 +1579,12 @@ impl<'a> LayoutContext<'a> {
                     color,
                 },
             );
+            if let Some(src) = source {
+                self.display_items.record_fill_source(idx, src);
+            }
         }
 
         if !tiled_glyphs.is_empty() {
-            let source = (style.glyph_color() == color)
-                .then(|| style.glyph_paint().source)
-                .flatten();
             let linear = self.glyph_transform(&style, font_family, IDENTITY);
             self.display_items.push_linear(
                 paint_owner,

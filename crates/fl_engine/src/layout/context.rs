@@ -439,7 +439,9 @@ impl<'a> LayoutContext<'a> {
             LengthOrAuto::Px(v) => Some(v),
             LengthOrAuto::Percent(p) => percent_base.map(|b| b * p / 100.0),
             LengthOrAuto::Cqw(q) => Some(self.container_inline_width * q / 100.0),
-            LengthOrAuto::Calc { percent, px } => percent_base.map(|b| b * percent / 100.0 + px),
+            LengthOrAuto::Calc { percent, px } => {
+                percent_base.map(|b| (b * percent / 100.0 + px).max(0.0))
+            }
         }
     }
 

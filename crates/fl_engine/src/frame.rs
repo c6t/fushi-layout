@@ -1239,8 +1239,9 @@ impl Scene {
                     return;
                 }
             }
-            // ::first-line 的首行盒背景（Blink `LineBoxFragmentPainter`）随行内容记录。
+            // ::first-line 的首行盒背景（Blink `LineBoxFragmentPainter`）与 Kashida 基线带随行内容记录。
             DisplayItem::FillRect { rect, color } => {
+                let source = runs.fill_sources.get(&index).copied();
                 self.commands.push(Command::Box {
                     rect: *rect,
                     radii: [[0.; 2]; 4],
@@ -1248,7 +1249,7 @@ impl Scene {
                     color: *color,
                     bleed: None,
                     transformed: false,
-                    source: None,
+                    source,
                 });
             }
             _ => unreachable!("仅文字、装饰线与首行盒背景在排版时记录"),
@@ -1350,6 +1351,8 @@ pub(crate) struct PaintRuns {
     decoration_paths: BTreeMap<usize, crate::layout::decoration_paint::Vector>,
     /// 字形 run 的描边宽度与颜色（`-webkit-text-stroke`）。
     glyph_strokes: BTreeMap<usize, GlyphStrokePaint>,
+    /// 行内纯色矩形（如广色域 Kashida 基线带）的全精度光栅源色。
+    fill_sources: BTreeMap<usize, [f32; 4]>,
     /// 竖排装饰线；值为它跟随的字形 run，列原点吸附时一起平移。
     vertical_rules: BTreeMap<usize, Option<usize>>,
     vertical_paths: BTreeMap<usize, VerticalPath>,
@@ -1388,6 +1391,10 @@ impl PaintRuns {
         source: Option<[f32; 4]>,
     ) {
         self.glyph_strokes.insert(index, (width, color, source));
+    }
+
+    pub(crate) fn record_fill_source(&mut self, index: usize, source: [f32; 4]) {
+        self.fill_sources.insert(index, source);
     }
     /// 逐个列出字形 run 的槽位与所有者，供描边等按样式补登记。
     pub(crate) fn glyph_runs(&self) -> Vec<(usize, NodeId)> {
@@ -1614,6 +1621,9 @@ impl PaintRuns {
         }
         if !self.glyph_strokes.is_empty() {
             self.glyph_strokes.split_off(&n);
+        }
+        if !self.fill_sources.is_empty() {
+            self.fill_sources.split_off(&n);
         }
         if !self.vertical_rules.is_empty() {
             self.vertical_rules.split_off(&n);

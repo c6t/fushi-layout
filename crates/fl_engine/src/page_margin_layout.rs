@@ -198,13 +198,13 @@ impl LayoutContext<'_> {
         let v = match len {
             LengthOrAuto::Px(v) => v,
             LengthOrAuto::Percent(p) => base * p / 100.,
-            LengthOrAuto::Calc { percent, px } => base * percent / 100. + px,
+            LengthOrAuto::Calc { percent, px } => libm::fmax(base * percent / 100. + px, 0.),
             _ => return None,
         };
         Some(if sizing == BoxSizing::BorderBox {
             libm::fmax(v, bp)
         } else {
-            v + bp
+            libm::fmax(v, 0.) + bp
         })
     }
 
@@ -340,6 +340,39 @@ impl LayoutContext<'_> {
                 width,
                 height,
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn border_box_size_clamps_negative_calc_to_zero_content() {
+        let neg_calc = LengthOrAuto::Calc {
+            percent: 10.0,
+            px: -50.0,
+        };
+        assert_eq!(
+            LayoutContext::border_box_size(neg_calc, 100.0, 12.0, BoxSizing::ContentBox),
+            Some(12.0)
+        );
+        assert_eq!(
+            LayoutContext::border_box_size(neg_calc, 100.0, 12.0, BoxSizing::BorderBox),
+            Some(12.0)
+        );
+        let pos_calc = LengthOrAuto::Calc {
+            percent: 50.0,
+            px: 10.0,
+        };
+        assert_eq!(
+            LayoutContext::border_box_size(pos_calc, 100.0, 12.0, BoxSizing::ContentBox),
+            Some(72.0)
+        );
+        assert_eq!(
+            LayoutContext::border_box_size(pos_calc, 100.0, 12.0, BoxSizing::BorderBox),
+            Some(60.0)
         );
     }
 }

@@ -453,6 +453,10 @@ fn publish(
     let current = session.document.as_mut().ok_or(Error::Empty)?;
     current.root = root;
     current.parsed = parsed;
+    if current.snapshot.view != snapshot.view {
+        current.pages = None;
+    }
+    current.base = snapshot.scroll_base();
     current.snapshot = snapshot;
     session.inputs.clear();
     Ok(reply)

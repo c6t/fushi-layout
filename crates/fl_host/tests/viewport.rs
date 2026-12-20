@@ -289,3 +289,105 @@ fn child_css_and_picture_use_the_same_devices() {
     .unwrap();
     assert_eq!(static_page.png, next.png);
 }
+
+#[test]
+fn interactive_publish_refreshes_scroll_base_for_subsequent_projection() {
+    // 交互变更 DOM 后 `publish()` 必须刷新 `Document::base`；否则脚本会话停用后走静态滚动投影
+    // 会退回变更前的初始布局与帧。
+    let html = r#"<!doctype html><style>
+    @font-face{font-family:A;src:url(a.woff)}
+    body{font:16px/20px A;margin:0;background:#fff}
+    #btn,#fail{display:block;width:120px;height:20px;border:0;padding:0;background:#111}
+    #msg{margin:0;height:40px;background:#fff;color:#000}
+    #spacer{height:500px;background:#fff}
+    </style><button id=btn>go</button><button id=fail>stop</button><p id=msg>before</p><div id=spacer></div><script>
+    const btn=document.getElementById('btn');
+    const fail=document.getElementById('fail');
+    const msg=document.getElementById('msg');
+    btn.onclick=()=>{msg.textContent='after';msg.style.background='#0a0'};
+    fail.onclick=()=>{for(;;){}};
+    </script>"#;
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let initial = load(&mut host, "load_interactive", html);
+    assert!(
+        initial.metadata["semantics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["label"] == "before"),
+        "初始快照应包含未变更文案 before"
+    );
+    assert!(initial.metadata.get("generation").is_some());
+
+    // 1. 点击按钮变更 DOM 文案与背景色，发布新快照。
+    let mutated = call(
+        &mut host,
+        json!({"op":"activate","version":version(&initial),"x":20,"y":10}),
+    )
+    .unwrap();
+    assert!(
+        mutated.metadata["semantics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["label"] == "after"),
+        "点击变更后快照应包含新文案 after"
+    );
+    let gen_after_mutate = mutated
+        .metadata
+        .get("generation")
+        .and_then(Value::as_u64)
+        .expect("变更后的快照应支持滚动投影");
+
+    // 2. 触发脚本超限错误，停用脚本会话但保留最新已发布快照。
+    assert!(matches!(
+        call(
+            &mut host,
+            json!({"op":"activate","version":version(&mutated),"x":20,"y":30})
+        ),
+        Err(Error::Render(_))
+    ));
+
+    // 3. 脚本停用后的静态滚动必须基于最新 `Document::base` 投影，保留变更后的 DOM 与画面。
+    let projected = call(
+        &mut host,
+        json!({"op":"scroll","version":version(&mutated),"x":0,"y":20}),
+    )
+    .unwrap();
+    assert_eq!(
+        projected.metadata.get("generation").and_then(Value::as_u64),
+        Some(gen_after_mutate),
+        "静态滚动应命中新快照的投影计划而非整帧重排"
+    );
+    let labels: Vec<&str> = projected.metadata["semantics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["label"].as_str())
+        .collect();
+    assert!(
+        labels.contains(&"after") && !labels.contains(&"before"),
+        "滚动投影不得回退到交互变更前的旧 base：{labels:?}"
+    );
+    // 变更后 `#msg`（位于 y=40..80，滚下 20px 后位于 y=20..60）背景色为 #0a0，应体现在投影帧中。
+    let mut reference_html = html.replace(">before<", ">after<");
+    reference_html = reference_html.replace(
+        "#msg{margin:0;height:40px;background:#fff;color:#000}",
+        "#msg{margin:0;height:40px;background:#0a0;color:#000}",
+    );
+    let mut ref_host = Endpoint::package(Arc::new(Assets));
+    let ref_init = call(
+        &mut ref_host,
+        json!({"op":"load","html":reference_html,"view":settings([300,200,1])}),
+    )
+    .unwrap();
+    let ref_scrolled = call(
+        &mut ref_host,
+        json!({"op":"scroll","version":version(&ref_init),"x":0,"y":20}),
+    )
+    .unwrap();
+    assert_eq!(
+        projected.png, ref_scrolled.png,
+        "滚动投影帧像素必须与变更后 DOM 的静态滚动帧一致"
+    );
+}

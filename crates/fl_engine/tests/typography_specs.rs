@@ -2471,3 +2471,190 @@ fn intrinsic_width_keywords_linear_calc_and_font_variant_emoji() {
         "@supports 对 fit-content / 混合 calc / font-variant-emoji 均应求值为真，实得 {sup_w}"
     );
 }
+
+#[test]
+fn vertical_line_snap_accounts_for_rtc_double_sided_rt_position_and_bopomofo_tone() {
+    let Some(fonts_dir) = conformance_fonts_dir() else {
+        return;
+    };
+    // 20px 正文 + 30px 行步长（单格留白 10px）：
+    // 1. 单侧 50% `<rt>`（10px）：20 + 10 = 30 <= 30 -> 保持单格 30px；
+    // 2. 仅 `<rtc>` 且字号 12px（`rt_elem == None`）：20 + 12 = 32 > 30 -> 跳升至 60px；
+    // 3. 双侧 `<rt>`(10px) + `<rtc>`(10px)：20 + 10 + 10 = 40 > 30 -> 跳升至 60px；
+    // 4. 同侧叠放 `<rt>`(8px) + `<rtc style="ruby-position: over">`(8px)：20 + 16 = 36 > 30 -> 跳升至 60px；
+    // 5. `<rt style="ruby-position: under">`(12px) 与 `<rt>`(12px) 在 `line-snap: contain`（半格 15px，总宽 45px）下
+    //    列中心偏移方向相反（under 靠右侧、over 靠左侧）；
+    // 6. 台湾直排注音含阳平声调副列 `ㄊㄞˊ`（10px × 1.45 = 14.5px）：20 + 14.5 = 34.5 > 30 -> 跳升至 60px；
+    //    无声调副列阴平 `ㄊㄞ`（10px）：20 + 10 = 30 <= 30 -> 保持单格 30px。
+    let html = r#"<!doctype html><html lang="zh-Hant"><link rel="stylesheet" href="fonts.css">
+        <style>
+            body { margin: 0; font-family: var(--fl-font-japanese); font-size: 20px; }
+            .box {
+                writing-mode: vertical-rl;
+                height: 120px;
+                line-height: 30px;
+                line-grid: create;
+                line-snap: baseline;
+                margin: 0;
+            }
+            .contain { line-snap: contain; }
+            rt, rtc { font-size: 10px; }
+            .big-rtc rtc { font-size: 12px; }
+            .stack rt, .stack rtc { font-size: 8px; }
+            .stack rtc { ruby-position: over; }
+            .under-rt rt { font-size: 12px; ruby-position: under; }
+            .over-rt rt { font-size: 12px; ruby-position: over; }
+        </style>
+        <body>
+            <div id="single" class="box"><ruby>漢<rt>かん</rt></ruby></div>
+            <div id="rtc-only" class="box big-rtc"><ruby>漢<rtc>かん</rtc></ruby></div>
+            <div id="double" class="box"><ruby>漢<rt>かん</rt><rtc>カン</rtc></ruby></div>
+            <div id="stacked" class="box stack"><ruby>漢<rt>かん</rt><rtc>カン</rtc></ruby></div>
+            <div id="under" class="box contain under-rt"><ruby>漢<rt>かん</rt></ruby></div>
+            <div id="over" class="box contain over-rt"><ruby>漢<rt>かん</rt></ruby></div>
+            <div id="bopo-tone" class="box"><ruby>台<rt>ㄊㄞˊ</rt></ruby></div>
+            <div id="bopo-plain" class="box"><ruby>胎<rt>ㄊㄞ</rt></ruby></div>
+        </body></html>"#;
+    let mut opts = base_options("spec/vertical-line-snap-ruby-variants.html");
+    opts.viewport_width = 480.0;
+    opts.viewport_height = 240.0;
+    opts.resource_root = Some(fonts_dir.clone());
+    let out = render_html(html, &fonts_dir, &opts).expect("竖排行网格注音变体回归测试应成功渲染");
+    let body = &out.layout_dump.root.children[1];
+    let width_of = |idx: usize| -> f64 { body.children[idx].rect.width };
+
+    assert!(
+        (width_of(0) - 30.0).abs() < 0.5,
+        "单侧 50% <rt> 应锁定单格 30px，实得 {}",
+        width_of(0)
+    );
+    assert!(
+        (width_of(1) - 60.0).abs() < 0.5,
+        "仅 <rtc>（rt_elem=None）超出单格时应跳升至 60px，实得 {}",
+        width_of(1)
+    );
+    assert!(
+        (width_of(2) - 60.0).abs() < 0.5,
+        "双侧 <rt>+<rtc> 超出单格时应跳升至 60px，实得 {}",
+        width_of(2)
+    );
+    assert!(
+        (width_of(3) - 60.0).abs() < 0.5,
+        "同侧叠放 <rt>+<rtc> 应累加厚度并跳升至 60px，实得 {}",
+        width_of(3)
+    );
+
+    // `<rt style="ruby-position: under">` 与 `over` 均应识别 `<rt>` 自身 ruby-position 并按不同侧吸附。
+    assert!(
+        (width_of(4) - 45.0).abs() < 0.5 && (width_of(5) - 45.0).abs() < 0.5,
+        "contain 模式下 32px 需求应按半格 15px 吸附至 45px：under={}, over={}",
+        width_of(4),
+        width_of(5)
+    );
+    let base_center_rel_x = |idx: usize| -> f64 {
+        let div = &body.children[idx];
+        let ruby = &div.children[0];
+        let cl = &ruby.texts[0].clusters[0].rects[0];
+        (cl.x + cl.width * 0.5) - div.rect.x
+    };
+    let under_cx = base_center_rel_x(4);
+    let over_cx = base_center_rel_x(5);
+    assert!(
+        under_cx > over_cx + 8.0,
+        "<rt style=\"ruby-position: under\"> 应将注音留白分配至左侧、基文偏右：under_cx={under_cx}, over_cx={over_cx}"
+    );
+
+    // 台湾直排注音含右侧声调副列 `ㄊㄞˊ`（×1.45）须跳升至 60px，无副列阴平 `ㄊㄞ` 保持 30px。
+    assert!(
+        (width_of(6) - 60.0).abs() < 0.5,
+        "带声调副列的直排注音 ㄊㄞˊ 须计入 BOPOMOFO_SIDE_TONE_WIDTH_RATIO 并跳升至 60px，实得 {}",
+        width_of(6)
+    );
+    assert!(
+        (width_of(7) - 30.0).abs() < 0.5,
+        "无声调副列的直排注音 ㄊㄞ 应保持单格 30px，实得 {}",
+        width_of(7)
+    );
+}
+
+#[test]
+fn alreq_kashida_translucent_avoids_overlap_tiling_and_preserves_wide_gamut_source() {
+    let Some(fonts_dir) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ar" dir="rtl"><link rel="stylesheet" href="fonts.css">
+        <style>
+            body { margin: 0; font-family: var(--fl-font-arabic); font-size: 20px; }
+            p { margin: 0; width: 280px; text-align: justify; text-justify: kashida; text-align-last: justify; }
+            #alpha { color: rgba(18, 52, 86, 0.5); }
+            #p3 { color: color(display-p3 1 0 0 / 0.5); }
+        </style>
+        <body>
+            <p id="alpha">اللغة العربية الجميلة</p>
+            <p id="p3">اللغة العربية الجميلة</p>
+        </body></html>"#;
+    let mut opts = base_options("spec/alreq-kashida-translucent-p3.html");
+    opts.font_size_px = 20.0;
+    opts.resource_root = Some(fonts_dir.clone());
+    let (out, _fonts, frame) = render_parsed_frame(
+        DomTree::parse_document(html),
+        &fonts_dir,
+        &opts,
+        &Axes::default(),
+    )
+    .expect("半透明与广色域 Kashida 回归测试应成功渲染");
+
+    // 1. 半透明文本（rgba alpha=0.5）下应走无重叠实心基线带 `FillRect`，不产生重叠平铺的 U+0640 GlyphRun。
+    let alpha_color = [18_u8, 52, 86, 128];
+    let alpha_fill_rects: Vec<_> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::FillRect { rect, color } if *color == alpha_color => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !alpha_fill_rects.is_empty(),
+        "半透明 Kashida 必须输出无重叠实心基线带 FillRect"
+    );
+    // 同色文字的 GlyphRun 数量应只包含正文（不应再追加独立的平铺 U+0640 run）。
+    let alpha_glyph_runs: usize = out
+        .display_list
+        .items
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::GlyphRun { color, .. } if *color == alpha_color))
+        .count();
+    assert_eq!(
+        alpha_glyph_runs, 1,
+        "半透明 Kashida 不应使用重叠平铺 U+0640 GlyphRun，实得 run 数={alpha_glyph_runs}"
+    );
+
+    // 2. 广色域 `color(display-p3 1 0 0 / 0.5)` 下，帧命令中的基线带 `Command::Box` 必须保留广色域 `source`。
+    let p3_glyph_source = frame.commands.iter().find_map(|cmd| match cmd {
+        fl_engine::frame::Command::GlyphRun {
+            source: Some(src), ..
+        } => Some(*src),
+        _ => None,
+    });
+    let expected_src = p3_glyph_source.expect("广色域文本 GlyphRun 应携带 source");
+    let p3_kashida_boxes: usize = frame
+        .commands
+        .iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                fl_engine::frame::Command::Box {
+                    source: Some(src),
+                    widths: None,
+                    ..
+                } if *src == expected_src
+            )
+        })
+        .count();
+    assert!(
+        p3_kashida_boxes >= 1,
+        "广色域 Kashida 基线带 Command::Box 必须保留与文本一致的 source={expected_src:?}"
+    );
+}

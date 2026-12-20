@@ -184,10 +184,10 @@ impl RasterClip {
     pub fn device_at(ox: i32, oy: i32, width: u32, height: u32) -> RasterClip {
         let w = i32::try_from(width).unwrap_or(i32::MAX);
         let h = i32::try_from(height).unwrap_or(i32::MAX);
+        // 保留真实缓冲行跨距 `w`/`h`，仅对整帧裁剪边界 `bounds.r`/`bounds.b` 做饱和钳制，
+        // 避免原点接近 `i32::MAX` 时把行跨距改小导致逐行写错缓冲偏移。
         let r = ox.saturating_add(w);
         let b = oy.saturating_add(h);
-        let w = r.saturating_sub(ox).max(0);
-        let h = b.saturating_sub(oy).max(0);
         RasterClip {
             ox,
             oy,
@@ -295,8 +295,11 @@ impl RasterClip {
             r: i32::MIN,
             b: i32::MIN,
         };
-        for ly in 0..h {
-            let row = &m[ly as usize * w as usize..(ly as usize + 1) * w as usize];
+        let max_lx = ox.saturating_add(w).saturating_sub(ox).max(0) as usize;
+        let max_ly = oy.saturating_add(h).saturating_sub(oy).max(0);
+        for ly in 0..max_ly {
+            let row_start = ly as usize * w as usize;
+            let row = &m[row_start..row_start + max_lx];
             for (lx, &v) in row.iter().enumerate() {
                 if v != 0 {
                     let x = ox + lx as i32;
@@ -1534,6 +1537,51 @@ mod tests {
                     "pixel ({fx}, {fy}) mismatch"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn device_at_preserves_buffer_stride_near_i32_max() {
+        let ox = i32::MAX - 2;
+        let oy = 0_i32;
+        let (w, h) = (8_u32, 4_u32);
+        let clip = RasterClip::device_at(ox, oy, w, h);
+        assert_eq!(clip.w, 8);
+        assert_eq!(clip.h, 4);
+        assert_eq!(
+            clip.bounds,
+            IRect {
+                l: ox,
+                t: oy,
+                r: i32::MAX,
+                b: 4,
+            }
+        );
+        // 缓冲尺寸按真实跨距 w=8 校验：过小缓冲应拒绝，正常 8×4 缓冲按真实行跨距落盘且不串行。
+        let mut too_small = vec![0_u8; 2 * 4 * 4];
+        let fill = Paint::solid([10, 20, 30, 255], None);
+        assert!(draw_rect(
+            &mut too_small,
+            &clip,
+            [ox as f32, 0.0, i32::MAX as f32, 2.0],
+            &fill,
+            Transform::identity()
+        )
+        .is_err());
+
+        let mut pix = crate::test_pixmap::Pixmap::new(w, h).unwrap();
+        // 只在像素行 y=1、列 [ox, ox+2) 内绘制（使用平移把本地 [0,2)×[1,2) 映射到 (ox, 1)）。
+        draw_rect(
+            pix.data_mut(),
+            &clip,
+            [0.0, 1.0, 2.0, 2.0],
+            &fill,
+            Transform::from_translate(ox as f32, 0.0),
+        )
+        .unwrap();
+        // 第 0 行应全透明（若行跨距误缩成 2，第 1 行像素会串写到第 0 行列 2..4）。
+        for x in 0..w as usize {
+            assert_eq!(&pix.data()[x * 4..x * 4 + 4], &[0, 0, 0, 0]);
         }
     }
 }

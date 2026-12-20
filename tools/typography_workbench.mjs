@@ -70,7 +70,7 @@ function dedupSorted(values, tol = 1e-3) {
   const sorted = [...values].filter(Number.isFinite).sort((a, b) => a - b);
   const out = [];
   for (const v of sorted) {
-    if (!out.length || Math.abs(v - out[out.length - 1]) > tol) {
+    if (!out.length || Math.abs(v - out.at(-1)) > tol) {
       out.push(v);
     }
   }
@@ -83,14 +83,15 @@ function extractGlyphBaselines(displayListOrFrame) {
     return [];
   }
   const runs = [];
-  const items = Array.isArray(displayListOrFrame.items)
-    ? displayListOrFrame.items
-    : Array.isArray(displayListOrFrame.commands)
-      ? displayListOrFrame.commands
-      : [];
+  let items = [];
+  if (Array.isArray(displayListOrFrame.items)) {
+    items = displayListOrFrame.items;
+  } else if (Array.isArray(displayListOrFrame.commands)) {
+    items = displayListOrFrame.commands;
+  }
 
   for (const item of items) {
-    if (!item || item.op !== 'glyph_run') continue;
+    if (item?.op !== 'glyph_run') continue;
     const fontSize = Number.isFinite(item.font_size) ? item.font_size : 0;
     if (Number.isFinite(item.baseline_y)) {
       runs.push({ baselineY: item.baseline_y, fontSize });
@@ -290,7 +291,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     // 按 y 坐标（容差 2px）将同一容器内字素簇聚类成视觉行。
     const rawLines = [];
     for (const item of sorted) {
-      const last = rawLines[rawLines.length - 1];
+      const last = rawLines.at(-1);
       if (last && Math.abs(item.rect.y - last.anchorY) <= 2.0) {
         last.items.push(item);
       } else {
@@ -336,7 +337,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
             containerPath: bucket.path,
           });
         }
-        const last = nonSpaceItems[nonSpaceItems.length - 1];
+        const last = nonSpaceItems.at(-1);
         const lastRight = last.rect.x + last.rect.width;
         if (
           last !== first &&
@@ -663,7 +664,7 @@ function renderPanel(side, analysis, defaultLabel) {
  */
 export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排对比台', cases = [] } = {}) {
   if (!Array.isArray(cases)) {
-    throw new Error('renderWorkbenchHtml: cases 必须是数组');
+    throw new TypeError('renderWorkbenchHtml: cases 必须是数组');
   }
   const safeTitle = escapeHtml(title);
 
@@ -885,16 +886,16 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
 `;
 }
 
-const USAGE = `用法：
+const USAGE = String.raw`用法：
   模式 A（离线对比已导出的 fl-tree/2 JSON 与可选 PNG / Frame）：
-    node tools/typography_workbench.mjs --baseline-json <a.json> --publication-json <b.json> \\
-      [--baseline-frame <a.frame.json>] [--publication-frame <b.frame.json>] \\
-      [--baseline-png <a.png>] [--publication-png <b.png>] \\
+    node tools/typography_workbench.mjs --baseline-json <a.json> --publication-json <b.json> \
+      [--baseline-frame <a.frame.json>] [--publication-frame <b.frame.json>] \
+      [--baseline-png <a.png>] [--publication-png <b.png>] \
       [--title <报告标题>] [--case-name <用例名>] --out <report.html>
 
   模式 B（直接调用 fl-engine 双模式渲染并生成报告）：
-    node tools/typography_workbench.mjs --run-fl-engine <fl-engine可执行文件> --case <用例.html> \\
-      [--viewport 480x640] [--dpr 2] [--font-size 16] [--lang <bcp47>] \\
+    node tools/typography_workbench.mjs --run-fl-engine <fl-engine可执行文件> --case <用例.html> \
+      [--viewport 480x640] [--dpr 2] [--font-size 16] [--lang <bcp47>] \
       [--title <报告标题>] [--case-name <用例名>] --out <report.html>`;
 
 /** 解析命令行参数，返回结构化选项对象。 */

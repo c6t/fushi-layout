@@ -8,7 +8,9 @@
 //! - 仅本模块的必要指针/切片转换与跨线程 C 回调适配处局部允许 `unsafe`，其余代码继续受工作区
 //!   `unsafe_code = "deny"` 约束。
 
-use crate::{destroy, open, read, release, send, Failure, Part, ABI_MAJOR, ABI_MINOR, MAX_REQUEST};
+use crate::{
+    destroy, open_with, read, release, send, Failure, Part, ABI_MAJOR, ABI_MINOR, MAX_REQUEST,
+};
 use fl_host::{endpoint::PROTOCOL, ResourceKind, ResourceProvider};
 use std::{
     ffi::c_void,
@@ -279,9 +281,13 @@ pub unsafe extern "C" fn fl_session_open(
             let cb = unsafe { *callbacks };
             Arc::new(CProvider::from_callbacks(cb))
         };
-        let id = open(major, minor, provider.clone(), enable_scripts)?;
-        // 会话句柄尚未写回调用方，此时 arm 无竞态；后续销毁必然释放 `user_data`。
-        provider.arm();
+        // 将唯一 `Arc<CProvider>` 移交给工作线程，仅在工作线程启动后 arm，不在调用线程保留副本：
+        // - 打开失败时闭包在调用线程未 arm 即析构，绝不调用 `drop_data`；
+        // - 打开成功后工作线程独占唯一引用，确保 `drop_data` 在工作线程执行并早于 `fl_session_destroy` 返回完成。
+        let id = open_with(major, minor, enable_scripts, move || {
+            provider.arm();
+            provider
+        })?;
         // SAFETY: 同上，`out_session` 有效可写。
         unsafe { *out_session = id };
         Ok(())

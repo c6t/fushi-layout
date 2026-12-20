@@ -263,8 +263,13 @@ final class FlSession {
       });
 
   /// 位图由调用者持有。应用只应在成功换帧后释放旧图。
-  Future<FlRaster> load(String html, FlSettings view) =>
-      _render({'op': 'load', 'html': html, 'view': view.toJson()});
+  Future<FlRaster> load(String html, FlSettings view, {String? entry}) =>
+      _render({
+        'op': 'load',
+        'html': html,
+        'view': view.toJson(),
+        if (entry != null) 'entry': entry,
+      });
 
   /// 仅加载静态正文。单位总数与净化后的章节不符时拒绝替换当前帧。
   Future<FlRaster> loadChapter(String html, FlSettings view,
@@ -690,6 +695,7 @@ final class FlSession {
       String html, FlSettings view,
       {bool scripts = false,
       String? frameDocument,
+      String? entry,
       List<String> scriptPreloads = const []}) async {
     late final FlDiagnostics diagnostics;
     final page = await _render({
@@ -698,6 +704,7 @@ final class FlSession {
       'view': view.toJson(),
       'scripts': scripts,
       if (frameDocument != null) 'frame_document': frameDocument,
+      if (entry != null) 'entry': entry,
       if (scriptPreloads.isNotEmpty)
         'script_preloads': List<String>.of(scriptPreloads),
     }, validate: (page, data) {

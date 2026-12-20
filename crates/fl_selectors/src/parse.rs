@@ -337,16 +337,24 @@ impl Parser<'_> {
     fn attribute(&mut self, cur: &mut Cursor) -> PResult<AttrSelector> {
         cur.skip_ws();
         // 命名空间前缀：`*|a` 任意、`|a` 无命名空间（HTML 属性都无命名空间，等价于不写）。
-        if cur.peek() == Some('*') && cur.peek_at(1) == Some('|') && cur.peek_at(2) != Some('=') {
+        // 一旦已消费命名空间前缀，禁止再继续解析 `prefix|local` 防止接受畸形双前缀。
+        let has_ns = if cur.peek() == Some('*')
+            && cur.peek_at(1) == Some('|')
+            && cur.peek_at(2) != Some('=')
+        {
             cur.bump();
             cur.bump();
+            true
         } else if cur.peek() == Some('|') && cur.peek_at(1) != Some('=') {
             cur.bump();
-        }
+            true
+        } else {
+            false
+        };
         let Some(mut raw_name) = cur.try_ident() else {
             return err("属性选择器缺少属性名");
         };
-        if cur.peek() == Some('|') && cur.peek_at(1) != Some('=') {
+        if !has_ns && cur.peek() == Some('|') && cur.peek_at(1) != Some('=') {
             let prefix = raw_name;
             if !self.opts.namespaces.iter().any(|ns| ns == &prefix) {
                 return err("未声明的命名空间前缀");
@@ -861,5 +869,10 @@ mod tests {
         assert!(
             parse_selector_list(r#"div[epub|type="chapter"]"#, &ParseOptions::default()).is_err()
         );
+        // 畸形双命名空间前缀必须拒绝；带前缀的 `|=` 语言连字符匹配仍应合法。
+        assert!(parse_selector_list(r#"[*|epub|type="chapter"]"#, &opts).is_err());
+        assert!(parse_selector_list(r#"[|epub|type="chapter"]"#, &opts).is_err());
+        assert!(parse_selector_list(r#"[*|lang|="en"]"#, &opts).is_ok());
+        assert!(parse_selector_list(r#"[|lang|="en"]"#, &opts).is_ok());
     }
 }

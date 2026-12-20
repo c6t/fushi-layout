@@ -600,8 +600,9 @@ impl TreeSink for ArenaSink {
 }
 
 /// 将 `html5ever` 属性列表写入元素属性表：无前缀属性（如 SVG 2 `href`）优先于带前缀属性
-/// （如 `xlink:href`），避免后者覆盖前者；对外来元素上的 `xml:lang` 与 `xlink:href`，同时
-/// 保留带前缀全名并在无同名无前缀属性时回填本地名。
+/// （如 `xlink:href`），避免后者覆盖前者；带前缀外来属性保留 `prefix:local` 全名，
+/// 仅对 `xlink:href` 在缺少无前缀 `href` 时兼容回填本地名 `href`（避免 `xlink:type` 等
+/// 其他带前缀属性泄漏到无前缀属性名并误命中无前缀属性选择器）。
 fn insert_attrs(map: &mut BTreeMap<String, String>, attrs: Vec<Attribute>) {
     let mut prefixed = Vec::new();
     for a in attrs {
@@ -617,9 +618,13 @@ fn insert_attrs(map: &mut BTreeMap<String, String>, attrs: Vec<Attribute>) {
         }
     }
     for (prefix, local, value) in prefixed {
-        map.entry(format!("{prefix}:{local}"))
-            .or_insert_with(|| value.clone());
-        map.entry(local).or_insert(value);
+        let full = format!("{prefix}:{local}");
+        if prefix == "xlink" && local == "href" {
+            map.entry(full).or_insert_with(|| value.clone());
+            map.entry(local).or_insert(value);
+        } else {
+            map.entry(full).or_insert(value);
+        }
     }
 }
 
@@ -1170,6 +1175,35 @@ mod tests {
         let img_xlink = by_id(&dom, "img_xlink");
         assert_eq!(dom.attr(img_xlink, "href"), Some("legacy.png"));
         assert_eq!(dom.attr(img_xlink, "xlink:href"), Some("legacy.png"));
+    }
+
+    #[test]
+    fn prefixed_foreign_attrs_do_not_leak_to_unprefixed_names() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                @namespace xlink "http://www.w3.org/1999/xlink";
+                [type="simple"] { color: rgb(255, 0, 0); }
+                [xlink|type="simple"] { background-color: rgb(0, 128, 0); }
+            </style><svg><a id="lnk" xlink:type="simple" xlink:href="x.svg"></a></svg>"#,
+        );
+        let lnk = (0..dom.nodes.len())
+            .find(|&i| dom.attr(i, "id") == Some("lnk"))
+            .unwrap();
+        assert_eq!(dom.attr(lnk, "xlink:type"), Some("simple"));
+        assert_eq!(dom.attr(lnk, "type"), None);
+        assert_eq!(dom.attr(lnk, "xlink:href"), Some("x.svg"));
+        assert_eq!(dom.attr(lnk, "href"), Some("x.svg"));
+
+        // 选择器 `[type="simple"]` 不得误命中仅声明 `xlink:type="simple"` 的外来元素，
+        // 而显式声明命名空间的 `[xlink|type="simple"]` 应正确命中。
+        let mut fonts = crate::fonts::FontRegistry::new();
+        let engine =
+            crate::style::load_document_styles(&dom, std::path::Path::new("."), None, &mut fonts)
+                .unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 320.0, 240.0);
+        let st = &styles[&lnk];
+        assert_ne!(st.color, [255, 0, 0, 255]);
+        assert_eq!(st.background_color, [0, 128, 0, 255]);
     }
 
     #[test]

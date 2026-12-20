@@ -395,6 +395,9 @@ impl<'a> LayoutContext<'a> {
             LengthOrAuto::Percent(p) => self
                 .containing_block_definite_height(parent)
                 .map(|ph| ph * p / 100.0),
+            LengthOrAuto::Calc { percent, px } => self
+                .containing_block_definite_height(parent)
+                .map(|ph| (ph * percent / 100.0 + px).max(0.0)),
             // quirks：填满视口的 html / body 与百分比高度穿透（quirky_sizing.rs）。
             LengthOrAuto::Auto => return self.quirky_auto_height_percentage_base(parent),
             length => self.resolve_length_raw(length, None),
@@ -438,6 +441,9 @@ impl<'a> LayoutContext<'a> {
             LengthOrAuto::Percent(p) => self
                 .containing_block_definite_width(parent)
                 .map(|pw| pw * p / 100.0),
+            LengthOrAuto::Calc { percent, px } => self
+                .containing_block_definite_width(parent)
+                .map(|pw| (pw * percent / 100.0 + px).max(0.0)),
             length => self.resolve_length_raw(length, None),
         };
         specified.map(|w| Self::to_content_size(w, pl + pr + bl + br, ps.box_sizing))

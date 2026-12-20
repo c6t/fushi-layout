@@ -352,6 +352,7 @@ fn apply_svg_clip_path(clip: &usvg::ClipPath, ts: Transform, pixmap: &mut Pixmap
     clip_pixmap.fill(tiny_skia::Color::BLACK);
     draw_svg_clip_children(
         clip.root(),
+        tiny_skia::BlendMode::Clear,
         ts.pre_concat(clip.transform()),
         &mut clip_pixmap,
     );
@@ -363,7 +364,12 @@ fn apply_svg_clip_path(clip: &usvg::ClipPath, ts: Transform, pixmap: &mut Pixmap
     pixmap.apply_mask(&mask);
 }
 
-fn draw_svg_clip_children(group: &usvg::Group, ts: Transform, pixmap: &mut Pixmap) {
+fn draw_svg_clip_children(
+    group: &usvg::Group,
+    mode: tiny_skia::BlendMode,
+    ts: Transform,
+    pixmap: &mut Pixmap,
+) {
     for child in group.children() {
         match child {
             usvg::Node::Path(path) if path.is_visible() => {
@@ -376,11 +382,14 @@ fn draw_svg_clip_children(group: &usvg::Group, ts: Transform, pixmap: &mut Pixma
                 };
                 let mut paint = tiny_skia::Paint {
                     anti_alias: path.rendering_mode().use_shape_antialiasing(),
-                    blend_mode: tiny_skia::BlendMode::Clear,
+                    blend_mode: mode,
                     ..Default::default()
                 };
                 paint.set_color(tiny_skia::Color::BLACK);
                 pixmap.fill_path(path.data(), &paint, rule, ts, None);
+            }
+            usvg::Node::Text(text) => {
+                draw_svg_clip_children(text.flattened(), mode, ts, pixmap);
             }
             usvg::Node::Group(g) => {
                 let child_ts = ts.pre_concat(g.transform());
@@ -388,15 +397,22 @@ fn draw_svg_clip_children(group: &usvg::Group, ts: Transform, pixmap: &mut Pixma
                     let Some(mut sub) = Pixmap::new(pixmap.width(), pixmap.height()) else {
                         continue;
                     };
-                    draw_svg_clip_children(g, child_ts, &mut sub);
+                    // 嵌套带 `clip-path` 的子组先在透明画布上用 SourceOver 绘出自身形状再施加内层裁剪，
+                    // 再按当前层极性合入外层裁剪掩码（与 `resvg/src/clip.rs` 保持一致并避免重叠异或反消）。
+                    draw_svg_clip_children(g, tiny_skia::BlendMode::SourceOver, child_ts, &mut sub);
                     apply_svg_clip_path(sub_clip, child_ts, &mut sub);
+                    let compose_mode = if mode == tiny_skia::BlendMode::Clear {
+                        tiny_skia::BlendMode::DestinationOut
+                    } else {
+                        tiny_skia::BlendMode::SourceOver
+                    };
                     let paint = PixmapPaint {
-                        blend_mode: tiny_skia::BlendMode::Xor,
+                        blend_mode: compose_mode,
                         ..Default::default()
                     };
                     pixmap.draw_pixmap(0, 0, sub.as_ref(), &paint, Transform::identity(), None);
                 } else {
-                    draw_svg_clip_children(g, child_ts, pixmap);
+                    draw_svg_clip_children(g, mode, child_ts, pixmap);
                 }
             }
             _ => {}
@@ -1217,5 +1233,37 @@ mod tests {
             (center.red(), center.green(), center.blue(), center.alpha()),
             (20, 180, 60, 255)
         );
+    }
+
+    #[test]
+    fn svg_image_with_nested_clip_path_inside_clip_path_preserves_intersection() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut tile = Pixmap::new(4, 4).unwrap();
+        tile.fill(tiny_skia::Color::from_rgba8(20, 180, 60, 255));
+        let png_url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(tile.encode_png().unwrap())
+        );
+        // `usvg` 将 `<clipPath id="outer">` 内带 `clip-path="url(#inner)"` 的子图元封装为带
+        // `clip_path` 的子组 `Node::Group`。其有效区域为 `[4, 16) × [4, 16)` 与 `[0, 10) × [0, 20)`
+        // 的交集 `[4, 10) × [4, 16)`；不得被错误清零。
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><defs><clipPath id="inner"><rect x="4" y="4" width="12" height="12"/></clipPath><clipPath id="outer"><rect x="0" y="0" width="10" height="20" clip-path="url(#inner)"/></clipPath></defs><g clip-path="url(#outer)"><image width="20" height="20" href="{png_url}"/></g></svg>"#
+        );
+        let svg_url = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg));
+        let rendered = Image::from_data_url(&svg_url)
+            .unwrap()
+            .rasterize(20, 20)
+            .unwrap();
+        let inside = rendered.pixel(7, 10).unwrap();
+        assert_eq!(
+            (inside.red(), inside.green(), inside.blue(), inside.alpha()),
+            (20, 180, 60, 255),
+            "交集区域 [4,10)×[4,16) 内的像素应保留原位图颜色"
+        );
+        for (x, y) in [(2, 10), (12, 10), (7, 2), (7, 18)] {
+            let outside = rendered.pixel(x, y).unwrap();
+            assert_eq!(outside.alpha(), 0, "交集外部像素 ({x}, {y}) 应被裁剪为透明");
+        }
     }
 }

@@ -264,19 +264,86 @@ impl<'a> LayoutContext<'a> {
                             }
                             InlinePayload::RubyColumn {
                                 ruby_elem,
-                                rt_elem: Some(rt),
+                                base_items,
+                                rt_elem,
                                 rt_items,
+                                rtc_elem,
+                                rtc_items,
                                 ..
                             } => {
-                                if rt_items.is_empty() {
-                                    continue;
+                                let (rt_under, rtc_side) =
+                                    self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+                                // 计入基文自身字号与同侧着重号，与 `vertical_annotation_overflow` 保持一致。
+                                let mut base_emp_over = 0.0_f64;
+                                let mut base_emp_under = 0.0_f64;
+                                for base in base_items {
+                                    if !base.is_plain_text() || base.shaped_text.is_empty() {
+                                        continue;
+                                    }
+                                    let mut cur = base.owner_elem;
+                                    while cur != container_id {
+                                        if seen_boxes.insert(cur) {
+                                            let (o, u) = text_em_extent(self.style(cur));
+                                            nat_over = nat_over.max(o);
+                                            nat_under = nat_under.max(u);
+                                        }
+                                        match self.dom.node(cur).parent {
+                                            Some(p) => cur = p,
+                                            None => break,
+                                        }
+                                    }
+                                    let bs = self.style(base.owner_elem);
+                                    if bs.emphasis_mark().is_some()
+                                        && base.shaped_text.chars().next().is_some_and(
+                                            crate::style::emphasis_style::can_receive_emphasis,
+                                        )
+                                    {
+                                        let em_span = bs.font_size * 0.5;
+                                        if bs.emphasis_left {
+                                            base_emp_under = base_emp_under.max(em_span);
+                                        } else {
+                                            base_emp_over = base_emp_over.max(em_span);
+                                        }
+                                    }
                                 }
-                                let rt_span = self.style(*rt).font_size;
-                                if self.style(*ruby_elem).ruby_position == RubyPosition::Under {
-                                    ann_under = ann_under.max(rt_span);
-                                } else {
-                                    ann_over = ann_over.max(rt_span);
+                                let ann_span = |elem: NodeId, ann_items: &[InlineItem]| -> f64 {
+                                    let vis = visible_ruby_text(ann_items);
+                                    if vis.is_empty() {
+                                        return 0.0;
+                                    }
+                                    let ann_style = self.style(elem);
+                                    let mut span = ann_style.font_size;
+                                    if let Some(syl) = parse_vertical_bopomofo(base_items, vis) {
+                                        if syl
+                                            .tone
+                                            .is_some_and(crate::ruby::BopomofoTone::is_side_column)
+                                        {
+                                            span *=
+                                                1.0 + crate::ruby::BOPOMOFO_SIDE_TONE_WIDTH_RATIO;
+                                        }
+                                    }
+                                    span
+                                };
+                                let mut col_over = base_emp_over;
+                                let mut col_under = base_emp_under;
+                                if let Some(rt) = rt_elem {
+                                    let span = ann_span(*rt, rt_items);
+                                    if rt_under {
+                                        col_under += span;
+                                    } else {
+                                        col_over += span;
+                                    }
                                 }
+                                if let (Some(rtc), Some((rtc_under, _))) = (rtc_elem, rtc_side) {
+                                    let span = ann_span(*rtc, rtc_items);
+                                    if rtc_under {
+                                        col_under += span;
+                                    } else {
+                                        col_over += span;
+                                    }
+                                }
+                                ann_over = ann_over.max(col_over);
+                                ann_under = ann_under.max(col_under);
                             }
                             InlinePayload::Atomic { elem_id } => {
                                 if let Some(atom) = self.atomic_boxes.get(elem_id) {

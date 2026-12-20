@@ -796,7 +796,7 @@ impl LayoutContext<'_> {
         let mut max = grid_max.max(caption);
         let vertical = plan.writing_mode.is_vertical();
         let (length, _, _) = Self::inline_sizes(self.style(id), vertical);
-        if plan.fixed && matches!(length, LengthOrAuto::Percent(_)) {
+        if plan.fixed && matches!(length, LengthOrAuto::Percent(_) | LengthOrAuto::Calc { .. }) {
             max = px(TABLE_MAX);
         }
         (min - edges, max.max(min) - edges)

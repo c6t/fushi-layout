@@ -328,4 +328,73 @@ void main() {
       handle.dispose();
     }
   });
+
+  test('FlSession.load 与 loadResilient 按可选参数转发 entry 字段', () async {
+    final Map<String, dynamic> meta = jsonDecode(
+        File('example/assets/horizontal.json').readAsStringSync());
+    final String pngBase64 =
+        base64Encode(File('example/assets/horizontal.png').readAsBytesSync());
+    final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
+    final _RecordingTransport transport = _RecordingTransport((message) {
+      final Map<String, dynamic> request =
+          Map<String, dynamic>.from(message['request'] as Map<String, dynamic>);
+      sent.add(request);
+      final Map<String, dynamic> reply = <String, dynamic>{
+        'protocol': 1,
+        ...meta,
+        'revision': 0,
+        'png': pngBase64,
+      };
+      if (request['op'] == 'load_resilient') {
+        reply['diagnostics'] = <String, dynamic>{
+          'unknown_properties': 0,
+          'unsupported_values': 0,
+          'unknown_at_rules': 0,
+          'rejected_selectors': 0,
+          'resource_errors': 0,
+          'permission_denied': 0,
+          'script_errors': request['scripts'] == true ? 0 : null,
+          'static_fallback': false,
+        };
+      }
+      return reply;
+    });
+    final FlSession session = FlSession(transport);
+    addTearDown(session.close);
+    const FlSettings view = FlSettings();
+
+    final FlRaster r1 = await session.load('<p>a</p>', view);
+    addTearDown(r1.image.dispose);
+    final FlRaster r2 =
+        await session.load('<p>b</p>', view, entry: 'Text/ch1.xhtml');
+    addTearDown(r2.image.dispose);
+    final res1 = await session.loadResilient('<p>c</p>', view);
+    addTearDown(res1.page.image.dispose);
+    final res2 = await session.loadResilient('<p>d</p>', view,
+        scripts: true, entry: 'OEBPS/ch2.xhtml');
+    addTearDown(res2.page.image.dispose);
+
+    expect(sent.length, 4);
+    expect(sent[0]['op'], 'load');
+    expect(sent[0].containsKey('entry'), isFalse);
+    expect(sent[1]['op'], 'load');
+    expect(sent[1]['entry'], 'Text/ch1.xhtml');
+    expect(sent[2]['op'], 'load_resilient');
+    expect(sent[2].containsKey('entry'), isFalse);
+    expect(sent[3]['op'], 'load_resilient');
+    expect(sent[3]['entry'], 'OEBPS/ch2.xhtml');
+    expect(res2.diagnostics.scriptErrors, 0);
+  });
+}
+
+final class _RecordingTransport implements FlTransport {
+  _RecordingTransport(this._handler);
+  final Map<String, dynamic> Function(Map<String, dynamic>) _handler;
+
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> message) async =>
+      _handler(message);
+
+  @override
+  Future<void> close() async {}
 }

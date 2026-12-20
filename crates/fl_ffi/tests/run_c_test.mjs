@@ -30,7 +30,7 @@ if (process.platform === 'win32') {
   if (!existsSync(dll) || !existsSync(importLib)) {
     throw new Error(`找不到 ${dll} 或 ${importLib}，请先构建 cargo build -p fl_ffi`);
   }
-  const vswhere = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe';
+  const vswhere = String.raw`C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe`;
   if (!existsSync(vswhere)) throw new Error('找不到 vswhere.exe，无法定位 MSVC cl.exe');
   const vsPath = execFileSync(
     vswhere,
@@ -63,8 +63,8 @@ if (process.platform === 'win32') {
   }
   const exe = join(outDir, 'c_abi_test');
   const cc = process.env.CC || 'cc';
-  const rpath = isMac ? `-Wl,-rpath,${libDir}` : `-Wl,-rpath,${libDir}`;
-  const args = ['-std=c99', '-Wall', '-Wextra', '-Werror', `-I${includeDir}`, cSrc, libFile, rpath, '-lpthread', '-o', exe];
+  const rpath = `-Wl,-rpath,${libDir}`;
+  const args = ['-std=c11', '-Wall', '-Wextra', '-Werror', `-I${includeDir}`, cSrc, libFile, rpath, '-lpthread', '-o', exe];
   run(cc, args, { cwd: outDir });
   run(exe, [fontFixture], { cwd: outDir });
 }
