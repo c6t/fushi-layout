@@ -429,7 +429,8 @@ impl<'a> LayoutContext<'a> {
         is_bfc_root: bool,
         fixed_inline: Option<f64>,
     ) -> VerticalBlockResult {
-        let style = self.style(id).clone();
+        let mut style = self.style(id).clone();
+        style.resolve_box_percentages(containing_height);
         let saved = fixed_inline.map(|h| self.height_override.insert(id, h));
         let (content_w, content_h) = self.replaced_content_size(id, &style, containing_height);
         match saved {
@@ -483,7 +484,8 @@ impl<'a> LayoutContext<'a> {
         content_height_override: Option<f64>,
         parent_wm: WritingMode,
     ) -> VerticalBlockResult {
-        let style = self.style(id).clone();
+        let mut style = self.style(id).clone();
+        style.resolve_box_percentages(containing_height);
         if style.display == Display::None {
             self.box_rects.insert(
                 id,
@@ -906,11 +908,15 @@ impl<'a> LayoutContext<'a> {
                 (cursor_b, false)
             } else {
                 let cs = self.style(child);
-                let (child_start, _) = order_vertical_sides(is_lr, cs.margin[1], cs.margin[3]);
+                let (child_start, _) = order_vertical_sides(
+                    is_lr,
+                    cs.resolved_margin(1, content_height),
+                    cs.resolved_margin(3, content_height),
+                );
                 let start_bp = if is_lr {
-                    cs.border_width[3] + cs.padding[3]
+                    cs.border_width[3] + cs.resolved_padding(3, content_height)
                 } else {
-                    cs.border_width[1] + cs.padding[1]
+                    cs.border_width[1] + cs.resolved_padding(1, content_height)
                 };
                 let offset = if placed.is_empty() {
                     if has_start_barrier {
@@ -935,8 +941,11 @@ impl<'a> LayoutContext<'a> {
             let saved_end = self.vertical_annotation_end;
             if !is_none {
                 let child_style = self.style(child);
-                let (child_start, _) =
-                    order_vertical_sides(is_lr, child_style.margin[1], child_style.margin[3]);
+                let (child_start, _) = order_vertical_sides(
+                    is_lr,
+                    child_style.resolved_margin(1, content_height),
+                    child_style.resolved_margin(3, content_height),
+                );
                 // 独立格式化上下文同样不借用外部空白（同横排 `layout_block_children`）。
                 self.vertical_annotation_space =
                     if balance || self.establishes_independent_fc(child) {
@@ -1014,8 +1023,10 @@ impl<'a> LayoutContext<'a> {
             // 竖排 RTL 的行内起点在下方：子块贴住内容区底边。
             for &(child, _, _) in &placed {
                 let rect = self.box_rects[&child];
-                let dy =
-                    content_y + content_height - rect.height - self.style(child).margin[2] - rect.y;
+                let dy = content_y + content_height
+                    - rect.height
+                    - self.style(child).resolved_margin(2, content_height)
+                    - rect.y;
                 if dy.abs() > 1e-6 {
                     self.shift_subtree_y(child, dy);
                 }

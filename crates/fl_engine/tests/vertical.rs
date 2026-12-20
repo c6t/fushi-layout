@@ -143,7 +143,7 @@ fn ruby_and_body_share_vertical_glyph_origin() {
 
 #[test]
 #[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
-fn emphasis_rounds_the_derived_font_size_in_both_directions() {
+fn emphasis_preserves_exact_half_em_font_size_in_both_directions() {
     for mode in ["vertical-rl", "horizontal-tb"] {
         let output = render(&format!(
             r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
@@ -154,7 +154,7 @@ fn emphasis_rounds_the_derived_font_size_in_both_directions() {
             .display_list
             .items
             .iter()
-            .any(|cmd| { matches!(cmd, DisplayItem::GlyphRun { font_size: 8., .. }) }));
+            .any(|cmd| { matches!(cmd, DisplayItem::GlyphRun { font_size: 7.5, .. }) }));
     }
 }
 

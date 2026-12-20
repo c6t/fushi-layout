@@ -11,6 +11,7 @@ test('参考端平台决定后端', () => {
 });
 
 test('显式参数优先于环境变量，环境变量优先于参考端平台', () => {
+  assert.equal(resolveGlyphMetrics({ explicit: 'exact', env: 'freetype', referencePlatform: 'linux' }), 'exact');
   assert.equal(resolveGlyphMetrics({ explicit: 'directwrite', env: 'freetype', referencePlatform: 'linux' }), 'directwrite');
   assert.equal(resolveGlyphMetrics({ env: 'directwrite', referencePlatform: 'linux' }), 'directwrite');
   assert.equal(resolveGlyphMetrics({ env: '', referencePlatform: 'win32' }), 'directwrite');

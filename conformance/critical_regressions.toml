@@ -1,0 +1,700 @@
+# 关键 L2 / L3 回归清单（工作包 G7，见 docs/roadmap.md 与 docs/roadmap-governance.md）。
+#
+# 规则：
+# - 必须覆盖六类核心视觉与规范能力：正文（text）、图片（image）、裁剪（clip）、遮挡（occlusion）、竖排（vertical）、ruby；
+# - status = "pass" 的条目在所有登记的 variants 上均不得回退或漏跑，任一项失败或缺失即阻断 CI；
+# - status = "unpassed" 的条目单列追踪，同样必须被执行（漏跑即阻断），未通过时不阻断合并；
+#   当某条 unpassed 的全部登记 variants 转绿时，守卫会给出升级提示，经评审后改为 status = "pass"；
+# - 本文件受 .github/CODEOWNERS 保护，清单增删、组合缩减或状态降级须经 Maintainer 评审。
+
+[meta]
+schema = "fl-critical-regressions/1"
+baseline_commit = "b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705"
+baseline_run = "https://github.com/hajisensai/fushi-layout/actions/runs/50086989332"
+baseline_date = "2026-12-17"
+reference_env = "linux-x86_64 / Chrome for Testing 158.0.8127.88 / freetype / tiny-skia / core-3"
+required_categories = ["text", "image", "clip", "occlusion", "vertical", "ruby"]
+
+# ============================================================================
+# 1. 正文（text）
+# ============================================================================
+
+[[entries]]
+id = "L2/smoke/japanese/horizontal"
+category = "text"
+level = "L2"
+group = "smoke"
+case_id = "smoke/japanese/horizontal.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（日文横排基础正文）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/smoke/han-simplified/basic"
+category = "text"
+level = "L2"
+group = "smoke"
+case_id = "smoke/han-simplified/basic.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（简体中文基础正文）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/smoke/han-traditional/basic"
+category = "text"
+level = "L2"
+group = "smoke"
+case_id = "smoke/han-traditional/basic.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（繁体中文基础正文）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/smoke/latin/basic"
+category = "text"
+level = "L2"
+group = "smoke"
+case_id = "smoke/latin/basic.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（拉丁文基础正文）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/features/japanese/kinsoku"
+category = "text"
+level = "L2"
+group = "features"
+case_id = "features/japanese/kinsoku.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（日文禁则断行）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-text/word-break-keep-all-005"
+category = "text"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-text/word-break-keep-all-005"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（CJK word-break: keep-all 与 U+3000 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-text-decor/text-decoration-line"
+category = "text"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-text-decor/text-decoration-line"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（正文装饰线 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+# ============================================================================
+# 2. 图片（image）
+# ============================================================================
+
+[[entries]]
+id = "L2/regression/images-aspect-ratio-vertical-abspos-replaced"
+category = "image"
+level = "L2"
+group = "regression"
+case_id = "images-aspect-ratio-vertical-abspos-replaced.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（SVG img、内联 svg 与竖排替换元素比例）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/images-aspect-ratio-shrink-to-fit"
+category = "image"
+level = "L2"
+group = "regression"
+case_id = "images-aspect-ratio-shrink-to-fit.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（替换元素固有比例与 shrink-to-fit）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/quirks-sticky-images"
+category = "image"
+level = "L2"
+group = "regression"
+case_id = "quirks-sticky-images.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（图片与相邻正文混排不丢失）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/images-progressive-jpeg/horizontal"
+category = "image"
+level = "L2"
+group = "regression"
+case_id = "images-progressive-jpeg.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 2/2 pass（横排渐进式 JPEG 解码与光栅化）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/images-progressive-jpeg/vrl-dark"
+category = "image"
+level = "L2"
+group = "regression"
+case_id = "images-progressive-jpeg.html"
+variants = [
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+]
+status = "unpassed"
+owner = "@W1ght"
+baseline = "b4cf7a7: 0/1（DPR 3 深色竖排组合下存在 12,151 像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/images-object-fit"
+category = "image"
+level = "L2"
+group = "regression"
+case_id = "images-object-fit.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@W1ght"
+baseline = "b4cf7a7: 0/3（object-fit 重采样与 tiny-skia 像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+# ============================================================================
+# 3. 裁剪（clip）
+# ============================================================================
+
+[[entries]]
+id = "L2/regression/contain-size-layout/vrl-dark"
+category = "clip"
+level = "L2"
+group = "regression"
+case_id = "contain-size-layout.html"
+variants = [
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 1/1 pass（contain: paint 裁剪与布局包含）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/dict/mdx/iframe-content-box"
+category = "clip"
+level = "L2"
+group = "dict"
+case_id = "dict/mdx/iframe-content-box.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（iframe 子文档视口盒裁剪与边界）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/ruby-annotation-overflow"
+category = "clip"
+level = "L2"
+group = "regression"
+case_id = "ruby-annotation-overflow.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（注音溢出不误裁行盒）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/contain-size-layout/horizontal"
+category = "clip"
+level = "L2"
+group = "regression"
+case_id = "contain-size-layout.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@W1ght"
+baseline = "b4cf7a7: 0/2（横排组合存在 tiny-skia 字形/背景边缘像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/border-rounded-clip"
+category = "clip"
+level = "L2"
+group = "regression"
+case_id = "border-rounded-clip.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@W1ght"
+baseline = "b4cf7a7: 0/3（圆角内沿裁剪抗锯齿像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/dict/yomitan/clip-path-shapes"
+category = "clip"
+level = "L2"
+group = "dict"
+case_id = "dict/yomitan/clip-path-shapes.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 0/3（Yomitan clip-path 裁剪曲线边缘像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+# ============================================================================
+# 4. 遮挡（occlusion）
+# ============================================================================
+
+[[entries]]
+id = "L2/regression/position-inset-overconstrained"
+category = "occlusion"
+level = "L2"
+group = "regression"
+case_id = "position-inset-overconstrained.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（绝对定位盒边界与覆盖位置）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/float-stacking-and-shelves"
+category = "occlusion"
+level = "L2"
+group = "regression"
+case_id = "float-stacking-and-shelves.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（左右浮动避让与不重叠堆叠）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/dict/mdx/iframe-layout-contexts"
+category = "occlusion"
+level = "L2"
+group = "dict"
+case_id = "dict/mdx/iframe-layout-contexts.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（定位/浮动/多栏子框架层次与正文环绕）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-writing-modes/abs-pos-border-offset-001"
+category = "occlusion"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-writing-modes/abs-pos-border-offset-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@W1ght"
+baseline = "b4cf7a7: 3/3 pass（跨书写模式绝对定位偏移与遮盖 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-ruby/ruby-with-floats-001"
+category = "occlusion"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-ruby/ruby-with-floats-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（ruby 与浮动共存不互相遮挡 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/stacking-contexts"
+category = "occlusion"
+level = "L2"
+group = "regression"
+case_id = "stacking-contexts.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@W1ght"
+baseline = "b4cf7a7: 0/3（层叠上下文与附录 E 绘制序 tiny-skia 像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+# ============================================================================
+# 5. 竖排（vertical）
+# ============================================================================
+
+[[entries]]
+id = "L2/regression/orthogonal-horizontal-in-vertical"
+category = "vertical"
+level = "L2"
+group = "regression"
+case_id = "orthogonal-horizontal-in-vertical.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（竖排容器内正交横排块）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/features/han-simplified/vertical/horizontal-variants"
+category = "vertical"
+level = "L2"
+group = "features"
+case_id = "features/han-simplified/vertical.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 2/2 pass（简体中文竖排标点与注音）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-writing-modes/text-orientation-020"
+category = "vertical"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-writing-modes/text-orientation-020"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（竖排中日英混排 text-orientation WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-writing-modes/text-combine-upright-layout-rules-001"
+category = "vertical"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-writing-modes/text-combine-upright-layout-rules-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（纵中横 text-combine-upright WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-text-decor/line-through-vertical"
+category = "vertical"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-text-decor/line-through-vertical"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（竖排删除线 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/smoke/japanese/vertical"
+category = "vertical"
+level = "L2"
+group = "smoke"
+case_id = "smoke/japanese/vertical.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 0/3（日文竖排冒烟 tiny-skia 光栅像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/features/han-simplified/vertical/vrl-dark"
+category = "vertical"
+level = "L2"
+group = "features"
+case_id = "features/han-simplified/vertical.html"
+variants = [
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+]
+status = "unpassed"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 0/1（DPR 3 深色竖排组合存在 1,799 像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-writing-modes/available-size-001"
+category = "vertical"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-writing-modes/available-size-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@W1ght"
+baseline = "b4cf7a7: 0/3（参考页白色边框与 1ch 定点取整差异，见 docs/conformance.md，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+# ============================================================================
+# 6. ruby
+# ============================================================================
+
+[[entries]]
+id = "L2/features/japanese/ruby"
+category = "ruby"
+level = "L2"
+group = "features"
+case_id = "features/japanese/ruby.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（日文横排 ruby 注音）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/features/han-simplified/ruby"
+category = "ruby"
+level = "L2"
+group = "features"
+case_id = "features/han-simplified/ruby.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（简体中文 ruby 注音）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/regression/breakable-ruby-column-ja"
+category = "ruby"
+level = "L2"
+group = "regression"
+case_id = "breakable-ruby-column-ja.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（可折行日文注音列）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-ruby/ruby-align-001"
+category = "ruby"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-ruby/ruby-align-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（ruby-align 对齐 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-ruby/ruby-bidi-001"
+category = "ruby"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-ruby/ruby-bidi-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（RTL 双向 ruby WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-text-decor/ruby-text-decoration-01"
+category = "ruby"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-text-decor/ruby-text-decoration-01"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 3/3 pass（ruby 装饰线 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-text-decor/text-emphasis-position-property-001/vrl-dark"
+category = "ruby"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-text-decor/text-emphasis-position-property-001"
+variants = [
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+]
+status = "pass"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 1/1 pass（竖排深色着重号位置 WPT）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L2/features/japanese/vertical-ruby"
+category = "ruby"
+level = "L2"
+group = "features"
+case_id = "features/japanese/vertical-ruby.html"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 0/3（日文竖排 ruby 的 tiny-skia 光栅像素差，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
+
+[[entries]]
+id = "L3/wpt/css-text-decor/text-emphasis-position-property-001/horizontal"
+category = "ruby"
+level = "L3"
+group = "wpt"
+case_id = "wpt/css-text-decor/text-emphasis-position-property-001"
+variants = [
+  "w360-h640-dpr2-f16-lhnormal-hor-light-s1",
+  "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
+]
+status = "unpassed"
+owner = "@hajisensai"
+baseline = "b4cf7a7: 0/2（着重号字号裁定，见 docs/wpt-emphasis-decision.md，单列追踪）"
+repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"

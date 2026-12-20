@@ -837,7 +837,7 @@ impl LoadedFont {
             })
             .filter(|&(a, d)| a > 0.0 && d >= 0.0)
             .unwrap_or((raw_asc, raw_desc));
-        let size = f64::from((font_size as f32 * 100.0).floor()) / 100.0;
+        let size = cached_font_size(font_size);
         let em = crate::text::snap_layout_unit(size);
         let em_ascent = if a + d > 0.0 {
             crate::text::snap_layout_unit(a * size / (a + d))
@@ -856,6 +856,65 @@ impl LoadedFont {
             typo_ascent,
             typo_descent,
         }
+    }
+
+    /// 读取字体 `OS/2` 表的 `sxHeight`（若缺失或非正则回退测 `'x'` 字形包围盒 `y_max`）
+    /// 除以 `units_per_em`，供中西文混排计算从属西文字体的视觉字高比。
+    pub fn x_height_ratio(&self) -> Option<f64> {
+        let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+        let upem = f64::from(face.units_per_em());
+        if upem <= 0.0 {
+            return None;
+        }
+        let height = face.x_height().filter(|&h| h > 0).or_else(|| {
+            face.glyph_bounding_box(face.glyph_index('x')?)
+                .map(|rect| rect.y_max)
+        })?;
+        (height > 0).then(|| f64::from(height) / upem)
+    }
+
+    /// 读取表意参考字形 `'水'`（U+6C34）或 `'〇'`（U+3007）的水平前进除以 `units_per_em`。
+    /// 字体不含上述表意字形或前进非正时返回 `None`。
+    pub fn ideographic_em_ratio(&self) -> Option<f64> {
+        let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+        let upem = f64::from(face.units_per_em());
+        if upem <= 0.0 {
+            return None;
+        }
+        for ch in ['\u{6C34}', '\u{3007}'] {
+            if let Some(advance) = face
+                .glyph_index(ch)
+                .filter(|g| g.0 != 0)
+                .and_then(|gid| face.glyph_hor_advance(gid))
+                .filter(|&a| a > 0)
+            {
+                return Some(f64::from(advance) / upem);
+            }
+        }
+        None
+    }
+
+    /// 跨脚本字体视觉字高协调比例。
+    ///
+    /// 当 `primary` 是表意主字体（含有效 [`Self::ideographic_em_ratio`]）而 `self` 是回退西文字体
+    /// （不含 `'水'` 但有有效 [`Self::x_height_ratio`]），且两者 `x_height_ratio` 均有效时，
+    /// 按 `(primary_x_ratio / self_x_ratio).clamp(0.85, 1.15)` 给出温和的视觉字高协调比例；
+    /// 无法比较或不适用时返回 `1.0`。
+    pub fn harmonized_scale_to(&self, primary: &LoadedFont) -> f64 {
+        if Arc::ptr_eq(&self.data, &primary.data) && self.face_index == primary.face_index {
+            return 1.0;
+        }
+        if primary.ideographic_em_ratio().is_none() || self.has_glyph('\u{6C34}') {
+            return 1.0;
+        }
+        let (Some(primary_x), Some(self_x)) = (primary.x_height_ratio(), self.x_height_ratio())
+        else {
+            return 1.0;
+        };
+        if !primary_x.is_finite() || !self_x.is_finite() || primary_x <= 0.0 || self_x <= 0.0 {
+            return 1.0;
+        }
+        (primary_x / self_x).clamp(0.85, 1.15)
     }
 
     /// 字体 cmap 是否含字符 `ch`。
@@ -1123,10 +1182,16 @@ pub(crate) fn source_family_key(family: &str) -> String {
 /// `FontBuilder::SetSize` 把指定字号截到它，过大的字号会让部分平台的字体栈崩溃。
 pub const MAXIMUM_ALLOWED_FONT_SIZE: f32 = 10000.0;
 
-/// Blink 字体缓存把有效字号截断到百分之一 CSS px。行盒度量和整形须命中同一个尺寸。
-/// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
-/// 字号先截到 [`MAXIMUM_ALLOWED_FONT_SIZE`]，`× 100` 不会溢出成无穷。
+/// 有效字号规范化（CSS px）。
+/// - 默认 `Exact` 度量后端保留完整双精度字号，仅钳制到 `[0, MAXIMUM_ALLOWED_FONT_SIZE]`；
+/// - 归档浏览器对照后端（`DirectWrite` / `FreeType`）模拟 Blink 字体缓存按百分之一 CSS px 向下截断。
 pub fn cached_font_size(px: f64) -> f64 {
+    if px.is_nan() || px <= 0.0 {
+        return 0.0;
+    }
+    if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+        return px.min(f64::from(MAXIMUM_ALLOWED_FONT_SIZE));
+    }
     let px = (px as f32).min(MAXIMUM_ALLOWED_FONT_SIZE);
     f64::from((px * 100.0).floor()) / 100.0
 }
@@ -1242,14 +1307,29 @@ mod tests {
     }
 
     #[test]
-    fn font_cache_truncates_after_single_precision_scaling() {
-        assert_eq!(cached_font_size(14.0 * 1.2), 16.79);
-        assert_eq!(cached_font_size(14.375), 14.37);
-        assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
-        assert_eq!(cached_font_size(20.0), 20.0);
-        // 超大字号截到 Blink 上限，不溢出成无穷。
-        assert_eq!(cached_font_size(1e36), 10000.0);
-        assert_eq!(cached_font_size(f64::INFINITY), 10000.0);
+    fn font_cache_preserves_exact_precision_by_default_and_truncates_in_legacy_backends() {
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::Exact,
+            || {
+                assert_eq!(cached_font_size(14.0 * 1.2), 14.0 * 1.2);
+                assert_eq!(cached_font_size(14.375), 14.375);
+                assert_eq!(cached_font_size(17.5 * 0.5), 8.75);
+                assert_eq!(cached_font_size(1e36), 10000.0);
+                assert_eq!(cached_font_size(f64::INFINITY), 10000.0);
+            },
+        );
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+            || {
+                assert_eq!(cached_font_size(14.0 * 1.2), 16.79);
+                assert_eq!(cached_font_size(14.375), 14.37);
+                assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
+                assert_eq!(cached_font_size(20.0), 20.0);
+                // 超大字号截到上限，不溢出成无穷。
+                assert_eq!(cached_font_size(1e36), 10000.0);
+                assert_eq!(cached_font_size(f64::INFINITY), 10000.0);
+            },
+        );
     }
 
     #[test]
@@ -1503,5 +1583,138 @@ mod tests {
                 .han_kerning_data(false, Some("en"))
                 .has_alternate_spacing
         );
+    }
+
+    /// 查找 SFNT 表目录中指定标签的 `(offset, length)`。
+    fn sfnt_table_range(sfnt: &[u8], tag: &[u8; 4]) -> (usize, usize) {
+        let count = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+        for table in sfnt[12..].chunks_exact(16).take(count) {
+            if &table[..4] == tag {
+                let offset = u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
+                let length = u32::from_be_bytes(table[12..16].try_into().unwrap()) as usize;
+                return (offset, length);
+            }
+        }
+        panic!("SFNT 缺少表 {:?}", std::str::from_utf8(tag));
+    }
+
+    /// 改写 SFNT `OS/2` 表的 `sxHeight`（version ≥ 2，位于表内偏移 86..88）。
+    fn patch_os2_x_height(sfnt: &mut [u8], sx_height: i16) {
+        let (offset, length) = sfnt_table_range(sfnt, b"OS/2");
+        assert!(length >= 88);
+        sfnt[offset + 86..offset + 88].copy_from_slice(&sx_height.to_be_bytes());
+    }
+
+    /// 将 SFNT 表目录中指定标签重命名为 `replacement`（保持目录字母序不变）。
+    fn rename_sfnt_table(sfnt: &mut [u8], tag: &[u8; 4], replacement: &[u8; 4]) {
+        let count = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+        for table in sfnt[12..].chunks_exact_mut(16).take(count) {
+            if &table[..4] == tag {
+                table[..4].copy_from_slice(replacement);
+                return;
+            }
+        }
+        panic!("SFNT 缺少表 {:?}", std::str::from_utf8(tag));
+    }
+
+    /// 将 cmap format 4 中恰好覆盖单码位 `from` 的段移到 `to`（保持段表有序，使 `from` 缺字）。
+    fn shift_cmap_single_codepoint(sfnt: &mut [u8], from: u16, to: u16) {
+        let (offset, length) = sfnt_table_range(sfnt, b"cmap");
+        let cmap = &mut sfnt[offset..offset + length];
+        let sub_offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize;
+        let sub = &mut cmap[sub_offset..];
+        assert_eq!(u16::from_be_bytes([sub[0], sub[1]]), 4);
+        let seg_count = usize::from(u16::from_be_bytes([sub[6], sub[7]])) / 2;
+        for i in 0..seg_count {
+            let end_at = 14 + 2 * i;
+            let start_at = 16 + 2 * seg_count + 2 * i;
+            let end = u16::from_be_bytes([sub[end_at], sub[end_at + 1]]);
+            let start = u16::from_be_bytes([sub[start_at], sub[start_at + 1]]);
+            if start == from && end == from {
+                sub[end_at..end_at + 2].copy_from_slice(&to.to_be_bytes());
+                sub[start_at..start_at + 2].copy_from_slice(&to.to_be_bytes());
+                return;
+            }
+        }
+        panic!("cmap 中未找到单码位段 U+{from:04X}");
+    }
+
+    /// 改写 SFNT `hmtx` 表中指定字形的水平前进宽度。
+    fn patch_hmtx_advance(sfnt: &mut [u8], glyph_id: u16, advance: u16) {
+        let (offset, length) = sfnt_table_range(sfnt, b"hmtx");
+        let at = usize::from(glyph_id) * 4;
+        assert!(at + 2 <= length);
+        sfnt[offset + at..offset + at + 2].copy_from_slice(&advance.to_be_bytes());
+    }
+
+    #[test]
+    fn cross_script_metric_ratios_and_harmonized_scale_bounds() {
+        let base_sfnt =
+            decode_checked(include_bytes!("../tests/corpus/assets/ahem.woff").to_vec()).unwrap();
+        let make_font = |bytes: Vec<u8>| LoadedFont::device_face(Arc::new(bytes), 0).unwrap();
+
+        // Ahem 原始 upem=1000、OS/2 sxHeight=800、'水'/'〇' 前进均为 1000。
+        let base = make_font(base_sfnt.clone());
+        assert_eq!(base.x_height_ratio(), Some(0.8));
+        assert_eq!(base.ideographic_em_ratio(), Some(1.0));
+
+        // OS/2 的 sxHeight 非正或表缺失时，回退到 'x' 字形包围盒 y_max / upem（800 / 1000）。
+        let mut zero_sx = base_sfnt.clone();
+        patch_os2_x_height(&mut zero_sx, 0);
+        assert_eq!(make_font(zero_sx).x_height_ratio(), Some(0.8));
+
+        let mut no_os2 = base_sfnt.clone();
+        rename_sfnt_table(&mut no_os2, b"OS/2", b"NO02");
+        assert_eq!(make_font(no_os2).x_height_ratio(), Some(0.8));
+
+        // 缺 '水' 但含 '〇' 时，ideographic_em_ratio 回退读取 '〇' 的水平前进。
+        let mut only_zero = base_sfnt.clone();
+        shift_cmap_single_codepoint(&mut only_zero, 0x6C34, 0x6C35);
+        let zero_gid = ttf_parser::Face::parse(&only_zero, 0)
+            .unwrap()
+            .glyph_index('\u{3007}')
+            .unwrap()
+            .0;
+        patch_hmtx_advance(&mut only_zero, zero_gid, 900);
+        let only_zero_font = make_font(only_zero);
+        assert!(!only_zero_font.has_glyph('\u{6C34}'));
+        assert_eq!(only_zero_font.ideographic_em_ratio(), Some(0.9));
+
+        // 表意主字体（含 '水'，x_height_ratio = 0.54）与西文回退字体（不含 '水' / '〇'）。
+        let mut primary_bytes = base_sfnt.clone();
+        patch_os2_x_height(&mut primary_bytes, 540);
+        let primary = make_font(primary_bytes);
+        assert_eq!(primary.x_height_ratio(), Some(0.54));
+
+        let make_latin = |sx_height: i16| {
+            let mut bytes = base_sfnt.clone();
+            patch_os2_x_height(&mut bytes, sx_height);
+            shift_cmap_single_codepoint(&mut bytes, 0x6C34, 0x6C35);
+            shift_cmap_single_codepoint(&mut bytes, 0x3007, 0x3008);
+            make_font(bytes)
+        };
+
+        // 区间内按 primary_x / self_x 精确协调（0.54 / 0.50 = 1.08）。
+        let latin_mid = make_latin(500);
+        assert_eq!(latin_mid.ideographic_em_ratio(), None);
+        assert_eq!(latin_mid.x_height_ratio(), Some(0.5));
+        assert!((latin_mid.harmonized_scale_to(&primary) - 1.08).abs() < 1e-12);
+
+        // 超过上限时钳制到 1.15（0.54 / 0.35 ≈ 1.543 → 1.15）。
+        let latin_small_x = make_latin(350);
+        assert_eq!(latin_small_x.harmonized_scale_to(&primary), 1.15);
+
+        // 低于下限时钳制到 0.85（0.54 / 0.75 = 0.72 → 0.85）。
+        let latin_large_x = make_latin(750);
+        assert_eq!(latin_large_x.harmonized_scale_to(&primary), 0.85);
+
+        // 主字体不含表意字形时不做协调，返回 1.0。
+        assert_eq!(latin_small_x.harmonized_scale_to(&latin_mid), 1.0);
+        // 回退字体含 '水' 或与主字体相同时返回 1.0。
+        let mut other_cjk_bytes = base_sfnt.clone();
+        patch_os2_x_height(&mut other_cjk_bytes, 500);
+        let other_cjk = make_font(other_cjk_bytes);
+        assert_eq!(other_cjk.harmonized_scale_to(&primary), 1.0);
+        assert_eq!(primary.harmonized_scale_to(&primary), 1.0);
     }
 }

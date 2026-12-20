@@ -1,23 +1,24 @@
-//! CSS Ruby 探出与相邻文本的配合，对齐 Blink `ruby_utils.cc`：
-//! - `GetOverhang`：按 `ruby-align` 与 `ruby-overhang` 求首尾探出上限，`spaces` 只探入相邻的
-//!   空格分隔符与可挤压的中日韩标点；
-//! - `CanApplyStartOverhang` / `CommitPendingEndOverhang`：相邻文本字号更大、或相邻文本带着重号且
-//!   与注音同侧时不探出。
+//! CSS Ruby 探出与相邻文本的配合，遵循 JLREQ §3.3.7 与 CSS Ruby 1：
+//! - `ruby-overhang: none`：完全禁止向相邻文本探出；
+//! - `ruby-overhang: spaces`：只探入相邻的空格分隔符与可挤压的中日韩标点；
+//! - `ruby-overhang: auto`：按 `ruby-align` 与精确注音半字宽求探出上限，允许向假名、空格及可挤压约物探出，
+//!   **严格禁止探入相邻汉字（`cl-19`）**，且相邻文本字号更大或带着重号与注音同侧时不探出。
 //!
 //! Blink 的相邻「项」是整段同样式文本（`kText`）或控制字符（`kControl`，制表符与零宽空格）。本引擎
 //! 的行内项按字素簇切分，这里把同一元素的连续文本字素簇合并为一个 `kText` 项。
 
 use super::tab_stops::is_preserved_tab;
 use super::{
-    ceil_layout_unit, floor_layout_unit, InlineItem, InlinePayload, LayoutContext, NodeId,
-    ParagraphContext, RubyPosition,
+    ceil_layout_unit, floor_layout_unit, parse_vertical_bopomofo, visible_ruby_text, InlineItem,
+    InlinePayload, LayoutContext, NodeId, ParagraphContext, RubyPosition,
 };
-use crate::ruby::{compute_ruby_overhang, css_pixel_size, ruby_expansion_gap};
+use crate::ruby::{compute_ruby_overhang, ruby_expansion_gap};
 use crate::style::{ComputedStyle, Direction, RubyAlign, RubyOverhang, TextSpacingTrim};
 use crate::text::{
     can_trim_han_kerning_close, can_trim_han_kerning_open, is_space_for_ruby_overhang,
     maybe_han_kerning_middle,
 };
+use icu_properties::{maps, Script};
 
 /// Blink `kHanKerningHalf` / `kHanKerningQuarter`。
 const HAN_KERNING_HALF: f64 = 0.5;
@@ -97,10 +98,19 @@ fn emphasis_on_ruby_side(ruby: &ComputedStyle, text: &ComputedStyle) -> bool {
     emphasis_under == (ruby.ruby_position == RubyPosition::Under)
 }
 
+/// JLREQ §3.3.7 禁止被 Ruby 注音探入的汉字类别（`cl-19`，含汉字叠字符 `々`、〆、〇、〻）。
+fn is_jlreq_han_ideograph(ch: char) -> bool {
+    maps::script().get(ch) == Script::Han
+        || matches!(ch, '\u{3005}' | '\u{3006}' | '\u{3007}' | '\u{303B}')
+}
+
 impl LayoutContext<'_> {
     /// 求 ruby 柱的（首端, 末端）探出量。调用方已确认注音宽于基文。
     pub(super) fn ruby_column_overhang(&self, q: &RubyOverhangQuery<'_>) -> (f64, f64) {
         let ruby_style = self.style(q.ruby_elem);
+        if ruby_style.ruby_overhang == RubyOverhang::None {
+            return (0.0, 0.0);
+        }
         let inset = ruby_base_inset(q.base_items, q.space);
         let spaces = ruby_style.ruby_overhang == RubyOverhang::Spaces;
         let (start, end) = if spaces {
@@ -210,7 +220,7 @@ impl LayoutContext<'_> {
             return (0.0, 0.0);
         }
         // 只有注音行宽等于柱宽时才有注音半字宽；为零时不探出。
-        let half = (css_pixel_size(q.rt_font_size) / 2.0).floor();
+        let half = q.rt_font_size.max(0.0) * 0.5;
         if half <= 0.0 {
             return (0.0, 0.0);
         }
@@ -300,7 +310,7 @@ impl LayoutContext<'_> {
                 } else {
                     Self::next_char_after(items, end)
                 };
-                let font_size = css_pixel_size(self.style(last.owner_elem).font_size);
+                let font_size = self.style(last.owner_elem).font_size.max(0.0);
                 if self.can_trim_close_at(last, advances[k - 1], next, q.vertical) {
                     kerning = floor_layout_unit(font_size * HAN_KERNING_HALF);
                 } else if last
@@ -387,15 +397,111 @@ impl LayoutContext<'_> {
         0.0
     }
 
+    /// JLREQ §3.3.6 熟语注音（Jukugo Ruby）：当 `sibling` 是与当前柱同属一个 `ruby_elem` 的兄弟
+    /// `RubyColumn` 且处于 `Exact` 模式时，返回该兄弟柱面向当前柱一侧可借用的富余空间（`Some(slack)`）。
+    /// 非 `Exact` 模式、非兄弟柱或分属不同 `<ruby>` 元素时返回 `None`。
+    fn jukugo_sibling_slack(
+        &self,
+        sibling: &InlineItem,
+        ruby_elem: NodeId,
+        vertical: bool,
+        borrow_from_end_side: bool,
+    ) -> Option<f64> {
+        if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            return None;
+        }
+        let InlinePayload::RubyColumn {
+            ruby_elem: sib_ruby,
+            base_items: sib_base,
+            rt_elem: sib_rt_elem,
+            rt_items: sib_rt,
+            rtc_elem: sib_rtc_elem,
+            rtc_items: sib_rtc,
+            ..
+        } = &sibling.payload
+        else {
+            return None;
+        };
+        if *sib_ruby != ruby_elem {
+            return None;
+        }
+        let sib_base_nat: f64 = self
+            .shape_ruby_run(sib_base, vertical)
+            .advances
+            .iter()
+            .sum();
+        if sib_base_nat <= 0.0 {
+            return Some(0.0);
+        }
+        let vis_rt = visible_ruby_text(sib_rt);
+        let vis_rtc = visible_ruby_text(sib_rtc);
+        let sib_ruby_style = self.style(*sib_ruby);
+        let base_fs = sib_ruby_style.font_size;
+        let ann_nat = |elem: Option<NodeId>, vis: &[InlineItem]| -> f64 {
+            if vis.is_empty() {
+                return 0.0;
+            }
+            if vertical {
+                if let Some(syl) = parse_vertical_bopomofo(sib_base, vis) {
+                    let ann_fs = elem.map_or(base_fs * 0.5, |id| self.style(id).font_size);
+                    let ann_w = elem
+                        .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
+                        .unwrap_or(ann_fs);
+                    return crate::ruby::layout_bopomofo_vertical(
+                        &syl,
+                        sib_base_nat,
+                        ann_fs,
+                        ann_w,
+                    )
+                    .total_height;
+                }
+            }
+            self.shape_ruby_run(vis, vertical).advances.iter().sum()
+        };
+        let sib_ann_nat = ann_nat(*sib_rt_elem, vis_rt).max(ann_nat(*sib_rtc_elem, vis_rtc));
+        if vis_rt.is_empty()
+            && vis_rtc.is_empty()
+            && sib_base
+                .iter()
+                .any(|b| emphasis_on_ruby_side(sib_ruby_style, self.style(b.owner_elem)))
+        {
+            return Some(0.0);
+        }
+        let total_slack = (sib_base_nat - sib_ann_nat).max(0.0);
+        let sib_align =
+            sib_rt_elem.map_or(sib_ruby_style.ruby_align, |id| self.style(id).ruby_align);
+        let side_slack = match sib_align {
+            RubyAlign::Start => {
+                if borrow_from_end_side {
+                    total_slack
+                } else {
+                    0.0
+                }
+            }
+            RubyAlign::SpaceBetween => 0.0,
+            RubyAlign::Center | RubyAlign::SpaceAround => total_slack * 0.5,
+        };
+        Some(floor_layout_unit(side_slack))
+    }
+
     /// Blink `CanApplyStartOverhang`：前一项须为文本（`spaces` 时控制字符也可），字号不大于 ruby，
     /// 着重号不在注音同侧；`spaces` 还要求前一字符是空格、可挤压的闭标点或居中标点，
     /// 其余模式把探出量限制在前一文本项宽度的一半以内。
+    /// `Exact` 模式下若前一项为同属一个 `<ruby>` 的兄弟柱，按 JLREQ §3.3.6 熟语注音规则借用其富余空间。
     fn apply_start_overhang(&self, q: &RubyOverhangQuery<'_>, start: f64, spaces: bool) -> f64 {
-        if start <= 0.0 || !q.is_first_in_ruby || q.idx == 0 {
+        if start <= 0.0 || q.idx == 0 {
             return 0.0;
         }
         let items = q.line_items;
         let prev = &items[q.idx - 1];
+        if !spaces {
+            if let Some(slack) = self.jukugo_sibling_slack(prev, q.ruby_elem, q.vertical, true) {
+                return start.min(slack);
+            }
+        }
+        if !q.is_first_in_ruby {
+            return 0.0;
+        }
         if spaces && is_control(prev) {
             return start;
         }
@@ -404,9 +510,19 @@ impl LayoutContext<'_> {
         }
         let ruby_style = self.style(q.ruby_elem);
         let prev_style = self.style(prev.owner_elem);
-        if css_pixel_size(prev_style.font_size) > css_pixel_size(ruby_style.font_size)
+        if prev_style.font_size.max(0.0) > ruby_style.font_size.max(0.0)
             || emphasis_on_ruby_side(ruby_style, prev_style)
         {
+            return 0.0;
+        }
+        if !spaces
+            && prev
+                .shaped_text
+                .chars()
+                .next_back()
+                .is_some_and(is_jlreq_han_ideograph)
+        {
+            // JLREQ §3.3.7：严禁注音探入前邻汉字，避免造成相邻汉字误读。
             return 0.0;
         }
         let begin = Self::text_run_start(items, q.idx - 1);
@@ -437,21 +553,40 @@ impl LayoutContext<'_> {
     fn end_neighbor_allows(&self, q: &RubyOverhangQuery<'_>, text: &InlineItem) -> bool {
         let ruby_style = self.style(q.ruby_elem);
         let text_style = self.style(text.owner_elem);
-        css_pixel_size(ruby_style.font_size) >= css_pixel_size(text_style.font_size)
+        ruby_style.font_size.max(0.0) >= text_style.font_size.max(0.0)
             && !emphasis_on_ruby_side(ruby_style, text_style)
     }
 
-    /// Blink `CommitPendingEndOverhang`（`auto`）：只由紧随其后的文本项提交，
-    /// 探出量不超过该文本项宽度的一半；控制字符不提交。
+    /// `ruby-overhang: auto` 末端探出提交：只由紧随其后的非汉字文本项提交，
+    /// 探出量不超过该文本项宽度的一半；控制字符与汉字（JLREQ §3.3.7）不提交。
+    /// `Exact` 模式下若本行紧随其后的是同属一个 `<ruby>` 的兄弟柱，按 JLREQ §3.3.6 借用其富余空间；
+    /// 跨行折断后本行末尾不再存在该兄弟柱，自动退回普通行尾规则。
     fn commit_end_overhang_auto(&self, q: &RubyOverhangQuery<'_>, pending: f64) -> f64 {
-        if pending <= 0.0 || !q.is_last_in_ruby {
+        if pending <= 0.0 {
+            return 0.0;
+        }
+        if let Some(next_on_line) = q.line_items.get(q.idx + 1) {
+            if let Some(slack) =
+                self.jukugo_sibling_slack(next_on_line, q.ruby_elem, q.vertical, false)
+            {
+                return pending.min(slack);
+            }
+        }
+        if !q.is_last_in_ruby {
             return 0.0;
         }
         let mut after = Self::items_after(q).peekable();
         let Some(first) = after.peek().copied() else {
             return 0.0;
         };
-        if !is_text(first) || !self.end_neighbor_allows(q, first) {
+        if !is_text(first)
+            || !self.end_neighbor_allows(q, first)
+            || first
+                .shaped_text
+                .chars()
+                .next()
+                .is_some_and(is_jlreq_han_ideograph)
+        {
             return 0.0;
         }
         let next: Vec<InlineItem> = after
@@ -545,7 +680,7 @@ impl LayoutContext<'_> {
                 } else {
                     prev_char
                 };
-                let font_size = css_pixel_size(self.style(first.owner_elem).font_size);
+                let font_size = self.style(first.owner_elem).font_size.max(0.0);
                 if self.can_trim_open_at(first, advances[lead], before, q.vertical) {
                     kerning = floor_layout_unit(font_size * HAN_KERNING_HALF);
                 } else if first

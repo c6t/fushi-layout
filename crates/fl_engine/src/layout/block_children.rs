@@ -146,7 +146,7 @@ impl<'a> LayoutContext<'a> {
             // 不再与该子盒折叠。
             let mut forced_rel: Option<f64> = None;
             let child_mt = match &entry {
-                FlowEntry::Block(child) => self.style(*child).margin[0],
+                FlowEntry::Block(child) => self.style(*child).resolved_margin(0, content_width),
                 FlowEntry::Anonymous(_) => 0.0,
             };
             let collapses_with_self = leading && !has_top_barrier;

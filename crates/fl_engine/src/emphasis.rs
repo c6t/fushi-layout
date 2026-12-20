@@ -8,6 +8,20 @@ use crate::ruby::vertical_rl_rt_horizontal_span;
 
 impl LayoutContext<'_> {
     pub(super) fn paint_emphasis(&mut self, item: &InlineItem, rect: Rect, vertical: bool) {
+        self.paint_emphasis_with_offset(item, rect, vertical, 0.0);
+    }
+
+    /// 按字素簇绘制着重号；当同侧存在 `<ruby>` 注音层时通过 `outward_shift` 向外避让（JLREQ §3.3.8）：
+    /// - 横排 `over` 向上外移 `-shift`，`under` 向下外移 `+shift`；
+    /// - 竖排右侧（`!emphasis_left`）向右外移 `+shift`，左侧（`emphasis_left`）向左外移 `-shift`。
+    pub(super) fn paint_emphasis_with_offset(
+        &mut self,
+        item: &InlineItem,
+        rect: Rect,
+        vertical: bool,
+        outward_shift: f64,
+    ) {
+        let shift = outward_shift.max(0.0);
         let style = self.style(item.owner_elem);
         let Some(mark) = style.emphasis_mark() else {
             return;
@@ -27,9 +41,9 @@ impl LayoutContext<'_> {
         let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, mark) else {
             return;
         };
-        // Blink SimpleFontData::CreateScaledFontData 先将派生字号舍入到 CSS 整像素，
-        // 再由该字号确定字体度量、墨迹中心和最终轮廓。不能只取整绘制坐标。
-        let size = (style.font_size * 0.5).round();
+        // 遵循 W3C CSS Text Decoration 3 §3 与 JLREQ §3.3.8：着重号默认字号精确取基文字号的 0.5 倍，
+        // 与 `<rt>` 50% 级联字号一致，不再模仿 Blink 向整像素四舍五入。
+        let size = style.font_size * 0.5;
         if size <= 0.0 {
             return;
         }
@@ -72,13 +86,13 @@ impl LayoutContext<'_> {
                     let ink_y = ((f64::from(ink.y_min) * scale).floor()
                         + (f64::from(ink.y_max) * scale).ceil())
                         / 2.;
-                    // 先由正文中央基线收缩到字面边界，再按着重号自己的字母基线
+                    // 先由正文中央基线收缩到字面边界，再叠加同侧注音层外推偏移并按着重号自己的字母基线
                     // 向外定位。正文半行距与符号升降部不能合并取整。
                     let leading = ((rect.width - style.font_size) / 2.).floor();
                     let baseline = if style.emphasis_left {
-                        rect.x + leading - (fm.typo_ascent + 1.)
+                        rect.x + leading - shift - (fm.typo_ascent + 1.)
                     } else {
-                        rect.x + rect.width - leading + (fm.typo_descent + 1.)
+                        rect.x + rect.width - leading + shift + (fm.typo_descent + 1.)
                     };
                     let anchor = baseline + (fm.ascent - fm.descent) / 2.;
                     let y = rect.y + rect.height / 2. + ink_y;
@@ -104,7 +118,7 @@ impl LayoutContext<'_> {
                 }
             }
         }
-        // 与同一侧的 ruby 共享字面间距，但每个符号独立居中，不拉伸基文。
+        // 与同一侧的 ruby 共享字面间距，但每个符号独立居中，不拉伸基文；存在同侧注音层时向外避让。
         let (mut x, mut y) = if vertical {
             let (left, width) = vertical_rl_rt_horizontal_span(
                 rect.x,
@@ -115,8 +129,13 @@ impl LayoutContext<'_> {
                 false,
                 style.emphasis_left,
             );
+            let shifted_left = if style.emphasis_left {
+                left - shift
+            } else {
+                left + shift
+            };
             (
-                left + width / 2.,
+                shifted_left + width / 2.,
                 rect.y + (rect.height - shaped.total_advance) / 2.,
             )
         } else {
@@ -127,9 +146,14 @@ impl LayoutContext<'_> {
                 false,
                 style.emphasis_under,
             );
+            let shifted_top = if style.emphasis_under {
+                top + shift
+            } else {
+                top - shift
+            };
             (
                 rect.x + (rect.width - shaped.total_advance) / 2.,
-                top + fm.ascent,
+                shifted_top + fm.ascent,
             )
         };
         let baseline_y = y;

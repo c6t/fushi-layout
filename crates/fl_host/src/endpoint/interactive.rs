@@ -56,7 +56,12 @@ fn sync_layout(
     )
     .ok_or(Error::InvalidRoot)?;
     js.sync_layout(
-        std::sync::Arc::new(layout.with_pointers(view.pointers)),
+        std::sync::Arc::new(
+            layout
+                .with_pointers(view.pointers)
+                .with_default_lang(view.normalized_default_lang().map(str::to_owned))
+                .with_host_matrix_css(view.host_matrix_css()),
+        ),
         view.dpr,
     )
     .map_err(failed)?;
@@ -107,11 +112,18 @@ impl Endpoint {
         scripts: bool,
         preloads: &[String],
         frames: Option<String>,
+        entry: Option<String>,
     ) -> Result<Reply, Error> {
         if !scripts && (frames.is_some() || !preloads.is_empty()) {
             return Err(Error::InvalidRequest);
         }
-        let mut root = self.root.clone();
+        if entry.is_some() && frames.is_some() {
+            return Err(Error::InvalidRequest);
+        }
+        if self.session.closed {
+            return Err(Error::Closed);
+        }
+        let mut root = self.package_root(entry.as_deref())?;
         root.source = root.source.with_image_validation();
         let mut fallback = false;
         let (result, report) = unsupported::collect(|| {
@@ -441,6 +453,10 @@ fn publish(
     let current = session.document.as_mut().ok_or(Error::Empty)?;
     current.root = root;
     current.parsed = parsed;
+    if current.snapshot.view != snapshot.view {
+        current.pages = None;
+    }
+    current.base = snapshot.scroll_base();
     current.snapshot = snapshot;
     session.inputs.clear();
     Ok(reply)

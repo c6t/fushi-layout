@@ -853,7 +853,7 @@ impl LayoutContext<'_> {
     }
 }
 
-/// 把行内项展开成文本片段项的扫描序列：ruby 柱展开为「基文项、隔断、注音项、隔断」，
+/// 把行内项展开成文本片段项的扫描序列：ruby 柱展开为「基文项、隔断、主注音项、隔断、副注音项、隔断」，
 /// 纵中横单元与其他非文本项记为隔断（`None`）。
 fn flat_text_items<'a>(items: &'a [InlineItem], out: &mut Vec<Option<&'a InlineItem>>) {
     for item in items {
@@ -862,12 +862,15 @@ fn flat_text_items<'a>(items: &'a [InlineItem], out: &mut Vec<Option<&'a InlineI
             InlinePayload::RubyColumn {
                 base_items,
                 rt_items,
+                rtc_items,
                 ..
             } => {
                 out.push(None);
                 flat_text_items(base_items, out);
                 out.push(None);
                 flat_text_items(rt_items, out);
+                out.push(None);
+                flat_text_items(rtc_items, out);
                 out.push(None);
             }
             _ => out.push(None),

@@ -36,8 +36,8 @@ impl<'a> LayoutContext<'a> {
         container_id: NodeId,
         children: &[NodeId],
         content_x: f64,
-        content_y: f64,
-        max_height: f64,
+        mut content_y: f64,
+        mut max_height: f64,
         explicit_width: Option<f64>,
         writing_mode: WritingMode,
     ) -> f64 {
@@ -82,10 +82,28 @@ impl<'a> LayoutContext<'a> {
             return 0.0;
         }
 
+        // JLREQ §2.2 / §4.2 东亚基本版面（`line-grid: create kihon-hanmen`）：
+        // 竖排将有限可用列高收紧至正文全角字高的整数倍，剩余零碎像素对称分摊到列顶与列底。
+        if max_height.is_finite() && self.uses_kihon_hanmen(container_id, &container_style) {
+            let fullwidth_advance = self.kihon_hanmen_fullwidth_advance(&container_style, true);
+            let grid_step = self
+                .resolve_line_height(&container_style)
+                .max(container_style.font_size);
+            if let Some(kh) =
+                crate::line_grid::compute_kihon_hanmen(max_height, fullwidth_advance, grid_step)
+            {
+                if kh.line_length > 0.0 {
+                    content_y += kh.inline_margin_adjust;
+                    max_height = kh.line_length;
+                }
+            }
+        }
+
         // 实际布局前以确定的可用高度排版原子子树。断行和最终定位共享这次排版结果。
         for item in &items {
             if let InlinePayload::Atomic { elem_id } = item.payload {
-                let style = self.style(elem_id).clone();
+                let mut style = self.style(elem_id).clone();
+                style.resolve_box_percentages(max_height);
                 let [mt, mr, mb, ml] = style.margin;
                 if style.writing_mode == WritingMode::HorizontalTb {
                     self.layout_orthogonal_horizontal_block(elem_id, 0., 0., &style);
@@ -166,7 +184,7 @@ impl<'a> LayoutContext<'a> {
             (lines, Vec::new(), floats)
         };
         let col_count = lines.len();
-        let (annotations, annot_end) =
+        let (mut annotations, annot_end) =
             self.line_annotations(container_id, &lines, &items, true, is_lr, false);
         self.vertical_annotation_end = annot_end;
         let mut extra = 0.0;
@@ -175,7 +193,7 @@ impl<'a> LayoutContext<'a> {
         // 时实际用到的字体，以及原子行内盒。
         let ifc_baseline = crate::writing_modes::font_baseline(&container_style);
         let over_is_right = crate::writing_modes::sideways_over_is_right(&container_style);
-        let column_extents: Vec<vertical_line_box::ColumnExtent> = lines
+        let mut column_extents: Vec<vertical_line_box::ColumnExtent> = lines
             .iter()
             .map(|line| {
                 // 行高 quirk：只含原子盒的列不放根盒支柱（line_height_quirk.rs）。
@@ -192,6 +210,189 @@ impl<'a> LayoutContext<'a> {
                 )
             })
             .collect();
+        // CSS Line Grid 1 / JLREQ §3.3.3：竖排列盒吸附至行网格，使含注音 / 着重号列的
+        // 列中心基线步进与普通正文列完全一致，消除竖排行間ムラ。
+        if container_style.line_snap != crate::style::LineSnap::None {
+            let grid_step = self.resolve_line_grid_step(container_id, &container_style);
+            if grid_step > 0.0 {
+                // 竖排中央基线下，表意文字字面高即 `font_size`（`±0.5em`）；`hhea` 的额外升/降部
+                // 属于内置行间留白而非实心字面，`<rt>` 应落入该行间空白（JLREQ §3.3.3）。
+                let text_em_extent = |st: &ComputedStyle| match ifc_baseline {
+                    crate::writing_modes::FontBaseline::Central => {
+                        (st.font_size * 0.5, st.font_size * 0.5)
+                    }
+                    crate::writing_modes::FontBaseline::Alphabetic => {
+                        self.vertical_text_height(st, ifc_baseline)
+                    }
+                };
+                for (col_idx, line) in lines.iter().enumerate() {
+                    let (mut nat_over, mut nat_under) = text_em_extent(&container_style);
+                    let mut ann_over = 0.0_f64;
+                    let mut ann_under = 0.0_f64;
+                    let mut seen_boxes: BTreeSet<NodeId> = BTreeSet::new();
+                    for it in &items[line.range.clone()] {
+                        match &it.payload {
+                            InlinePayload::Text { is_space, .. } => {
+                                if *is_space || it.shaped_text.is_empty() {
+                                    continue;
+                                }
+                                let mut cur = it.owner_elem;
+                                while cur != container_id {
+                                    if seen_boxes.insert(cur) {
+                                        let (o, u) = text_em_extent(self.style(cur));
+                                        nat_over = nat_over.max(o);
+                                        nat_under = nat_under.max(u);
+                                    }
+                                    match self.dom.node(cur).parent {
+                                        Some(p) => cur = p,
+                                        None => break,
+                                    }
+                                }
+                                let base = self.style(it.owner_elem);
+                                if base.emphasis_mark().is_some()
+                                    && it.shaped_text.chars().next().is_some_and(
+                                        crate::style::emphasis_style::can_receive_emphasis,
+                                    )
+                                {
+                                    let em_span = base.font_size * 0.5;
+                                    if base.emphasis_left {
+                                        ann_under = ann_under.max(em_span);
+                                    } else {
+                                        ann_over = ann_over.max(em_span);
+                                    }
+                                }
+                            }
+                            InlinePayload::RubyColumn {
+                                ruby_elem,
+                                base_items,
+                                rt_elem,
+                                rt_items,
+                                rtc_elem,
+                                rtc_items,
+                                ..
+                            } => {
+                                let (rt_under, rtc_side) =
+                                    self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+                                // 计入基文自身字号与同侧着重号，与 `vertical_annotation_overflow` 保持一致。
+                                let mut base_emp_over = 0.0_f64;
+                                let mut base_emp_under = 0.0_f64;
+                                for base in base_items {
+                                    if !base.is_plain_text() || base.shaped_text.is_empty() {
+                                        continue;
+                                    }
+                                    let mut cur = base.owner_elem;
+                                    while cur != container_id {
+                                        if seen_boxes.insert(cur) {
+                                            let (o, u) = text_em_extent(self.style(cur));
+                                            nat_over = nat_over.max(o);
+                                            nat_under = nat_under.max(u);
+                                        }
+                                        match self.dom.node(cur).parent {
+                                            Some(p) => cur = p,
+                                            None => break,
+                                        }
+                                    }
+                                    let bs = self.style(base.owner_elem);
+                                    if bs.emphasis_mark().is_some()
+                                        && base.shaped_text.chars().next().is_some_and(
+                                            crate::style::emphasis_style::can_receive_emphasis,
+                                        )
+                                    {
+                                        let em_span = bs.font_size * 0.5;
+                                        if bs.emphasis_left {
+                                            base_emp_under = base_emp_under.max(em_span);
+                                        } else {
+                                            base_emp_over = base_emp_over.max(em_span);
+                                        }
+                                    }
+                                }
+                                let ann_span = |elem: NodeId, ann_items: &[InlineItem]| -> f64 {
+                                    let vis = visible_ruby_text(ann_items);
+                                    if vis.is_empty() {
+                                        return 0.0;
+                                    }
+                                    let ann_style = self.style(elem);
+                                    let mut span = ann_style.font_size;
+                                    if let Some(syl) = parse_vertical_bopomofo(base_items, vis) {
+                                        if syl
+                                            .tone
+                                            .is_some_and(crate::ruby::BopomofoTone::is_side_column)
+                                        {
+                                            span *=
+                                                1.0 + crate::ruby::BOPOMOFO_SIDE_TONE_WIDTH_RATIO;
+                                        }
+                                    }
+                                    span
+                                };
+                                let mut col_over = base_emp_over;
+                                let mut col_under = base_emp_under;
+                                if let Some(rt) = rt_elem {
+                                    let span = ann_span(*rt, rt_items);
+                                    if rt_under {
+                                        col_under += span;
+                                    } else {
+                                        col_over += span;
+                                    }
+                                }
+                                if let (Some(rtc), Some((rtc_under, _))) = (rtc_elem, rtc_side) {
+                                    let span = ann_span(*rtc, rtc_items);
+                                    if rtc_under {
+                                        col_under += span;
+                                    } else {
+                                        col_over += span;
+                                    }
+                                }
+                                ann_over = ann_over.max(col_over);
+                                ann_under = ann_under.max(col_under);
+                            }
+                            InlinePayload::Atomic { elem_id } => {
+                                if let Some(atom) = self.atomic_boxes.get(elem_id) {
+                                    let w = atom.margin_width;
+                                    let (o, u) = match ifc_baseline {
+                                        crate::writing_modes::FontBaseline::Central => {
+                                            let o = self.vertical_atomic_over(
+                                                *elem_id,
+                                                w,
+                                                container_style.writing_mode,
+                                            );
+                                            (o, w - o)
+                                        }
+                                        crate::writing_modes::FontBaseline::Alphabetic => (w, 0.0),
+                                    };
+                                    nat_over = nat_over.max(o);
+                                    nat_under = nat_under.max(u);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_lr {
+                        ann_under = ann_under.max(annotations[col_idx].fragment_lead);
+                    } else {
+                        ann_over = ann_over.max(annotations[col_idx].fragment_lead);
+                    }
+                    let (snapped_over, snapped_under) = crate::line_grid::snap_line_box_to_grid(
+                        nat_over,
+                        nat_under,
+                        ann_over,
+                        ann_under,
+                        grid_step,
+                        container_style.line_snap,
+                    );
+                    column_extents[col_idx] = vertical_line_box::ColumnExtent {
+                        over: snapped_over,
+                        under: snapped_under,
+                    };
+                    annotations[col_idx].gap_before = 0.0;
+                    annotations[col_idx].fragment_lead = 0.0;
+                }
+                if let Some(last) = annotations.get_mut(col_count) {
+                    last.gap_before = 0.0;
+                    last.fragment_lead = 0.0;
+                }
+                self.vertical_annotation_end = 0.0;
+            }
+        }
         let column_widths: Vec<f64> = column_extents.iter().map(|e| e.width()).collect();
         // 容器自身（根行内盒）的伸展：列内容以它的行高盒为参照定位（`col_x`）。
         let (root_over, root_under) = self.vertical_box_height(&container_style, ifc_baseline);
@@ -296,15 +497,10 @@ impl<'a> LayoutContext<'a> {
                 vertical_pass_sides(&container_style)[0],
             );
             let col_items = relocated.as_ref();
-            // 竖排同样两端对齐：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
-            // 与横排一样按视觉顺序领取余数。
+            // 竖排同样两端对齐与悬挂标点：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
+            // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。
             let should_justify = align == TextAlign::Justify
                 && (!is_last || container_style.text_align_last == Some(TextAlign::Justify));
-            let justify_slots = if should_justify {
-                self.justification_slots(col_items, false)
-            } else {
-                Vec::new()
-            };
             let col_para = ParagraphContext::around(&items, range.start, trim_end);
             let col_height =
                 self.measure_line_inline_size_at(col_items, true, col_para, line.trim_start);
@@ -316,8 +512,158 @@ impl<'a> LayoutContext<'a> {
                 true,
                 line.trim_start,
             );
-            let justify_extra = if !justify_slots.is_empty() && max_height > col_height {
-                max_height - col_height
+            let hang = container_style.hanging_punctuation;
+            let is_para_start = col_para
+                .before
+                .iter()
+                .rev()
+                .find(|it| !it.is_space())
+                .is_none_or(InlineItem::is_forced_break);
+            let measure_vertical_item_advance = |target_idx: usize, compress_last: bool| -> f64 {
+                let it = &col_items[target_idx];
+                let style = self.style(it.owner_elem);
+                let Some(font) =
+                    pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
+                else {
+                    return 0.0;
+                };
+                let upright = it
+                    .shaped_text
+                    .chars()
+                    .find(|c| !c.is_control())
+                    .is_some_and(|c| crate::writing_modes::is_upright_in_vertical(style, c));
+                let mut features: Vec<rustybuzz::Feature> = Vec::new();
+                if line.trim_start && target_idx == 0 {
+                    features.extend(cjk_spacing_layout::line_start_trim_feature(
+                        &it.shaped_text,
+                        upright,
+                    ));
+                }
+                if compress_last && target_idx + 1 == col_items.len() {
+                    features.push(rustybuzz::Feature::new(
+                        rustybuzz::ttf_parser::Tag::from_bytes(if upright {
+                            b"vhal"
+                        } else {
+                            b"halt"
+                        }),
+                        1,
+                        ..,
+                    ));
+                }
+                let lang = self.dom.effective_lang(it.owner_elem);
+                let effective_font_size = self.subrun_effective_font_size(style, &font.family);
+                cjk_spacing_layout::push_kaiming_features(
+                    style,
+                    &it.shaped_text,
+                    upright,
+                    &mut features,
+                );
+                let (before, after) =
+                    line_shape_context(col_items, target_idx, target_idx + 1, col_para);
+                let mut shaped = crate::text::shape_context_run_within(
+                    &it.shaped_text,
+                    font,
+                    ShapeOptions {
+                        font_size: effective_font_size,
+                        font_weight: style.font_weight,
+                        rtl: container_style.direction == Direction::Rtl && !upright,
+                        vertical: upright,
+                        lang: lang.as_deref(),
+                        letter_spacing: style.letter_spacing,
+                        word_spacing: style.word_spacing,
+                        han_kerning: upright
+                            && cjk_spacing_layout::should_trim_adjacent_for_style(style),
+                        prev_char: prev_line_char(col_items, target_idx),
+                        next_char: next_line_char(col_items, target_idx + 1),
+                        extra_features: features.as_slice(),
+                        font: self.font_context_for_style(style),
+                    },
+                    None,
+                    &before,
+                    &after,
+                );
+                cjk_spacing_layout::apply_kaiming_punctuation(
+                    style,
+                    &it.shaped_text,
+                    font,
+                    effective_font_size,
+                    upright,
+                    &mut shaped,
+                );
+                shaped.total_advance
+            };
+            let mut hang_first = 0.0_f64;
+            let mut hang_first_idx: Option<usize> = None;
+            if hang.first && is_para_start {
+                if let Some(first) = col_items.first() {
+                    if first.is_plain_text()
+                        && first
+                            .shaped_text
+                            .chars()
+                            .next()
+                            .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
+                    {
+                        let adv = measure_vertical_item_advance(0, false);
+                        if adv > 0.0 {
+                            hang_first = adv;
+                            hang_first_idx = Some(0);
+                        }
+                    }
+                }
+            }
+            let mut hang_end = 0.0_f64;
+            let mut hang_end_idx: Option<usize> = None;
+            if hang.last || hang.force_end || hang.allow_end {
+                if let Some(last_li) = col_items
+                    .iter()
+                    .rposition(|it| !it.is_forced_break())
+                    .filter(|&idx| col_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
+                {
+                    if let Some(ch) = col_items[last_li].shaped_text.chars().next() {
+                        let height_without_first = (col_height - hang_first).max(0.0);
+                        let should_hang = if is_last {
+                            hang.last
+                                && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                                    || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                        } else if hang.force_end {
+                            crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                                || crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                        } else {
+                            hang.allow_end
+                                && height_without_first > max_height
+                                && crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                        };
+                        if should_hang {
+                            let adv = measure_vertical_item_advance(last_li, compress_end);
+                            if adv > 0.0 {
+                                hang_end = adv;
+                                hang_end_idx = Some(last_li);
+                            }
+                        }
+                    }
+                }
+            }
+            let effective_col_height = (col_height - hang_first - hang_end).max(0.0);
+            let body_start = if hang_first_idx == Some(0) { 1 } else { 0 };
+            let body_end = hang_end_idx.unwrap_or(col_items.len());
+            let justify_slots = if should_justify && body_start < body_end {
+                let mut slots = self.justification_slots(&col_items[body_start..body_end], false);
+                if body_start > 0 {
+                    for slot in &mut slots {
+                        if slot.unit != usize::MAX {
+                            slot.unit += body_start;
+                        }
+                    }
+                }
+                slots
+            } else {
+                Vec::new()
+            };
+            let justify_extra = if !justify_slots.is_empty()
+                && max_height.is_finite()
+                && max_height > effective_col_height
+            {
+                max_height - effective_col_height
             } else {
                 0.0
             };
@@ -331,18 +677,25 @@ impl<'a> LayoutContext<'a> {
                 col_items.len(),
                 &|li| visual_rank[li],
             );
+            let visual_hang_top = if container_style.direction == Direction::Rtl {
+                hang_end
+            } else {
+                hang_first
+            };
             let col_y = if align == TextAlign::Start && container_style.direction == Direction::Ltr
             {
-                content_y
+                content_y - visual_hang_top
             } else {
-                let height = ceil_layout_unit(col_height + justify_extra);
-                snap_layout_unit(compute_horizontal_start_x(
-                    content_y,
-                    max_height,
-                    height,
-                    align,
-                    container_style.direction,
-                ))
+                let height = ceil_layout_unit(effective_col_height + justify_extra);
+                snap_layout_unit(
+                    compute_horizontal_start_x(
+                        content_y,
+                        max_height,
+                        height,
+                        align,
+                        container_style.direction,
+                    ) - visual_hang_top,
+                )
             };
             let paint_start = self.display_items.len();
             let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
@@ -408,8 +761,10 @@ impl<'a> LayoutContext<'a> {
                             if style.display == Display::Inline
                                 && !crate::images::is_replaced(self.dom.tag_name(elem_id)) =>
                         {
-                            let left = style.padding[3] + style.border_width[3];
-                            let right = style.padding[1] + style.border_width[1];
+                            let left =
+                                style.resolved_padding(3, max_height) + style.border_width[3];
+                            let right =
+                                style.resolved_padding(1, max_height) + style.border_width[1];
                             Rect {
                                 x: snap_layout_unit(rect.x - left),
                                 width: snap_layout_unit(rect.width + left + right),

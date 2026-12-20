@@ -1,13 +1,16 @@
-//! `hyphenate-character` / `-webkit-hyphenate-character` 与 `hyphenate-limit-chars`（CSS Text 4）。
+//! `hyphenate-character` / `-webkit-hyphenate-character`、`hyphenate-limit-chars`、
+//! `hyphenate-limit-lines` 与 `hyphenate-limit-last`（CSS Text 4 §6）。
 //!
-//! 逐项对应 Chromium 158 的 Blink：
-//! - `css_properties.json5`：两者都是继承属性；`-webkit-hyphenate-character` 是
+//! - `css_properties.json5`：四者均为继承属性；`-webkit-hyphenate-character` 是
 //!   `hyphenate-character` 的别名（`alias_for`），共用同一字段。
 //! - `HyphenateCharacter::ParseSingleValue`：`auto` | `<string>`（只收一个字符串记号）；计算值
 //!   `auto` 存为空 `AtomicString`，空字符串 `""` 是合法值，表示断字处不插入任何字符。
 //! - `ConsumeHyphenateLimitChars`：1–3 个 `auto` | 正整数（≥ 1），多于 3 个记号整条声明无效；
 //!   `ConvertHyphenateLimitChars` 把 `auto` 记为 0，缺省项补 0，值按 `uint8_t` 饱和存放
 //!   （`StyleHyphenateLimitChars`）。
+//! - `hyphenate-limit-lines`（CSS Text 4 §6.3）：`no-limit`（`None`）或非负整数 `<integer [0,∞]>`，
+//!   按 `u16` 饱和；`Some(0)` 表示完全禁止断字行，供段落最优断行器限制连续断字阶梯。
+//! - `hyphenate-limit-last`（CSS Text 4 §6.4）：`none | always | column | page | spread`。
 //! - `ComputedStyle::HyphenString`：给了字符串就用它，否则主字体有 U+2010 用 U+2010，没有用 U+002D。
 //! - `ComputedStyle::GetHyphenationWithLimits` → `Hyphenation::SetLimits`：见
 //!   [`crate::hyphenation::HyphenLimits::from_css`]。
@@ -20,6 +23,17 @@ use super::ComputedStyle;
 use crate::fonts::LoadedFont;
 use crate::hyphenation::HyphenLimits;
 
+/// CSS Text 4 §6.4 `hyphenate-limit-last`（继承属性）：限制片段末行断字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HyphenateLimitLast {
+    #[default]
+    None,
+    Always,
+    Column,
+    Page,
+    Spread,
+}
+
 /// 断字相关的继承样式。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Hyphenate {
@@ -27,6 +41,10 @@ pub(crate) struct Hyphenate {
     pub(crate) character: Option<String>,
     /// `hyphenate-limit-chars` 的 `[词长, 前, 后]`，0 为 `auto`。
     pub(crate) limit_chars: [u8; 3],
+    /// `hyphenate-limit-lines` 的计算值；`None` 为 `no-limit`，`Some(0)` 表示完全禁止断字行。
+    pub(crate) limit_lines: Option<u16>,
+    /// `hyphenate-limit-last` 的计算值（初始值 `None`）。
+    pub(crate) limit_last: HyphenateLimitLast,
 }
 
 impl Hyphenate {
@@ -86,7 +104,7 @@ pub(super) fn apply(
     val: &str,
 ) -> bool {
     let lower = val.trim().to_ascii_lowercase();
-    // 两个属性都继承：`unset` 等同 `inherit`。
+    // 本模块全部属性均继承：`unset` 等同 `inherit`。
     let inherit = matches!(lower.as_str(), "inherit" | "unset");
     let initial = lower == "initial";
     match key {
@@ -111,9 +129,56 @@ pub(super) fn apply(
                 style.hyphenate.limit_chars = v;
             }
         }
+        "hyphenate-limit-lines" => {
+            if inherit {
+                style.hyphenate.limit_lines = parent.hyphenate.limit_lines;
+            } else if initial {
+                style.hyphenate.limit_lines = None;
+            } else if let Some(v) = parse_limit_lines(&lower) {
+                style.hyphenate.limit_lines = v;
+            }
+        }
+        "hyphenate-limit-last" => {
+            if inherit {
+                style.hyphenate.limit_last = parent.hyphenate.limit_last;
+            } else if initial {
+                style.hyphenate.limit_last = HyphenateLimitLast::None;
+            } else if let Some(v) = parse_limit_last(&lower) {
+                style.hyphenate.limit_last = v;
+            }
+        }
         _ => return false,
     }
     true
+}
+
+/// 解析 `hyphenate-limit-lines`：`no-limit | <integer [0,∞]>`。
+///
+/// 返回 `Some(None)` 表示 `no-limit`，`Some(Some(n))` 表示按 `u16` 饱和后的非负整数，
+/// 负数、小数、多记号或未知关键字返回 `None`。
+pub(super) fn parse_limit_lines(val: &str) -> Option<Option<u16>> {
+    let tok = val.trim();
+    if tok == "no-limit" {
+        return Some(None);
+    }
+    let digits = tok.strip_prefix('+').unwrap_or(tok);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u64>().unwrap_or(u64::MAX);
+    Some(Some(u16::try_from(n).unwrap_or(u16::MAX)))
+}
+
+/// 解析 `hyphenate-limit-last`：`none | always | column | page | spread`。
+pub(super) fn parse_limit_last(val: &str) -> Option<HyphenateLimitLast> {
+    match val.trim() {
+        "none" => Some(HyphenateLimitLast::None),
+        "always" => Some(HyphenateLimitLast::Always),
+        "column" => Some(HyphenateLimitLast::Column),
+        "page" => Some(HyphenateLimitLast::Page),
+        "spread" => Some(HyphenateLimitLast::Spread),
+        _ => None,
+    }
 }
 
 /// `[ auto | <integer [1,∞]> ]{1,3}`；`auto` 记 0，缺省项补 0，按 `uint8_t` 饱和。
@@ -205,7 +270,11 @@ fn parse_single_string(val: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_limit_chars, parse_single_string, Hyphenate};
+    use super::{
+        apply, parse_limit_chars, parse_limit_last, parse_limit_lines, parse_single_string,
+        Hyphenate, HyphenateLimitLast,
+    };
+    use crate::style::{ComputedStyle, LineHeight};
 
     #[test]
     fn hyphenate_character_takes_exactly_one_string() {
@@ -231,6 +300,87 @@ mod tests {
     }
 
     #[test]
+    fn hyphenate_limit_lines_grammar() {
+        assert_eq!(parse_limit_lines("no-limit"), Some(None));
+        assert_eq!(parse_limit_lines("0"), Some(Some(0)));
+        assert_eq!(parse_limit_lines("+0"), Some(Some(0)));
+        assert_eq!(parse_limit_lines("2"), Some(Some(2)));
+        assert_eq!(parse_limit_lines("+3"), Some(Some(3)));
+        assert_eq!(parse_limit_lines("100000"), Some(Some(u16::MAX)));
+        assert_eq!(
+            parse_limit_lines("9999999999999999999999999"),
+            Some(Some(u16::MAX))
+        );
+        assert_eq!(parse_limit_lines("-1"), None);
+        assert_eq!(parse_limit_lines("1.5"), None);
+        assert_eq!(parse_limit_lines("2 3"), None);
+        assert_eq!(parse_limit_lines("auto"), None);
+        assert_eq!(parse_limit_lines(""), None);
+    }
+
+    #[test]
+    fn hyphenate_limit_last_grammar() {
+        assert_eq!(parse_limit_last("none"), Some(HyphenateLimitLast::None));
+        assert_eq!(parse_limit_last("always"), Some(HyphenateLimitLast::Always));
+        assert_eq!(parse_limit_last("column"), Some(HyphenateLimitLast::Column));
+        assert_eq!(parse_limit_last("page"), Some(HyphenateLimitLast::Page));
+        assert_eq!(parse_limit_last("spread"), Some(HyphenateLimitLast::Spread));
+        assert_eq!(parse_limit_last("auto"), None);
+        assert_eq!(parse_limit_last("page spread"), None);
+    }
+
+    #[test]
+    fn hyphenate_limit_lines_and_last_cascade_and_inherit() {
+        let mut parent = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        let root = parent.clone();
+        assert!(apply(&mut parent, &root, "hyphenate-limit-lines", "2"));
+        assert!(apply(&mut parent, &root, "hyphenate-limit-last", "spread"));
+        assert_eq!(parent.hyphenate.limit_lines, Some(2));
+        assert_eq!(parent.hyphenate.limit_last, HyphenateLimitLast::Spread);
+
+        // 继承属性：先改写再通过 inherit / unset 恢复父值，initial 恢复初始值。
+        let mut child = ComputedStyle::inherit_from(&parent);
+        assert_eq!(child.hyphenate.limit_lines, Some(2));
+        assert_eq!(child.hyphenate.limit_last, HyphenateLimitLast::Spread);
+
+        assert!(apply(&mut child, &parent, "hyphenate-limit-lines", "0"));
+        assert!(apply(&mut child, &parent, "hyphenate-limit-last", "column"));
+        assert_eq!(child.hyphenate.limit_lines, Some(0));
+        assert_eq!(child.hyphenate.limit_last, HyphenateLimitLast::Column);
+
+        // 无效声明不覆盖原值。
+        assert!(apply(&mut child, &parent, "hyphenate-limit-lines", "-3"));
+        assert!(apply(&mut child, &parent, "hyphenate-limit-last", "bogus"));
+        assert_eq!(child.hyphenate.limit_lines, Some(0));
+        assert_eq!(child.hyphenate.limit_last, HyphenateLimitLast::Column);
+
+        assert!(apply(&mut child, &parent, "hyphenate-limit-lines", "unset"));
+        assert!(apply(
+            &mut child,
+            &parent,
+            "hyphenate-limit-last",
+            "inherit"
+        ));
+        assert_eq!(child.hyphenate.limit_lines, Some(2));
+        assert_eq!(child.hyphenate.limit_last, HyphenateLimitLast::Spread);
+
+        assert!(apply(
+            &mut child,
+            &parent,
+            "hyphenate-limit-lines",
+            "initial"
+        ));
+        assert!(apply(
+            &mut child,
+            &parent,
+            "hyphenate-limit-last",
+            "initial"
+        ));
+        assert_eq!(child.hyphenate.limit_lines, None);
+        assert_eq!(child.hyphenate.limit_last, HyphenateLimitLast::None);
+    }
+
+    #[test]
     fn hyphen_string_follows_computed_style() {
         let auto = Hyphenate::default();
         assert_eq!(auto.hyphen_string(true), "\u{2010}");
@@ -238,6 +388,8 @@ mod tests {
         let custom = Hyphenate {
             character: Some("=".to_owned()),
             limit_chars: [0; 3],
+            limit_lines: None,
+            limit_last: HyphenateLimitLast::None,
         };
         assert_eq!(custom.hyphen_string(true), "=");
     }

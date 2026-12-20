@@ -120,160 +120,177 @@ impl<'a> LayoutContext<'a> {
             // 文本项按样式/字体分段；原子盒与 `<br>` 各自成段（逻辑顺序）。
             let mut run_pieces: Vec<PlacedVisualPiece> = Vec::new();
             let mut text_group: Vec<usize> = Vec::new();
-            let flush_text =
-                |ctx: &mut Self, group: &mut Vec<usize>, out: &mut Vec<PlacedVisualPiece>| {
-                    if group.is_empty() {
-                        return;
+            let flush_text = |ctx: &mut Self,
+                              group: &mut Vec<usize>,
+                              out: &mut Vec<PlacedVisualPiece>| {
+                if group.is_empty() {
+                    return;
+                }
+                let subruns = ctx.split_indexed_style_font_runs(line_items, group, false);
+                group.clear();
+                for sub in subruns {
+                    let style = ctx.style(sub.owner_elem).clone();
+                    let Some(font) = ctx.fonts.get(&sub.font_family) else {
+                        continue;
+                    };
+                    let lang = ctx.dom.effective_lang(sub.owner_elem);
+                    let effective_font_size =
+                        ctx.subrun_effective_font_size(&style, &sub.font_family);
+                    let first_li = sub.item_indices[0];
+                    let last_li = *sub.item_indices.last().expect("非空");
+                    let mut feature: Vec<rustybuzz::Feature> = Vec::new();
+                    if trim_start && first_li == 0 {
+                        feature.extend(cjk_spacing_layout::line_start_trim_feature(
+                            &sub.text, false,
+                        ));
                     }
-                    let subruns = ctx.split_indexed_style_font_runs(line_items, group, false);
-                    group.clear();
-                    for sub in subruns {
-                        let style = ctx.style(sub.owner_elem).clone();
-                        let Some(font) = ctx.fonts.get(&sub.font_family) else {
-                            continue;
-                        };
-                        let lang = ctx.dom.effective_lang(sub.owner_elem);
-                        let first_li = sub.item_indices[0];
-                        let last_li = *sub.item_indices.last().expect("非空");
-                        let mut feature: Vec<rustybuzz::Feature> = Vec::new();
-                        if trim_start && first_li == 0 {
-                            feature.extend(cjk_spacing_layout::line_start_trim_feature(
-                                &sub.text, false,
-                            ));
+                    if compress_end && last_li + 1 == line_items.len() {
+                        feature.push(rustybuzz::Feature::new(
+                            rustybuzz::ttf_parser::Tag::from_bytes(b"halt"),
+                            1,
+                            sub.local_ranges.last().expect("非空").0..,
+                        ));
+                    }
+                    cjk_spacing_layout::push_kaiming_features(
+                        &style,
+                        &sub.text,
+                        false,
+                        &mut feature,
+                    );
+                    let (before, after) =
+                        line_shape_context(line_items, first_li, last_li + 1, para);
+                    let mut shaped = crate::text::shape_context_run_within(
+                        &sub.text,
+                        font,
+                        ShapeOptions {
+                            font_size: effective_font_size,
+                            font_weight: style.font_weight,
+                            rtl: bidi_run.rtl,
+                            vertical: false,
+                            lang: lang.as_deref(),
+                            letter_spacing: style.letter_spacing,
+                            word_spacing: style.word_spacing,
+                            han_kerning: cjk_spacing_layout::should_trim_adjacent_for_style(&style),
+                            prev_char: prev_line_char(line_items, first_li),
+                            next_char: next_line_char(line_items, last_li + 1),
+                            extra_features: feature.as_slice(),
+                            font: ctx.font_context_for_style(&style),
+                        },
+                        ctx.script_context(&line_items[first_li]),
+                        &before,
+                        &after,
+                    );
+                    cjk_spacing_layout::apply_kaiming_punctuation(
+                        &style,
+                        &sub.text,
+                        font,
+                        effective_font_size,
+                        false,
+                        &mut shaped,
+                    );
+                    ctx.apply_text_autospace(
+                        &mut shaped,
+                        &sub,
+                        line_items,
+                        last_li + 1,
+                        false,
+                        bidi_run.rtl,
+                    );
+                    let item_advs = distribute_glyph_advances(
+                        |pos| line_items[sub.item_indices[pos]].paint_owner(),
+                        &shaped.glyphs,
+                        &sub.local_ranges,
+                        bidi_run.rtl,
+                        false,
+                    );
+                    // 整形跨越无边距的行内边界，绘制仍按各自的颜色和装饰拆分。
+                    // 连字只绘一次，字素几何继续由整段的 cluster 分配。
+                    let mut start = 0;
+                    let mut glyphs = shaped.glyphs;
+                    if bidi_run.rtl {
+                        glyphs.reverse();
+                    }
+                    let mut glyphs = glyphs.into_iter().peekable();
+                    while start < sub.item_indices.len() {
+                        let owner = line_items[sub.item_indices[start]].owner_elem;
+                        let text_owner = line_items[sub.item_indices[start]].paint_owner();
+                        let mut end = start + 1;
+                        while end < sub.item_indices.len()
+                            && line_items[sub.item_indices[end]].paint_owner() == text_owner
+                        {
+                            end += 1;
                         }
-                        if compress_end && last_li + 1 == line_items.len() {
-                            feature.push(rustybuzz::Feature::new(
-                                rustybuzz::ttf_parser::Tag::from_bytes(b"halt"),
-                                1,
-                                sub.local_ranges.last().expect("非空").0..,
-                            ));
-                        }
-                        let (before, after) =
-                            line_shape_context(line_items, first_li, last_li + 1, para);
-                        let mut shaped = crate::text::shape_context_run_within(
-                            &sub.text,
-                            font,
-                            ShapeOptions {
-                                font_size: style.font_size,
-                                font_weight: style.font_weight,
-                                rtl: bidi_run.rtl,
-                                vertical: false,
-                                lang: lang.as_deref(),
-                                letter_spacing: style.letter_spacing,
-                                word_spacing: style.word_spacing,
-                                han_kerning: should_trim_adjacent(style.text_spacing_trim),
-                                prev_char: prev_line_char(line_items, first_li),
-                                next_char: next_line_char(line_items, last_li + 1),
-                                extra_features: feature.as_slice(),
-                                font: crate::font_features::FontContext::new(&style, ctx.fonts),
-                            },
-                            ctx.script_context(&line_items[first_li]),
-                            &before,
-                            &after,
-                        );
-                        ctx.apply_text_autospace(
-                            &mut shaped,
-                            &sub,
-                            line_items,
-                            last_li + 1,
-                            false,
-                            bidi_run.rtl,
-                        );
-                        let item_advs = distribute_glyph_advances(
-                            |pos| line_items[sub.item_indices[pos]].paint_owner(),
-                            &shaped.glyphs,
-                            &sub.local_ranges,
-                            bidi_run.rtl,
-                            false,
-                        );
-                        // 整形跨越无边距的行内边界，绘制仍按各自的颜色和装饰拆分。
-                        // 连字只绘一次，字素几何继续由整段的 cluster 分配。
-                        let mut start = 0;
-                        let mut glyphs = shaped.glyphs;
-                        if bidi_run.rtl {
-                            glyphs.reverse();
-                        }
-                        let mut glyphs = glyphs.into_iter().peekable();
-                        while start < sub.item_indices.len() {
-                            let owner = line_items[sub.item_indices[start]].owner_elem;
-                            let text_owner = line_items[sub.item_indices[start]].paint_owner();
-                            let mut end = start + 1;
-                            while end < sub.item_indices.len()
-                                && line_items[sub.item_indices[end]].paint_owner() == text_owner
-                            {
-                                end += 1;
-                            }
-                            let mut cluster_advances: Vec<_> = sub.item_indices[start..end]
-                                .iter()
-                                .copied()
-                                .zip(item_advs[start..end].iter().copied())
-                                .collect();
-                            let mut painted = Vec::new();
-                            let mut glyph_items = Vec::new();
-                            let mut glyph_sizes = Vec::new();
-                            let mut painted_clusters = Vec::new();
-                            let byte_end = sub.local_ranges[end - 1].1;
-                            while let Some(g) = glyphs.next_if(|g| g.cluster_byte < byte_end) {
-                                glyph_sizes.push(g.synthetic_size);
-                                painted_clusters.push(g.cluster_byte);
-                                let ch = sub
-                                    .text
-                                    .get(g.cluster_byte..)
-                                    .and_then(|text| text.chars().next())
-                                    .unwrap_or_default();
-                                let local = sub
-                                    .local_ranges
-                                    .partition_point(|&(_, end)| end <= g.cluster_byte);
-                                glyph_items.push(
-                                    sub.item_indices
-                                        .get(local)
-                                        .copied()
-                                        .unwrap_or(sub.item_indices[start]),
-                                );
-                                painted.push((
-                                    PositionedGlyph {
-                                        glyph_id: g.glyph_id,
-                                        x: g.x_offset,
-                                        y: g.y_offset,
-                                        x_advance: g.x_advance,
-                                        y_advance: g.y_advance,
-                                    },
-                                    ch,
-                                ));
-                            }
-                            if bidi_run.rtl {
-                                cluster_advances.reverse();
-                                painted.reverse();
-                                glyph_items.reverse();
-                                glyph_sizes.reverse();
-                                painted_clusters.reverse();
-                            }
-                            let paint_style = ctx.style(owner);
-                            let mut edges = [0.0; 2];
-                            for &(j, _) in &cluster_advances {
-                                edges[0] += line_items[j].edge_width(3);
-                                edges[1] += line_items[j].edge_width(1);
-                            }
-                            out.push(PlacedVisualPiece {
-                                edges,
-                                kind: PieceKind::Text {
-                                    owner,
-                                    font_family: sub.font_family.clone(),
-                                    font_size: style.font_size,
-                                    font_weight: style.font_weight,
-                                    color: paint_style.glyph_color(),
-                                    glyphs: painted,
-                                    glyph_items,
-                                    glyph_sizes,
-                                    clusters: painted_clusters,
+                        let mut cluster_advances: Vec<_> = sub.item_indices[start..end]
+                            .iter()
+                            .copied()
+                            .zip(item_advs[start..end].iter().copied())
+                            .collect();
+                        let mut painted = Vec::new();
+                        let mut glyph_items = Vec::new();
+                        let mut glyph_sizes = Vec::new();
+                        let mut painted_clusters = Vec::new();
+                        let byte_end = sub.local_ranges[end - 1].1;
+                        while let Some(g) = glyphs.next_if(|g| g.cluster_byte < byte_end) {
+                            glyph_sizes.push(g.synthetic_size);
+                            painted_clusters.push(g.cluster_byte);
+                            let ch = sub
+                                .text
+                                .get(g.cluster_byte..)
+                                .and_then(|text| text.chars().next())
+                                .unwrap_or_default();
+                            let local = sub
+                                .local_ranges
+                                .partition_point(|&(_, end)| end <= g.cluster_byte);
+                            glyph_items.push(
+                                sub.item_indices
+                                    .get(local)
+                                    .copied()
+                                    .unwrap_or(sub.item_indices[start]),
+                            );
+                            painted.push((
+                                PositionedGlyph {
+                                    glyph_id: g.glyph_id,
+                                    x: g.x_offset,
+                                    y: g.y_offset,
+                                    x_advance: g.x_advance,
+                                    y_advance: g.y_advance,
                                 },
-                                cluster_advances,
-                                total_advance: item_advs[start..end].iter().sum(),
-                            });
-                            start = end;
+                                ch,
+                            ));
                         }
+                        if bidi_run.rtl {
+                            cluster_advances.reverse();
+                            painted.reverse();
+                            glyph_items.reverse();
+                            glyph_sizes.reverse();
+                            painted_clusters.reverse();
+                        }
+                        let paint_style = ctx.style(owner);
+                        let mut edges = [0.0; 2];
+                        for &(j, _) in &cluster_advances {
+                            edges[0] += line_items[j].edge_width(3);
+                            edges[1] += line_items[j].edge_width(1);
+                        }
+                        out.push(PlacedVisualPiece {
+                            edges,
+                            kind: PieceKind::Text {
+                                owner,
+                                font_family: sub.font_family.clone(),
+                                font_size: effective_font_size,
+                                font_weight: style.font_weight,
+                                color: paint_style.glyph_color(),
+                                glyphs: painted,
+                                glyph_items,
+                                glyph_sizes,
+                                clusters: painted_clusters,
+                            },
+                            cluster_advances,
+                            total_advance: item_advs[start..end].iter().sum(),
+                        });
+                        start = end;
                     }
-                };
+                }
+            };
             for &li in &run_indices {
                 match line_items[li].payload {
                     InlinePayload::Atomic { elem_id } => {
@@ -386,7 +403,84 @@ impl<'a> LayoutContext<'a> {
             line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
         }
 
-        // 4. 计算水平对齐起始 x 与两端对齐额外词距（支持 `text-align-last`）。
+        // 4. 悬挂标点视觉定位（CSS Text 4 §9.2 / JLREQ §3.8.2）：段首开标点与行尾句读 / 段末闭标点
+        //    不计入版心有效对齐宽度，使正文边缘精确贴齐版心边界。
+        let hang = container_style.hanging_punctuation;
+        let is_para_start = para
+            .before
+            .iter()
+            .rev()
+            .find(|it| !it.is_space())
+            .is_none_or(InlineItem::is_forced_break);
+        let is_para_end =
+            is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
+        let item_advance = |target_li: usize| -> f64 {
+            pieces
+                .iter()
+                .find_map(|(_, _, p)| {
+                    p.cluster_advances
+                        .iter()
+                        .find(|&&(li, _)| li == target_li)
+                        .map(|&(_, adv)| adv)
+                })
+                .unwrap_or(0.0)
+        };
+        let mut hang_first = 0.0_f64;
+        let mut hang_first_idx: Option<usize> = None;
+        if hang.first && is_para_start {
+            if let Some(first) = line_items.first() {
+                if first.is_plain_text()
+                    && first
+                        .shaped_text
+                        .chars()
+                        .next()
+                        .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
+                {
+                    let adv = item_advance(0);
+                    if adv > 0.0 {
+                        hang_first = adv;
+                        hang_first_idx = Some(0);
+                    }
+                }
+            }
+        }
+        let mut hang_end = 0.0_f64;
+        let mut hang_end_idx: Option<usize> = None;
+        if (hang.last || hang.force_end || hang.allow_end) && hyphen.is_none() {
+            if let Some(last_li) = line_items
+                .iter()
+                .rposition(|it| !it.is_forced_break())
+                .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
+            {
+                if let Some(ch) = line_items[last_li].shaped_text.chars().next() {
+                    let width_without_first = (line_width - hang_first).max(0.0);
+                    let should_hang = if is_para_end {
+                        hang.last
+                            && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                                || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                    } else if hang.force_end {
+                        crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                            || crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                    } else {
+                        hang.allow_end
+                            && width_without_first > max_width
+                            && crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                    };
+                    if should_hang {
+                        let adv = item_advance(last_li);
+                        if adv > 0.0 {
+                            hang_end = adv;
+                            hang_end_idx = Some(last_li);
+                        }
+                    }
+                }
+            }
+        }
+        let effective_line_width = (line_width - hang_first - hang_end).max(0.0);
+        let body_start = if hang_first_idx == Some(0) { 1 } else { 0 };
+        let body_end = hang_end_idx.unwrap_or(line_items.len());
+
+        // 计算水平对齐起始 x 与两端对齐额外词距（支持 `text-align-last` 与 ALREQ Kashida 拉伸）。
         let effective_align = if is_last_line {
             container_style
                 .text_align_last
@@ -397,18 +491,156 @@ impl<'a> LayoutContext<'a> {
         let should_justify = effective_align == TextAlign::Justify
             && (!is_last_line || container_style.text_align_last == Some(TextAlign::Justify));
         // 扩展机会按 `text-justify` 与 Blink `JustificationContext` 求出（auto 时空白与 CJK
-        // 表意文字 / 符号前后都有机会）。Blink 的 ShapeResultSpacing 以 16.16 定点均分额外空间，
-        // 最后一处领取余数；余数按视觉片段顺序归最后一处，与原有按片段领取一致。
-        let justify_slots = if should_justify {
-            self.justification_slots(
-                line_items,
+        // 表意文字 / 符号前后都有机会）。悬挂标点本身排除在两端对齐区间之外，避免标点与正文脱节。
+        let justify_slots = if should_justify && body_start < body_end {
+            let mut slots = self.justification_slots(
+                &line_items[body_start..body_end],
                 hyphen.as_ref().is_some_and(|(_, runs)| !runs.is_empty()),
-            )
+            );
+            if body_start > 0 {
+                for slot in &mut slots {
+                    if slot.unit != usize::MAX {
+                        slot.unit += body_start;
+                    }
+                }
+            }
+            slots
         } else {
             Vec::new()
         };
-        let extra = if !justify_slots.is_empty() && max_width > line_width {
-            max_width - line_width
+        let total_extra =
+            if should_justify && max_width.is_finite() && max_width > effective_line_width {
+                max_width - effective_line_width
+            } else {
+                0.0
+            };
+        // ALREQ 阿拉伯语 Kashida（Tatweel）书法基线拉伸：在 Exact 后端下，当 `text-justify: kashida`
+        // 或 `text-justify: auto` 且行内存在 RTL 阿拉伯文字段时，优先在合法连写连接点平滑延展基线。
+        let mut kashida_before = vec![0.0_f64; line_items.len()];
+        let mut kashida_total = 0.0_f64;
+        if should_justify
+            && total_extra > 0.5
+            && body_start < body_end
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            let has_arabic_rtl = has_rtl
+                && line_items[body_start..body_end].iter().any(|it| {
+                    it.is_plain_text()
+                        && it
+                            .shaped_text
+                            .chars()
+                            .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
+                });
+            let enable_kashida = container_style.text_justify == crate::style::TextJustify::Kashida
+                || (container_style.text_justify == crate::style::TextJustify::Auto
+                    && has_arabic_rtl);
+            if enable_kashida {
+                // 确认在视觉从左到右字形流中 `after_li` 紧贴于 `target_li` 左侧（RTL 连写接缝），
+                // 避开跨字体/样式边界与合字内部。
+                let has_rtl_seam = |after_li: usize, target_li: usize| -> bool {
+                    pieces.iter().any(|(_, _, p)| match &p.kind {
+                        PieceKind::Text { glyph_items, .. } => glyph_items
+                            .windows(2)
+                            .any(|w| w[0] == after_li && w[1] == target_li),
+                        _ => false,
+                    })
+                };
+                let is_word_item = |it: &InlineItem| {
+                    it.is_plain_text()
+                        && !it.is_space()
+                        && !it.shaped_text.is_empty()
+                        && !it
+                            .shaped_text
+                            .chars()
+                            .any(|c| c.is_whitespace() || c == '\u{00A0}')
+                };
+                let mut kashida_targets: Vec<(usize, f64)> = Vec::new();
+                let mut idx = body_start;
+                while idx < body_end {
+                    if !is_word_item(&line_items[idx]) {
+                        idx += 1;
+                        continue;
+                    }
+                    let owner = line_items[idx].owner_elem;
+                    let w_start = idx;
+                    let mut word_str = String::new();
+                    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+                    while idx < body_end
+                        && line_items[idx].owner_elem == owner
+                        && is_word_item(&line_items[idx])
+                    {
+                        let bs = word_str.len();
+                        word_str.push_str(&line_items[idx].shaped_text);
+                        let be = word_str.len();
+                        ranges.push((idx, bs, be));
+                        idx += 1;
+                    }
+                    if idx - w_start < 2
+                        || !word_str
+                            .chars()
+                            .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
+                    {
+                        continue;
+                    }
+                    if let Some(opp) = crate::akshara::find_arabic_kashida_opportunity(&word_str) {
+                        if let Some(pos) = ranges
+                            .iter()
+                            .position(|&(_, bs, be)| (bs..be).contains(&opp.byte_offset))
+                        {
+                            if pos > 0 && ranges[pos].1 == opp.byte_offset {
+                                let after_li = ranges[pos].0;
+                                let target_li = ranges[pos - 1].0;
+                                if has_rtl_seam(after_li, target_li) {
+                                    kashida_targets.push((target_li, self.style(owner).font_size));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !kashida_targets.is_empty() {
+                    let n = kashida_targets.len();
+                    if container_style.text_justify == crate::style::TextJustify::Kashida {
+                        let budget = if !justify_slots.is_empty() {
+                            total_extra * 0.85
+                        } else {
+                            total_extra
+                        };
+                        let mut prev = 0.0_f64;
+                        for (i, &(target_li, _)) in kashida_targets.iter().enumerate() {
+                            let next = if i + 1 == n {
+                                budget
+                            } else {
+                                budget * ((i + 1) as f64 / n as f64)
+                            };
+                            let w = (next - prev)
+                                .max(0.0)
+                                .min((total_extra - kashida_total).max(0.0));
+                            prev = next;
+                            if w > 0.0 {
+                                kashida_before[target_li] += w;
+                                kashida_total += w;
+                            }
+                        }
+                    } else {
+                        let budget = total_extra * 0.6;
+                        let share = budget / n as f64;
+                        for &(target_li, font_size) in &kashida_targets {
+                            let cap = 0.75 * font_size;
+                            let w = share
+                                .min(cap)
+                                .max(0.0)
+                                .min((total_extra - kashida_total).max(0.0));
+                            if w > 0.0 {
+                                kashida_before[target_li] += w;
+                                kashida_total += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let extra = if !justify_slots.is_empty() && total_extra > kashida_total {
+            (total_extra - kashida_total).max(0.0)
         } else {
             0.0
         };
@@ -432,14 +664,118 @@ impl<'a> LayoutContext<'a> {
                 &|li| visual_rank[li],
             )
         };
-        let aligned_width = line_width + extra;
+        let total_justify_extra = kashida_total + extra;
+        let aligned_width = effective_line_width + total_justify_extra;
+        let visual_hang_left = if container_style.direction == Direction::Rtl {
+            hang_end
+        } else {
+            hang_first
+        };
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
             aligned_width,
             effective_align,
             container_style.direction,
-        );
+        ) - visual_hang_left;
+
+        // CLREQ §2.2.3 专名号 / 书名号防粘连断口预扫描（仅 `Exact` 模式生效）：
+        // 记录同行视觉顺序上各文本片段的盒边、首尾空白与装饰层，避免相邻同级行内装饰线粘连。
+        struct DecorNeighborInfo {
+            edges: [f64; 2],
+            starts_with_space: bool,
+            ends_with_space: bool,
+            underline_frames: Vec<(NodeId, bool)>,
+            overline_frames: Vec<(NodeId, bool)>,
+        }
+        impl DecorNeighborInfo {
+            fn needs_gap_with(
+                &self,
+                adj: &Self,
+                frame_id: NodeId,
+                kind: decoration_geometry::LineKind,
+                font_size: f64,
+                is_left: bool,
+            ) -> bool {
+                if is_left {
+                    if adj.ends_with_space || self.starts_with_space {
+                        return false;
+                    }
+                } else if self.ends_with_space || adj.starts_with_space {
+                    return false;
+                }
+                let gap = if is_left {
+                    adj.edges[1] + self.edges[0]
+                } else {
+                    self.edges[1] + adj.edges[0]
+                };
+                if gap >= 0.05 * font_size {
+                    return false;
+                }
+                let (cur_frames, adj_frames) = match kind {
+                    decoration_geometry::LineKind::Underline => {
+                        (&self.underline_frames, &adj.underline_frames)
+                    }
+                    decoration_geometry::LineKind::Overline => {
+                        (&self.overline_frames, &adj.overline_frames)
+                    }
+                    decoration_geometry::LineKind::LineThrough => return false,
+                };
+                if cur_frames
+                    .iter()
+                    .any(|&(f, _)| adj_frames.iter().any(|&(af, _)| af == f))
+                {
+                    return false;
+                }
+                adj_frames
+                    .iter()
+                    .any(|&(af, inline)| inline && af != frame_id)
+            }
+        }
+        let exact_backend =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        let piece_decor_meta: Vec<Option<DecorNeighborInfo>> = if exact_backend {
+            pieces
+                .iter()
+                .map(|(_, _, p)| {
+                    let PieceKind::Text { owner, .. } = &p.kind else {
+                        return None;
+                    };
+                    if p.cluster_advances.is_empty() {
+                        return None;
+                    }
+                    let is_ws = |li: usize| {
+                        let it = &line_items[li];
+                        it.is_space()
+                            || tab_stops::is_preserved_tab(it)
+                            || it.shaped_text.chars().all(char::is_whitespace)
+                    };
+                    let starts_with_space = is_ws(p.cluster_advances[0].0);
+                    let ends_with_space = is_ws(p.cluster_advances.last().expect("非空").0);
+                    let layers = self.decoration_layers(*owner, container_id);
+                    let mut underline_frames = Vec::new();
+                    let mut overline_frames = Vec::new();
+                    for (source, frame_id) in layers {
+                        let inline_frame = frame_id != container_id;
+                        if source.text_underline {
+                            underline_frames.push((frame_id, inline_frame));
+                        }
+                        if source.text_overline {
+                            overline_frames.push((frame_id, inline_frame));
+                        }
+                    }
+                    Some(DecorNeighborInfo {
+                        edges: p.edges,
+                        starts_with_space,
+                        ends_with_space,
+                        underline_frames,
+                        overline_frames,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // 5. 写入每个字素簇的矩形、行内元素包围盒及显示列表字形 run。
         let visual_start = self.display_items.len();
@@ -454,7 +790,7 @@ impl<'a> LayoutContext<'a> {
         let mut paint_pen: Option<(NodeId, NodeId, f64, f64)> = None;
         let mut previous_face = None;
         let mut previous_item: Option<usize> = None;
-        for (starts_run, ends_fragment, piece) in pieces {
+        for (piece_idx, (starts_run, ends_fragment, piece)) in pieces.into_iter().enumerate() {
             // 视觉槽所在的行内盒链：不在链上的盒在视觉顺序里被隔断（bidi 切段）。
             let slot_owner = match &piece.kind {
                 PieceKind::Text { owner, .. } => *owner,
@@ -607,6 +943,8 @@ impl<'a> LayoutContext<'a> {
                 });
             // 行内截断以 HarfBuzz 簇为单位：记录每个字形的笔位、前进量与所属簇。
             let mut unit_pens: Vec<(f64, f64, usize)> = Vec::with_capacity(glyphs.len());
+            // 本片段中需补绘的阿拉伯语 Kashida 接缝 `(target_li, seam_x, kashida_w)`。
+            let mut kashida_seams: Vec<(usize, f64, f64)> = Vec::new();
             for (k, ((glyph, ch), &cluster)) in glyphs.iter().zip(&clusters).enumerate() {
                 let mut g = glyph.clone();
                 let space = *ch == ' ';
@@ -618,14 +956,30 @@ impl<'a> LayoutContext<'a> {
                 // Blink `ApplySpacingOrExpansion`：扩展加在字素簇边界那个字形上，前置扩展
                 // 同时作为该字形的偏移。
                 let li = glyph_items[k];
+                // RTL 视觉从左到右扫描时，在首次进入目标右侧字母字素簇之前插入 Kashida 接缝，
+                // 使该簇的全部基字形与附标整体右移 `kashida_w`、左侧后继字母留在原位。
+                if kashida_before[li] > 0.0
+                    && (k == 0 || glyph_items[k - 1] != li)
+                    && !kashida_seams.iter().any(|&(used_li, _, _)| used_li == li)
+                {
+                    let kw = kashida_before[li];
+                    kashida_seams.push((li, gx, kw));
+                    gx += kw;
+                }
                 if glyph_items.get(k + 1) != Some(&li) {
                     let (before, after) = justify_space[li];
                     g.x += before;
                     g.x_advance += before + after;
                 }
-                // Blink 输出片段内累计前进量时转为 float，再由画布平移到页面。
-                // 字形和附标偏移仍保留子像素精度，不能与 CSS 盒边一起取整。
-                let pen = piece_origin + f64::from((gx - piece_origin) as f32);
+                // `Exact` 默认度量后端保留完整双精度笔尖累计；归档浏览器后端模拟 Blink
+                // 将片段内累计前进量截断为单精度 float。
+                let pen = if crate::glyph_metrics::backend()
+                    == crate::glyph_metrics::GlyphMetricsBackend::Exact
+                {
+                    gx
+                } else {
+                    piece_origin + f64::from((gx - piece_origin) as f32)
+                };
                 unit_pens.push((pen, g.x_advance, cluster));
                 g.x += pen;
                 g.y = baseline_y - g.y;
@@ -673,7 +1027,7 @@ impl<'a> LayoutContext<'a> {
                     continue;
                 }
                 let (justify_before, justify_after) = justify_space[li];
-                let width = adv + justify_before + justify_after;
+                let width = adv + justify_before + justify_after + kashida_before[li];
                 let x0 = floor_layout_unit(local_x);
                 let x1 = ceil_layout_unit(local_x + width);
                 let rect = Rect {
@@ -713,7 +1067,7 @@ impl<'a> LayoutContext<'a> {
             }
             // 在扩展后的片段末端再取整，不能先把原宽度上取整再加小数间距。
             // 同一片段内的字体回退不单独量化。
-            cursor_x = if extra > 0.0 {
+            cursor_x = if total_justify_extra > 0.0 {
                 let end = if ends_fragment {
                     ceil_layout_unit(local_x)
                 } else {
@@ -753,15 +1107,8 @@ impl<'a> LayoutContext<'a> {
                 } else {
                     &abs_glyphs
                 };
-                let run = decoration_paint::Run {
-                    ink: &self.ink,
-                    x: piece_start_x,
-                    width: cursor_x - piece.edges[1] - piece_start_x,
-                    glyphs: ink_glyphs,
-                    font: self.fonts.get(&font_family),
-                    size: font_size,
-                    weight: font_weight,
-                };
+                let span_len = cursor_x - piece.edges[1] - piece_start_x;
+                let glyph_font = self.fonts.get(&font_family);
                 // 上划线与删除线相对文字片段的顶边，下划线相对装饰盒的顶边。
                 let target_top = baseline_y - self.resolve_font_metrics(target).ascent;
                 for &(source, frame_id) in &boxes {
@@ -796,6 +1143,50 @@ impl<'a> LayoutContext<'a> {
                         } else {
                             target_top
                         };
+                        let (mut run_x, mut run_w) = (piece_start_x, span_len);
+                        if exact_backend
+                            && frame_id != container_id
+                            && span_len > 0.0
+                            && matches!(
+                                line.kind,
+                                decoration_geometry::LineKind::Underline
+                                    | decoration_geometry::LineKind::Overline
+                            )
+                        {
+                            if let Some(cur) =
+                                piece_decor_meta.get(piece_idx).and_then(Option::as_ref)
+                            {
+                                let inset = (0.06 * font_size).min(span_len * 0.2);
+                                if piece_idx > 0
+                                    && piece_decor_meta[piece_idx - 1].as_ref().is_some_and(|adj| {
+                                        cur.needs_gap_with(
+                                            adj, frame_id, line.kind, font_size, true,
+                                        )
+                                    })
+                                {
+                                    run_x += inset;
+                                    run_w -= inset;
+                                }
+                                if piece_idx + 1 < piece_decor_meta.len()
+                                    && piece_decor_meta[piece_idx + 1].as_ref().is_some_and(|adj| {
+                                        cur.needs_gap_with(
+                                            adj, frame_id, line.kind, font_size, false,
+                                        )
+                                    })
+                                {
+                                    run_w -= inset;
+                                }
+                            }
+                        }
+                        let run = decoration_paint::Run {
+                            ink: &self.ink,
+                            x: run_x,
+                            width: run_w,
+                            glyphs: ink_glyphs,
+                            font: glyph_font,
+                            size: font_size,
+                            weight: font_weight,
+                        };
                         run.decorate(line, origin, paint, skip, &mut decorations);
                     }
                 }
@@ -827,6 +1218,18 @@ impl<'a> LayoutContext<'a> {
                             .filter(|st| st.glyph_color() == color)
                             .and_then(|st| st.glyph_paint().source),
                     },
+                );
+            }
+            if !kashida_seams.is_empty() {
+                self.emit_kashida_seams(
+                    paint_owner,
+                    owner,
+                    &font_family,
+                    font_size,
+                    font_weight,
+                    color,
+                    baseline_y,
+                    &kashida_seams,
                 );
             }
             decorations
@@ -1030,6 +1433,172 @@ impl<'a> LayoutContext<'a> {
                 x1 += style.margin[1];
             }
             cur = self.dom.node(e).parent;
+        }
+    }
+
+    /// 在阿拉伯语 RTL 连写接缝 `[seam_x, seam_x + kashida_w]` 处绘制无缝 Kashida 基线连接带。
+    ///
+    /// - 若当前字体含 `U+0640`（Tatweel）且前进宽度 `tat_adv > 0.5`：
+    ///   - 当 `kashida_w >= tat_adv` 且 Tatweel 两侧无多余空隙时，沿接缝重叠平铺真实 Tatweel 字形；
+    ///   - 否则读取 `face.glyph_bounding_box(tatweel_gid)` 换算出精确基线带 `[y_top, y_bottom]`
+    ///     绘制 `DisplayItem::FillRect`，保证任意小数宽度下厚度、高度与颜色与字体主干严丝合缝。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_kashida_seams(
+        &mut self,
+        paint_owner: NodeId,
+        owner: NodeId,
+        font_family: &str,
+        font_size: f64,
+        font_weight: u16,
+        color: [u8; 4],
+        baseline_y: f64,
+        seams: &[(usize, f64, f64)],
+    ) {
+        if seams.is_empty() || font_size <= 0.0 {
+            return;
+        }
+        #[derive(Clone, Copy)]
+        struct TatweelMetrics {
+            gid: u16,
+            advance: f64,
+            x_offset: f64,
+            y_offset: f64,
+            can_tile: bool,
+            band: Option<(f64, f64)>,
+        }
+        let style = self.style(owner).clone();
+        let lang = self.dom.effective_lang(owner);
+        let tatweel = self
+            .fonts
+            .get(font_family)
+            .filter(|font| font.has_glyph('\u{0640}'))
+            .and_then(|font| {
+                let shaped = shape_run(
+                    "\u{0640}",
+                    font,
+                    ShapeOptions {
+                        font_size,
+                        font_weight,
+                        rtl: true,
+                        vertical: false,
+                        lang: lang.as_deref(),
+                        letter_spacing: 0.0,
+                        word_spacing: 0.0,
+                        han_kerning: false,
+                        prev_char: None,
+                        next_char: None,
+                        extra_features: &[],
+                        font: crate::font_features::FontContext::new(&style, self.fonts),
+                    },
+                );
+                let g = shaped.glyphs.first()?;
+                if g.glyph_id == 0 || g.x_advance <= 0.5 {
+                    return None;
+                }
+                let face = font.rustybuzz_face(font_weight)?;
+                let upem = f64::from(face.units_per_em()).max(1.0);
+                let scale = crate::fonts::cached_font_size(font_size) / upem;
+                let bbox = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id));
+                let can_tile = bbox.is_some_and(|b| {
+                    f64::from(b.x_min) * scale <= 0.5
+                        && f64::from(b.x_max) * scale >= g.x_advance - 0.5
+                });
+                let band = bbox.filter(|b| b.y_max > b.y_min).map(|b| {
+                    let y_top = baseline_y - g.y_offset - f64::from(b.y_max) * scale;
+                    let height = ((f64::from(b.y_max) - f64::from(b.y_min)) * scale).max(0.5);
+                    (y_top, height)
+                });
+                Some(TatweelMetrics {
+                    gid: g.glyph_id,
+                    advance: g.x_advance,
+                    x_offset: g.x_offset,
+                    y_offset: g.y_offset,
+                    can_tile,
+                    band,
+                })
+            });
+
+        let source = (style.glyph_color() == color)
+            .then(|| style.glyph_paint().source)
+            .flatten();
+        // 半透明文字（alpha < 1）下若以重叠步长平铺 U+0640 字形或外扩 bleed，SrcOver 会在重叠处
+        // 双重叠加变暗；改走无重叠的连续基线带并完整保留广色域 `source`。
+        let opaque = color[3] == 255 && source.is_none_or(|s| s[3] >= 1.0);
+        let mut tiled_glyphs: Vec<PositionedGlyph> = Vec::new();
+        let bleed = if opaque {
+            (font_size * 0.015).min(0.35)
+        } else {
+            0.0
+        };
+        for &(_, seam_x, kashida_w) in seams {
+            if !kashida_w.is_finite() || kashida_w <= 0.0 {
+                continue;
+            }
+            if opaque {
+                if let Some(m) = tatweel {
+                    if m.can_tile && kashida_w >= m.advance {
+                        let step = (m.advance * 0.85).max(0.5);
+                        let mut pos = seam_x;
+                        while pos + m.advance < seam_x + kashida_w - 1e-6 {
+                            tiled_glyphs.push(PositionedGlyph {
+                                glyph_id: m.gid,
+                                x: pos + m.x_offset,
+                                y: baseline_y - m.y_offset,
+                                x_advance: step,
+                                y_advance: 0.0,
+                            });
+                            pos += step;
+                        }
+                        let end_pos = seam_x + kashida_w - m.advance;
+                        tiled_glyphs.push(PositionedGlyph {
+                            glyph_id: m.gid,
+                            x: end_pos + m.x_offset,
+                            y: baseline_y - m.y_offset,
+                            x_advance: m.advance,
+                            y_advance: 0.0,
+                        });
+                        continue;
+                    }
+                }
+            }
+            let (band_y, band_h) = tatweel.and_then(|m| m.band).unwrap_or_else(|| {
+                let h = (font_size * 0.085).max(0.75);
+                (baseline_y - h, h)
+            });
+            let idx = self.display_items.len();
+            self.display_items.push_linear(
+                paint_owner,
+                IDENTITY,
+                DisplayItem::FillRect {
+                    rect: Rect {
+                        x: seam_x - bleed,
+                        y: band_y,
+                        width: kashida_w + 2.0 * bleed,
+                        height: band_h,
+                    },
+                    color,
+                },
+            );
+            if let Some(src) = source {
+                self.display_items.record_fill_source(idx, src);
+            }
+        }
+
+        if !tiled_glyphs.is_empty() {
+            let linear = self.glyph_transform(&style, font_family, IDENTITY);
+            self.display_items.push_linear(
+                paint_owner,
+                linear,
+                DisplayItem::GlyphRun {
+                    font_family: font_family.to_owned(),
+                    font_size,
+                    font_weight,
+                    color,
+                    baseline_y,
+                    glyphs: tiled_glyphs,
+                    source,
+                },
+            );
         }
     }
 }

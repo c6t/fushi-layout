@@ -18,7 +18,6 @@ use crate::dom::DomNode;
 use crate::fragments::TextNodeClusters;
 use icu_properties::{maps, GeneralCategory as Gc};
 use std::collections::BTreeMap;
-use unicode_segmentation::UnicodeSegmentation;
 
 /// 跨文本节点的首字母扫描进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +107,8 @@ fn is_space_for_first_letter(c: char, preserve_breaks: bool) -> bool {
 }
 
 /// 在一个文本节点里求 `::first-letter` 的长度（UTF-8 字节），按 CSS Pseudo 4 §2.3：
-/// 前置标点（其间可夹空格）+ 一个字素簇 + 后随标点（其间可夹空格）。`scan` 在文本节点之间传递：
+/// 前置标点（其间可夹空格）、一个正字法音节簇（Akshara，见 [`crate::akshara::first_akshara_len`]）
+/// 与后随标点（其间可夹空格）。`scan` 在文本节点之间传递：
 /// 文本只含前置标点时整段计入并停在 [`Scan::Punctuation`]，由下一个文本节点接着找字母。
 /// 返回 0 表示这里没有首字母。开头会被折叠掉的空白算进返回长度（随首字母片段拆出），但不当作字母。
 pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut Scan) -> usize {
@@ -116,7 +116,7 @@ pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut 
         return 0;
     }
     let char_at = |i: usize| text[i..].chars().next();
-    let unit_len = |i: usize| text[i..].graphemes(true).next().map_or(1, str::len);
+    let unit_len = |i: usize| crate::akshara::first_akshara_len(&text[i..]).max(1);
     let mut pos = 0;
     if *scan == Scan::Fresh {
         pos = text
@@ -630,5 +630,28 @@ mod tests {
     fn preserved_newline_blocks_the_letter() {
         assert_eq!(first_letter_length("\nA", true, &mut Scan::Fresh), 0);
         assert_eq!(first_letter_length("\nA", false, &mut Scan::Fresh), 2);
+    }
+
+    #[test]
+    fn orthographic_akshara_is_one_first_letter() {
+        // 天城文复合 Akshara：`क्षत्रिय` 首字取完整 `क्ष`。
+        assert_eq!(len("क्षत्रिय"), "क्ष".len());
+        // 带前置引号的婆罗米系首字下沉。
+        assert_eq!(len("\u{201C}क्षत्रिय"), "\u{201C}क्ष".len());
+        // 孟加拉文复合连写与 Khanda Ta 闭音节。
+        assert_eq!(len("ক্ষ্মীবাংলা"), "ক্ষ্মী".len());
+        assert_eq!(len("উৎসব"), "উৎ".len());
+        // 泰米尔文合字 `க்ஷ` 与 `ஸ்ரீ` 保持完整。
+        assert_eq!(len("க்ஷத்திரியன்"), "க்ஷ".len());
+        assert_eq!(len("ஸ்ரீராம்"), "ஸ்ரீ".len());
+        // 高棉文叠辅音簇 `ស្ត្រី` 保持完整。
+        assert_eq!(len("ស្ត្រី ក្រុម"), "ស្ត្រី".len());
+        // 缅甸文闭音节 `လိပ်` 与 Kinzi 叠字 `င်္ဂ` 不被拆开。
+        assert_eq!(len("လိပ်ပြာ"), "လိပ်".len());
+        assert_eq!(len("င်္ဂလိပ်"), "င်္ဂ".len());
+        // 泰文前置元音 `เมือง` 不把 `เ` 单独劈下。
+        assert_eq!(len("เมืองไทย"), "เมื".len());
+        // 藏文音节 `བོད་` 保持完整首音节。
+        assert_eq!(len("བོད་སྐད་"), "བོད་".len());
     }
 }

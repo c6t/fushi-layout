@@ -1498,29 +1498,67 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
         join_breaks("co-operate", LineBreak::Auto, WordBreak::KeepAll, None),
         "co-|operate"
     );
+    // 默认 Exact 模式遵循 W3C SEALREQ：保护泰、老挝、缅、高棉完整正字法音节簇（前置元音、声调、
+    // Coeng 叠辅音与缅甸语闭音节韵尾），绝不把附标或杀音韵尾拆成孤立碎片。
     assert_eq!(
         join_zero_width_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+        "น้ำ|ใจ|ดี|ม|า|ก"
     );
     assert_eq!(
         join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "กิ|้"
+        "กิ้"
     );
-    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。width:0 时每行都
-    // 溢出，Blink 只在行首所在字形簇的最后一个字符之后找断点。
     assert_eq!(
         join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
-        "မ|ြ|န|်|မ|ာ"
+        "မြန်|မာ"
     );
     assert_eq!(
         join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
-        "ນ້|ຳ|ໃ|ຈ"
+        "ນ້ຳ|ໃຈ"
     );
-    // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。按 Unicode 17.0 GB9c，
-    // coeng 与后一个辅音同簇，结果与 Chrome 160 width:0 实测一致。
     assert_eq!(
         join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
-        "ក្|ក|ខ្ម|ែ|រ"
+        "ក្ក|ខ្មែ|រ"
+    );
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "ขี"
+    );
+
+    // 归档 Blink UTF-16 SA÷SA 探测行为保留在 FreeType 诊断后端下。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::FreeType,
+        || {
+            assert_eq!(
+                join_zero_width_breaks(
+                    "น้ำใจดีมาก",
+                    LineBreak::Auto,
+                    WordBreak::BreakAll,
+                    Some("th")
+                ),
+                "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+            );
+            assert_eq!(
+                join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+                "กิ|้"
+            );
+            assert_eq!(
+                join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+                "မ|ြ|န|်|မ|ာ"
+            );
+            assert_eq!(
+                join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+                "ນ້|ຳ|ໃ|ຈ"
+            );
+            assert_eq!(
+                join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+                "ក្|ក|ខ្ម|ែ|រ"
+            );
+            assert_eq!(
+                join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+                "ข|ี"
+            );
+        },
     );
     assert_eq!(
         join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),
@@ -1534,13 +1572,6 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
     assert_eq!(
         join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
         "中-|文"
-    );
-
-    // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
-    // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
-    assert_eq!(
-        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "ข|ี"
     );
     assert_eq!(
         join_breaks(
@@ -2110,7 +2141,14 @@ fn conformance_all_cases_all_core_variants_strict() {
             }
         }
     }
-    assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+    if std::env::var("FL_BROWSER_DIAGNOSTIC").as_deref() == Ok("1") {
+        eprintln!("归档文字对照差异 {} 组", failures.len());
+        for failure in failures {
+            eprintln!("{failure}");
+        }
+    } else {
+        assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+    }
 }
 
 fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
@@ -2790,4 +2828,121 @@ fn balance_unsafe_tail_keeps_unsnapped_width_and_snaps_span_boundaries() {
     .unwrap()
     .layout_dump;
     assert_eq!(line_starts(&lat_ft, "1/13", 5), [0, 14]);
+}
+
+#[test]
+fn calc_containing_block_grid_and_fixed_table_resolve_and_clamp() {
+    // 1. 包含块尺寸为 calc(% + px) 时，后代百分比高度/宽度须以其解析后的确定内容盒为基准，
+    //    负值 calc() 钳制为 0；
+    // 2. 网格项目高度为 calc(50% + 10px) 时，须在行轨道定下后以网格区域高度重算；
+    // 3. `table-layout: fixed` 表格宽度为 `calc(50% + 20px)` 时，内在最大宽与纯百分比一致。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; }
+        #outer { width: 200px; height: 200px; }
+        #cb { width: calc(100% - 40px); height: calc(100% - 40px); }
+        #child { width: 50%; height: 50%; }
+        #neg-cb { width: calc(10% - 100px); height: calc(10% - 100px); }
+        #neg-child { width: 50%; height: 50%; }
+        #grid { display: grid; grid-template-columns: 120px; grid-template-rows: 100px; }
+        #gitem { height: calc(50% + 10px); }
+        #wrap-pct, #wrap-calc { display: inline-block; }
+        .fixed-tbl { table-layout: fixed; border-collapse: collapse; }
+        #t-pct { width: 50%; }
+        #t-calc { width: calc(50% + 20px); }
+        </style><body>
+        <div id="outer"><div id="cb"><div id="child"></div></div><div id="neg-cb"><div id="neg-child"></div></div></div>
+        <div id="grid"><div id="gitem"></div></div>
+        <div id="wrap-pct"><table id="t-pct" class="fixed-tbl"><tr><td>a</td></tr></table></div>
+        <div id="wrap-calc"><table id="t-calc" class="fixed-tbl"><tr><td>a</td></tr></table></div>
+        </body>"#,
+    );
+    let cb = node(&dump, "1/0/0").rect;
+    let child = node(&dump, "1/0/0/0").rect;
+    assert_eq!(cb.width, 160.0);
+    assert_eq!(cb.height, 160.0);
+    assert_eq!(child.width, 80.0);
+    assert_eq!(child.height, 80.0);
+
+    let neg_cb = node(&dump, "1/0/1").rect;
+    let neg_child = node(&dump, "1/0/1/0").rect;
+    assert_eq!(neg_cb.width, 0.0);
+    assert_eq!(neg_cb.height, 0.0);
+    assert_eq!(neg_child.width, 0.0);
+    assert_eq!(neg_child.height, 0.0);
+
+    let gitem = node(&dump, "1/1/0").rect;
+    assert_eq!(gitem.height, 60.0);
+
+    let wrap_pct = node(&dump, "1/2").rect;
+    let wrap_calc = node(&dump, "1/3").rect;
+    assert_eq!(wrap_pct.width, 200.0);
+    assert_eq!(wrap_calc.width, 200.0);
+}
+
+#[test]
+fn atomic_and_float_width_keywords_and_float_box_percentages() {
+    // 使用固定宽度的子块确保 `min-content` 与 `max-content` 精确可测（不依赖外部字体）：
+    // 两个 30px 行内块之间以空格分隔 -> min-content = 30px，max-content > 60px。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; font-size: 10px; line-height: 10px; }
+        .tok { display: inline-block; width: 30px; height: 10px; }
+        .row { width: 200px; clear: both; }
+        .narrow { width: 50px; clear: both; }
+        #ib-min { display: inline-block; width: min-content; }
+        #ib-max { display: inline-block; width: max-content; }
+        #if-min { display: inline-flex; flex-wrap: wrap; width: min-content; }
+        #if-max { display: inline-flex; flex-wrap: wrap; width: max-content; }
+        #fl-min { float: left; width: min-content; }
+        #fl-max { float: left; width: max-content; }
+        #fl-pct { float: left; width: 40px; height: 20px; margin-left: 10%; padding-left: 5%; padding-right: 5%; }
+        #beside { width: 20px; height: 10px; display: inline-block; }
+        </style><body>
+        <div class="row"><div id="ib-min"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="narrow"><div id="ib-max"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="row"><div id="if-min"><div class="tok"></div><div class="tok"></div></div></div>
+        <div class="narrow"><div id="if-max"><div class="tok"></div><div class="tok"></div></div></div>
+        <div class="row"><div id="fl-min"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="narrow"><div id="fl-max"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="row"><div id="fl-pct"></div><span id="beside"></span></div>
+        </body>"#,
+    );
+    let ib_min = node(&dump, "1/0/0").rect.width;
+    let ib_max = node(&dump, "1/1/0").rect.width;
+    assert_eq!(
+        ib_min, 30.0,
+        "inline-block width: min-content 应收缩至最小内容宽"
+    );
+    assert!(
+        ib_max >= 60.0,
+        "inline-block width: max-content 在 50px 窄容器中仍应展开至最大内容宽（>= 60px），实得 {ib_max}"
+    );
+
+    let if_min = node(&dump, "1/2/0").rect.width;
+    let if_max = node(&dump, "1/3/0").rect.width;
+    assert_eq!(
+        if_min, 30.0,
+        "可换行 inline-flex width: min-content 应收缩至单子项最小宽"
+    );
+    assert_eq!(
+        if_max, 60.0,
+        "inline-flex width: max-content 在窄容器中不得压窄到 50px"
+    );
+
+    let fl_min = node(&dump, "1/4/0").rect.width;
+    let fl_max = node(&dump, "1/5/0").rect.width;
+    assert_eq!(fl_min, 30.0, "float width: min-content 应收缩至最小内容宽");
+    assert!(
+        fl_max >= 60.0,
+        "float width: max-content 在 50px 窄容器中仍应展开至最大内容宽（>= 60px），实得 {fl_max}"
+    );
+
+    // 200px 包含块内：margin-left: 10% = 20px，padding-left/right 各 5% = 10px，内容宽 40px ->
+    // 浮动边框盒位于 x=20, width=60；外边距盒右缘在 80px，右侧流内元素应从 x=80 开始。
+    let fl_pct = node(&dump, "1/6/0").rect;
+    let beside = node(&dump, "1/6/1").rect;
+    assert_eq!(fl_pct.x, 20.0);
+    assert_eq!(fl_pct.width, 60.0);
+    assert_eq!(beside.x, 80.0);
 }

@@ -122,6 +122,8 @@ pub(super) struct SheetCtx<'a> {
     pub(super) implicit_scope_root: Option<NodeId>,
     /// 正在导入的文件链（检测循环导入）。
     pub(super) import_chain: Vec<PathBuf>,
+    /// 当前样式表经 `@namespace <prefix> <string|url>;` 声明的命名空间前缀（CSS Namespaces 3）。
+    pub(super) namespaces: Vec<String>,
     depth: usize,
 }
 
@@ -135,6 +137,7 @@ impl<'a> SheetCtx<'a> {
             css_dir,
             implicit_scope_root: None,
             import_chain: Vec::new(),
+            namespaces: Vec::new(),
             depth: 0,
         }
     }
@@ -209,6 +212,23 @@ fn import_url(token: &str) -> Option<String> {
     None
 }
 
+/// 解析 `@namespace <prefix>? [ <string> | <url> ]`；有合法前缀时返回前缀名（默认命名空间返回 `None`）。
+fn parse_namespace_prefix(prelude: &str) -> Option<String> {
+    let tokens = split_top_level_ws(prelude.trim());
+    if tokens.len() != 2 {
+        return None;
+    }
+    let prefix = tokens[0].trim();
+    if prefix.is_empty()
+        || prefix.starts_with(['"', '\''])
+        || prefix.contains([':', ';', '|', '(', ')', '[', ']'])
+    {
+        return None;
+    }
+    import_url(tokens[1])?;
+    Some(prefix.to_owned())
+}
+
 impl StyleEngine {
     /// 按 `<link>` 的离线规则取样式表文本：`data:` 需为 `text/css`，远程地址视为加载失败，本地文件
     /// 相对 `base_dir` 解析并限定在资源根之下（[`crate::local_resource`]）。返回文本、它所在目录（解析
@@ -263,7 +283,11 @@ impl StyleEngine {
     /// 解析一整张样式表。
     pub(super) fn parse_sheet(&mut self, css: &str, ctx: &SheetCtx<'_>, fonts: &mut FontRegistry) {
         let cleaned = strip_css_comments(css);
+        // CSS Namespaces 3 §3：`@namespace` 仅作用于声明它所在的单张样式表，不跨 `@import` 继承。
+        let mut sheet_ctx = ctx.clone();
+        sheet_ctx.namespaces.clear();
         let mut imports_allowed = true;
+        let mut namespaces_allowed = true;
         for item in items(&cleaned, false) {
             if let Item::Statement(s) = item {
                 let (name, rest) = at_name(s);
@@ -271,23 +295,32 @@ impl StyleEngine {
                     Some(AtRule::Charset) => continue,
                     Some(AtRule::Import) => {
                         if imports_allowed {
-                            self.import(rest, ctx, fonts);
+                            self.import(rest, &sheet_ctx, fonts);
                         }
                         continue;
                     }
                     Some(AtRule::Layer) => {
-                        self.layer_statement(rest, ctx.layer);
+                        self.layer_statement(rest, sheet_ctx.layer);
                         continue;
                     }
-                    // `@namespace` 只能在 `@import` 之后、其它规则之前；本引擎只有 HTML 命名空间。
+                    // CSS Namespaces 3 §3：`@namespace` 只能在 `@import` 之后、其他常规规则之前。
                     Some(AtRule::Namespace) => {
+                        imports_allowed = false;
+                        if namespaces_allowed {
+                            if let Some(prefix) = parse_namespace_prefix(rest) {
+                                if !sheet_ctx.namespaces.contains(&prefix) {
+                                    sheet_ctx.namespaces.push(prefix);
+                                }
+                            }
+                        }
                         continue;
                     }
                     _ => {}
                 }
             }
             imports_allowed = false;
-            self.item(item, Mode::RuleList, ctx, fonts);
+            namespaces_allowed = false;
+            self.item(item, Mode::RuleList, &sheet_ctx, fonts);
         }
     }
 
@@ -467,9 +500,13 @@ impl StyleEngine {
                     Mode::Nested(p) => Some(p),
                     _ => None,
                 };
-                let Some(rule) =
-                    ScopeRule::parse(rest, parent_sel, ctx.implicit_scope_root, ctx.scope)
-                else {
+                let Some(rule) = ScopeRule::parse(
+                    rest,
+                    parent_sel,
+                    &ctx.namespaces,
+                    ctx.implicit_scope_root,
+                    ctx.scope,
+                ) else {
                     return;
                 };
                 self.scopes.push(rule);
@@ -574,9 +611,9 @@ impl StyleEngine {
     ) {
         // Selectors 4 §3.1：列表中任一选择器非法，整条规则失效（与 Blink 一致）。
         let list = match mode {
-            Mode::RuleList => parse_rule_selectors(prelude, None),
-            Mode::Nested(parent) => parse_rule_selectors(prelude, Some(parent)),
-            Mode::Scoped => css_scope::parse_scoped_selectors(prelude),
+            Mode::RuleList => parse_rule_selectors(prelude, None, &ctx.namespaces),
+            Mode::Nested(parent) => parse_rule_selectors(prelude, Some(parent), &ctx.namespaces),
+            Mode::Scoped => css_scope::parse_scoped_selectors(prelude, &ctx.namespaces),
         };
         let Some(list) = list else {
             if ctx.origin == Origin::Author {
@@ -838,5 +875,25 @@ mod tests {
             &["n", "s"],
         );
         assert_eq!(w, vec![15., 40.]);
+    }
+
+    #[test]
+    fn namespace_prefix_matches_epub_type_and_respects_media() {
+        let w = widths(
+            r#"<style>
+            @namespace epub "http://www.idpf.org/2007/ops";
+            div[epub|type="chapter"] { width: 120px; }
+            @media (min-width: 100px) {
+                div[epub|type="cover"] { width: 88px; }
+            }
+            /* 未声明前缀的规则必须按规范丢弃 */
+            div[unknown|type="chapter"] { width: 999px; }
+            </style>
+            <div id="ch" epub:type="chapter"></div>
+            <div id="cv" epub:type="cover"></div>
+            <div id="ot" epub:type="notes"></div>"#,
+            &["ch", "cv", "ot"],
+        );
+        assert_eq!(w, vec![120., 88., -1.]);
     }
 }

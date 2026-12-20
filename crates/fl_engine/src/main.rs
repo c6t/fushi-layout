@@ -4,16 +4,20 @@
 //! ```text
 //! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--pointers none|fine_hover,coarse]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
 //! ```
 //!
+//! `--lang <bcp47>` 为未写 `<html lang="...">` 的词典词条、卡片片段设置文档级默认语种回退（如 `ja`、`zh-Hans`），
+//! 激活对应语种的 OpenType `locl`、约物挤压、断行与连字符词典；文档节点显式声明的 `lang` 属性仍优先。
+//! `--kihon-hanmen`、`--hanging-punctuation`、`--harmonize-fonts` 与 `--punctuation-style normal|kaiming|fullwidth`
+//! 通过最低优先级零特指度宿主矩阵级联层注入东亚基本版面网格、句读悬挂、跨字体视觉字号协调与标点宽度制度；
+//! 页面作者显式编写的 CSS 始终按标准层叠优先覆盖。
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
 //! 目录（`hyph-<locale>.hyb`），同名覆盖内置词典；不给则只用内置词典（见 data/hyphenation）。`--glyph-metrics` 选择字形前进宽度
-//! 模拟的 Chromium 字体后端（见 `glyph_metrics`），按生成参考答案的平台选：Linux / Android Chrome 为
-//! `freetype`，Windows Chrome 为 `directwrite`。默认取环境变量 `FL_GLYPH_METRICS`，未设置时固定为
-//! `freetype`，与引擎的编译平台无关。
+//! 度量后端（见 `glyph_metrics`）：默认固定为 `exact`（双精度精确线性度量）；归档对照后端 `freetype`（Linux / Android Chrome）
+//! 与 `directwrite`（Windows Chrome）仅供历史容器对照诊断。默认先读环境变量 `FL_GLYPH_METRICS`，未设置时固定为 `exact`。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,7 +42,7 @@ use fl_engine::select_painter;
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录>]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
   已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
@@ -129,6 +133,11 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
     let mut resource_root: Option<std::path::PathBuf> = None;
+    let mut default_lang: Option<&str> = None;
+    let mut kihon_hanmen = false;
+    let mut hanging_punctuation = false;
+    let mut harmonize_fonts = false;
+    let mut punctuation_style: Option<&'static str> = None;
     // 环境变量非法时报错退出，而不是在首次排版初始化线程后端时 panic。
     let mut glyph_metrics = fl_engine::glyph_metrics::try_initial_backend()?;
     let mut pointers = None;
@@ -187,6 +196,23 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--writing-mode" => axes.writing_mode = next(&mut i)?,
             "--theme" => axes.theme = next(&mut i)?,
             "--ui-scale" => axes.scale = next(&mut i)?.parse().map_err(|_| "缩放非法")?,
+            "--lang" => default_lang = Some(next(&mut i)?),
+            "--kihon-hanmen" => kihon_hanmen = true,
+            "--hanging-punctuation" => hanging_punctuation = true,
+            "--harmonize-fonts" => harmonize_fonts = true,
+            "--punctuation-style" => {
+                let raw = next(&mut i)?;
+                punctuation_style = Some(match raw {
+                    "normal" => "normal",
+                    "kaiming" => "kaiming",
+                    "fullwidth" => "fullwidth",
+                    _ => {
+                        return Err(format!(
+                            "--punctuation-style 只接受 normal / kaiming / fullwidth：{raw}"
+                        ));
+                    }
+                });
+            }
             "--viewport" => {
                 let raw = next(&mut i)?;
                 let (w, h) = raw
@@ -217,7 +243,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--glyph-metrics" => {
                 let raw = next(&mut i)?;
                 glyph_metrics = GlyphMetricsBackend::parse(raw).ok_or_else(|| {
-                    format!("--glyph-metrics 只接受 directwrite / freetype：{raw}")
+                    format!("--glyph-metrics 只接受 exact / directwrite / freetype：{raw}")
                 })?;
             }
             other if other.starts_with("--") => return Err(format!("未知参数：{other}\n{USAGE}")),
@@ -275,6 +301,12 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             .with_file_input(|| scripted::step_count(&html, path, &opts, &axes))
             .map(Some);
     }
+    let host_matrix_css = build_host_matrix_css(
+        kihon_hanmen,
+        hanging_punctuation,
+        harmonize_fonts,
+        punctuation_style,
+    );
     let render = || -> Result<fl_engine::layout::LayoutOutput, String> {
         // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
         let (html, frames) = if let Some(n) = step {
@@ -293,6 +325,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         } else {
             fl_engine::dom::DomTree::parse_document(&html)
         };
+        dom.dom.set_default_lang(default_lang);
+        dom.dom.set_host_matrix_css(host_matrix_css.as_deref());
         if let Some(paths) = row_groups {
             host_rows::restore(&mut dom.dom, paths)?;
         }
@@ -379,6 +413,35 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     }
 
     Ok(None)
+}
+
+/// 根据命令行排版增强开关拼出零特指度 `:where(...)` 宿主矩阵 CSS 规则。
+fn build_host_matrix_css(
+    kihon_hanmen: bool,
+    hanging_punctuation: bool,
+    harmonize_fonts: bool,
+    punctuation_style: Option<&str>,
+) -> Option<String> {
+    let mut rules = Vec::new();
+    if kihon_hanmen {
+        rules.push(
+            "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }".to_owned(),
+        );
+    }
+    if hanging_punctuation {
+        rules.push(
+            "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }".to_owned(),
+        );
+    }
+    if harmonize_fonts {
+        rules.push("  :where(:root) { -fl-font-harmonize: auto; }".to_owned());
+    }
+    if let Some(mode) = punctuation_style {
+        rules.push(format!(
+            "  :where(:root) {{ -fl-punctuation-style: {mode}; }}"
+        ));
+    }
+    (!rules.is_empty()).then(|| rules.join("\n"))
 }
 
 /// `--display-list-out` 已废弃（docs/display.md「旧版显示列表的废弃」）：每个进程只提示一次，
@@ -651,6 +714,31 @@ mod batch_tests {
             let value: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(value["index"], i);
             assert_eq!(value["status"], 2);
+        }
+    }
+
+    #[test]
+    fn host_typography_cli_flags_build_rules_and_reject_invalid_punctuation_style() {
+        assert_eq!(
+            super::build_host_matrix_css(false, false, false, None),
+            None
+        );
+        assert_eq!(
+            super::build_host_matrix_css(true, true, true, Some("kaiming")).as_deref(),
+            Some(concat!(
+                "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }\n",
+                "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }\n",
+                "  :where(:root) { -fl-font-harmonize: auto; }\n",
+                "  :where(:root) { -fl-punctuation-style: kaiming; }"
+            ))
+        );
+        for bad in ["", "invalid", "KAIMING", "kaiming; body{color:red}"] {
+            assert!(
+                super::render_args(&["--punctuation-style", bad], false)
+                    .unwrap_err()
+                    .contains("--punctuation-style"),
+                "应拒绝非法 --punctuation-style：{bad:?}"
+            );
         }
     }
 }

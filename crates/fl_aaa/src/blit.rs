@@ -342,6 +342,8 @@ fn approx_mul_div255(a: u32, b: u32) -> u32 {
 /// N32 目标（tiny-skia 的预乘 RGBA 字节）上的纯色 SrcOver blitter。
 pub(super) struct Argb<'a> {
     px: &'a mut [u8],
+    ox: i32,
+    oy: i32,
     w: i32,
     h: i32,
     pm: u32,
@@ -351,7 +353,21 @@ pub(super) struct Argb<'a> {
 
 impl<'a> Argb<'a> {
     /// `SkARGB32_Blitter` 构造：`fPMColor = SkPreMultiplyColor(color)`；`color` 为非预乘 RGBA。
+    #[cfg(test)]
     pub(super) fn new(px: &'a mut [u8], w: i32, h: i32, color: [u8; 4]) -> Argb<'a> {
+        Self::new_at(px, 0, 0, w, h, color)
+    }
+
+    /// 带整数设备像素原点偏移 `(ox, oy)` 的 blitter：目标缓冲仅覆盖 `[ox..ox+w, oy..oy+h)`，
+    /// 写入前在整数设备像素上减去原点，不改动上游几何或定点数运算。
+    pub(super) fn new_at(
+        px: &'a mut [u8],
+        ox: i32,
+        oy: i32,
+        w: i32,
+        h: i32,
+        color: [u8; 4],
+    ) -> Argb<'a> {
         let [r, g, b, a] = color.map(u32::from);
         let (r, g, b) = if a != 255 {
             (
@@ -371,6 +387,8 @@ impl<'a> Argb<'a> {
         };
         Argb {
             px,
+            ox,
+            oy,
             w,
             h,
             pm: (a << 24) | (r << 16) | (g << 8) | b,
@@ -380,10 +398,12 @@ impl<'a> Argb<'a> {
     }
 
     fn index(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+        let lx = x.checked_sub(self.ox)?;
+        let ly = y.checked_sub(self.oy)?;
+        if lx < 0 || ly < 0 || lx >= self.w || ly >= self.h {
             return None;
         }
-        Some((y as usize * self.w as usize + x as usize) * 4)
+        Some((ly as usize * self.w as usize + lx as usize) * 4)
     }
 
     /// 对一个像素施加 `f(SkPMColor) -> SkPMColor`。
@@ -528,6 +548,8 @@ impl Sink for Argb<'_> {
 /// `bounds`；未写到的像素为 0（`checkForYGap` 补的空行）。
 pub(super) struct Coverage {
     pub(super) px: Vec<u8>,
+    ox: i32,
+    oy: i32,
     w: i32,
     h: i32,
     /// `fBuilder->fBounds`。
@@ -535,11 +557,13 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    /// `device` 为整幅输出（原点在 (0, 0)）。
+    /// `device` 为覆盖率缓冲对应的设备整数矩形（左上角为 `(device.l, device.t)`）。
     pub(super) fn new(device: IRect) -> Coverage {
         let (w, h) = (device.width().max(0), device.height().max(0));
         Coverage {
             px: vec![0; w as usize * h as usize],
+            ox: device.l,
+            oy: device.t,
             w,
             h,
             bounds: device,
@@ -548,12 +572,22 @@ impl Coverage {
 
     /// `addRun(x, y, alpha, count)`。
     fn run(&mut self, x: i32, y: i32, alpha: u8, count: i32) {
+        let Some(ly) = y.checked_sub(self.oy) else {
+            return;
+        };
+        if ly < 0 || ly >= self.h {
+            return;
+        }
+        let row = ly as usize * self.w as usize;
         for i in 0..count.max(0) {
             let xi = x.wrapping_add(i);
-            if xi < 0 || y < 0 || xi >= self.w || y >= self.h {
+            let Some(lx) = xi.checked_sub(self.ox) else {
+                continue;
+            };
+            if lx < 0 || lx >= self.w {
                 continue;
             }
-            self.px[y as usize * self.w as usize + xi as usize] = alpha;
+            self.px[row + lx as usize] = alpha;
         }
     }
 }

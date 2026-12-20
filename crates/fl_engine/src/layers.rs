@@ -140,7 +140,7 @@ fn draw_inverse_inner(
     let _ = fl_aaa::draw::draw_path(surface.data_mut(), clip, &path, fill, &paint, ctm(dpr, xf));
 }
 
-/// 盒命令的绘制选项：cc 折叠进来的图层透明度与渗色规避方式。
+/// 盒命令的绘制选项：cc 折叠进来的图层透明度、渗色规避方式与设备像素原点偏移。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BoxPaint {
     /// `PlaybackFoldingIterator` 把 `SaveLayerAlpha` 折进这次绘制时的 alpha（`None` 为不折叠）。
@@ -151,6 +151,8 @@ pub(crate) struct BoxPaint {
     pub(crate) xf: Transform,
     /// fl-display/2 `box.transformed`：几何经过了 frame 端的变换映射，不做像素吸附。
     pub(crate) transformed: bool,
+    /// 画布左上角在整帧设备像素中的整数偏移（默认 `[0, 0]`）。
+    pub(crate) origin: [i32; 2],
 }
 
 /// `ScopedRasterFlags`：`flags.setAlphaf(flags.getAlphaf() · alpha)`（f32），之后 blitter 取
@@ -225,7 +227,12 @@ pub(crate) fn round_rect_with(
         return;
     }
     let paint_color = fold_color(color, opts.fold_alpha);
-    let device = RasterClip::device(surface.width(), surface.height());
+    let device = RasterClip::device_at(
+        opts.origin[0],
+        opts.origin[1],
+        surface.width(),
+        surface.height(),
+    );
     let (dpr, xf, bounds, radii, widths) =
         device_geometry(dpr, opts.xf, bounds, radii, widths, opts.transformed);
     let Some(widths) = widths else {
@@ -267,7 +274,12 @@ pub(crate) fn shrunk_background(
         return;
     }
     let paint_color = fold_color(color, opts.fold_alpha);
-    let device = RasterClip::device(surface.width(), surface.height());
+    let device = RasterClip::device_at(
+        opts.origin[0],
+        opts.origin[1],
+        surface.width(),
+        surface.height(),
+    );
     let (dpr, xf, bounds, radii, widths) = device_geometry(
         dpr,
         opts.xf,
@@ -1090,10 +1102,12 @@ pub(crate) fn composite_outside(
 
 /// fl-display/2 `stroke`：沿圆角矩形轮廓描边，交给 `styled_stroke::stroke_rrect`（`SkDashPathEffect`
 /// → `SkStroke` → AAA 填充 / hairline，全部走 aaa 模块）。`xf` 同 [`composite_path`]：在局部坐标
-/// 描边后整体变换（描边精度按 `SkStrokeRec::setResScale(matrix)` 随矩阵缩放）。
+/// 描边后整体变换（描边精度按 `SkStrokeRec::setResScale(matrix)` 随矩阵缩放）。`origin` 为画布
+/// 左上角在整帧设备像素中的整数偏移。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_round_rect(
     surface: &mut Pixmap,
+    origin: [i32; 2],
     dpr: f64,
     bounds: Bounds,
     radii: Radii,
@@ -1106,7 +1120,7 @@ pub(crate) fn stroke_round_rect(
     if color[3] == 0 || !width.is_finite() || width <= 0. {
         return;
     }
-    let clip = RasterClip::device(surface.width(), surface.height());
+    let clip = RasterClip::device_at(origin[0], origin[1], surface.width(), surface.height());
     crate::styled_stroke::stroke_rrect(
         surface, &clip, dpr, bounds, radii, width, color, dash, round_cap, xf,
     );

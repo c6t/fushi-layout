@@ -102,10 +102,11 @@ pub struct Divergence {
     pub date: String,
 }
 
-/// 读取 `<conformance_dir>` 下的全部登记源（文字 + 词典格式）并检查；返回全部问题，空表示通过。
+/// 读取 `<conformance_dir>` 下的全部登记源（文字 + 词典格式 + 关键回归清单）并检查；返回全部问题，空表示通过。
 pub fn check_dir(conformance_dir: &Path) -> Result<Vec<String>, String> {
     let mut errors = check_scripts_dir(conformance_dir)?;
     errors.extend(crate::dictionaries::check_dir(conformance_dir)?);
+    errors.extend(crate::critical::check_dir(conformance_dir)?);
     Ok(errors)
 }
 

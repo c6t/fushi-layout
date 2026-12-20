@@ -75,8 +75,10 @@ Chrome for Testing 158.0.8127.88，七维两两覆盖矩阵 30 组。每组包�
 ### 单页重放
 
 ```sh
-cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.html --scripts --step 2 --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5 --writing-mode vertical-rl --theme dark --ui-scale 1 --out target/page.json --frame-out target/frame.json --png-out target/page.png
+cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.html --scripts --step 2 --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5 --writing-mode vertical-rl --theme dark --ui-scale 1 --lang ja --out target/page.json --frame-out target/frame.json --png-out target/page.png
 ```
+
+`--lang <bcp47>` 可为未写 `<html lang="...">` 的词典词条与卡片片段指定文档级默认语种回退（如 `ja`、`zh-Hans`），激活对应语种的 OpenType `locl`、约物挤压、断行与连字符词典，不覆盖文档显式 `lang` 属性；库 API 对应入口为 `fl_engine::render_html_with_lang`。
 
 本地资源（子框架文档、`<link>` 样式表、`@import`、`@font-face` 字体）统一经 `src/local_resource.rs` 读取：规范化后必须位于资源根之下、是普通文件、不超过字节上限，UNC 与设备路径在访问文件系统之前就拒绝。库 API 的资源根是 `RenderOptions::resource_root`，缺省为顶层文档的基准目录（宿主按内容边界设置，例如 EPUB 书根）；命令行缺省取用例文件所在卷的根，可用 `--resource-root <目录>` 收紧。`@import` 环检测按规范路径（`a.css?1` 与 `a.css` 是同一文件），每个文档最多处理 256 条 `@import`，同一文件只读一次。
 

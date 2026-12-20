@@ -1,6 +1,73 @@
 //! 行盒度量、原子盒与固有尺寸。
 use super::*;
 
+/// 判断字符是否属于易产生多层上下叠音或高落差墨迹的组合附标：
+/// 阿拉伯文 Harakat / Tashkeel / 古兰经音符、希伯来文 Niqqud、
+/// 泰 / 老挝 / 高棉 / 缅甸 / 藏文上下元音、声调与叠辅音附标。
+#[inline]
+fn is_complex_vertical_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        // 阿拉伯文 Harakat / Tashkeel / 古兰经附加音符
+        '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+            | '\u{08D3}'..='\u{08FF}'
+            // 希伯来文 Niqqud 与吟诵符
+            | '\u{0591}'..='\u{05C7}'
+            // 泰文上下元音与声调
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            // 老挝文上下元音与声调
+            | '\u{0EB1}'
+            | '\u{0EB4}'..='\u{0EBC}'
+            | '\u{0EC8}'..='\u{0ECD}'
+            // 高棉文上下元音、声调与 Coeng 叠辅音
+            | '\u{17B7}'..='\u{17BD}'
+            | '\u{17C6}'
+            | '\u{17C9}'..='\u{17D3}'
+            | '\u{17DD}'
+            // 缅甸文上下元音、介音、声调与叠辅音
+            | '\u{102D}'..='\u{1030}'
+            | '\u{1032}'..='\u{1037}'
+            | '\u{1039}'..='\u{103A}'
+            | '\u{103D}'..='\u{103E}'
+            | '\u{1058}'..='\u{1059}'
+            | '\u{105E}'..='\u{1060}'
+            | '\u{1071}'..='\u{1074}'
+            | '\u{1082}'
+            | '\u{1085}'..='\u{1086}'
+            | '\u{108D}'
+            // 藏文上下元音、附标与下加字（U+0F90..=U+0FBC）
+            | '\u{0F18}'..='\u{0F19}'
+            | '\u{0F35}'
+            | '\u{0F37}'
+            | '\u{0F39}'
+            | '\u{0F71}'..='\u{0F84}'
+            | '\u{0F86}'..='\u{0F87}'
+            | '\u{0F8D}'..='\u{0FBC}'
+            | '\u{0FC6}'
+    )
+}
+
+/// 判断字符是否属于阿拉伯 / 波斯 / 乌尔都文字区块（用于识别 Nastaliq 等斜向连写词）。
+#[inline]
+fn is_arabic_script_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}'
+    )
+}
+
+/// 判断复杂文字词是否应按 RTL 方向整形（含阿拉伯文或希伯来文字符）。
+#[inline]
+fn is_rtl_complex_word(text: &str) -> bool {
+    text.chars()
+        .any(|ch| is_arabic_script_char(ch) || matches!(ch, '\u{0590}'..='\u{05FF}'))
+}
+
 impl<'a> LayoutContext<'a> {
     /// Blink `InlineBoxState::ComputeTextMetrics`：主字体整数 ascent / descent，
     /// 再按 `CalculateLeadingSpace` 把 `line-height` 与字体高度之差拆成上（向下取整）下两半。
@@ -231,9 +298,162 @@ impl<'a> LayoutContext<'a> {
             );
         }
         let mut ext = Self::finish_line_extent(ext);
+        self.expand_complex_ink_extent(line_items, container_id, &mut ext);
         ext.descent = ext.descent.max(top_height - ext.ascent);
         ext.ascent = ext.ascent.max(bottom_height - ext.descent);
         ext
+    }
+
+    /// 多层叠音符与高墨迹脚本行高防裁切检查（仅在 `GlyphMetricsBackend::Exact` 与
+    /// `line-height: normal` 下启用）：对含复杂上下组合附标或 Nastaliq 斜向连写的连续词
+    /// 做真实整形字形包围盒包络检查，若墨迹超出当前 `ext.ascent` / `ext.descent`，
+    /// 自动撑开并外加 `0.05 * style.font_size` 呼吸余量。
+    fn expand_complex_ink_extent(
+        &self,
+        line_items: &[InlineItem],
+        container_id: NodeId,
+        ext: &mut VExtent,
+    ) {
+        if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            return;
+        }
+        // 快速路径：不含任何复杂上下组合附标或阿拉伯文字时直接返回，零分配、零整形开销。
+        if !line_items.iter().any(|it| {
+            matches!(
+                it.payload,
+                InlinePayload::Text {
+                    is_space: false,
+                    ..
+                }
+            ) && it
+                .shaped_text
+                .chars()
+                .any(|ch| is_complex_vertical_mark(ch) || is_arabic_script_char(ch))
+        }) {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < line_items.len() {
+            let it = &line_items[idx];
+            let InlinePayload::Text {
+                is_space: false, ..
+            } = it.payload
+            else {
+                idx += 1;
+                continue;
+            };
+            if it.shaped_text.is_empty() || it.shaped_text.chars().any(char::is_whitespace) {
+                idx += 1;
+                continue;
+            }
+            let owner = it.owner_elem;
+            let style = self.style(owner);
+            if style.line_height != LineHeight::Normal || style.font_size <= 0.0 {
+                idx += 1;
+                continue;
+            }
+            let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
+            else {
+                idx += 1;
+                continue;
+            };
+            let w_start = idx;
+            let mut has_mark = false;
+            let mut has_arabic = false;
+            while idx < line_items.len() {
+                let cur = &line_items[idx];
+                let InlinePayload::Text {
+                    is_space: false, ..
+                } = cur.payload
+                else {
+                    break;
+                };
+                if cur.owner_elem != owner
+                    || cur.shaped_text.is_empty()
+                    || cur.shaped_text.chars().any(char::is_whitespace)
+                {
+                    break;
+                }
+                let Some(cur_font) =
+                    pick_font_for_cluster(self.fonts, &style.font_family, &cur.shaped_text)
+                else {
+                    break;
+                };
+                if cur_font.family != font.family {
+                    break;
+                }
+                for ch in cur.shaped_text.chars() {
+                    if is_complex_vertical_mark(ch) {
+                        has_mark = true;
+                    }
+                    if is_arabic_script_char(ch) {
+                        has_arabic = true;
+                    }
+                }
+                idx += 1;
+            }
+            let needs_check =
+                has_mark || (has_arabic && font.advance_probe_face(style.font_weight).is_some());
+            if !needs_check {
+                continue;
+            }
+            let mut word = String::new();
+            for cur in &line_items[w_start..idx] {
+                word.push_str(&cur.shaped_text);
+            }
+            let lang = self.dom.effective_lang(owner);
+            let rtl = style.direction == Direction::Rtl || is_rtl_complex_word(&word);
+            let shaped = shape_run(
+                &word,
+                font,
+                ShapeOptions {
+                    font_size: style.font_size,
+                    font_weight: style.font_weight,
+                    rtl,
+                    vertical: false,
+                    lang: lang.as_deref(),
+                    letter_spacing: style.letter_spacing,
+                    word_spacing: style.word_spacing,
+                    han_kerning: false,
+                    prev_char: None,
+                    next_char: None,
+                    extra_features: &[],
+                    font: crate::font_features::FontContext::new(style, self.fonts),
+                },
+            );
+            let Some(face) = font.rustybuzz_face(style.font_weight) else {
+                continue;
+            };
+            let upem = f64::from(face.units_per_em()).max(1.0);
+            let scale = crate::fonts::cached_font_size(style.font_size) / upem;
+            let shift = self.inline_shift(owner, container_id, None);
+            let breathing = 0.05 * style.font_size;
+            let mut max_above = f64::NEG_INFINITY;
+            let mut max_below = f64::NEG_INFINITY;
+            for g in &shaped.glyphs {
+                let Some(ink) = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id))
+                else {
+                    continue;
+                };
+                let glyph_scale = g
+                    .synthetic_size
+                    .map_or(scale, |s| crate::fonts::cached_font_size(s) / upem);
+                let above = g.y_offset + f64::from(ink.y_max) * glyph_scale + shift;
+                let below = -(g.y_offset + f64::from(ink.y_min) * glyph_scale) - shift;
+                if above > max_above {
+                    max_above = above;
+                }
+                if below > max_below {
+                    max_below = below;
+                }
+            }
+            if max_above.is_finite() && max_above > ext.ascent {
+                ext.ascent = max_above + breathing;
+            }
+            if max_below.is_finite() && max_below > ext.descent {
+                ext.descent = max_below + breathing;
+            }
+        }
     }
 
     /// 先把行内的 `inline-block` 原子盒在原点排版一遍，得到外边距盒尺寸与基线。
@@ -266,7 +486,8 @@ impl<'a> LayoutContext<'a> {
     /// 原子行内盒（`inline-block` / `inline-flex` / `<svg>`）：宽度 `auto` 时按 CSS 2.1 §10.3.9 收缩适应
     /// `min(max(min-content, 可用宽), max-content)`，并建立独立块/弹性格式化上下文。
     pub(super) fn layout_atomic(&mut self, elem: NodeId, avail_width: f64) {
-        let style = self.style(elem).clone();
+        let mut style = self.style(elem).clone();
+        style.resolve_box_percentages(avail_width);
         let [mt, mr, mb, ml] = style.margin;
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
@@ -299,33 +520,48 @@ impl<'a> LayoutContext<'a> {
         let res = if crate::images::is_replaced(self.dom.tag_name(elem)) {
             self.layout_block(elem, 0., mt, avail_width, true)
         } else {
-            let raw = match self.resolve_length_raw(style.width, Some(avail_width)) {
-                Some(v) => Self::to_content_size(v, hp, style.box_sizing),
-                None => match self.aspect_auto_width(
-                    elem,
-                    &style,
-                    InlineSpace::fit_content(avail_width),
-                ) {
-                    Some(w) => w,
-                    None => {
-                        let (min_c, max_c) = self.intrinsic_widths(elem);
+            let raw = if let Some(kw) = style.width_keyword {
+                let (min_c, max_c) = self.intrinsic_widths(elem);
+                match kw {
+                    crate::style::IntrinsicSize::MinContent => min_c,
+                    crate::style::IntrinsicSize::MaxContent => max_c,
+                    crate::style::IntrinsicSize::FitContent => {
                         let avail_content = (avail_width - ml - mr - hp).max(0.0);
                         max_c.min(avail_content.max(min_c))
                     }
-                },
+                }
+            } else {
+                match self.resolve_length_raw(style.width, Some(avail_width)) {
+                    Some(v) => Self::to_content_size(v, hp, style.box_sizing),
+                    None => match self.aspect_auto_width(
+                        elem,
+                        &style,
+                        InlineSpace::fit_content(avail_width),
+                    ) {
+                        Some(w) => w,
+                        None => {
+                            let (min_c, max_c) = self.intrinsic_widths(elem);
+                            let avail_content = (avail_width - ml - mr - hp).max(0.0);
+                            max_c.min(avail_content.max(min_c))
+                        }
+                    },
+                }
             };
             self.prepare_size_keywords(elem);
             let intrinsic = self.size_intrinsic.get(&elem).copied();
             let content_w = self.clamp_content_width_with(raw, &style, avail_width, hp, intrinsic);
             // 竖排行内块的物理宽度是块尺寸：width 为 auto 时须由列内容决定，不能预先覆盖。
             let set_width_override = !style.writing_mode.is_vertical()
+                || style.width_keyword.is_some()
                 || self
                     .resolve_length_raw(style.width, Some(avail_width))
                     .is_some();
             if set_width_override {
                 self.width_override.insert(elem, content_w);
             }
-            let containing = if style.vertical_padding.iter().any(Option::is_some) {
+            let containing = if style.padding_pct.iter().any(Option::is_some)
+                || style.margin_pct.iter().any(Option::is_some)
+            {
                 avail_width
             } else {
                 content_w + hp + ml + mr
@@ -550,17 +786,26 @@ impl<'a> LayoutContext<'a> {
         }
         let hp = cs.padding[1] + cs.padding[3] + cs.border_width[1] + cs.border_width[3];
         let mbp = cs.margin[1] + cs.margin[3] + hp;
-        let (mut mn, mut mx) = match self.resolve_length_raw(cs.width, None) {
-            Some(v) => {
-                let w = Self::to_content_size(v, hp, cs.box_sizing);
-                (w, w)
+        let (mut mn, mut mx) = if let Some(kw) = cs.width_keyword {
+            let (min_c, max_c) = self.intrinsic_widths(c);
+            match kw {
+                crate::style::IntrinsicSize::MinContent => (min_c, min_c),
+                crate::style::IntrinsicSize::MaxContent => (max_c, max_c),
+                crate::style::IntrinsicSize::FitContent => (min_c, max_c),
             }
-            None if self.is_orthogonal_vertical_auto_width(c) => {
-                // 正交盒试排得到边框盒，先换回内容尺寸，再统一应用最小 / 最大宽度。
-                let w = (self.measure_orthogonal_block(c).width - hp).max(0.0);
-                (w, w)
+        } else {
+            match self.resolve_length_raw(cs.width, None) {
+                Some(v) => {
+                    let w = Self::to_content_size(v, hp, cs.box_sizing);
+                    (w, w)
+                }
+                None if self.is_orthogonal_vertical_auto_width(c) => {
+                    // 正交盒试排得到边框盒，先换回内容尺寸，再统一应用最小 / 最大宽度。
+                    let w = (self.measure_orthogonal_block(c).width - hp).max(0.0);
+                    (w, w)
+                }
+                None => self.aspect_contribution_widths(c),
             }
-            None => self.aspect_contribution_widths(c),
         };
         if let Some(max_w) =
             self.resolve_max_size_content(cs.max_width, None, hp, cs.box_sizing, None)

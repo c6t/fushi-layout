@@ -32,6 +32,11 @@ pub(crate) struct Target<'a> {
     pub viewport: [f64; 2],
     /// 每 CSS px 的画布像素数。
     pub dpr: f64,
+    /// 画布左上角在整帧设备像素中的整数偏移（默认 `[0, 0]`）。
+    /// 平移只在设备像素整数上进行，避免 CSS px 浮点平移引入末位差（#139）。
+    pub origin: [i32; 2],
+    /// 显式设备像素尺寸；`None` 时按 `round(viewport * dpr)` 取整帧尺寸。
+    pub size: Option<[u32; 2]>,
 }
 
 /// 与 `index` 处的 `push_transform` 配对的 `pop` 下标。

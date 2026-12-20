@@ -189,6 +189,18 @@ Windows 示例的「原生分页」工具栏中打开「连续阅读」。滚轮
 
 `FlSettings.pointers` 第一项是主设备。触屏为主且接有鼠标的示例可写为 `const FlSettings(pointers: [FlPointer.coarse, FlPointer.fineHover])`。每次重排都传当前设备列表，传空列表恢复无指针设置。词典与练习卡示例监听 Flutter 的鼠标连接状态，收到鼠标事件后更新视图，移除后恢复默认设置。示例不自动枚举触屏或手写笔。
 
+### 多语种排版增强开关（`FlSettings`）
+
+`FlSettings` 另提供五项可选的宿主排版增强参数，均默认关闭且在 `toJson()` 中按需省略（默认值不改动原有协议 1 报文）：
+
+- `defaultLang`（`String?`）：可选 BCP 47 文档级默认语种回退（如 `'ja'`、`'zh-Hans'`），仅作用于未声明 `lang` 属性的节点，不覆盖文档显式 `lang`。
+- `kihonHanmen`（`bool`，默认 `false`）：启用东亚基本版面网格与基线行格对齐（`line-grid: create kihon-hanmen; line-snap: baseline`）。
+- `hangingPunctuation`（`bool`，默认 `false`）：为正文段落、列表项与引文启用句读悬挂（`hanging-punctuation: first allow-end`）。
+- `harmonizeFonts`（`bool`，默认 `false`）：启用跨脚本/跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
+- `punctuationStyle`（`String?`）：可选东亚标点宽度制度，支持 `'normal'`、`'kaiming'` 或 `'fullwidth'`（非法取值将被协议 1 拒绝）。
+
+上述开关在 Rust 引擎侧均以零特指度 `:where(...)` 规则注入到最低优先级的宿主矩阵级联层中，始终尊重页面作者显式 CSS 的层叠退回（例如作者在段落上写 `hanging-punctuation: none` 时自动优先遵循作者声明）。详情见[宿主会话接口草案](../../docs/host-api.md#宿主多语种排版增强开关与层叠退回规则)。
+
 ```powershell
 $env:FL_CHROME = $env:CHROME
 cargo test --locked -p fl_host --test viewport -- --include-ignored

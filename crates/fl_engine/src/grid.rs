@@ -440,8 +440,10 @@ fn inset_tracks(sizes: &[f64], start: f64, end: f64) -> Vec<f64> {
 
 /// 高度、最小高度或最大高度是百分比（要以包含块高度为基准）。
 fn is_percent_height(cs: &ComputedStyle) -> bool {
-    matches!(cs.height, LengthOrAuto::Percent(_))
-        || matches!(cs.min_height, MinSize::Percent(_))
+    matches!(
+        cs.height,
+        LengthOrAuto::Percent(_) | LengthOrAuto::Calc { .. }
+    ) || matches!(cs.min_height, MinSize::Percent(_))
         || matches!(cs.max_height, MaxSize::Percent(_))
 }
 

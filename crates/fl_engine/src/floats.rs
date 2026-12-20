@@ -425,26 +425,40 @@ impl LayoutContext<'_> {
     /// 浮动的内容宽度与外边距盒行内尺寸（CSS 2.1 §10.3.5 收缩包裹；Blink
     /// `ComputeMarginBoxInlineSizeForUnpositionedFloat`）。
     fn float_inline_sizes(&mut self, id: NodeId, cb_width: f64) -> (f64, f64) {
-        let s = self.style(id).clone();
+        let mut s = self.style(id).clone();
+        s.resolve_box_percentages(cb_width);
         let [_, mr, _, ml] = s.margin;
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
-        let natural = match self.resolve_length_raw(s.width, Some(cb_width)) {
-            Some(v) => Self::to_content_size(v, hp, s.box_sizing),
-            // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
-            // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
-            None if self.is_orthogonal_vertical_auto_width(id) => {
-                (self.measure_orthogonal_block(id).width - hp).max(0.0)
-            }
-            // aspect-ratio 由确定的块尺寸换算出行内尺寸，在收缩适应的可用空间里求值。
-            None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(cb_width)) {
-                Some(w) => w,
-                None => {
-                    let (min, max) = self.intrinsic_widths(id);
+        let natural = if let Some(kw) = s.width_keyword {
+            let (min, max) = self.intrinsic_widths(id);
+            match kw {
+                crate::style::IntrinsicSize::MinContent => min,
+                crate::style::IntrinsicSize::MaxContent => max,
+                crate::style::IntrinsicSize::FitContent => {
                     (cb_width - ml - mr - hp).max(min).min(max)
                 }
-            },
+            }
+        } else {
+            match self.resolve_length_raw(s.width, Some(cb_width)) {
+                Some(v) => Self::to_content_size(v, hp, s.box_sizing),
+                // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
+                // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
+                None if self.is_orthogonal_vertical_auto_width(id) => {
+                    (self.measure_orthogonal_block(id).width - hp).max(0.0)
+                }
+                // aspect-ratio 由确定的块尺寸换算出行内尺寸，在收缩适应的可用空间里求值。
+                None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(cb_width)) {
+                    Some(w) => w,
+                    None => {
+                        let (min, max) = self.intrinsic_widths(id);
+                        (cb_width - ml - mr - hp).max(min).min(max)
+                    }
+                },
+            }
         };
-        let content = self.clamp_content_width(natural, &s, cb_width, hp);
+        self.prepare_size_keywords(id);
+        let intrinsic = self.size_intrinsic.get(&id).copied();
+        let content = self.clamp_content_width_with(natural, &s, cb_width, hp, intrinsic);
         (content, ml + content + hp + mr)
     }
 
@@ -470,9 +484,17 @@ impl LayoutContext<'_> {
         top: f64,
         column_start: &dyn Fn(f64) -> f64,
     ) {
-        let s = self.style(id).clone();
+        let mut s = self.style(id).clone();
+        s.resolve_box_percentages(cb_width);
         let [mt, _, mb, _] = s.margin;
         let (content, outer) = self.float_inline_sizes(id, cb_width);
+        let containing = if s.padding_pct.iter().any(Option::is_some)
+            || s.margin_pct.iter().any(Option::is_some)
+        {
+            cb_width
+        } else {
+            content
+        };
         let mut top = top;
         if let Some(t) = self.exclusions.last_float_top() {
             top = top.max(t);
@@ -493,7 +515,7 @@ impl LayoutContext<'_> {
             };
             let checkpoint = self.flow_checkpoint();
             let saved = self.width_override.insert(id, content);
-            let res: BlockResult = self.layout_block(id, x, opp.top + mt, content, true);
+            let res: BlockResult = self.layout_block(id, x, opp.top + mt, containing, true);
             if let Some(w) = saved {
                 self.width_override.insert(id, w);
             } else {

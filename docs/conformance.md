@@ -1,6 +1,8 @@
-# 对照标准
+# 验证与对照标准
 
-「完美实现」在本项目里只有一个含义：**全自动对照全部通过**。本文定义对照的三层标准、参考端、矩阵和流水线。
+> **2026-12-19 规范优先级更新**：本项目的目标是参照各语种 W3C 排版规范（[JLREQ](https://www.w3.org/TR/jlreq/)、CLREQ、KLREQ、ALREQ 等）做出**优于 WebView 的出版级显示效果**（详见 [docs/typography-specs.md](typography-specs.md) 与 [GOVERNANCE.md](../GOVERNANCE.md)）。
+> - **文字排版与字形度量**：引擎默认使用精确度量后端 `GlyphMetricsBackend::Exact`（`exact`），优先通过 **V1 规范不变量、V2 排版美学量化超越指标、V3 自绘 Reftest 与 V4 八路跨平台确定性** 验证；旧版为迁就浏览器未实现规范或定点截断而设的文字级 `1/64 px` 浏览器复刻要求已归档。
+> - **容器盒模型与历史浏览器对照工具**：下文记载的 L1 / L2 / L3 工具链与归档度量后端（`freetype` / `directwrite`）继续保留，用于通用 CSS 容器盒布局（Flex / Grid / Table / Cascade）兼容性回归诊断及与浏览器并排对比分析。
 
 ## 引擎复现
 
@@ -16,11 +18,13 @@
 
 不和浏览器做「整张截图逐像素全等」：那条标准永远是红的，也说明不了任何问题。
 
-## 路线图几何诊断
+## 四层交付判据与几何诊断（D3、D4）
+
+生产验收以各语种排版规范为准。V1 规范不变量、V2 量化指标、V3 容器布局与关键自绘回归、V4 跨平台确定性均为合并依据。以下 Q1/Q2 与浏览器像素差异仅供历史诊断，真机交付另按治理规则验收。
 
 `fl-conformance diff <参考.json> <被测.json> --quality` 只输出布尔值 `q1_geometry` 和 `q2`，退出码仍依据严格 L1（0 通过、1 差异、2 工具错误）。默认 diff 的标准输出保留差异数组。batch 新增 `q1_geometry_runs` 和 `q2_passed_runs`，不随自定义容差改变。输入缺失两项均不计通过。
 
-Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。fl-tree/2 未记录实际行号和栏号，候选仍须结合断点证据才可验收。Q2 固定使用 1/64 CSS px。现有治理和 ratchet 口径不变。
+Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。`fl-tree/2` 未记录实际行号和栏号，候选仍须结合断点证据才可验收。Q2 固定使用 1/64 CSS px。`ratchet.json` 只升不降口径不变。
 
 ## L1 转储格式
 
@@ -93,7 +97,13 @@ Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量�
 
 Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS 跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，请在 Linux 上使用工作流锁定的同一 Chrome for Testing 版本。
 
-引擎按字体后端模拟这条差异（`crates/fl_engine/src/glyph_metrics.rs`）：FreeType 模型按 Skia 无微调时的线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`；DirectWrite 模型按单精度线性缩放。GPOS 字距与锚点、竖排前进不经字体后端，两种模型相同。后端的语义是「对齐哪个平台生成的参考答案」，与引擎的编译平台无关：默认固定为 `freetype`（CI 权威参考端是 Linux Chrome，Fushi 的主要宿主 Android WebView 同样经 Skia 的 FreeType 后端取前进宽度），对照 Windows Chrome 生成的参考答案时用 `fl-engine --glyph-metrics directwrite` 或环境变量 `FL_GLYPH_METRICS=directwrite` 显式选择；macOS / iOS 的 CoreText 未建模，对照 macOS 参考时按 `directwrite` 近似。对照工具都显式传后端：`crates/fl_engine/scripts/conformance.mjs` 与宿主工具（`conformance/hosts/**`）在本轮用本机 Chrome 提取参考时按本机平台推断，`--skip-extract` 复用参考时必须用 `--glyph-metrics` 指明；`fl-conformance fuzz run` / `local-dict` 用本机 `extract.mjs` 当参考端且未设 `FL_GLYPH_METRICS` 时按本机平台给被测端设置该变量，用 `--ref-cmd` 自定义参考端时必须设置 `FL_GLYPH_METRICS`，否则报错（不按本机平台猜）。
+引擎提供三种跨平台确定性的字形度量后端（`crates/fl_engine/src/glyph_metrics.rs`）：
+
+- **`exact`（默认，`GlyphMetricsBackend::DEFAULT`）**：规范精确度量后端。字形前进宽度、字距及派生字号按字体 `units_per_em` 在 IEEE 754 双精度下精确线性缩放，不经 Blink `1/100 px` 字号缓存截断或平台字体库定点截断，用于所有宿主生产环境与多语种规范排版测试；
+- **`freetype`（归档对照后端）**：按 Skia 无微调时的 FreeType 线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`，仅供与 Linux / Android Chrome 历史参考转储做盒模型对比；
+- **`directwrite`（归档对照后端）**：按单精度线性缩放并截断至 16.16 定点，仅供与 Windows / macOS 历史参考转储做盒模型对比。
+
+后端与引擎的编译平台完全解耦：默认固定为 `exact`，跨八路平台产出逐字节相同的结果。运行历史浏览器参考对照工具时，可通过 `fl-engine --glyph-metrics directwrite|freetype` 或环境变量 `FL_GLYPH_METRICS` 显式切换：对照工具（`crates/fl_engine/scripts/conformance.mjs`、`conformance/hosts/**`、`fl-conformance fuzz run` / `local-dict`）在对比本机 Chrome 提取的参考答案时仍按参考端平台显式传入 `freetype` 或 `directwrite`，`--ref-cmd` 自定义参考端时必须显式设置 `FL_GLYPH_METRICS`。
 
 ### 输入设备环境
 
@@ -109,11 +119,11 @@ CI 实测（`.github/workflows/ci.yml`）：
 - 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化，arm64 指令的运行结果由 linux-aarch64 与 macos-arm64 实测代表，但 bionic 上的 arm64 与 32 位 Android 本身没有运行过）。
 - 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 iOS 与 `riscv64-linux-android` 没有 QuickJS 预生成绑定（`third_party/rquickjs-sys/PATCHES.md` B1）。
 
-**PR 的跨平台检查在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
+**PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 
 - 主仓库的 `pull_request` 运行只跑 `rust`、`reference`、`windows-painter`；`determinism`（各路）、`determinism-android`、`webkit-host` 跳过，`determinism-compare` 以成功结束并注明原因（不会一直 pending）。主仓库 main 上的 push 始终跑全矩阵。
 - 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
-- **合并条件**：主仓库的必需检查通过，且 fork 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
+- **合并条件**：主仓库的必需检查通过，且维护者 fork 或主仓库同仓 `codex/full-ci-*` PR 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
 - **CI 分流与本机门负载均衡（与 Fushi 同架构）**：
   - 本仓库**不注册公开仓库 self-hosted Actions runner**：`.github/workflows/ci.yml` 的全部 job 均固定跑在 GitHub 托管 runner 上，维护者本机离线或停机时 CI 永远照常跑完、不会卡死排队。
   - 托管 CI 与本机门（`tools/local_gate.mjs`）并行竞跑并按 **7 个工作单元**动态分摊（`tools/unit_status.mjs`：`rust`、`script-engine-bench`、`windows-painter`、`reference-tests`、`reference-extract/horizontal-wpt`、`reference-extract/vertical-dark`、`reference`）：
@@ -272,12 +282,26 @@ node crates/fl_engine/scripts/conformance_report.mjs conformance/out/l1-local co
 GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conformance_issues.mjs --dry-run --report conformance/out/l1-local/engine-l1-issues.json
 ```
 
+## 关键 L2 / L3 回归清单（G7）
+
+`conformance/critical_regressions.toml`（受 `.github/CODEOWNERS` 保护，任何增删、缩减组合或降级状态须经 Maintainer 评审）按六类视觉与规范能力登记关键 L2 / L3 用例：**正文（`text`）、图片（`image`）、裁剪（`clip`）、遮挡（`occlusion`）、竖排（`vertical`）、`ruby`**。每条记录标注 `status`（`pass` / `unpassed`）、`owner`、`baseline` 与 `repro` 复现命令：
+
+- **`status = "pass"`** 的自绘 L3 用例在所有登记组合上必须零差异。历史 Chrome L2 图片差异逐项保留，单独报告。两层漏跑、工具失败或输入不完整均阻断。
+- **`status = "unpassed"`（未通过单列项）**：与已通过项分开汇报，同样必须被执行（漏跑即阻断），当前未通过不阻断；当其全部登记组合转绿时，守卫输出升级候选提示，经评审后改为 `status = "pass"`。
+
+```sh
+cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
+cargo run -q -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \
+  --json-out conformance/out/engine-critical.json --markdown-out conformance/out/engine-critical.md
+```
+
 ## 守卫
 
-- **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。
+- **L1 诊断**：既有格子不能缺失或减少样本。与 Chrome 的通过数变化单独记录，默认不自动建单。
+- **关键回归**：`critical check` 产出完整的 L2/L3 严格报告，`tools/verify_typography_run.mjs` 核对报告、覆盖与关键自绘回归。
 - **词典格式覆盖**：见 [dictionaries.md](dictionaries.md#守卫)。
 - **语言覆盖**：`conformance/ui_locales.txt`（Fushi 界面语言）每个都映射到 T0 文字；每个 T0 文字有冒烟用例；每个 T0 特性有守卫格子。
 
 ## 切换门槛
 
-见 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛)：某类内容的语料 × 全矩阵 × 全 T0 格子三层 100% 才切换。
+见 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛)：按六类内容分别以 Q0 = 100%、Q1 ≥ 95%、Q3 真机关键场景通过、交互/无障碍/沙箱/同设备性能达标放行，默认启用后保留整类回退开关一个完整发布周期。

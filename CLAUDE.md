@@ -1,11 +1,12 @@
 # fushi-layout Agent Rules
 
-AI 代理（Claude / Codex 等）进入本仓库的硬规则。`AGENTS.md` 指向本文件。
+AI 代理（Claude / Codex / Gemini 等）进入本仓库的硬规则。`AGENTS.md` 指向本文件。
 
 - 始终用中文回复用户；代码注释、文档用中文，标识符用英文。
-- 先读 [CONTRIBUTING.md](CONTRIBUTING.md)、[GOVERNANCE.md](GOVERNANCE.md)、[docs/conformance.md](docs/conformance.md)。
-- 「完美」只认对照结果：`cargo test` + 受影响格子的对照通过数。不许用特例分支、放宽容差、删用例、改参考答案让对照变绿。
-- 按类修：一个对照失败先问「是哪个机制让这一类失败出现」，修机制，并在 PR 里列出同类变绿的用例。
+- 先读 [CONTRIBUTING.md](CONTRIBUTING.md)、[GOVERNANCE.md](GOVERNANCE.md)、[docs/typography-specs.md](docs/typography-specs.md)、[docs/conformance.md](docs/conformance.md)。
+- **核心导向**：替换 WebView 的目的是参照各语种 W3C 排版规范（[JLREQ](https://www.w3.org/TR/jlreq/)、CLREQ、KLREQ、ALREQ、SEALREQ、ILREQ、TLREQ、MLREQ）做出**超越 WebView 的出版级显示效果**。文字排版、断行、注音与字形度量一律优先遵循语言规范与精确度量（`GlyphMetricsBackend::Exact`）；严禁为迁就浏览器的未实现特性或定点舍入怪癖而阉割引擎排版效果，旧版复刻 WebView 文字怪癖的规则与基线直接归档。
+- 第三方内容（MDX 词典、Anki 卡片模板等）默认开启多语种规范排版增强，仅在作者 CSS 显式声明关闭时遵从作者样式退回。
+- 按机制实现与修复：先定位背后的排版规范条款或布局机制，配套补充规范不变量测试或自绘对照；严禁用特例分支、放宽断言、删减检查来掩盖问题。
 - `crates/fl_tree` 是公共契约：改它要同步 `conformance/reference/extract.mjs`、升 `SCHEMA`，先开 issue。
 - 词典格式与能力只在 `conformance/dictionaries.toml` 登记一次（同样要有冒烟用例与格子）；词典语料只写原创内容。
 - 语言支持只在 `conformance/scripts.toml` 登记一次；新文字 / 特性必须同时有冒烟用例与 `ratchet.json` 格子，否则覆盖守卫红。

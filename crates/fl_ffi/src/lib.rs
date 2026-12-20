@@ -1,5 +1,7 @@
-//! 宿主 ABI 的安全 Rust 内核。导出符号、指针借用与外部回调等待 #145 评审。
-//! 调用只传值或借用切片，回复由会话保存，调用者分段复制后显式释放。
+//! 宿主 ABI 的安全 Rust 内核与最小 C ABI 边界（D5 / #145）。
+//! 句柄表、状态机与错误映射保持 100% 安全 Rust；仅 [`c_api`] 模块在必要导出符号与指针转换处
+//! 局部允许 `unsafe`，并逐处记录安全前提。
+pub mod c_api;
 use fl_host::{
     endpoint::{Endpoint, PROTOCOL},
     Error, ResourceProvider,
@@ -126,7 +128,10 @@ struct Session {
 }
 
 impl Session {
-    fn start(provider: Arc<dyn ResourceProvider>, scripts: bool) -> Result<Self> {
+    fn start(
+        scripts: bool,
+        make_provider: impl FnOnce() -> Arc<dyn ResourceProvider> + Send + 'static,
+    ) -> Result<Self> {
         let (tx, requests) = mpsc::channel::<Vec<u8>>();
         let (responses, rx) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -134,6 +139,7 @@ impl Session {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 IN_WORKER.set(true);
+                let provider = make_provider();
                 let mut endpoint = if scripts {
                     Endpoint::interactive(provider)
                 } else {
@@ -191,11 +197,11 @@ impl Session {
     }
 }
 
-pub fn open(
+pub(crate) fn open_with(
     major: u16,
     minor: u16,
-    provider: Arc<dyn ResourceProvider>,
     scripts: bool,
+    make_provider: impl FnOnce() -> Arc<dyn ResourceProvider> + Send + 'static,
 ) -> Result<u32> {
     boundary(|| {
         if major != ABI_MAJOR || minor > ABI_MINOR {
@@ -208,12 +214,16 @@ pub fn open(
         let id = registry.last.checked_add(1).ok_or(Failure::Capacity)?;
         registry.last = id;
         let slot = Arc::new(Mutex::new(None));
+        // 先持有该新建槽位锁再放入注册表：线程一旦创建成功，写回槽位不再存在失败路径，
+        // 保证工作线程接管提供方所有权与返回 `Ok(id)` 严格一致。
+        let mut guard = slot.lock().map_err(|_| Failure::Panic)?;
         registry.slots.insert(id, slot.clone());
         drop(registry);
         // 创建线程失败时闭包会在调用线程释放，提供方的析构异常也须回收预留名额。
-        let session = match boundary(|| Session::start(provider, scripts)) {
+        let session = match boundary(|| Session::start(scripts, make_provider)) {
             Ok(session) => session,
             Err(e) => {
+                drop(guard);
                 REGISTRY
                     .lock()
                     .map_err(|_| Failure::Panic)?
@@ -222,9 +232,18 @@ pub fn open(
                 return Err(e);
             }
         };
-        *slot.lock().map_err(|_| Failure::Panic)? = Some(session);
+        *guard = Some(session);
         Ok(id)
     })
+}
+
+pub fn open(
+    major: u16,
+    minor: u16,
+    provider: Arc<dyn ResourceProvider>,
+    scripts: bool,
+) -> Result<u32> {
+    open_with(major, minor, scripts, move || provider)
 }
 
 // 全局锁只用于查表。并发访问同一会话立即返回忙，销毁先取走会话再等待线程退出。

@@ -165,7 +165,7 @@ final class FlSpineReader {
         reuse &&
         old != null &&
         old.section == section &&
-        identical(old.settings, settings);
+        old.settings == settings;
     FlSession? session;
     try {
       final FlVersion version;
@@ -332,7 +332,7 @@ final class FlSpineReader {
           warm.section == section &&
           warm.end == end &&
           page == 0 &&
-          settings == null &&
+          (settings == null || old?.settings == settings) &&
           paired == null &&
           anchor == null &&
           fragment == null) {
@@ -341,7 +341,7 @@ final class FlSpineReader {
       } else {
         if (replacement != null ||
             section != old?.section ||
-            settings != null ||
+            (settings != null && old?.settings != settings) ||
             pair != _paired) await _dropWarm();
         next = await _build(section, view, pair,
             page: page,

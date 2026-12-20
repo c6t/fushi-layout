@@ -9,11 +9,13 @@
 //! 里的 `ή` 看不到 `x`，`ΟΔΟ<span>Σ</span>` 的 `Σ` 看不到前文）。这里按同样的窗口整体映射，
 //! 再按输入字素簇拆回，字素簇与 DOM 偏移仍一一对应。
 
-use icu_properties::sets;
+use std::collections::BTreeSet;
+
+use icu_properties::{maps, sets, GeneralCategory};
 
 use crate::greek_upper_data::{ACCENT, DIALYTIKA, GREEK_LETTERS, VOWEL, YPOGEGRAMMENI};
 use crate::style::TextTransform;
-use crate::text::{apply_text_transform, GraphemeSlice};
+use crate::text::{apply_text_transform, capitalize_cluster, GraphemeSlice};
 
 /// 组合附标带来的分音符（区别于预组合的 [`DIALYTIKA`]：不改用预组合大写，只追加 U+0308）。
 const COMBINING_DIALYTIKA: u8 = 0x10;
@@ -42,9 +44,11 @@ pub fn transform_text_node(
             apply_final_sigma(slices, &mut out);
             out
         }
-        TextTransform::None | TextTransform::Uppercase | TextTransform::Capitalize => {
-            map_each(slices, transform, lang)
-        }
+        TextTransform::None
+        | TextTransform::Uppercase
+        | TextTransform::Capitalize
+        | TextTransform::FullWidth
+        | TextTransform::FullSizeKana => map_each(slices, transform, lang),
     }
 }
 
@@ -60,6 +64,64 @@ fn map_each(slices: &[GraphemeSlice], transform: TextTransform, lang: Option<&st
 fn is_greek(lang: Option<&str>) -> bool {
     lang.and_then(|tag| tag.split(['-', '_']).next())
         .is_some_and(|primary| primary.eq_ignore_ascii_case("el"))
+}
+
+/// 生效语言的主子标签是否为荷兰语 `nl`（`nl`、`nl-NL`、`nl-BE` 等）。
+fn is_dutch(lang: Option<&str>) -> bool {
+    lang.and_then(|tag| tag.split(['-', '_']).next())
+        .is_some_and(|primary| primary.eq_ignore_ascii_case("nl"))
+}
+
+/// 判断字素簇是否为指定 ASCII 拉丁字母（可选跟随组合附标，不含格式控制符）。
+fn is_latin_letter_cluster(cluster: &str, lower: char, upper: char) -> bool {
+    let mut chars = cluster.chars();
+    matches!(chars.next(), Some(c) if c == lower || c == upper)
+        && chars.all(|c| {
+            matches!(
+                maps::general_category().get(c),
+                GeneralCategory::NonspacingMark
+                    | GeneralCategory::SpacingMark
+                    | GeneralCategory::EnclosingMark
+            )
+        })
+}
+
+/// 荷兰语（`lang` 主子标签为 `nl`）`text-transform: capitalize` 词首二合字母 `IJ` 判定：
+/// 当前字素簇紧跟在词首 `i`/`I` 之后、同属一词且为 `j`/`J` 时返回 `true`，需一并大写为 `J`。
+pub(crate) fn is_dutch_ij_second(
+    slices: &[GraphemeSlice],
+    cluster_idx: usize,
+    starts: &BTreeSet<usize>,
+    lang: Option<&str>,
+) -> bool {
+    if !is_dutch(lang) || cluster_idx == 0 {
+        return false;
+    }
+    let curr = &slices[cluster_idx];
+    if starts.contains(&curr.byte_start) {
+        return false;
+    }
+    let prev = &slices[cluster_idx - 1];
+    starts.contains(&prev.byte_start)
+        && is_latin_letter_cluster(&prev.text, 'i', 'I')
+        && is_latin_letter_cluster(&curr.text, 'j', 'J')
+}
+
+/// 对整个文本节点按词界集合执行 `text-transform: capitalize`，含荷兰语词首 `IJ` 与立陶宛语去上点规则。
+pub fn capitalize_text_node(
+    slices: &[GraphemeSlice],
+    starts: &BTreeSet<usize>,
+    lang: Option<&str>,
+) -> Vec<String> {
+    slices
+        .iter()
+        .enumerate()
+        .map(|(idx, slice)| {
+            let is_start =
+                starts.contains(&slice.byte_start) || is_dutch_ij_second(slices, idx, starts, lang);
+            capitalize_cluster(&slice.text, !is_start, lang)
+        })
+        .collect()
 }
 
 /// 字符在大小写上下文里的类别（ICU `ucase_getTypeOrIgnorable`：可忽略优先于有大小写）。
@@ -293,5 +355,58 @@ mod tests {
         let slices = segment_graphemes("ά\u{301}ι Σ");
         let out = transform_text_node(&slices, TextTransform::Uppercase, Some("el"));
         assert_eq!(out.len(), slices.len());
+    }
+
+    #[test]
+    fn dutch_capitalize_uppercases_initial_ij_digraph() {
+        use super::capitalize_text_node;
+        use crate::text::capitalize_boundaries;
+
+        let cap = |text: &str, lang: &str| {
+            let slices = segment_graphemes(text);
+            let starts = capitalize_boundaries(text, None);
+            capitalize_text_node(&slices, &starts, Some(lang)).concat()
+        };
+        for lang in ["nl", "nl-NL", "nl-BE"] {
+            assert_eq!(cap("ijsselmeer", lang), "IJsselmeer");
+            assert_eq!(cap("ijs", lang), "IJs");
+            assert_eq!(cap("IJssel", lang), "IJssel");
+            assert_eq!(cap("Ijssel", lang), "IJssel");
+            assert_eq!(
+                cap("het ijsselmeer en 'ijs', zij", lang),
+                "Het IJsselmeer En 'IJs', Zij"
+            );
+        }
+        assert_eq!(cap("ijsselmeer", "en"), "Ijsselmeer");
+        assert_eq!(cap("ijs", "en"), "Ijs");
+    }
+
+    #[test]
+    fn lithuanian_transform_text_node_preserves_and_strips_dot() {
+        assert_eq!(
+            map("\u{00CC} \u{00CD} \u{0128} I\u{0301} J\u{0301} \u{012E}\u{0301}", TextTransform::Lowercase, "lt"),
+            "i\u{0307}\u{0300} i\u{0307}\u{0301} i\u{0307}\u{0303} i\u{0307}\u{0301} j\u{0307}\u{0301} \u{012F}\u{0307}\u{0301}"
+        );
+        assert_eq!(
+            map(
+                "i\u{0307} j\u{0307} i\u{0307}\u{0301}",
+                TextTransform::Uppercase,
+                "lt"
+            ),
+            "I J I\u{0301}"
+        );
+    }
+
+    #[test]
+    fn full_width_and_full_size_kana_preserve_cluster_alignment() {
+        let slices = segment_graphemes("ab 12ｱﾞ");
+        let fw = transform_text_node(&slices, TextTransform::FullWidth, Some("ja"));
+        assert_eq!(fw.len(), slices.len());
+        assert_eq!(fw.concat(), "ａｂ\u{3000}１２ア゛");
+
+        let kana_slices = segment_graphemes("きょう・ショック・ｧｯ");
+        let fsk = transform_text_node(&kana_slices, TextTransform::FullSizeKana, Some("ja"));
+        assert_eq!(fsk.len(), kana_slices.len());
+        assert_eq!(fsk.concat(), "きよう・シヨツク・ｱﾂ");
     }
 }

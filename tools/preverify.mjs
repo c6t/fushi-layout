@@ -449,9 +449,10 @@ async function cargoChecks(opt, debugDone) {
   await step(L, 'cargo test --locked --release -p fl_script（墙钟测试）', async ({ run }) =>
     (await run('cargo', ['test', '--locked', '--release', '-p', 'fl_script', '--no-run'])) ||
     withTimingLock(() => run('cargo', ['test', '--locked', '--release', '-p', 'fl_script'])));
-  await step(L, '覆盖守卫与 ratchet 自检', async ({ run }) =>
+  await step(L, '覆盖守卫、ratchet 自检与 G7 清单校验', async ({ run }) =>
     (await run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'coverage', 'conformance'])) ||
-    run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'ratchet', 'check', 'conformance/ratchet.json', 'conformance/ratchet.json']))
+    (await run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'ratchet', 'check', 'conformance/ratchet.json', 'conformance/ratchet.json'])) ||
+    run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'critical', 'validate', 'conformance/critical_regressions.toml', '--conformance', 'conformance', '--repo', '.']))
     .finally(() => debugDone.settle(!aborted));
 }
 

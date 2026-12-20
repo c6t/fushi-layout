@@ -2,7 +2,7 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
-    pub(super) fn collect_inline_items(
+    fn collect_inline_items_raw(
         &mut self,
         elem_id: NodeId,
         vertical: bool,
@@ -15,7 +15,7 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let children = self.dom.node(elem_id).children.clone();
-        self.collect_inline_children(elem_id, &children, vertical, items, buf, prev_was_space);
+        self.collect_inline_children_raw(elem_id, &children, vertical, items, buf, prev_was_space);
     }
 
     /// 原子盒在断行缓冲区只占一个 U+FFFC，词首判断却需要它的最后一个可见文本字符。
@@ -34,8 +34,24 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 把 `elem_id` 的一组子节点收集为逻辑行内项（空白折叠、`text-transform`、原子盒、`<br>`）。
+    /// 把 `elem_id` 的一组子节点收集为逻辑行内项（空白折叠、`text-transform`、原子盒、`<br>`），
+    /// 竖排模式下在顶层收集结束后统一执行 `text-combine-upright: digits` 自动数字纵中横合并。
     pub(super) fn collect_inline_children(
+        &mut self,
+        elem_id: NodeId,
+        children: &[NodeId],
+        vertical: bool,
+        items: &mut Vec<InlineItem>,
+        buf: &mut String,
+        prev_was_space: &mut bool,
+    ) {
+        self.collect_inline_children_raw(elem_id, children, vertical, items, buf, prev_was_space);
+        if vertical {
+            self.combine_vertical_digits(items);
+        }
+    }
+
+    fn collect_inline_children_raw(
         &mut self,
         elem_id: NodeId,
         children: &[NodeId],
@@ -76,7 +92,7 @@ impl<'a> LayoutContext<'a> {
                     } else if cstyle.display == Display::Contents {
                         self.box_rects.insert(child, zero_rect());
                         let grand = self.dom.node(child).children.clone();
-                        self.collect_inline_children(
+                        self.collect_inline_children_raw(
                             elem_id,
                             &grand,
                             vertical,
@@ -168,7 +184,7 @@ impl<'a> LayoutContext<'a> {
                         self.collect_text_combine(child, items, buf, prev_was_space);
                     } else {
                         let before = items.len();
-                        self.collect_inline_items(child, vertical, items, buf, prev_was_space);
+                        self.collect_inline_items_raw(child, vertical, items, buf, prev_was_space);
                         if vertical && cstyle.display == Display::Inline && items.len() > before {
                             // 竖排行内盒的行内轴边缘（物理上下边）：与横排相同按盒的方向分到
                             // 逻辑首末片段——排版时的上边（行左）对 LTR 盒是起始边、对 RTL 盒是
@@ -256,7 +272,7 @@ impl<'a> LayoutContext<'a> {
                                     .get(&p)
                                     .is_some_and(|s| s.display == Display::Inline)
                         }) {
-                            self.collect_inline_children(
+                            self.collect_inline_children_raw(
                                 parent,
                                 &[child],
                                 false,
@@ -358,11 +374,14 @@ impl<'a> LayoutContext<'a> {
                         *prev_was_space = false;
                         let is_shy = slice.text == "\u{00AD}";
                         let transformed = if let Some(starts) = &boundaries {
-                            capitalize_cluster(
-                                &slice.text,
-                                !starts.contains(&slice.byte_start),
-                                lang.as_deref(),
-                            )
+                            let is_start = starts.contains(&slice.byte_start)
+                                || crate::case_map::is_dutch_ij_second(
+                                    &slices,
+                                    cluster_idx,
+                                    starts,
+                                    lang.as_deref(),
+                                );
+                            capitalize_cluster(&slice.text, !is_start, lang.as_deref())
                         } else {
                             std::mem::take(&mut mapped[cluster_idx])
                         };
@@ -555,15 +574,17 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem: Some(rt_elem),
             rt_items,
+            rtc_items,
             ..
         } = &item.payload
         else {
             return None;
         };
-        if !base_items
-            .iter()
-            .chain(rt_items)
-            .all(InlineItem::is_plain_text)
+        if !rtc_items.is_empty()
+            || !base_items
+                .iter()
+                .chain(rt_items)
+                .all(InlineItem::is_plain_text)
         {
             return None;
         }
@@ -652,6 +673,8 @@ impl<'a> LayoutContext<'a> {
             base_items: base_items[..kb].to_vec(),
             rt_elem: Some(*rt_elem),
             rt_items: rt_items[..ka].to_vec(),
+            rtc_elem: None,
+            rtc_items: Vec::new(),
             ends_line: true,
         };
         right.payload = InlinePayload::RubyColumn {
@@ -661,6 +684,8 @@ impl<'a> LayoutContext<'a> {
             base_items: base_items[kb..].to_vec(),
             rt_elem: Some(*rt_elem),
             rt_items: rt_items[space_start..].to_vec(),
+            rtc_elem: None,
+            rtc_items: Vec::new(),
             ends_line: false,
         };
         Some((left, right))
@@ -824,8 +849,6 @@ impl<'a> LayoutContext<'a> {
             let mut end = end_blank;
             let mut has_over = false;
             let mut has_under = false;
-            let mut base_descent = 0.0_f64;
-            let mut under_rt: Option<VExtent> = None;
             // 横排按 Blink `ComputeAnnotationOverflow` 由行内各项的 em 盒与注音求上下留白。
             let horizontal = extent.map(|line_box| {
                 self.horizontal_annotation_overflow(
@@ -847,8 +870,7 @@ impl<'a> LayoutContext<'a> {
                 .iter()
                 .filter(|_| horizontal.is_none())
             {
-                // 着重号和同侧注音共用行间区域。着重号采用半个 em 的标记盒，按整像素
-                // 向外取整；同一行内多个标记取最大占用量，不累加、不扩大字素选择框。
+                // 竖排模式：着重号与同侧注音（含台湾注音右侧声调副列与 `<rtc>` 双侧注音）共同决定列间距。
                 if item.is_plain_text() {
                     let base = self.style(item.owner_elem);
                     if base.emphasis_mark().is_some()
@@ -858,69 +880,105 @@ impl<'a> LayoutContext<'a> {
                             .next()
                             .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
                     {
-                        let extent = (base.font_size / 2.).ceil();
-                        let under = if vertical {
-                            base.emphasis_left
-                        } else {
-                            base.emphasis_under
-                        };
-                        if under {
+                        let emp_extent = (base.font_size / 2.).ceil();
+                        if base.emphasis_left {
                             has_under = true;
-                            end = end.min(end_blank - extent);
+                            end = end.min(end_blank - emp_extent);
                         } else {
                             has_over = true;
-                            start = start.min(start_blank - extent);
+                            start = start.min(start_blank - emp_extent);
                         }
                     }
                     continue;
                 }
                 let InlinePayload::RubyColumn {
                     ruby_elem,
-                    rt_elem: Some(rt),
                     base_items,
+                    rt_elem,
                     rt_items,
+                    rtc_elem,
+                    rtc_items,
                     ..
                 } = &item.payload
                 else {
                     continue;
                 };
-                if rt_items.is_empty() {
-                    continue;
-                }
-                let rt_style = self.style(*rt);
-                let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
-                let available = if vertical {
-                    let dist =
-                        (style.font_size / 2.0).ceil() + 2.0 * (rt_style.font_size / 2.0).ceil();
-                    fm.line_height_normal / 2.0 + if under { after } else { before } - dist
-                } else {
-                    // 基文与注音的 em 盒按实际排字片段的字号合并：内嵌行内盒改了字号时，
-                    // 不能沿用 ruby / rt 元素自身的字号。
-                    let rt_box = self.ruby_run_extent(rt_items, *rt);
-                    let base = self.ruby_run_extent(base_items, *ruby_elem);
-                    if under {
-                        base_descent = base_descent.max(base.descent);
-                        under_rt.get_or_insert(rt_box).unite(rt_box);
-                        continue;
+                let (rt_under, rtc_side) =
+                    self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+                let mut base_emp_over = 0.0_f64;
+                let mut base_emp_under = 0.0_f64;
+                for base in base_items {
+                    if base.is_plain_text() {
+                        let bs = self.style(base.owner_elem);
+                        if bs.emphasis_mark().is_some()
+                            && base
+                                .shaped_text
+                                .chars()
+                                .next()
+                                .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
+                        {
+                            let emp = (bs.font_size / 2.0).ceil();
+                            if bs.emphasis_left {
+                                base_emp_under = base_emp_under.max(emp);
+                            } else {
+                                base_emp_over = base_emp_over.max(emp);
+                            }
+                        }
                     }
-                    let line = extent.expect("横排行盒");
-                    line.ascent - base.ascent - rt_box.ascent - rt_box.descent
-                };
-                if under {
-                    has_under = true;
-                    end = end.min(available);
-                } else {
+                }
+                let ann_thickness =
+                    |elem: NodeId, ann_items: &[InlineItem], has_same_side_emp: bool| -> f64 {
+                        let vis = visible_ruby_text(ann_items);
+                        if vis.is_empty() {
+                            return 0.0;
+                        }
+                        let ann_style = self.style(elem);
+                        let base_thick = 2.0 * (ann_style.font_size / 2.0).ceil();
+                        if let Some(syl) = parse_vertical_bopomofo(base_items, vis) {
+                            if syl
+                                .tone
+                                .is_some_and(crate::ruby::BopomofoTone::is_side_column)
+                            {
+                                let rt_w = self.resolve_font_metrics(ann_style).line_height_normal;
+                                return base_thick.max(rt_w)
+                                    * (1.0 + crate::ruby::BOPOMOFO_SIDE_TONE_WIDTH_RATIO);
+                            }
+                        }
+                        if has_same_side_emp {
+                            let rt_w = self.resolve_font_metrics(ann_style).line_height_normal;
+                            base_thick.max(rt_w)
+                        } else {
+                            base_thick
+                        }
+                    };
+                let mut over_ann = 0.0_f64;
+                let mut under_ann = 0.0_f64;
+                if let Some(rt) = rt_elem {
+                    if rt_under {
+                        under_ann += ann_thickness(*rt, rt_items, base_emp_under > 0.0);
+                    } else {
+                        over_ann += ann_thickness(*rt, rt_items, base_emp_over > 0.0);
+                    }
+                }
+                if let (Some(rtc), Some((rtc_under, _))) = (rtc_elem, rtc_side) {
+                    if rtc_under {
+                        under_ann += ann_thickness(*rtc, rtc_items, base_emp_under > 0.0);
+                    } else {
+                        over_ann += ann_thickness(*rtc, rtc_items, base_emp_over > 0.0);
+                    }
+                }
+                if over_ann > 0.0 || base_emp_over > 0.0 {
+                    let dist = (style.font_size / 2.0).ceil() + over_ann + base_emp_over;
+                    let available = fm.line_height_normal / 2.0 + before - dist;
                     has_over = true;
                     start = start.min(available);
                 }
-            }
-            // 横排同行的下置注音共享基线。叠加最大基文下沿与注音升部，
-            // 只补足行距容纳不下的部分；空注音可以对齐，但不独自撑高行盒。
-            if let (Some(line), Some(rt)) = (extent, under_rt) {
-                let offset = base_descent + rt.ascent;
-                rows[i].under_offset = Some(offset);
-                end = end.min(line.descent - offset - rt.descent);
-                has_under = true;
+                if under_ann > 0.0 || base_emp_under > 0.0 {
+                    let dist = (style.font_size / 2.0).ceil() + under_ann + base_emp_under;
+                    let available = fm.line_height_normal / 2.0 + after - dist;
+                    has_under = true;
+                    end = end.min(available);
+                }
             }
             // over / under 是物理侧；按块轴推进方向换成「先遇到的一侧」与「后遇到的一侧」。
             let (lead, lead_has, trail, trail_has) = if lr {
@@ -975,6 +1033,68 @@ impl<'a> LayoutContext<'a> {
         self.collapse_log = saved_log;
     }
 
+    /// 检查元素（或其直接父 `<rtc>`）的行内 `style` 属性是否显式声明了 `ruby-position`。
+    fn has_explicit_inline_ruby_position(&self, elem: NodeId) -> bool {
+        let check = |id: NodeId| -> bool {
+            let NodeKind::Element { attrs, .. } = &self.dom.node(id).kind else {
+                return false;
+            };
+            let Some(inline_css) = attrs.get("style") else {
+                return false;
+            };
+            inline_css.split(';').any(|decl| {
+                decl.split_once(':')
+                    .is_some_and(|(prop, _)| prop.trim().eq_ignore_ascii_case("ruby-position"))
+            })
+        };
+        if check(elem) {
+            return true;
+        }
+        self.dom
+            .node(elem)
+            .parent
+            .filter(|&p| self.dom.tag_name(p) == Some("rtc"))
+            .is_some_and(check)
+    }
+
+    /// 判定一个 `RubyColumn` 中主注音（`rt`）与副注音（`rtc`）分别位于哪一侧（`true` 表示 `under` /
+    /// 竖排左侧），以及副注音是否显式声明与主注音同侧叠放（`stacked_same_side`）。
+    pub(super) fn ruby_annotation_sides(
+        &self,
+        ruby_elem: NodeId,
+        rt_elem: Option<NodeId>,
+        rtc_elem: Option<NodeId>,
+    ) -> (bool, Option<(bool, bool)>) {
+        let Some(rt_id) = rt_elem else {
+            let rtc_side = rtc_elem.map(|rtc_id| {
+                (
+                    self.style(rtc_id).ruby_position == RubyPosition::Under,
+                    false,
+                )
+            });
+            return (
+                self.style(ruby_elem).ruby_position == RubyPosition::Under,
+                rtc_side,
+            );
+        };
+        let rt_pos = self.style(rt_id).ruby_position;
+        let rt_under = rt_pos == RubyPosition::Under;
+        let rtc_side = rtc_elem.map(|rtc_id| {
+            let rtc_pos = self.style(rtc_id).ruby_position;
+            if rtc_pos != rt_pos {
+                // 作者显式通过样式声明把 `<rtc>` 放到与主 `<rt>` 不同的侧。
+                (rtc_pos == RubyPosition::Under, false)
+            } else if self.has_explicit_inline_ruby_position(rtc_id) {
+                // 显式声明与主 `<rt>` 同侧时向外叠放第二层。
+                (rt_under, true)
+            } else {
+                // 默认继承 `<ruby>` 位置而未显式指定同侧：自动放在主 `<rt>` 的对侧。
+                (!rt_under, false)
+            }
+        });
+        (rt_under, rtc_side)
+    }
+
     pub(super) fn collect_ruby_columns_inner(
         &mut self,
         ruby_id: NodeId,
@@ -983,29 +1103,307 @@ impl<'a> LayoutContext<'a> {
         buf: &mut String,
         prev_was_space: &mut bool,
     ) {
+        type RubyAnnEntry = (NodeId, Vec<InlineItem>);
+
+        struct RawRubyCol {
+            base_items: Vec<InlineItem>,
+            rt_elem: Option<NodeId>,
+            rt_items: Vec<InlineItem>,
+            rtc_elem: Option<NodeId>,
+            rtc_items: Vec<InlineItem>,
+        }
+
+        enum RtcEntry {
+            /// `<rtc>` 直接包含行内内容（无子 `<rt>`）。
+            Single(NodeId, Vec<InlineItem>),
+            /// `<rtc>` 内含多个子 `<rt>`，按顺序与基文列一一配对。
+            Container(Vec<RubyAnnEntry>),
+        }
+
+        #[derive(Default)]
+        struct RubyGroup {
+            bases: Vec<Vec<InlineItem>>,
+            rts: Vec<RubyAnnEntry>,
+            rtcs: Vec<RtcEntry>,
+        }
+
+        enum RubyChildKind {
+            Rtc,
+            Rb,
+            Element,
+            Text,
+            Other,
+        }
+
+        let flush_group = |mut group: RubyGroup, raw_cols: &mut Vec<RawRubyCol>| {
+            if group.bases.is_empty() && group.rts.is_empty() && group.rtcs.is_empty() {
+                return;
+            }
+            // 解析主注音轨道与第二侧注音轨道：
+            // 1. 若无直接 `<rt>` 而仅有 `<rtc>`，首个 `<rtc>` 轨道升为主注音轨道；
+            // 2. 若单个非空基文紧跟两个 `<rt>`（写法 A），第二个 `<rt>` 归入副注音轨道。
+            let (primary_rts, secondary_rtcs) = if group.rts.is_empty() && !group.rtcs.is_empty() {
+                if matches!(group.rtcs.first(), Some(RtcEntry::Container(_))) {
+                    let first = group.rtcs.remove(0);
+                    let RtcEntry::Container(children) = first else {
+                        unreachable!()
+                    };
+                    (children, group.rtcs)
+                } else if group
+                    .rtcs
+                    .iter()
+                    .all(|e| matches!(e, RtcEntry::Single(_, _)))
+                {
+                    let promoted = group
+                        .rtcs
+                        .into_iter()
+                        .map(|e| match e {
+                            RtcEntry::Single(id, it) => (id, it),
+                            RtcEntry::Container(_) => unreachable!(),
+                        })
+                        .collect();
+                    (promoted, Vec::new())
+                } else {
+                    (Vec::new(), group.rtcs)
+                }
+            } else if group.bases.len() == 1
+                && !group.bases[0].is_empty()
+                && group.rts.len() == 2
+                && group.rtcs.is_empty()
+            {
+                let second = group.rts.pop().unwrap();
+                (group.rts, vec![RtcEntry::Single(second.0, second.1)])
+            } else {
+                (group.rts, group.rtcs)
+            };
+
+            let pair_count = group.bases.len().max(primary_rts.len());
+            let mut bases_iter = group.bases.into_iter();
+            let mut rts_iter = primary_rts.into_iter();
+            let mut cols: Vec<RawRubyCol> = Vec::with_capacity(pair_count);
+            for _ in 0..pair_count {
+                let base_items = bases_iter.next().unwrap_or_default();
+                let (rt_elem, rt_items) = match rts_iter.next() {
+                    Some((id, it)) => (Some(id), it),
+                    None => (None, Vec::new()),
+                };
+                if base_items.is_empty() && rt_elem.is_none() {
+                    continue;
+                }
+                cols.push(RawRubyCol {
+                    base_items,
+                    rt_elem,
+                    rt_items,
+                    rtc_elem: None,
+                    rtc_items: Vec::new(),
+                });
+            }
+
+            if !secondary_rtcs.is_empty() {
+                let all_single = secondary_rtcs
+                    .iter()
+                    .all(|e| matches!(e, RtcEntry::Single(_, _)));
+                if all_single && secondary_rtcs.len() == 1 && cols.len() > 1 {
+                    // 整词跨列 `<rtc>`（例如 `<ruby><rb>漢</rb><rb>字</rb><rt>かん</rt><rt>じ</rt><rtc>Kanji</rtc></ruby>`）：
+                    // 将已配好主注音的多列合并为复合柱，使整词 `<rtc>` 居中横跨全部基文。
+                    let RtcEntry::Single(rtc_id, rtc_items) =
+                        secondary_rtcs.into_iter().next().unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    let mut merged_base = Vec::new();
+                    let mut merged_rt_elem = None;
+                    let mut merged_rt_items = Vec::new();
+                    for col in cols {
+                        merged_base.extend(col.base_items);
+                        if merged_rt_elem.is_none() {
+                            merged_rt_elem = col.rt_elem;
+                        }
+                        merged_rt_items.extend(col.rt_items);
+                    }
+                    cols = vec![RawRubyCol {
+                        base_items: merged_base,
+                        rt_elem: merged_rt_elem,
+                        rt_items: merged_rt_items,
+                        rtc_elem: Some(rtc_id),
+                        rtc_items,
+                    }];
+                } else {
+                    let mut col_idx = 0usize;
+                    for entry in secondary_rtcs {
+                        match entry {
+                            RtcEntry::Single(id, items) => {
+                                if col_idx < cols.len() {
+                                    cols[col_idx].rtc_elem = Some(id);
+                                    cols[col_idx].rtc_items = items;
+                                } else {
+                                    cols.push(RawRubyCol {
+                                        base_items: Vec::new(),
+                                        rt_elem: None,
+                                        rt_items: Vec::new(),
+                                        rtc_elem: Some(id),
+                                        rtc_items: items,
+                                    });
+                                }
+                                col_idx += 1;
+                            }
+                            RtcEntry::Container(children) => {
+                                for (k, (id, items)) in children.into_iter().enumerate() {
+                                    if k < cols.len() {
+                                        cols[k].rtc_elem = Some(id);
+                                        cols[k].rtc_items = items;
+                                    } else {
+                                        cols.push(RawRubyCol {
+                                            base_items: Vec::new(),
+                                            rt_elem: None,
+                                            rt_items: Vec::new(),
+                                            rtc_elem: Some(id),
+                                            rtc_items: items,
+                                        });
+                                    }
+                                }
+                                col_idx = cols.len();
+                            }
+                        }
+                    }
+                }
+            }
+
+            raw_cols.extend(cols);
+        };
+
         let ruby_style = self.style(ruby_id).clone();
         let lang = self.dom.effective_lang(ruby_id);
         let children = self.dom.node(ruby_id).children.clone();
 
-        let mut raw_cols: Vec<(Vec<InlineItem>, Option<NodeId>, Vec<InlineItem>)> = Vec::new();
+        let mut raw_cols: Vec<RawRubyCol> = Vec::new();
+        let mut group = RubyGroup::default();
         let mut cur_base: Vec<InlineItem> = Vec::new();
         let mut base_buf = String::new();
         let mut base_prev_ws = false;
+
+        let group_has_annotations = |g: &RubyGroup| !g.rts.is_empty() || !g.rtcs.is_empty();
 
         for child in children {
             if self.is_out_of_flow(child) {
                 continue;
             }
-            match &self.dom.node(child).kind {
-                NodeKind::Element { .. } => {
+            let child_kind = match &self.dom.node(child).kind {
+                NodeKind::Element { tag, .. } if tag == "rtc" => RubyChildKind::Rtc,
+                NodeKind::Element { tag, .. } if tag == "rb" => RubyChildKind::Rb,
+                NodeKind::Element { .. } => RubyChildKind::Element,
+                NodeKind::Text(_) => RubyChildKind::Text,
+                _ => RubyChildKind::Other,
+            };
+            match child_kind {
+                RubyChildKind::Rtc => {
+                    let cstyle = self.style(child).clone();
+                    if cstyle.display == Display::None {
+                        self.box_rects.insert(child, zero_rect());
+                        continue;
+                    }
+                    if !cur_base.is_empty() {
+                        group.bases.push(std::mem::take(&mut cur_base));
+                        base_buf.clear();
+                        base_prev_ws = false;
+                    }
+                    let rtc_children = self.dom.node(child).children.clone();
+                    let has_child_rt = rtc_children.iter().any(|&gc| {
+                        self.dom.tag_name(gc).is_some()
+                            && !self.is_out_of_flow(gc)
+                            && self.style(gc).display != Display::None
+                            && (self.dom.tag_name(gc) == Some("rt")
+                                || self.style(gc).display == Display::RubyText)
+                    });
+                    if has_child_rt {
+                        let mut sub_rts = Vec::new();
+                        for gc in rtc_children {
+                            if self.dom.tag_name(gc).is_none() || self.is_out_of_flow(gc) {
+                                continue;
+                            }
+                            if self.style(gc).display == Display::None {
+                                self.box_rects.insert(gc, zero_rect());
+                                continue;
+                            }
+                            if self.dom.tag_name(gc) == Some("rt")
+                                || self.style(gc).display == Display::RubyText
+                            {
+                                let mut sub_items: Vec<InlineItem> = Vec::new();
+                                let mut sub_buf = String::new();
+                                let mut sub_prev_ws = true;
+                                self.collect_inline_items_raw(
+                                    gc,
+                                    vertical,
+                                    &mut sub_items,
+                                    &mut sub_buf,
+                                    &mut sub_prev_ws,
+                                );
+                                while sub_items.last().is_some_and(InlineItem::is_space) {
+                                    sub_items.pop();
+                                }
+                                sub_rts.push((gc, sub_items));
+                            }
+                        }
+                        group.rtcs.push(RtcEntry::Container(sub_rts));
+                    } else {
+                        let mut rtc_items: Vec<InlineItem> = Vec::new();
+                        let mut rtc_buf = String::new();
+                        let mut rtc_prev_ws = true;
+                        self.collect_inline_items_raw(
+                            child,
+                            vertical,
+                            &mut rtc_items,
+                            &mut rtc_buf,
+                            &mut rtc_prev_ws,
+                        );
+                        while rtc_items.last().is_some_and(InlineItem::is_space) {
+                            rtc_items.pop();
+                        }
+                        group.rtcs.push(RtcEntry::Single(child, rtc_items));
+                    }
+                }
+                RubyChildKind::Rb => {
+                    let cstyle = self.style(child).clone();
+                    if cstyle.display == Display::None {
+                        self.box_rects.insert(child, zero_rect());
+                        continue;
+                    }
+                    if !cur_base.is_empty() {
+                        group.bases.push(std::mem::take(&mut cur_base));
+                        base_buf.clear();
+                        base_prev_ws = false;
+                    }
+                    if group_has_annotations(&group) {
+                        flush_group(std::mem::take(&mut group), &mut raw_cols);
+                    }
+                    let mut rb_items: Vec<InlineItem> = Vec::new();
+                    let mut rb_buf = String::new();
+                    let mut rb_prev_ws = false;
+                    self.ruby_base_depth += 1;
+                    self.collect_inline_items_raw(
+                        child,
+                        vertical,
+                        &mut rb_items,
+                        &mut rb_buf,
+                        &mut rb_prev_ws,
+                    );
+                    self.ruby_base_depth -= 1;
+                    group.bases.push(rb_items);
+                }
+                RubyChildKind::Element => {
                     let cstyle = self.style(child).clone();
                     if cstyle.display == Display::None {
                         self.box_rects.insert(child, zero_rect());
                     } else if cstyle.display == Display::RubyText {
+                        if !cur_base.is_empty() {
+                            group.bases.push(std::mem::take(&mut cur_base));
+                            base_buf.clear();
+                            base_prev_ws = false;
+                        }
                         let mut rt_items: Vec<InlineItem> = Vec::new();
                         let mut rt_buf = String::new();
                         let mut rt_prev_ws = true;
-                        self.collect_inline_items(
+                        self.collect_inline_items_raw(
                             child,
                             vertical,
                             &mut rt_items,
@@ -1015,14 +1413,20 @@ impl<'a> LayoutContext<'a> {
                         while rt_items.last().is_some_and(InlineItem::is_space) {
                             rt_items.pop();
                         }
-                        raw_cols.push((std::mem::take(&mut cur_base), Some(child), rt_items));
-                        base_buf.clear();
-                        base_prev_ws = false;
+                        group.rts.push((child, rt_items));
                     } else {
+                        if group_has_annotations(&group) {
+                            if !cur_base.is_empty() {
+                                group.bases.push(std::mem::take(&mut cur_base));
+                                base_buf.clear();
+                                base_prev_ws = false;
+                            }
+                            flush_group(std::mem::take(&mut group), &mut raw_cols);
+                        }
                         // 直接位于 `<ruby>` 下的流内块同 `<rb>` 里的块，按原子行内盒处理。
                         self.ruby_base_depth += 1;
                         if !vertical && self.is_block_box(child) {
-                            self.collect_inline_children(
+                            self.collect_inline_children_raw(
                                 ruby_id,
                                 std::slice::from_ref(&child),
                                 vertical,
@@ -1031,7 +1435,7 @@ impl<'a> LayoutContext<'a> {
                                 &mut base_prev_ws,
                             );
                         } else {
-                            self.collect_inline_items(
+                            self.collect_inline_items_raw(
                                 child,
                                 vertical,
                                 &mut cur_base,
@@ -1042,7 +1446,7 @@ impl<'a> LayoutContext<'a> {
                         self.ruby_base_depth -= 1;
                     }
                 }
-                NodeKind::Text(_) => {
+                RubyChildKind::Text => {
                     let slices = match self.text_clusters.get_mut(&child) {
                         Some(tc) => {
                             tc.rects.iter_mut().for_each(Vec::clear);
@@ -1059,6 +1463,9 @@ impl<'a> LayoutContext<'a> {
                             .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
                         if is_ws && (cur_base.is_empty() || base_prev_ws) {
                             continue;
+                        }
+                        if cur_base.is_empty() && group_has_annotations(&group) {
+                            flush_group(std::mem::take(&mut group), &mut raw_cols);
                         }
                         base_prev_ws = is_ws;
                         let transformed = if is_ws {
@@ -1084,16 +1491,18 @@ impl<'a> LayoutContext<'a> {
                         });
                     }
                 }
-                _ => {}
+                RubyChildKind::Other => {}
             }
         }
         if !cur_base.is_empty() {
-            raw_cols.push((cur_base, None, Vec::new()));
+            group.bases.push(cur_base);
         }
+        flush_group(group, &mut raw_cols);
 
         let col_total = raw_cols.len();
-        for (ci, (base_items, rt_elem, rt_items)) in raw_cols.into_iter().enumerate() {
-            let base_text: String = base_items
+        for (ci, col) in raw_cols.into_iter().enumerate() {
+            let base_text: String = col
+                .base_items
                 .iter()
                 .map(|it| it.shaped_text.as_str())
                 .collect();
@@ -1115,9 +1524,11 @@ impl<'a> LayoutContext<'a> {
                     ruby_elem: ruby_id,
                     is_first_in_ruby: ci == 0,
                     is_last_in_ruby: ci + 1 == col_total,
-                    base_items,
-                    rt_elem,
-                    rt_items,
+                    base_items: col.base_items,
+                    rt_elem: col.rt_elem,
+                    rt_items: col.rt_items,
+                    rtc_elem: col.rtc_elem,
+                    rtc_items: col.rtc_items,
                     ends_line: false,
                 },
             });
@@ -1135,7 +1546,7 @@ impl<'a> LayoutContext<'a> {
         let mut children: Vec<InlineItem> = Vec::new();
         let mut tcy_buf = String::new();
         let mut tcy_ws = true;
-        self.collect_inline_items(tcy_id, false, &mut children, &mut tcy_buf, &mut tcy_ws);
+        self.collect_inline_items_raw(tcy_id, false, &mut children, &mut tcy_buf, &mut tcy_ws);
         while children.last().is_some_and(InlineItem::is_space) {
             children.pop();
         }
@@ -1183,6 +1594,131 @@ impl<'a> LayoutContext<'a> {
                 },
             });
             start = end;
+        }
+    }
+
+    /// CSS Writing Modes 4 §9.1 & JLREQ §3.2.2：竖排自动合并 `text-combine-upright: digits <n>`
+    /// 下的极大连续 ASCII 数字序列（长度 `1..=n`）为单个 `1em` 纵中横原子盒。
+    ///
+    /// 若数字序列被内层行内盒边界拆成不同 `owner_elem`（前后紧邻项仍为 ASCII 数字）或内部带盒边，
+    /// 则按规范两侧均不自动合并；外侧盒边提升至合并后的外层 `InlineItem.edges`，同时重映射浮动锚点。
+    fn combine_vertical_digits(&mut self, items: &mut Vec<InlineItem>) {
+        fn is_ascii_digit_item(item: &InlineItem) -> bool {
+            item.is_plain_text()
+                && item.shaped_text.len() == 1
+                && item.shaped_text.as_bytes()[0].is_ascii_digit()
+        }
+
+        let mut merge_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            if !is_ascii_digit_item(&items[i]) {
+                i += 1;
+                continue;
+            }
+            let owner = items[i].owner_elem;
+            let mut end = i + 1;
+            while end < items.len()
+                && items[end].owner_elem == owner
+                && is_ascii_digit_item(&items[end])
+            {
+                end += 1;
+            }
+            let style = self.style(owner);
+            if let TextCombineUpright::Digits(max_digits) = style.text_combine_upright {
+                if !crate::writing_modes::is_horizontal_typographic(style) {
+                    let len = end - i;
+                    let prev_is_digit = i > 0 && is_ascii_digit_item(&items[i - 1]);
+                    let next_is_digit = end < items.len() && is_ascii_digit_item(&items[end]);
+                    let has_interior_edges =
+                        len > 2 && items[i + 1..end - 1].iter().any(|it| !it.edges.is_empty());
+                    if (1..=usize::from(max_digits)).contains(&len)
+                        && !prev_is_digit
+                        && !next_is_digit
+                        && !has_interior_edges
+                    {
+                        merge_ranges.push((i, end));
+                    }
+                }
+            }
+            i = end;
+        }
+        if merge_ranges.is_empty() {
+            return;
+        }
+
+        let old_items = std::mem::take(items);
+        let old_len = old_items.len();
+        let mut old_to_new = vec![0usize; old_len + 1];
+        let mut new_items = Vec::with_capacity(old_len);
+        let mut merge_iter = merge_ranges.into_iter().peekable();
+        let mut old_iter = old_items.into_iter().enumerate();
+
+        while let Some((idx, item)) = old_iter.next() {
+            if let Some(&(start, end)) = merge_iter.peek() {
+                if idx == start {
+                    merge_iter.next();
+                    let new_idx = new_items.len();
+                    old_to_new[idx] = new_idx;
+                    let mut run = Vec::with_capacity(end - start);
+                    run.push(item);
+                    for slot in &mut old_to_new[(start + 1)..end] {
+                        *slot = new_idx;
+                        if let Some((_, next_item)) = old_iter.next() {
+                            run.push(next_item);
+                        }
+                    }
+                    let owner = run[0].owner_elem;
+                    let buf_start = run[0].buf_start;
+                    let buf_end = run[run.len() - 1].buf_end;
+                    let mut edges = std::mem::take(&mut run[0].edges);
+                    if run.len() > 1 {
+                        let last = run.len() - 1;
+                        edges.extend(std::mem::take(&mut run[last].edges));
+                    }
+                    let shaped_text: String = run.iter().map(|c| c.shaped_text.as_str()).collect();
+                    let mut root = owner;
+                    if self
+                        .styles
+                        .get(&root)
+                        .is_some_and(|s| s.display == Display::Inline)
+                    {
+                        while let Some(parent) = self.dom.node(root).parent {
+                            if self
+                                .styles
+                                .get(&parent)
+                                .is_some_and(|s| s.display == Display::Inline)
+                            {
+                                root = parent;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    new_items.push(InlineItem {
+                        edges,
+                        owner_elem: owner,
+                        shaped_text,
+                        buf_start,
+                        buf_end,
+                        payload: InlinePayload::TextCombine {
+                            elem_id: owner,
+                            root,
+                            children: run,
+                        },
+                    });
+                    continue;
+                }
+            }
+            old_to_new[idx] = new_items.len();
+            new_items.push(item);
+        }
+        old_to_new[old_len] = new_items.len();
+        *items = new_items;
+        if let Some(anchors) = self.inline_float_anchors.as_mut() {
+            for (_, anchor_idx) in anchors.iter_mut() {
+                *anchor_idx = old_to_new[(*anchor_idx).min(old_len)];
+            }
         }
     }
 }

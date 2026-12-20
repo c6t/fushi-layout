@@ -31,6 +31,11 @@ const glyphMetrics = resolveGlyphMetrics({ env: process.env.FL_GLYPH_METRICS, re
 /** @param {string} command @param {string[]} args */
 function run(command, args) {
   const r = spawnSync(command, args, { encoding: 'utf8' });
+  // 仅 diff 的退出码 1 表示已完成比较且几何不同，工具错误仍须阻断。
+  if (process.env.FL_BROWSER_DIAGNOSTIC === '1' && command === differ && args[0] === 'diff' && r.status === 1) {
+    console.warn('归档几何差异', args[2], r.stderr);
+    return;
+  }
   assert.equal(r.status, 0, r.error?.message || r.stderr || r.stdout);
 }
 

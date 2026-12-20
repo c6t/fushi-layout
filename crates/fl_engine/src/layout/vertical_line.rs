@@ -1,6 +1,15 @@
 //! 竖排字形、纵中横与注音定位。
 use super::*;
 
+/// 竖排同列文本切片的视觉顺序邻接信息，供 `Exact` 模式下为相邻同级专名号/书名号生成断口。
+struct VerticalDecorNeighbors<'b> {
+    visual_items: &'b [usize],
+    col_prev: Option<usize>,
+    col_next: Option<usize>,
+    pass_sides: [usize; 2],
+    justify_space: &'b [(f64, f64)],
+}
+
 impl<'a> LayoutContext<'a> {
     /// 竖排 central 主基线下原子盒外边距盒在 over 侧（右侧）的伸展：行内表格取自身首行的
     /// central 基线（Blink 行内表格以首个行组的首行基线参与行内对齐，书写模式相同时可用），
@@ -90,6 +99,14 @@ impl<'a> LayoutContext<'a> {
                     {
                         k += 1;
                     }
+                    let prev_col_li = start
+                        .checked_sub(1)
+                        .map(|p| order[p].0)
+                        .filter(|&li| col_items[li].is_plain_text());
+                    let next_col_li = order
+                        .get(k)
+                        .map(|&(li, _)| li)
+                        .filter(|&li| col_items[li].is_plain_text());
                     let mut group: Vec<usize> = order[start..k].iter().map(|&(li, _)| li).collect();
                     if rtl {
                         group.reverse();
@@ -99,6 +116,7 @@ impl<'a> LayoutContext<'a> {
                         para,
                         container_style,
                         &group,
+                        (prev_col_li, next_col_li),
                         rtl,
                         text_x,
                         box_w,
@@ -247,6 +265,7 @@ impl<'a> LayoutContext<'a> {
         para: ParagraphContext<'_>,
         root_style: &ComputedStyle,
         indices: &[usize],
+        col_neighbors: (Option<usize>, Option<usize>),
         rtl: bool,
         text_x: f64,
         box_w: f64,
@@ -257,6 +276,11 @@ impl<'a> LayoutContext<'a> {
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
+        let visual_items: Vec<usize> = if rtl {
+            indices.iter().rev().copied().collect()
+        } else {
+            indices.to_vec()
+        };
         let mut subruns = self.split_indexed_style_font_runs(col_items, indices, true);
         // RTL 视觉段：子段与段内字素簇都按视觉顺序（逻辑倒序）沿列摆放。
         if rtl {
@@ -267,6 +291,13 @@ impl<'a> LayoutContext<'a> {
         let col_box_w = box_w;
         let mut prev_owner: Option<NodeId> = None;
         let pass_sides = vertical_pass_sides(root_style);
+        let decor_neighbors = VerticalDecorNeighbors {
+            visual_items: &visual_items,
+            col_prev: col_neighbors.0,
+            col_next: col_neighbors.1,
+            pass_sides,
+            justify_space,
+        };
 
         for sub in subruns {
             let style = self.style(sub.owner_elem).clone();
@@ -276,6 +307,7 @@ impl<'a> LayoutContext<'a> {
             // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
             let (text_x, box_w) = self.vertical_text_box(&style, root_style, col_text_x, col_box_w);
             let lang = self.dom.effective_lang(sub.owner_elem);
+            let effective_font_size = self.subrun_effective_font_size(&style, &sub.font_family);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             // 视觉上先摆的项：跨元素取整与 `prev_owner` 按摆放顺序判断。
@@ -298,13 +330,19 @@ impl<'a> LayoutContext<'a> {
                     sub.local_ranges.last().expect("非空").0..,
                 ));
             }
+            cjk_spacing_layout::push_kaiming_features(
+                &style,
+                &sub.text,
+                shape_vert,
+                &mut start_feature,
+            );
             // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
             let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
             let mut shaped = crate::text::shape_context_run_within(
                 &sub.text,
                 font,
                 ShapeOptions {
-                    font_size: style.font_size,
+                    font_size: effective_font_size,
                     font_weight: style.font_weight,
                     // 侧转文字按横排整形，RTL 段由 HarfBuzz 输出视觉顺序（Blink 按双向层级
                     // 决定整形方向）；直立文字恒自上而下整形，下面再倒成视觉顺序。
@@ -313,15 +351,24 @@ impl<'a> LayoutContext<'a> {
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: sub.upright && should_trim_adjacent(style.text_spacing_trim),
+                    han_kerning: sub.upright
+                        && cjk_spacing_layout::should_trim_adjacent_for_style(&style),
                     prev_char: prev_line_char(col_items, first_li),
                     next_char: next_line_char(col_items, last_li + 1),
                     extra_features: start_feature.as_slice(),
-                    font: crate::font_features::FontContext::new(&style, self.fonts),
+                    font: self.font_context_for_style(&style),
                 },
                 None,
                 &before,
                 &after,
+            );
+            cjk_spacing_layout::apply_kaiming_punctuation(
+                &style,
+                &sub.text,
+                font,
+                effective_font_size,
+                shape_vert,
+                &mut shaped,
             );
             self.apply_text_autospace(
                 &mut shaped,
@@ -378,13 +425,14 @@ impl<'a> LayoutContext<'a> {
                 }
                 origins
             });
-            self.paint_vertical_run(
+            self.paint_vertical_run_inner(
                 col_items,
                 &sub,
                 &shaped,
                 text_x + box_w / 2.0,
                 local_y,
                 origins.as_deref(),
+                Some(&decor_neighbors),
             );
             for (li, adv) in placed {
                 let it = &col_items[li];
@@ -488,6 +536,138 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 计算竖排文本片段两端针对相邻兄弟专名号/书名号的内缩断口 `(top_inset, bottom_inset)`。
+    ///
+    /// 仅在 `Exact` 模式下，当本片段由内层行内元素自身发起 `underline` / `overline`、且上侧或下侧
+    /// 紧邻片段（间距 `< 0.05 * font_size`，中间无空白字素）由另一个独立行内元素发起同类装饰
+    /// 且不共享公共装饰祖先时，向内缩进 `(0.06 * font_size).min(span_len * 0.2)`。
+    fn vertical_sibling_decor_insets(
+        &self,
+        items: &[InlineItem],
+        first_li: usize,
+        last_li: usize,
+        span_len: f64,
+        font_size: f64,
+        neighbors: &VerticalDecorNeighbors<'_>,
+    ) -> (f64, f64) {
+        if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
+            || span_len <= 0.0
+            || font_size <= 0.0
+        {
+            return (0.0, 0.0);
+        }
+        let is_ws = |li: usize| {
+            let it = &items[li];
+            it.is_space() || it.shaped_text.chars().all(char::is_whitespace)
+        };
+        let collect_sources = |owner: NodeId| {
+            let boxes = decoration_scope::decorating_boxes(self.dom, self.styles, owner, owner);
+            let mut underline: Vec<(NodeId, bool)> = Vec::new();
+            let mut overline: Vec<(NodeId, bool)> = Vec::new();
+            for b in boxes {
+                let s = self.style(b.source);
+                let is_inline = matches!(s.display, Display::Inline | Display::Ruby);
+                if s.text_underline {
+                    underline.push((b.source, is_inline));
+                }
+                if s.text_overline {
+                    overline.push((b.source, is_inline));
+                }
+            }
+            (underline, overline)
+        };
+        let (cur_u, cur_o) = collect_sources(items[first_li].owner_elem);
+        if !cur_u.iter().any(|&(_, inline)| inline) && !cur_o.iter().any(|&(_, inline)| inline) {
+            return (0.0, 0.0);
+        }
+        let needs_gap_kind = |cur_list: &[(NodeId, bool)], adj_list: &[(NodeId, bool)]| -> bool {
+            let has_cur_inline = cur_list.iter().any(|&(_, inline)| inline);
+            let has_adj_inline = adj_list.iter().any(|&(_, inline)| inline);
+            if !has_cur_inline || !has_adj_inline {
+                return false;
+            }
+            !cur_list
+                .iter()
+                .any(|&(s, _)| adj_list.iter().any(|&(a, _)| a == s))
+        };
+        let justify_at = |li: usize| {
+            neighbors
+                .justify_space
+                .get(li)
+                .copied()
+                .unwrap_or((0.0, 0.0))
+        };
+        let gap_between = |upper_li: usize, lower_li: usize| -> f64 {
+            items[upper_li].edge_width(neighbors.pass_sides[1])
+                + justify_at(upper_li).1
+                + items[lower_li].edge_width(neighbors.pass_sides[0])
+                + justify_at(lower_li).0
+        };
+        let inset = (0.06 * font_size).min(span_len * 0.2);
+
+        let top_inset = if !is_ws(first_li) {
+            let upper = neighbors
+                .visual_items
+                .iter()
+                .position(|&li| li == first_li)
+                .and_then(|pos| {
+                    if pos > 0 {
+                        Some(neighbors.visual_items[pos - 1])
+                    } else {
+                        neighbors.col_prev
+                    }
+                });
+            if let Some(upper_li) = upper.filter(|&u| !is_ws(u)) {
+                if gap_between(upper_li, first_li) < 0.05 * font_size {
+                    let (adj_u, adj_o) = collect_sources(items[upper_li].owner_elem);
+                    if needs_gap_kind(&cur_u, &adj_u) || needs_gap_kind(&cur_o, &adj_o) {
+                        inset
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let bottom_inset = if !is_ws(last_li) {
+            let lower = neighbors
+                .visual_items
+                .iter()
+                .position(|&li| li == last_li)
+                .and_then(|pos| {
+                    if pos + 1 < neighbors.visual_items.len() {
+                        Some(neighbors.visual_items[pos + 1])
+                    } else {
+                        neighbors.col_next
+                    }
+                });
+            if let Some(lower_li) = lower.filter(|&l| !is_ws(l)) {
+                if gap_between(last_li, lower_li) < 0.05 * font_size {
+                    let (adj_u, adj_o) = collect_sources(items[lower_li].owner_elem);
+                    if needs_gap_kind(&cur_u, &adj_u) || needs_gap_kind(&cur_o, &adj_o) {
+                        inset
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        (top_inset, bottom_inset)
+    }
+
     /// 正文、基文和注音共享竖排字形原点。分散对齐的 ruby 在字素边界重设笔位置，
     /// 字素内仍按整形结果累进；侧转拉丁文字的坐标与轮廓同向旋转。
     ///
@@ -502,6 +682,20 @@ impl<'a> LayoutContext<'a> {
         center_x: f64,
         start: f64,
         origins: Option<&[f64]>,
+    ) {
+        self.paint_vertical_run_inner(items, sub, shaped, center_x, start, origins, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_vertical_run_inner(
+        &mut self,
+        items: &[InlineItem],
+        sub: &StyledFontSubrun,
+        shaped: &crate::text::ShapedRun,
+        center_x: f64,
+        start: f64,
+        origins: Option<&[f64]>,
+        neighbors: Option<&VerticalDecorNeighbors<'_>>,
     ) {
         let style = self.style(sub.owner_elem).clone();
         let Some(font) = self.fonts.get(&sub.font_family) else {
@@ -532,7 +726,8 @@ impl<'a> LayoutContext<'a> {
         // TrueType 无 VORG 时，竖排原点由墨迹顶端和 vmtx 顶边距合成。
         // rustybuzz 使用默认字重的 glyf 边界，绘制时换成实例化字形的像素上界。
         // 仅替换这段边界，保留整形产生的边距、标点定位和前进量。
-        let size = crate::fonts::cached_font_size(style.font_size);
+        let effective_font_size = self.subrun_effective_font_size(&style, &sub.font_family);
+        let size = crate::fonts::cached_font_size(effective_font_size);
         let vertical_face = (shape_vert && size > 0.0)
             .then(|| font.rustybuzz_face(style.font_weight))
             .flatten()
@@ -556,6 +751,27 @@ impl<'a> LayoutContext<'a> {
             .first()
             .zip(shaped.glyphs.last())
             .is_some_and(|(first, last)| first.cluster_byte > last.cluster_byte);
+        let frag_visual_bounds = |cur: usize| -> (usize, usize) {
+            let po = items[cur].paint_owner();
+            let Some(pos) = sub.item_indices.iter().position(|&li| li == cur) else {
+                return (cur, cur);
+            };
+            let mut lo = pos;
+            while lo > 0 && items[sub.item_indices[lo - 1]].paint_owner() == po {
+                lo -= 1;
+            }
+            let mut hi = pos;
+            while hi + 1 < sub.item_indices.len()
+                && items[sub.item_indices[hi + 1]].paint_owner() == po
+            {
+                hi += 1;
+            }
+            if visual_reversed {
+                (sub.item_indices[hi], sub.item_indices[lo])
+            } else {
+                (sub.item_indices[lo], sub.item_indices[hi])
+            }
+        };
         let mut fragment = if visual_reversed {
             sub.item_indices.last().copied()
         } else {
@@ -576,6 +792,22 @@ impl<'a> LayoutContext<'a> {
                     if let Some(cur) =
                         fragment.filter(|&cur| items[idx].paint_owner() != items[cur].paint_owner())
                     {
+                        let frag_bottom = vertical_fragment_end(pen_min, pen_max);
+                        let insets = neighbors.map_or((0.0, 0.0), |nb| {
+                            let (first_li, last_li) = frag_visual_bounds(cur);
+                            let frag_fs = self.subrun_effective_font_size(
+                                self.style(items[cur].owner_elem),
+                                &shaped.font_family,
+                            );
+                            self.vertical_sibling_decor_insets(
+                                items,
+                                first_li,
+                                last_li,
+                                (frag_bottom - pen_min).max(0.0),
+                                frag_fs,
+                                nb,
+                            )
+                        });
                         self.emit_vertical_glyphs(
                             owner_of(Some(cur)),
                             &shaped.font_family,
@@ -584,12 +816,13 @@ impl<'a> LayoutContext<'a> {
                             VerticalFragment {
                                 center_x,
                                 top: pen_min,
-                                bottom: vertical_fragment_end(pen_min, pen_max),
+                                bottom: frag_bottom,
                                 glyphs: std::mem::take(&mut abs_glyphs),
                                 sizes: std::mem::take(&mut abs_sizes),
                                 chars: std::mem::take(&mut ink_chars),
                                 units: std::mem::take(&mut units),
                             },
+                            insets,
                         );
                         if origins.is_none() && items[idx].owner_elem != items[cur].owner_elem {
                             gy = ceil_layout_unit(gy);
@@ -653,6 +886,20 @@ impl<'a> LayoutContext<'a> {
             units.push((gy, adv, g.cluster_byte));
             gy += adv;
         }
+        let frag_bottom = vertical_fragment_end(pen_min, pen_max);
+        let insets = fragment.zip(neighbors).map_or((0.0, 0.0), |(cur, nb)| {
+            let (first_li, last_li) = frag_visual_bounds(cur);
+            let frag_fs = self
+                .subrun_effective_font_size(self.style(items[cur].owner_elem), &shaped.font_family);
+            self.vertical_sibling_decor_insets(
+                items,
+                first_li,
+                last_li,
+                (frag_bottom - pen_min).max(0.0),
+                frag_fs,
+                nb,
+            )
+        });
         self.emit_vertical_glyphs(
             owner_of(fragment),
             &shaped.font_family,
@@ -661,25 +908,27 @@ impl<'a> LayoutContext<'a> {
             VerticalFragment {
                 center_x,
                 top: pen_min,
-                bottom: vertical_fragment_end(pen_min, pen_max),
+                bottom: frag_bottom,
                 glyphs: abs_glyphs,
                 sizes: abs_sizes,
                 chars: ink_chars,
                 units,
             },
+            insets,
         );
     }
 
     /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式；
     /// 装饰线（含墨迹避让）同样按该元素的装饰盒与字体逐片段求出，包在字形前后。
     /// 合成小型大写的字形以缩小字号绘制，按字号拆成相邻的字形 run。
-    pub(super) fn emit_vertical_glyphs(
+    fn emit_vertical_glyphs(
         &mut self,
         owner: VerticalOwner,
         family: &str,
         upright: bool,
         baseline_x: f64,
         fragment: VerticalFragment,
+        decor_insets: (f64, f64),
     ) {
         let VerticalFragment {
             center_x,
@@ -694,7 +943,11 @@ impl<'a> LayoutContext<'a> {
             return;
         }
         let style = self.style(owner.owner_elem).clone();
+        let effective_font_size = self.subrun_effective_font_size(&style, family);
         let ink: Vec<(PositionedGlyph, char)> = glyphs.iter().cloned().zip(chars).collect();
+        let (top_inset, bottom_inset) = decor_insets;
+        let decor_top = top + top_inset;
+        let decor_bottom = (bottom - bottom_inset).max(decor_top);
         let decorations = if !owner.decorated {
             vertical_decoration::VerticalLines {
                 below: Vec::new(),
@@ -704,12 +957,12 @@ impl<'a> LayoutContext<'a> {
             self.vertical_decorations(&vertical_decoration::VerticalSpan {
                 owner: owner.owner_elem,
                 center_x,
-                top,
-                bottom,
+                top: decor_top,
+                bottom: decor_bottom,
                 glyphs: &ink,
                 sideways: !upright,
                 font_family: family,
-                size: style.font_size,
+                size: effective_font_size,
                 weight: style.font_weight,
             })
         };
@@ -723,7 +976,7 @@ impl<'a> LayoutContext<'a> {
             },
         );
         let runs: Vec<(crate::frame::Linear, DisplayItem)> =
-            crate::font_features::group_by_size(glyphs, &sizes, style.font_size)
+            crate::font_features::group_by_size(glyphs, &sizes, effective_font_size)
                 .into_iter()
                 .map(|(run_size, run_glyphs)| {
                     (
@@ -929,6 +1182,308 @@ impl<'a> LayoutContext<'a> {
         em
     }
 
+    /// 在竖排台湾注音专列（CLREQ §3.4.2）中绘制单个注音主体字母或声调字素簇，并登记 `text_clusters` 矩形。
+    fn emit_bopomofo_cluster(
+        &mut self,
+        item: &InlineItem,
+        font_size: f64,
+        slot_rect: Rect,
+        is_tone: bool,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) {
+        if let InlinePayload::Text {
+            text_node_id,
+            cluster_idx,
+            ..
+        } = item.payload
+        {
+            if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                tc.rects[cluster_idx].push(slot_rect);
+            }
+        }
+        self.record_ruby_ancestors(
+            item.owner_elem,
+            slot_rect,
+            slot_rect,
+            None,
+            inline_elem_bounds,
+        );
+        let style = self.style(item.owner_elem).clone();
+        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &item.shaped_text)
+        else {
+            return;
+        };
+        let lang = self.dom.effective_lang(item.owner_elem);
+        let shaped = shape_run(
+            &item.shaped_text,
+            font,
+            ShapeOptions {
+                font_size,
+                font_weight: style.font_weight,
+                rtl: false,
+                vertical: true,
+                lang: lang.as_deref(),
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                han_kerning: false,
+                prev_char: None,
+                next_char: None,
+                extra_features: &[],
+                font: crate::font_features::FontContext::new(&style, self.fonts),
+            },
+        );
+        if shaped.glyphs.is_empty() {
+            return;
+        }
+        let center_x = slot_rect.x + slot_rect.width * 0.5;
+        let center_y = slot_rect.y + slot_rect.height * 0.5;
+        let baseline_x = snap_layout_unit(center_x);
+        let mut glyphs = Vec::with_capacity(shaped.glyphs.len());
+        if is_tone && shaped.glyphs.len() == 1 {
+            // 声调符号（ˊ/ˇ/ˋ/˙）在多数 CJK 字体中墨迹偏于字身顶部，按字形真实墨迹包围盒居中到槽位中心，
+            // 并保持直立不旋转（避免 `ˊ` 旋转 90° 误成 `ˋ`）。
+            let g = &shaped.glyphs[0];
+            let placed = font.rustybuzz_face(style.font_weight).and_then(|face| {
+                let ink = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id))?;
+                let upem = f64::from(face.units_per_em());
+                if upem <= 0.0 {
+                    return None;
+                }
+                let scale = crate::fonts::cached_font_size(font_size) / upem;
+                let ink_x = (f64::from(ink.x_min) + f64::from(ink.x_max)) * 0.5 * scale;
+                let ink_y = (f64::from(ink.y_min) + f64::from(ink.y_max)) * 0.5 * scale;
+                Some(PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: center_x - ink_x,
+                    y: center_y + ink_y,
+                    x_advance: 0.0,
+                    y_advance: 0.0,
+                })
+            });
+            if let Some(pg) = placed {
+                glyphs.push(pg);
+            }
+        }
+        if glyphs.is_empty() {
+            let mut gy = slot_rect.y + (slot_rect.height - shaped.total_advance) * 0.5;
+            for g in &shaped.glyphs {
+                glyphs.push(PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: baseline_x + g.x_offset,
+                    y: gy - g.y_offset,
+                    x_advance: g.x_advance,
+                    y_advance: g.y_advance,
+                });
+                gy += g.inline_advance(true);
+            }
+        }
+        let linear = self.glyph_transform(&style, &shaped.font_family, IDENTITY);
+        self.display_items.push_linear(
+            item.paint_owner(),
+            linear,
+            DisplayItem::GlyphRun {
+                font_family: shaped.font_family,
+                font_size,
+                font_weight: style.font_weight,
+                color: style.glyph_color(),
+                baseline_y: baseline_x,
+                glyphs,
+                source: style.glyph_paint().source,
+            },
+        );
+    }
+
+    /// 竖排放置单条注音轨道（主 `<rt>` 或副 `<rtc>`，自动识别台湾直排注音符号 Bopomofo 专列与四声副列），
+    /// 返回 `(轨道盒矩形, 该侧占用的横向厚度)`。
+    #[allow(clippy::too_many_arguments)]
+    fn place_vertical_annotation_track(
+        &mut self,
+        ann_id: NodeId,
+        base_items: &[InlineItem],
+        ann_items: &[InlineItem],
+        ann_run: &RubyRun,
+        base_font_size: f64,
+        text_x: f64,
+        box_w: f64,
+        col_start_y: f64,
+        col_size: f64,
+        under: bool,
+        same_side_shift: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> (Rect, f64) {
+        let ann_style = self.style(ann_id).clone();
+        let ann_metrics = self.resolve_font_metrics(&ann_style);
+        let vis = visible_ruby_text(ann_items);
+        let rt_y0 = snap_layout_unit(col_start_y);
+        let rt_y1 = snap_layout_unit(col_start_y + col_size);
+
+        if let Some(syllable) = parse_vertical_bopomofo(base_items, vis) {
+            let (base_rt_x, main_w) = vertical_rl_rt_horizontal_span(
+                text_x,
+                box_w,
+                base_font_size,
+                ann_style.font_size,
+                ann_metrics,
+                false,
+                under,
+            );
+            let layout = crate::ruby::layout_bopomofo_vertical(
+                &syllable,
+                col_size,
+                ann_style.font_size,
+                main_w,
+            );
+            // 左侧（under）时整体 `[主列 | 声调副列]` 贴靠基文左侧，声调仍在主列右侧且绝不侵入基文。
+            let main_x = if under {
+                base_rt_x + main_w - same_side_shift - layout.total_width
+            } else {
+                base_rt_x + same_side_shift
+            };
+            let snapped_main_x = snap_layout_unit(main_x);
+            let snapped_total_w = snap_layout_unit(layout.total_width);
+            for (boundary, y) in [(ann_items.first(), rt_y0), (ann_items.last(), rt_y1)] {
+                if let Some(InlineItem {
+                    payload:
+                        InlinePayload::Text {
+                            text_node_id,
+                            cluster_idx,
+                            is_space: true,
+                            ..
+                        },
+                    ..
+                }) = boundary
+                {
+                    if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
+                        tc.rects[*cluster_idx].push(Rect {
+                            x: snapped_main_x,
+                            y,
+                            width: snapped_total_w,
+                            height: 0.0,
+                        });
+                    }
+                }
+            }
+            for (&item_idx, &(y_off, h)) in syllable.letter_indices.iter().zip(&layout.letter_slots)
+            {
+                let slot_rect = Rect {
+                    x: snapped_main_x,
+                    y: snap_layout_unit(col_start_y + y_off),
+                    width: snap_layout_unit(main_w),
+                    height: snap_layout_unit(h),
+                };
+                self.emit_bopomofo_cluster(
+                    &vis[item_idx],
+                    layout.phonetic_font_size,
+                    slot_rect,
+                    false,
+                    inline_elem_bounds,
+                );
+            }
+            if let (Some(tone_idx), Some((y_off, h))) =
+                (syllable.tone_index, layout.neutral_tone_slot)
+            {
+                let slot_rect = Rect {
+                    x: snapped_main_x,
+                    y: snap_layout_unit(col_start_y + y_off),
+                    width: snap_layout_unit(main_w),
+                    height: snap_layout_unit(h),
+                };
+                self.emit_bopomofo_cluster(
+                    &vis[tone_idx],
+                    layout.tone_font_size,
+                    slot_rect,
+                    true,
+                    inline_elem_bounds,
+                );
+            }
+            if let (Some(tone_idx), Some((x_off, w, y_off, h))) =
+                (syllable.tone_index, layout.side_tone_slot)
+            {
+                let slot_rect = Rect {
+                    x: snap_layout_unit(main_x + x_off),
+                    y: snap_layout_unit(col_start_y + y_off),
+                    width: snap_layout_unit(w),
+                    height: snap_layout_unit(h),
+                };
+                self.emit_bopomofo_cluster(
+                    &vis[tone_idx],
+                    layout.tone_font_size,
+                    slot_rect,
+                    true,
+                    inline_elem_bounds,
+                );
+            }
+            let rect = Rect {
+                x: snapped_main_x,
+                y: rt_y0,
+                width: snapped_total_w,
+                height: snap_layout_unit(col_size),
+            };
+            record_inline_bound(inline_elem_bounds, ann_id, rect);
+            self.record_annotation_extra_bounds(ann_id, rect, vis, inline_elem_bounds);
+            return (rect, layout.total_width);
+        }
+
+        let (base_rt_x, raw_rt_w) = vertical_rl_rt_horizontal_span(
+            text_x,
+            box_w,
+            base_font_size,
+            ann_style.font_size,
+            ann_metrics,
+            ann_items.is_empty(),
+            under,
+        );
+        let rt_x = snap_layout_unit(if under {
+            base_rt_x - same_side_shift
+        } else {
+            base_rt_x + same_side_shift
+        });
+        let rt_w = snap_layout_unit(raw_rt_w);
+        // 与横排相同：在 ruby 柱内断开时，注音断点处的空格在前列列尾与后列列首各有一个
+        // 零高光标矩形。
+        for (boundary, y) in [(ann_items.first(), rt_y0), (ann_items.last(), rt_y1)] {
+            if let Some(InlineItem {
+                payload:
+                    InlinePayload::Text {
+                        text_node_id,
+                        cluster_idx,
+                        is_space: true,
+                        ..
+                    },
+                ..
+            }) = boundary
+            {
+                if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
+                    tc.rects[*cluster_idx].push(Rect {
+                        x: rt_x,
+                        y,
+                        width: rt_w,
+                        height: 0.0,
+                    });
+                }
+            }
+        }
+        self.place_ruby_run(
+            vis,
+            ann_run,
+            col_start_y,
+            rt_x + rt_w / 2.0,
+            true,
+            inline_elem_bounds,
+        );
+        // 拆成多列的 `<rt>` 跨列合并包围盒（`getBoundingClientRect`），未拆分时即本列矩形。
+        let rect = Rect {
+            x: rt_x,
+            y: rt_y0,
+            width: rt_w,
+            height: snap_layout_unit(col_size),
+        };
+        record_inline_bound(inline_elem_bounds, ann_id, rect);
+        self.record_annotation_extra_bounds(ann_id, rect, vis, inline_elem_bounds);
+        let thickness = if vis.is_empty() { 0.0 } else { rt_w };
+        (rect, thickness)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn place_ruby_column_vertical(
         &mut self,
@@ -945,6 +1500,8 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem,
             rt_items,
+            rtc_elem,
+            rtc_items,
             ..
         } = &item.payload
         else {
@@ -952,6 +1509,7 @@ impl<'a> LayoutContext<'a> {
         };
 
         let col_start_y = cursor_y - m.start_overhang;
+        let base_center_x = text_x + box_w / 2.0;
         // 同一 ruby 在本列内的基文共享绘制起点。登记局部偏移，待父块最终定位后
         // 只吸附一次，保留各段内部的探出和均分间距。rt 仍在独立的注音行。
         let base_origin = inline_elem_bounds
@@ -959,11 +1517,11 @@ impl<'a> LayoutContext<'a> {
             .filter(|rect| rect.x == text_x)
             .map_or(cursor_y, |rect| rect.y);
         let first_run = self.display_items.len();
-        self.place_ruby_run(
+        let (_, base_origins) = self.place_ruby_run_with_origins(
             base_items,
             &m.base,
             col_start_y,
-            text_x + box_w / 2.0,
+            base_center_x,
             true,
             inline_elem_bounds,
         );
@@ -978,71 +1536,77 @@ impl<'a> LayoutContext<'a> {
         };
         record_inline_bound(inline_elem_bounds, *ruby_elem, ruby_rect);
 
+        let (rt_under, rtc_side) = self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+        let mut over_shift = 0.0_f64;
+        let mut under_shift = 0.0_f64;
+
         let mut rt_rect = None;
+        let mut rt_thickness = 0.0_f64;
         if let Some(rt_id) = rt_elem {
-            let rt_style = self.style(*rt_id).clone();
-            let rt_metrics = self.resolve_font_metrics(&rt_style);
-            let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
-            let (rt_x, rt_w) = vertical_rl_rt_horizontal_span(
+            let (rect, thick) = self.place_vertical_annotation_track(
+                *rt_id,
+                base_items,
+                rt_items,
+                &m.rt,
+                base_font_size,
                 text_x,
                 box_w,
-                base_font_size,
-                rt_style.font_size,
-                rt_metrics,
-                rt_items.is_empty(),
-                under,
-            );
-            let rt_x = snap_layout_unit(rt_x);
-            let rt_w = snap_layout_unit(rt_w);
-            let rt_y0 = snap_layout_unit(col_start_y);
-            let rt_y1 = snap_layout_unit(col_start_y + m.col_size);
-            // 与横排相同：在 ruby 柱内断开时，注音断点处的空格在前列列尾与后列列首各有一个
-            // 零高光标矩形。
-            for (boundary, y) in [(rt_items.first(), rt_y0), (rt_items.last(), rt_y1)] {
-                if let Some(InlineItem {
-                    payload:
-                        InlinePayload::Text {
-                            text_node_id,
-                            cluster_idx,
-                            is_space: true,
-                            ..
-                        },
-                    ..
-                }) = boundary
-                {
-                    if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
-                        tc.rects[*cluster_idx].push(Rect {
-                            x: rt_x,
-                            y,
-                            width: rt_w,
-                            height: 0.0,
-                        });
-                    }
-                }
-            }
-            self.place_ruby_run(
-                visible_ruby_text(rt_items),
-                &m.rt,
                 col_start_y,
-                rt_x + rt_w / 2.0,
-                true,
+                m.col_size,
+                rt_under,
+                0.0,
                 inline_elem_bounds,
             );
-            // 拆成多列的 `<rt>` 跨列合并包围盒（`getBoundingClientRect`），未拆分时即本列矩形。
-            let rect = Rect {
-                x: rt_x,
-                y: rt_y0,
-                width: rt_w,
-                height: snap_layout_unit(m.col_size),
-            };
-            record_inline_bound(inline_elem_bounds, *rt_id, rect);
             rt_rect = Some(rect);
+            rt_thickness = thick;
+            if rt_under {
+                under_shift += thick;
+            } else {
+                over_shift += thick;
+            }
         }
+
+        let mut rtc_rect = None;
+        if let (Some(rtc_id), Some((rtc_under, stacked_same_side))) = (rtc_elem, rtc_side) {
+            let same_side_shift = if stacked_same_side { rt_thickness } else { 0.0 };
+            let (rect, thick) = self.place_vertical_annotation_track(
+                *rtc_id,
+                base_items,
+                rtc_items,
+                &m.rtc,
+                base_font_size,
+                text_x,
+                box_w,
+                col_start_y,
+                m.col_size,
+                rtc_under,
+                same_side_shift,
+                inline_elem_bounds,
+            );
+            rtc_rect = Some(rect);
+            if rtc_under {
+                under_shift += thick;
+            } else {
+                over_shift += thick;
+            }
+        }
+
+        // JLREQ §3.3.8：为竖排基文绘制着重号，与同侧注音（含注音符号副列与 `<rtc>`）自动分层避让。
+        self.paint_ruby_emphasis(
+            base_items,
+            &m.base,
+            &base_origins,
+            base_center_x,
+            true,
+            over_shift,
+            under_shift,
+        );
+
         if let Some(parent) = self.dom.node(*ruby_elem).parent {
             self.record_ruby_ancestors(
                 parent,
                 ruby_rect,
-                self.ruby_descendant_rect(*ruby_elem, ruby_rect, rt_rect),
+                self.ruby_descendant_rect(*ruby_elem, ruby_rect, rt_rect, rtc_rect),
                 None,
                 inline_elem_bounds,
             );

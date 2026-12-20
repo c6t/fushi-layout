@@ -37,6 +37,16 @@ struct Settings {
     theme: String,
     #[serde(default)]
     pointers: Vec<crate::Pointer>,
+    #[serde(default)]
+    default_lang: Option<String>,
+    #[serde(default)]
+    kihon_hanmen: bool,
+    #[serde(default)]
+    hanging_punctuation: bool,
+    #[serde(default)]
+    harmonize_fonts: bool,
+    #[serde(default)]
+    punctuation_style: Option<String>,
 }
 
 impl Settings {
@@ -52,6 +62,36 @@ impl Settings {
         {
             return Err(Error::InvalidView);
         }
+        let default_lang = match self.default_lang {
+            Some(s) => {
+                if s.len() > 64 || s.chars().any(char::is_control) {
+                    return Err(Error::InvalidView);
+                }
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
+        let punctuation_style = match self.punctuation_style {
+            Some(s) => {
+                if s.chars().any(char::is_control) {
+                    return Err(Error::InvalidView);
+                }
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.eq_ignore_ascii_case("normal") {
+                    Some("normal".to_owned())
+                } else if trimmed.eq_ignore_ascii_case("kaiming") {
+                    Some("kaiming".to_owned())
+                } else if trimmed.eq_ignore_ascii_case("fullwidth") {
+                    Some("fullwidth".to_owned())
+                } else {
+                    return Err(Error::InvalidView);
+                }
+            }
+            None => None,
+        };
         Ok(View {
             width: self.width,
             height: self.height,
@@ -60,6 +100,11 @@ impl Settings {
             writing_mode: self.writing_mode,
             theme: self.theme,
             pointers: crate::Pointers::new(&self.pointers),
+            default_lang,
+            kihon_hanmen: self.kihon_hanmen,
+            hanging_punctuation: self.hanging_punctuation,
+            harmonize_fonts: self.harmonize_fonts,
+            punctuation_style,
             ..View::default()
         })
     }
@@ -134,12 +179,16 @@ enum Request {
     Load {
         html: String,
         view: Settings,
+        #[serde(default)]
+        entry: Option<String>,
     },
     LoadResilient {
         #[serde(default)]
         frame_document: Option<String>,
         #[serde(default)]
         script_preloads: Vec<String>,
+        #[serde(default)]
+        entry: Option<String>,
         html: String,
         view: Settings,
         scripts: bool,
@@ -259,6 +308,18 @@ impl Endpoint {
         }
     }
 
+    /// 包模式下按可选条目键解析资源基准目录；目录模式拒绝传入 `entry`。
+    fn package_root(&self, entry: Option<&str>) -> Result<crate::Resources, Error> {
+        let mut root = self.root.clone();
+        if let Some(key) = entry {
+            if !root.dir.as_os_str().is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+            root.dir = package_parent(key)?;
+        }
+        Ok(root)
+    }
+
     /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
     pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
         if protocol != PROTOCOL {
@@ -305,15 +366,19 @@ impl Endpoint {
                 norm,
             } => self.restore_progress(version, &chapter, norm),
             Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
-            Request::Load { html, view } => {
-                let reply =
-                    self.session
-                        .load_in(&html, self.root.clone(), view.checked()?, Self::frame)?;
+            Request::Load { html, view, entry } => {
+                let view = view.checked()?;
+                if self.session.closed {
+                    return Err(Error::Closed);
+                }
+                let root = self.package_root(entry.as_deref())?;
+                let reply = self.session.load_in(&html, root, view, Self::frame)?;
                 self.scripts.reset();
                 Ok(reply)
             }
             Request::LoadResilient {
                 frame_document,
+                entry,
                 html,
                 view,
                 scripts,
@@ -324,6 +389,7 @@ impl Endpoint {
                 scripts,
                 &script_preloads,
                 frame_document,
+                entry,
             ),
             Request::LoadInteractive {
                 frame_document,
@@ -531,5 +597,174 @@ impl Endpoint {
             metadata: json!({"document":v.document,"revision":v.revision,"overlay":overlay,"matches":count}),
             png: vec![],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_settings(default_lang: Option<Value>) -> Result<View, Error> {
+        let mut raw = json!({
+            "width": 360.0,
+            "height": 640.0,
+            "dpr": 1.0,
+            "font_size": 16.0,
+            "writing_mode": "horizontal-tb",
+            "theme": "light",
+        });
+        if let Some(lang) = default_lang {
+            raw["default_lang"] = lang;
+        }
+        let settings: Settings = serde_json::from_value(raw).unwrap();
+        settings.checked()
+    }
+
+    #[test]
+    fn settings_default_lang_normalizes_and_rejects_invalid_tags() {
+        assert_eq!(parse_settings(None).unwrap().default_lang, None);
+        assert_eq!(
+            parse_settings(Some(Value::Null)).unwrap().default_lang,
+            None
+        );
+        assert_eq!(parse_settings(Some(json!(""))).unwrap().default_lang, None);
+        assert_eq!(
+            parse_settings(Some(json!("   "))).unwrap().default_lang,
+            None
+        );
+        assert_eq!(
+            parse_settings(Some(json!("  zh-Hans  ")))
+                .unwrap()
+                .default_lang
+                .as_deref(),
+            Some("zh-Hans")
+        );
+        let exact_64 = "a".repeat(64);
+        assert_eq!(
+            parse_settings(Some(json!(exact_64)))
+                .unwrap()
+                .default_lang
+                .as_deref(),
+            Some(exact_64.as_str())
+        );
+        let over_64 = "a".repeat(65);
+        assert_eq!(
+            parse_settings(Some(json!(over_64))),
+            Err(Error::InvalidView)
+        );
+        for bad in ["ja\n", "zh\rHans", "ar\t", "en\0US", "ja\x7f"] {
+            assert_eq!(
+                parse_settings(Some(json!(bad))),
+                Err(Error::InvalidView),
+                "应拒绝含控制字符的标签：{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_typography_controls_normalize_and_reject_invalid_punctuation_style() {
+        let parse_with = |extra: Value| -> Result<View, Error> {
+            let mut raw = json!({
+                "width": 360.0,
+                "height": 640.0,
+                "dpr": 1.0,
+                "font_size": 16.0,
+                "writing_mode": "horizontal-tb",
+                "theme": "light",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                raw[k] = v.clone();
+            }
+            let settings: Settings = serde_json::from_value(raw).unwrap();
+            settings.checked()
+        };
+
+        let defaults = parse_with(json!({})).unwrap();
+        assert!(!defaults.kihon_hanmen);
+        assert!(!defaults.hanging_punctuation);
+        assert!(!defaults.harmonize_fonts);
+        assert_eq!(defaults.punctuation_style, None);
+
+        let enabled = parse_with(json!({
+            "kihon_hanmen": true,
+            "hanging_punctuation": true,
+            "harmonize_fonts": true,
+            "punctuation_style": "  KaiMing  ",
+        }))
+        .unwrap();
+        assert!(enabled.kihon_hanmen);
+        assert!(enabled.hanging_punctuation);
+        assert!(enabled.harmonize_fonts);
+        assert_eq!(enabled.punctuation_style.as_deref(), Some("kaiming"));
+
+        for (raw, expected) in [
+            (Value::Null, None),
+            (json!(""), None),
+            (json!("   "), None),
+            (json!("normal"), Some("normal")),
+            (json!("NORMAL"), Some("normal")),
+            (json!("fullwidth"), Some("fullwidth")),
+            (json!(" FullWidth "), Some("fullwidth")),
+        ] {
+            assert_eq!(
+                parse_with(json!({ "punctuation_style": raw }))
+                    .unwrap()
+                    .punctuation_style
+                    .as_deref(),
+                expected
+            );
+        }
+
+        for bad in [
+            "auto",
+            "compact",
+            "halfwidth",
+            "kaiming; body { color: red; }",
+            "kaiming\n",
+            "normal\t",
+            "fullwidth\0",
+        ] {
+            assert_eq!(
+                parse_with(json!({ "punctuation_style": bad })),
+                Err(Error::InvalidView),
+                "应拒绝非法 punctuation_style：{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_parent_resolves_nested_and_top_level_and_rejects_invalid_keys() {
+        assert_eq!(
+            package_parent("OEBPS/Text/ch01.xhtml").unwrap(),
+            Path::new("OEBPS/Text")
+        );
+        assert_eq!(
+            package_parent("EPUB/content_001.xhtml").unwrap(),
+            Path::new("EPUB")
+        );
+        assert_eq!(package_parent("content.xhtml").unwrap(), Path::new(""));
+        for bad in [
+            "",
+            "/",
+            "/OEBPS/ch01.xhtml",
+            "OEBPS/",
+            "OEBPS//ch01.xhtml",
+            "./ch01.xhtml",
+            "OEBPS/./ch01.xhtml",
+            "../ch01.xhtml",
+            "OEBPS/../ch01.xhtml",
+            "OEBPS\\ch01.xhtml",
+            "C:/ch01.xhtml",
+            "file:///ch01.xhtml",
+            "OEBPS/ch01.xhtml?v=1",
+            "OEBPS/ch01.xhtml#sec1",
+            "OEBPS/ch\0b.xhtml",
+        ] {
+            assert_eq!(
+                package_parent(bad),
+                Err(Error::InvalidRequest),
+                "应拒绝非法包内条目键：{bad:?}"
+            );
+        }
     }
 }

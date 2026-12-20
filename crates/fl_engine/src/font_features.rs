@@ -1073,6 +1073,9 @@ pub(crate) fn apply(
                 }
             }
         },
+        // CSS Fonts 4 §6.11：`font-variant-emoji` 的关键字被接受（与 `font-variant` 简写一致），
+        // 本引擎字形选择不区分此项。
+        "font-variant-emoji" => {}
         "font-variant" => match wide {
             Some(i) => {
                 let s = src(i);
@@ -1147,6 +1150,7 @@ pub(crate) fn supports(key: &str, value: &str) -> Option<bool> {
         "font-variant-east-asian" => parse_east_asian(&lower).is_some(),
         "font-variant-position" => parse_position(&lower).is_some(),
         "font-variant-alternates" => parse_alternates(value.trim()).is_some(),
+        "font-variant-emoji" => matches!(lower.as_str(), "normal" | "text" | "emoji" | "unicode"),
         "font-variant" => parse_font_variant(value.trim()).is_some(),
         "font-feature-settings" => parse_feature_settings(value.trim()).is_some(),
         "font-language-override" => parse_language_override(value.trim()).is_some(),

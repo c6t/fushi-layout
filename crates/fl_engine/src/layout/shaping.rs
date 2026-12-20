@@ -2,6 +2,37 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
+    /// 计算文本子段的有效整形与绘制字号（`-fl-font-harmonize: auto` 跨脚本回退字体视觉协调）。
+    ///
+    /// 仅在 `Exact` 度量后端且元素启用 `font_harmonize` 时生效：若当前子段实际命中的回退字体
+    /// 与 `style.font_family` 栈主字体不同，按 [`LoadedFont::harmonized_scale_to`] 温和缩放字号。
+    pub(super) fn subrun_effective_font_size(
+        &self,
+        style: &ComputedStyle,
+        sub_font_family: &str,
+    ) -> f64 {
+        if !style.font_harmonize
+            || crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            return style.font_size;
+        }
+        let Some(primary_font) = self
+            .fonts
+            .primary_font(&style.font_family)
+            .filter(|f| f.ideographic_em_ratio().is_some())
+            .or_else(|| style.font_family.iter().find_map(|fam| self.fonts.get(fam)))
+        else {
+            return style.font_size;
+        };
+        let Some(sub_font) = self.fonts.get(sub_font_family) else {
+            return style.font_size;
+        };
+        if primary_font.family == sub_font.family {
+            return style.font_size;
+        }
+        style.font_size * sub_font.harmonized_scale_to(primary_font)
+    }
+
     pub(super) fn resolve_line_height(&self, style: &ComputedStyle) -> f64 {
         match style.line_height {
             LineHeight::Normal => self
@@ -288,8 +319,9 @@ impl<'a> LayoutContext<'a> {
         };
         let lang = self.dom.effective_lang(last.owner_elem);
         let axis_vertical = vertical && is_vertical_upright(ch);
+        let effective_font_size = self.subrun_effective_font_size(style, &font.family);
         let opts = ShapeOptions {
-            font_size: style.font_size,
+            font_size: effective_font_size,
             font_weight: style.font_weight,
             lang: lang.as_deref(),
             rtl: false,
@@ -300,7 +332,7 @@ impl<'a> LayoutContext<'a> {
             prev_char: None,
             next_char: None,
             extra_features: &[],
-            font: crate::font_features::FontContext::new(style, self.fonts),
+            font: self.font_context_for_style(style),
         };
         if !crate::text::allows_end_trim(ch, font, opts) {
             return false;
@@ -413,6 +445,7 @@ impl<'a> LayoutContext<'a> {
         };
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
+        let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
         let script = if vertical {
             None
         } else {
@@ -424,12 +457,20 @@ impl<'a> LayoutContext<'a> {
                      next_char: Option<char>,
                      before: &str,
                      after: &str,
-                     features: &[rustybuzz::Feature]| {
-            crate::text::shape_context_run_within(
+                     base_features: &[rustybuzz::Feature]| {
+            let mut feat_buf: Vec<rustybuzz::Feature> = Vec::new();
+            let features = if style.punctuation_style == crate::style::PunctuationStyle::Kaiming {
+                feat_buf.extend_from_slice(base_features);
+                cjk_spacing_layout::push_kaiming_features(style, text, shape_vert, &mut feat_buf);
+                feat_buf.as_slice()
+            } else {
+                base_features
+            };
+            let mut shaped = crate::text::shape_context_run_within(
                 text,
                 font,
                 ShapeOptions {
-                    font_size: style.font_size,
+                    font_size: effective_font_size,
                     font_weight: style.font_weight,
                     rtl,
                     vertical: shape_vert,
@@ -437,16 +478,25 @@ impl<'a> LayoutContext<'a> {
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
                     han_kerning: (!vertical || sub.upright)
-                        && should_trim_adjacent(style.text_spacing_trim),
+                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
                     prev_char,
                     next_char,
                     extra_features: features,
-                    font: crate::font_features::FontContext::new(style, self.fonts),
+                    font: self.font_context_for_style(style),
                 },
                 script,
                 before,
                 after,
-            )
+            );
+            cjk_spacing_layout::apply_kaiming_punctuation(
+                style,
+                text,
+                font,
+                effective_font_size,
+                shape_vert,
+                &mut shaped,
+            );
+            shaped
         };
         let base_rtl = style.direction == Direction::Rtl;
         // 直立文字恒自上而下整形，与双向层级无关；侧转文字与横排一样按层级方向整形
@@ -547,11 +597,14 @@ impl<'a> LayoutContext<'a> {
             };
             let lang = self.dom.effective_lang(sub.owner_elem);
             let shape_vert = vertical && sub.upright;
-            let shaped = shape_run(
+            let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
+            let mut features: Vec<rustybuzz::Feature> = Vec::new();
+            cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
+            let mut shaped = shape_run(
                 &sub.text,
                 font,
                 ShapeOptions {
-                    font_size: style.font_size,
+                    font_size: effective_font_size,
                     font_weight: style.font_weight,
                     rtl: false,
                     vertical: shape_vert,
@@ -559,12 +612,20 @@ impl<'a> LayoutContext<'a> {
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
                     han_kerning: (!vertical || sub.upright)
-                        && should_trim_adjacent(style.text_spacing_trim),
+                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
                     prev_char: None,
                     next_char: None,
-                    extra_features: &[],
-                    font: crate::font_features::FontContext::new(style, self.fonts),
+                    extra_features: features.as_slice(),
+                    font: self.font_context_for_style(style),
                 },
+            );
+            cjk_spacing_layout::apply_kaiming_punctuation(
+                style,
+                &sub.text,
+                font,
+                effective_font_size,
+                shape_vert,
+                &mut shaped,
             );
             let advs = distribute_glyph_advances(
                 |pos| items[sub.item_indices[pos]].paint_owner(),
@@ -612,6 +673,8 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem,
             rt_items,
+            rtc_elem,
+            rtc_items,
             ..
         } = &line_items[idx].payload
         else {
@@ -625,10 +688,40 @@ impl<'a> LayoutContext<'a> {
             base_items.as_slice()
         };
         let rt_items = visible_ruby_text(rt_items);
+        let rtc_items = visible_ruby_text(rtc_items);
         let mut base = self.shape_ruby_run(base_items, vertical);
         let mut rt = self.shape_ruby_run(rt_items, vertical);
+        let mut rtc = self.shape_ruby_run(rtc_items, vertical);
         let base_nat = base.advances.iter().sum::<f64>();
-        let rt_nat = rt.advances.iter().sum::<f64>();
+        let base_fs = self.style(*ruby_elem).font_size;
+        let rt_fs = rt_elem.map_or(base_fs * 0.5, |id| self.style(id).font_size);
+        let rtc_fs = rtc_elem.map_or(base_fs * 0.5, |id| self.style(id).font_size);
+
+        // CLREQ §3.4.2 台湾直排注音符号（Bopomofo）：竖排单字注音自动按基文高度缩放排布在 1em 内，
+        // 纵向占用不超过单字基文高，绝不撑开单个汉字的字距。
+        let bopomofo_base_h = if base_nat > 0.0 { base_nat } else { base_fs };
+        let bopomofo_rt = vertical
+            .then(|| parse_vertical_bopomofo(base_items, rt_items))
+            .flatten();
+        let bopomofo_rtc = vertical
+            .then(|| parse_vertical_bopomofo(base_items, rtc_items))
+            .flatten();
+        let rt_nat = if let Some(syl) = &bopomofo_rt {
+            let rt_w = rt_elem
+                .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
+                .unwrap_or(rt_fs);
+            crate::ruby::layout_bopomofo_vertical(syl, bopomofo_base_h, rt_fs, rt_w).total_height
+        } else {
+            rt.advances.iter().sum::<f64>()
+        };
+        let rtc_nat = if let Some(syl) = &bopomofo_rtc {
+            let rtc_w = rtc_elem
+                .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
+                .unwrap_or(rtc_fs);
+            crate::ruby::layout_bopomofo_vertical(syl, bopomofo_base_h, rtc_fs, rtc_w).total_height
+        } else {
+            rtc.advances.iter().sum::<f64>()
+        };
         // 显式块尺寸也参与列宽。嵌套块内部按自己的 text-align 排列文字。
         let block_width = |id: NodeId| -> Option<f64> {
             if self.dom.tag_name(id).is_none() || !self.is_block_level(id) {
@@ -647,16 +740,27 @@ impl<'a> LayoutContext<'a> {
             .flat_map(|id| self.dom.node(id).children.iter().copied())
             .filter_map(block_width)
             .fold(0.0, f64::max);
-        let rt_extent = rt_elem.map_or(0.0, |id| {
-            self.dom
-                .node(id)
-                .children
-                .iter()
-                .copied()
-                .filter_map(block_width)
-                .fold(0.0, f64::max)
-        });
-        let col_size = ceil_layout_unit(base_nat.max(rt_nat).max(rt_extent).max(base_extent));
+        let child_extent = |elem: Option<NodeId>| {
+            elem.map_or(0.0, |id| {
+                self.dom
+                    .node(id)
+                    .children
+                    .iter()
+                    .copied()
+                    .filter_map(block_width)
+                    .fold(0.0, f64::max)
+            })
+        };
+        let rt_extent = child_extent(*rt_elem);
+        let rtc_extent = child_extent(*rtc_elem);
+        let col_size = ceil_layout_unit(
+            base_nat
+                .max(rt_nat)
+                .max(rtc_nat)
+                .max(rt_extent)
+                .max(rtc_extent)
+                .max(base_extent),
+        );
         let align = self.style(*ruby_elem).ruby_align;
         let block_align = |items: &[InlineItem], default| {
             let Some(first) = items
@@ -685,12 +789,27 @@ impl<'a> LayoutContext<'a> {
             ),
             rt_inset_cap,
         );
+        let rtc_inset_cap = rtc_elem.map(|id| floor_layout_unit(2.0 * self.style(id).font_size));
+        rtc.justify(
+            rtc_items,
+            col_size,
+            block_align(
+                rtc_items,
+                rtc_elem.map_or(align, |id| self.style(id).ruby_align),
+            ),
+            rtc_inset_cap,
+        );
 
-        let base_fs = self.style(*ruby_elem).font_size;
-        let rt_fs = rt_elem.map_or(base_fs * 0.5, |id| self.style(id).font_size);
+        let max_ann_nat = rt_nat.max(rtc_nat);
+        let overhang_rt_items = if rtc_nat > rt_nat {
+            rtc_items
+        } else {
+            rt_items
+        };
+        let overhang_fs = if rtc_nat > rt_nat { rtc_fs } else { rt_fs };
 
         // Blink `GetOverhang` / `CanApplyStartOverhang` / `CommitPendingEndOverhang`，见 `ruby_overhang`。
-        let (start_overhang, end_overhang) = if rt_nat > base_nat {
+        let (start_overhang, end_overhang) = if max_ann_nat > base_nat {
             self.ruby_column_overhang(&ruby_overhang::RubyOverhangQuery {
                 line_items,
                 idx,
@@ -700,10 +819,10 @@ impl<'a> LayoutContext<'a> {
                 is_first_in_ruby: *is_first_in_ruby,
                 is_last_in_ruby: *is_last_in_ruby,
                 base_items,
-                rt_items,
+                rt_items: overhang_rt_items,
                 space: col_size - ceil_layout_unit(base_nat),
                 align,
-                rt_font_size: rt_fs,
+                rt_font_size: overhang_fs,
                 with_start,
             })
         } else {
@@ -712,6 +831,7 @@ impl<'a> LayoutContext<'a> {
 
         let base_width = if base_items.is_empty()
             || rt_extent > 0.0
+            || rtc_extent > 0.0
             || base_extent > 0.0
             || align == crate::style::RubyAlign::Start
         {
@@ -719,17 +839,28 @@ impl<'a> LayoutContext<'a> {
         } else {
             ceil_layout_unit(base.advances.iter().sum()).min(col_size)
         };
+        let measured_col_size = if (rt_items.is_empty() && rtc_items.is_empty())
+            || rt_extent > 0.0
+            || rtc_extent > 0.0
+            || bopomofo_rt.is_some()
+            || bopomofo_rtc.is_some()
+        {
+            col_size
+        } else if rtc_items.is_empty() {
+            ceil_layout_unit(rt.advances.iter().sum()).min(col_size)
+        } else {
+            let rt_sum: f64 = rt.advances.iter().sum();
+            let rtc_sum: f64 = rtc.advances.iter().sum();
+            ceil_layout_unit(rt_sum.max(rtc_sum)).min(col_size)
+        };
         MeasuredRuby {
-            col_size: if rt_items.is_empty() || rt_extent > 0.0 {
-                col_size
-            } else {
-                ceil_layout_unit(rt.advances.iter().sum()).min(col_size)
-            },
+            col_size: measured_col_size,
             start_overhang,
             end_overhang,
             advance: (base_width - start_overhang - end_overhang).max(0.0),
             base,
             rt,
+            rtc,
         }
     }
 
