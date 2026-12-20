@@ -1407,7 +1407,6 @@ pub(crate) fn render(
                     continue;
                 }
                 let embolden = target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
-                let outlines: &[crate::display_list::PositionedGlyph];
                 let paths_storage: Vec<crate::display_list::PositionedGlyph>;
                 if let Mode::General(xf) = mode {
                     let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
@@ -1562,16 +1561,14 @@ pub(crate) fn render(
                 } else {
                     glyph_mask::draw_at(&mut surface, origin, &mut text, &run)?
                 };
-                match outcome {
+                let outlines = match outcome {
                     glyph_mask::Outcome::Drawn => continue,
-                    glyph_mask::Outcome::Unsupported => {
-                        outlines = glyphs.as_slice();
-                    }
+                    glyph_mask::Outcome::Unsupported => glyphs.as_slice(),
                     glyph_mask::Outcome::Paths(rest) => {
                         paths_storage = rest;
-                        outlines = paths_storage.as_slice();
+                        paths_storage.as_slice()
                     }
-                }
+                };
                 let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
                 let upem = f64::from(face.units_per_em());
                 let scale = (*font_size * dpr / upem) as f32;

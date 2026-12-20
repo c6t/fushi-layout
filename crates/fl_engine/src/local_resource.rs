@@ -456,21 +456,17 @@ fn fast_check_under_root(
     max_bytes: u64,
     mut verified_dirs: Option<&mut std::collections::HashSet<PathBuf>>,
 ) -> Option<Option<(PathBuf, u64, Option<std::time::SystemTime>)>> {
-    let rel = path.strip_prefix(root).ok().or_else(|| {
-        #[cfg(windows)]
-        {
-            let root_str = root.to_str()?;
-            let plain = root_str.strip_prefix(r"\\?\")?;
-            if plain.starts_with("UNC\\") {
-                return None;
-            }
-            path.strip_prefix(Path::new(plain)).ok()
+    let rel = path.strip_prefix(root).ok();
+    #[cfg(windows)]
+    let rel = rel.or_else(|| {
+        let root_str = root.to_str()?;
+        let plain = root_str.strip_prefix(r"\\?\")?;
+        if plain.starts_with("UNC\\") {
+            return None;
         }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    })?;
+        path.strip_prefix(Path::new(plain)).ok()
+    });
+    let rel = rel?;
     let mut segments = Vec::new();
     for c in rel.components() {
         match c {
