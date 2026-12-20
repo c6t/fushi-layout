@@ -74,3 +74,12 @@ test('ci.yml 的 READ_ONLY 表达式不得使用会落入空串假值的 `&& \'\
     assert.ok(line.includes("&& '--read-only' || ''"), `READ_ONLY 写法须为 !<cond> && '--read-only' || ''：${line.trim()}`);
   }
 });
+
+test('主仓库跨平台检查仅由同仓指定分支主动启用，四个作业检出同一提交', () => {
+  assert.match(CI_YML, /FULL_PR: .*github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.repo\.full_name == github\.repository && startsWith\(github\.head_ref, 'codex\/full-ci-'\)/);
+  assert.match(CI_YML, /if \[ "\$FULL_PR" = true \]; then\s+echo "full=true"/);
+  for (const name of ['webkit-host', 'determinism', 'determinism-android', 'determinism-compare']) {
+    const job = CI_YML.split('\n  ' + name + ':')[1].split(/\n  [\w-]+:/)[0];
+    assert.match(job, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
+  }
+});

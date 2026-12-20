@@ -119,11 +119,11 @@ CI 实测（`.github/workflows/ci.yml`）：
 - 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化，arm64 指令的运行结果由 linux-aarch64 与 macos-arm64 实测代表，但 bionic 上的 arm64 与 32 位 Android 本身没有运行过）。
 - 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 iOS 与 `riscv64-linux-android` 没有 QuickJS 预生成绑定（`third_party/rquickjs-sys/PATCHES.md` B1）。
 
-**PR 的跨平台检查在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
+**PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 
 - 主仓库的 `pull_request` 运行只跑 `rust`、`reference`、`windows-painter`；`determinism`（各路）、`determinism-android`、`webkit-host` 跳过，`determinism-compare` 以成功结束并注明原因（不会一直 pending）。主仓库 main 上的 push 始终跑全矩阵。
 - 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
-- **合并条件**：主仓库的必需检查通过，且 fork 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
+- **合并条件**：主仓库的必需检查通过，且维护者 fork 或主仓库同仓 `codex/full-ci-*` PR 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
 - **CI 分流与本机门负载均衡（与 Fushi 同架构）**：
   - 本仓库**不注册公开仓库 self-hosted Actions runner**：`.github/workflows/ci.yml` 的全部 job 均固定跑在 GitHub 托管 runner 上，维护者本机离线或停机时 CI 永远照常跑完、不会卡死排队。
   - 托管 CI 与本机门（`tools/local_gate.mjs`）并行竞跑并按 **7 个工作单元**动态分摊（`tools/unit_status.mjs`：`rust`、`script-engine-bench`、`windows-painter`、`reference-tests`、`reference-extract/horizontal-wpt`、`reference-extract/vertical-dark`、`reference`）：

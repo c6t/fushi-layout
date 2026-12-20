@@ -78,7 +78,7 @@ concurrency:
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
-  # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
+  # 主仓库同仓 full-ci 分支可按提交直接跑跨平台检查，其余 PR 走维护者 fork。
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
     runs-on: ubuntu-latest
@@ -91,11 +91,14 @@ jobs:
       - name: 本次运行是否跑跨平台检查
         id: route
         env:
+          FULL_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'codex/full-ci-') }}
           UPSTREAM: ${{ github.repository == 'hajisensai/fushi-layout' }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: |
-          if [ "$UPSTREAM" = true ] && [ "$EVENT" = pull_request ]; then
+          if [ "$FULL_PR" = true ]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+          elif [ "$UPSTREAM" = true ] && [ "$EVENT" = pull_request ]; then
             echo "full=false" >> "$GITHUB_OUTPUT"
             echo "reason=主仓库的 PR 不跑跨平台检查：由维护者推到 fork 的 pr-<编号> 分支运行（node tools/ci_offload.mjs push / status），合并前须 fork 上同一 SHA 的 determinism-compare 与 webkit-host 通过" >> "$GITHUB_OUTPUT"
           elif [ "$UPSTREAM" = true ] && [ "$REF" != refs/heads/main ]; then
@@ -341,6 +344,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -388,6 +393,8 @@ jobs:
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -481,6 +488,8 @@ jobs:
       ANDROID_API: 24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -641,6 +650,8 @@ jobs:
           echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.run == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.gate.outputs.run == 'true'
         with:
@@ -1282,6 +1293,8 @@ jobs:
           esac
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
           FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          # Linux Chrome 参考答案按 FreeType 回放，生产默认 Exact 由常规测试覆盖。
+          FL_GLYPH_METRICS=freetype \
           FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored
           "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json

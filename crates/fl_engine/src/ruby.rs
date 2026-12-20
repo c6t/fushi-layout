@@ -243,7 +243,8 @@ pub fn parse_bopomofo_clusters(clusters: &[&str]) -> Option<BopomofoSyllable> {
             }
             letters.push(ch);
             letter_indices.push(idx);
-        } else if let Some(t) = BopomofoTone::from_char(ch) {
+        } else {
+            let t = BopomofoTone::from_char(ch)?;
             if tone.is_some() {
                 return None;
             }
@@ -259,8 +260,6 @@ pub fn parse_bopomofo_clusters(clusters: &[&str]) -> Option<BopomofoSyllable> {
             tone = Some(t);
             tone_char = Some(ch);
             tone_index = Some(idx);
-        } else {
-            return None;
         }
     }
 
