@@ -509,6 +509,7 @@ sync_fonts
 cargo test
 cargo run -q -p fl_conformance -- coverage conformance
 cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
+cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
 `;
   }
 
@@ -608,16 +609,23 @@ rm -rf conformance/out/engine-reference conformance/out/engine-*
 node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 \\
   --extract-only --reference conformance/out/engine-reference
 status=0
-node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \\
+node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics exact \\
   --jobs "$FL_JOBS" --reference conformance/out/engine-reference || status=$?
 case "$status" in
   0|1) ;;
   *) exit "$status" ;;
 esac
-FL_ENGINE="$CARGO_TARGET_DIR/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
-FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \\
-  cargo test --release --locked -p fl_engine -- --ignored
-"$CARGO_TARGET_DIR/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
+# V1/V2 与容器回归使用生产 Exact。浏览器文字差异归档，漏跑及工具错误阻断。
+cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark --test grid --test tables --test flex_baselines --test style_cascade_metrics
+node --test tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
+FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="$CARGO_TARGET_DIR/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \\
+  cargo test --release --locked -p fl_engine -- --ignored --show-output
+"$CARGO_TARGET_DIR/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json || { status=$?; [ "$status" -eq 1 ] || exit "$status"; echo "归档 L1 差异见报告"; }
+crit_status=0
+"$CARGO_TARGET_DIR/release/fl-conformance" critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \\
+  --json-out conformance/out/engine-critical.json --markdown-out conformance/out/engine-critical.md || crit_status=$?
+node tools/verify_typography_run.mjs "$crit_status"
 node crates/fl_engine/scripts/conformance_report.mjs conformance/out conformance/out/engine-l1-issues.json
 `;
   }

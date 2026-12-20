@@ -16,6 +16,8 @@
 //! fl-conformance pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]
 //! fl-conformance pixel-diff <参考.png> <被测.png> --exact [--diff-out <差异.png>]
 //! fl-conformance divergences <divergences.toml>
+//! fl-conformance critical validate <critical_regressions.toml> [--conformance <目录>] [--repo <仓库根>]
+//! fl-conformance critical check <critical_regressions.toml> <engine-checks.json> [--json-out <报告.json>] [--markdown-out <摘要.md>]
 //! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
@@ -26,7 +28,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fl_conformance::{
-    coverage, diff, fuzz, fuzz_run, local_dict, matrix, pair_run, pixel, ratchet, runner,
+    coverage, critical, diff, fuzz, fuzz_run, local_dict, matrix, pair_run, pixel, ratchet, runner,
 };
 use fl_tree::LayoutDump;
 
@@ -45,6 +47,8 @@ const USAGE: &str = "用法：
   fl-conformance pixel-diff <参考.png> <被测.png> --layout <参考.json> [--diff-out <差异.png>] [--mask-out <掩码.png>]
   fl-conformance pixel-diff <参考.png> <被测.png> --exact [--diff-out <差异.png>]
   fl-conformance divergences <divergences.toml>
+  fl-conformance critical validate <critical_regressions.toml> [--conformance <目录>] [--repo <仓库根>]
+  fl-conformance critical check <critical_regressions.toml> <engine-checks.json> [--json-out <报告.json>] [--markdown-out <摘要.md>]
   fl-conformance ratchet check <基线.json> <结果.json>
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
@@ -107,7 +111,7 @@ fn run(argv: &[&str]) -> Result<bool, String> {
                 eprintln!("✗ {e}");
             }
             if errors.is_empty() {
-                eprintln!("✓ 覆盖守卫通过（文字 + 词典格式）");
+                eprintln!("✓ 覆盖守卫通过（文字 + 词典格式 + 关键回归清单）");
             }
             Ok(errors.is_empty())
         }
@@ -132,6 +136,12 @@ fn run(argv: &[&str]) -> Result<bool, String> {
                 eprintln!("✗ {e}");
             }
             Ok(statuses.iter().all(|s| s.errors.is_empty()))
+        }
+        ["critical", "validate", manifest_path, rest @ ..] => {
+            run_critical_validate(manifest_path, rest)
+        }
+        ["critical", "check", manifest_path, checks_path, rest @ ..] => {
+            run_critical_check(manifest_path, checks_path, rest)
         }
         ["ratchet", "check", baseline, results] => {
             let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
@@ -847,4 +857,163 @@ fn batch_compare(
         writeln!(out, "{response}").map_err(|e| e.to_string())?;
     }
     Ok(all)
+}
+
+fn write_output_file(path: &str, content: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+    }
+    fs::write(path, content).map_err(|e| format!("写不了 {path}：{e}"))
+}
+
+fn run_critical_validate(manifest_path: &str, rest: &[&str]) -> Result<bool, String> {
+    let mut conformance_dir: Option<&str> = None;
+    let mut repo_root: Option<&str> = None;
+
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let next = |idx: &mut usize| -> Result<&str, String> {
+            if *idx + 1 >= rest.len() {
+                return Err(format!("{flag} 缺少参数"));
+            }
+            *idx += 1;
+            Ok(rest[*idx])
+        };
+        match flag {
+            "--conformance" => conformance_dir = Some(next(&mut i)?),
+            "--repo" => repo_root = Some(next(&mut i)?),
+            _ => return Err(USAGE.to_owned()),
+        }
+        i += 1;
+    }
+
+    let manifest = critical::CriticalManifest::from_toml(&read(manifest_path)?)?;
+    let conf_path = match conformance_dir {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => Path::new(manifest_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("conformance"))
+            .to_path_buf(),
+    };
+    let inferred_repo = repo_root.map(std::path::PathBuf::from).or_else(|| {
+        conf_path
+            .parent()
+            .filter(|p| p.join("crates/fl_engine/tests/corpus").is_dir())
+            .map(Path::to_path_buf)
+    });
+    let errors = critical::validate_manifest(&manifest, &conf_path, inferred_repo.as_deref())?;
+    for e in &errors {
+        eprintln!("✗ {e}");
+    }
+    if errors.is_empty() {
+        let pass_entries = manifest
+            .entries
+            .iter()
+            .filter(|e| e.status == critical::CriticalStatus::Pass)
+            .count();
+        let unpassed_entries = manifest.entries.len() - pass_entries;
+        eprintln!(
+            "✓ 关键回归清单校验通过（{} 条已通过阻断项，{} 条未通过单列追踪项，覆盖 6 大类别）",
+            pass_entries, unpassed_entries
+        );
+    }
+    Ok(errors.is_empty())
+}
+
+fn run_critical_check(
+    manifest_path: &str,
+    checks_path: &str,
+    rest: &[&str],
+) -> Result<bool, String> {
+    let mut json_out: Option<&str> = None;
+    let mut markdown_out: Option<&str> = None;
+
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let next = |idx: &mut usize| -> Result<&str, String> {
+            if *idx + 1 >= rest.len() {
+                return Err(format!("{flag} 缺少参数"));
+            }
+            *idx += 1;
+            Ok(rest[*idx])
+        };
+        match flag {
+            "--json-out" => json_out = Some(next(&mut i)?),
+            "--markdown-out" => markdown_out = Some(next(&mut i)?),
+            _ => return Err(USAGE.to_owned()),
+        }
+        i += 1;
+    }
+
+    let manifest = critical::CriticalManifest::from_toml(&read(manifest_path)?)?;
+    let checks = critical::EngineChecksFile::from_json(&read(checks_path)?)?;
+    let report = critical::check_results(&manifest, &checks);
+
+    let report_json =
+        serde_json::to_string_pretty(&report).expect("CriticalCheckReport 序列化不会失败");
+    if let Some(out) = json_out {
+        write_output_file(out, &format!("{report_json}\n"))?;
+    } else {
+        println!("{report_json}");
+    }
+    if let Some(md_out) = markdown_out {
+        write_output_file(md_out, &critical::render_markdown(&report))?;
+    }
+
+    for err in &report.fatal_errors {
+        eprintln!("✗ {err}");
+    }
+    for v in &report.regressions {
+        eprintln!(
+            "✗ [回退] {} ({} {} @ {}，责任人 {}): {} | 复现：{}",
+            v.entry_id,
+            v.level.as_str(),
+            v.case_id,
+            v.variant,
+            v.owner,
+            v.reason,
+            v.repro
+        );
+    }
+    for v in &report.missing {
+        eprintln!(
+            "✗ [漏跑] {} ({} {} @ {}，状态 {}，责任人 {}): {}",
+            v.entry_id,
+            v.level.as_str(),
+            v.case_id,
+            v.variant,
+            v.status.as_str(),
+            v.owner,
+            v.reason
+        );
+    }
+    for cand in &report.promotion_candidates {
+        eprintln!(
+            "::notice::关键清单未通过项 {cand} 的全部登记组合已转绿，请评审后升为 status = \"pass\""
+        );
+    }
+    if report.ok {
+        eprintln!(
+            "✓ 关键 L2/L3 回归守卫通过：已通过阻断项 {}/{}，未通过单列项 {}/{} 仍未通过（待升级 {}）",
+            report.blocking_passed,
+            report.blocking_total,
+            report.unpassed_still_failing,
+            report.unpassed_total,
+            report.promotion_candidates.len()
+        );
+    } else {
+        eprintln!(
+            "✗ 关键 L2/L3 回归守卫阻断：回退 {} 项，漏跑 {} 项，致命错误 {} 项",
+            report.regressions.len(),
+            report.missing.len(),
+            report.fatal_errors.len()
+        );
+    }
+    Ok(report.ok)
 }
