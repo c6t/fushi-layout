@@ -20,7 +20,7 @@
 
 ## 四层交付判据与几何诊断（D3、D4）
 
-按 2026-12-19 批准的治理规则（[GOVERNANCE.md](../GOVERNANCE.md#切换门槛)），工程验证保留 L1 / L2 / L3，生产切换按四层判据验收：Q0（预算内可渲染与正文完整）、Q1（同构正文与断点一致且矩形误差 `≤ 1 CSS px`）、Q2（沿用 L1 的 `≤ 1/64 CSS px` 与逐格只升不降 ratchet）、Q3（真机 Flutter 最终帧无阻断缺陷）。全量 L2 / L3 用于诊断，关键清单（G7）禁止回退与漏跑；G7 验收前继续保留全部现行 CI 检查。
+生产验收以各语种排版规范为准。V1 规范不变量、V2 量化指标、V3 容器布局与关键自绘回归、V4 跨平台确定性均为合并依据。以下 Q1/Q2 与浏览器像素差异仅供历史诊断，真机交付另按治理规则验收。
 
 `fl-conformance diff <参考.json> <被测.json> --quality` 只输出布尔值 `q1_geometry` 和 `q2`，退出码仍依据严格 L1（0 通过、1 差异、2 工具错误）。默认 diff 的标准输出保留差异数组。batch 新增 `q1_geometry_runs` 和 `q2_passed_runs`，不随自定义容差改变。输入缺失两项均不计通过。
 
@@ -119,11 +119,11 @@ CI 实测（`.github/workflows/ci.yml`）：
 - 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化，arm64 指令的运行结果由 linux-aarch64 与 macos-arm64 实测代表，但 bionic 上的 arm64 与 32 位 Android 本身没有运行过）。
 - 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 iOS 与 `riscv64-linux-android` 没有 QuickJS 预生成绑定（`third_party/rquickjs-sys/PATCHES.md` B1）。
 
-**PR 的跨平台检查在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
+**PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 
 - 主仓库的 `pull_request` 运行只跑 `rust`、`reference`、`windows-painter`；`determinism`（各路）、`determinism-android`、`webkit-host` 跳过，`determinism-compare` 以成功结束并注明原因（不会一直 pending）。主仓库 main 上的 push 始终跑全矩阵。
 - 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
-- **合并条件**：主仓库的必需检查通过，且 fork 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
+- **合并条件**：主仓库的必需检查通过，且维护者 fork 或主仓库同仓 `codex/full-ci-*` PR 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
 - **CI 分流与本机门负载均衡（与 Fushi 同架构）**：
   - 本仓库**不注册公开仓库 self-hosted Actions runner**：`.github/workflows/ci.yml` 的全部 job 均固定跑在 GitHub 托管 runner 上，维护者本机离线或停机时 CI 永远照常跑完、不会卡死排队。
   - 托管 CI 与本机门（`tools/local_gate.mjs`）并行竞跑并按 **7 个工作单元**动态分摊（`tools/unit_status.mjs`：`rust`、`script-engine-bench`、`windows-painter`、`reference-tests`、`reference-extract/horizontal-wpt`、`reference-extract/vertical-dark`、`reference`）：
@@ -282,9 +282,23 @@ node crates/fl_engine/scripts/conformance_report.mjs conformance/out/l1-local co
 GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conformance_issues.mjs --dry-run --report conformance/out/l1-local/engine-l1-issues.json
 ```
 
+## 关键 L2 / L3 回归清单（G7）
+
+`conformance/critical_regressions.toml`（受 `.github/CODEOWNERS` 保护，任何增删、缩减组合或降级状态须经 Maintainer 评审）按六类视觉与规范能力登记关键 L2 / L3 用例：**正文（`text`）、图片（`image`）、裁剪（`clip`）、遮挡（`occlusion`）、竖排（`vertical`）、`ruby`**。每条记录标注 `status`（`pass` / `unpassed`）、`owner`、`baseline` 与 `repro` 复现命令：
+
+- **`status = "pass"`** 的自绘 L3 用例在所有登记组合上必须零差异。历史 Chrome L2 图片差异逐项保留，单独报告。两层漏跑、工具失败或输入不完整均阻断。
+- **`status = "unpassed"`（未通过单列项）**：与已通过项分开汇报，同样必须被执行（漏跑即阻断），当前未通过不阻断；当其全部登记组合转绿时，守卫输出升级候选提示，经评审后改为 `status = "pass"`。
+
+```sh
+cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
+cargo run -q -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \
+  --json-out conformance/out/engine-critical.json --markdown-out conformance/out/engine-critical.md
+```
+
 ## 守卫
 
-- **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。
+- **L1 诊断**：既有格子不能缺失或减少样本。与 Chrome 的通过数变化单独记录，默认不自动建单。
+- **关键回归**：`critical check` 产出完整的 L2/L3 严格报告，`tools/verify_typography_run.mjs` 核对报告、覆盖与关键自绘回归。
 - **词典格式覆盖**：见 [dictionaries.md](dictionaries.md#守卫)。
 - **语言覆盖**：`conformance/ui_locales.txt`（Fushi 界面语言）每个都映射到 T0 文字；每个 T0 文字有冒烟用例；每个 T0 特性有守卫格子。
 

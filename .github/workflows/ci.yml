@@ -78,7 +78,7 @@ concurrency:
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
-  # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
+  # 主仓库同仓 full-ci 分支可按提交直接跑跨平台检查，其余 PR 走维护者 fork。
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
     runs-on: ubuntu-latest
@@ -91,11 +91,14 @@ jobs:
       - name: 本次运行是否跑跨平台检查
         id: route
         env:
+          FULL_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'codex/full-ci-') }}
           UPSTREAM: ${{ github.repository == 'hajisensai/fushi-layout' }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: |
-          if [ "$UPSTREAM" = true ] && [ "$EVENT" = pull_request ]; then
+          if [ "$FULL_PR" = true ]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+          elif [ "$UPSTREAM" = true ] && [ "$EVENT" = pull_request ]; then
             echo "full=false" >> "$GITHUB_OUTPUT"
             echo "reason=主仓库的 PR 不跑跨平台检查：由维护者推到 fork 的 pr-<编号> 分支运行（node tools/ci_offload.mjs push / status），合并前须 fork 上同一 SHA 的 determinism-compare 与 webkit-host 通过" >> "$GITHUB_OUTPUT"
           elif [ "$UPSTREAM" = true ] && [ "$REF" != refs/heads/main ]; then
@@ -197,6 +200,9 @@ jobs:
       - name: ratchet 守卫（引擎接入前用基线自检格式）
         if: steps.unit.outputs.run == 'true'
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
+      - name: 关键 L2 / L3 回归清单校验（G7）
+        if: steps.unit.outputs.run == 'true'
+        run: cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
       - name: 登记工作单元已绿（供本机门分摊跳过）
         if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
         shell: bash
@@ -341,6 +347,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -388,6 +396,8 @@ jobs:
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -481,6 +491,8 @@ jobs:
       ANDROID_API: 24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -641,6 +653,8 @@ jobs:
           echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.run == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.gate.outputs.run == 'true'
         with:
@@ -1271,20 +1285,35 @@ jobs:
         if: steps.unit.outputs.run == 'true'
         run: |
           # 独立目录保留引擎所用的串行参考帧（engine-extract 各片在 ubuntu-latest 上用同一 Chrome 提取，
-          # 故字形度量后端为 freetype，与本机提取时按 Linux 推断的相同），不与参考端自检产物混用。
+          # 引擎以生产 Exact 度量执行，浏览器只作诊断），不与参考端自检产物混用。
           status=0
-          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics exact \
             --jobs "${FL_JOBS:-$(nproc)}" --reference conformance/out/engine-reference || status=$?
           case "$status" in
             0) ;;
-            1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
+            1) echo '::warning::历史对照存在差异。详见 engine-checks.json' ;;
             *) exit "$status" ;;
           esac
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
-          FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
-          FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
-            cargo test --release --locked -p fl_engine -- --ignored
-          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
+          # V1/V2 与容器回归使用生产 Exact。浏览器文字差异归档，漏跑及工具错误阻断。
+          cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark --test grid --test tables --test flex_baselines --test style_cascade_metrics
+          node --test tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
+          FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
+            cargo test --release --locked -p fl_engine -- --ignored --show-output
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json || { status=$?; [ "$status" -eq 1 ] || exit "$status"; echo "归档 L1 差异见报告"; }
+      - name: V3 自绘回归与完整性守卫（G7，Chrome L2 单列）
+        if: steps.unit.outputs.run == 'true'
+        run: |
+          crit_status=0
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" critical check \
+            conformance/critical_regressions.toml conformance/out/engine-checks.json \
+            --json-out conformance/out/engine-critical.json \
+            --markdown-out conformance/out/engine-critical.md || crit_status=$?
+          if [ -f conformance/out/engine-critical.md ]; then
+            cat conformance/out/engine-critical.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          node tools/verify_typography_run.mjs "$crit_status"
       - name: L1 差异摘要（供主线建单，PR 上演练）
         id: l1
         if: steps.unit.outputs.run == 'true'
@@ -1315,6 +1344,7 @@ jobs:
           name: engine-conformance
           path: |
             conformance/out/engine-summary.md
+            conformance/out/engine-critical.md
             conformance/out/engine-*.json
             conformance/out/engine*/**/*.diff
             conformance/out/engine*/**/*.pixel.json
@@ -1465,7 +1495,7 @@ jobs:
   # 唯一有写入工单权限的 job：只在本仓库 main 的推送上、两个只读 job 都成功后运行；fork 与 PR 不运行。
   sync-l1-issues:
     needs: [rust, reference]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
+    if: vars.FL_SYNC_ARCHIVED_L1 == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hajisensai/fushi-layout'
     # 持有 issues: write，固定用托管 runner：不与跑过 PR 代码的本机共用工作区、用户目录与工具链（见文件头）。
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -138,29 +138,35 @@ fn last_line_justification_is_applied_to_painted_positions() {
 #[test]
 #[ignore = "需要锁定 Noto 系列字体"]
 fn a_precomposed_character_can_stay_in_the_primary_face() {
-    let frame = render(
-        r#"@font-face {font-family:jp;src:url("../../conformance/fonts/files/NotoSansJP.ttf")}
-           @font-face {font-family:secondary;src:url("../../conformance/fonts/files/NotoSerif.ttf")}
-           body{font-family:jp,secondary}"#,
+    // 原生预组字形优先。回退字体不覆盖该字符时，主字体仍可通过组合绘制。
+    for (range, expected) in [
+        ("", vec!["secondary"]),
+        ("unicode-range:U+026A;", vec!["jp", "secondary"]),
+    ] {
+        let frame = render(
+        &r#"@font-face {font-family:jp;src:url("../../conformance/fonts/files/NotoSansJP.ttf")}
+           @font-face {font-family:secondary;RANGEsrc:url("../../conformance/fonts/files/NotoSerif.ttf")}
+           body{font-family:jp,secondary}"#.replace("RANGE", range),
         "źɪ",
     );
-    let fonts: Vec<_> = frame
-        .display_list
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            DisplayItem::GlyphRun {
-                font_family,
-                glyphs,
-                ..
-            } => {
-                assert!(glyphs.iter().all(|g| g.glyph_id != 0));
-                Some(font_family.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(fonts, ["jp", "secondary"]);
+        let fonts: Vec<_> = frame
+            .display_list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::GlyphRun {
+                    font_family,
+                    glyphs,
+                    ..
+                } => {
+                    assert!(glyphs.iter().all(|g| g.glyph_id != 0));
+                    Some(font_family.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fonts, expected);
+    }
 }
 
 #[test]

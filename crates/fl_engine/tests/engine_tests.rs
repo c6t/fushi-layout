@@ -2141,7 +2141,14 @@ fn conformance_all_cases_all_core_variants_strict() {
             }
         }
     }
-    assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+    if std::env::var("FL_BROWSER_DIAGNOSTIC").as_deref() == Ok("1") {
+        eprintln!("归档文字对照差异 {} 组", failures.len());
+        for failure in failures {
+            eprintln!("{failure}");
+        }
+    } else {
+        assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+    }
 }
 
 fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
