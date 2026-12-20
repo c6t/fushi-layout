@@ -788,6 +788,20 @@ fn axis_range(axis: &ttf_parser::VariationAxis) -> FontSelectionRange {
     }
 }
 
+/// 解析 `font-optical-sizing: auto` 在 `opsz` 轴上的目标坐标。
+///
+/// 在 `Exact` 度量后端下直接使用精确字号（不经 `1/100 px` 截断），并钳制在字体 `opsz` 轴的
+/// `[min, max]` 区间内；字号无效（NaN 或非正）时回退至轴默认值。
+fn resolve_optical_size(font_size: f32, min: f32, def: f32, max: f32) -> f32 {
+    if !min.is_finite() || !max.is_finite() || min > max {
+        return def;
+    }
+    if font_size.is_nan() || font_size <= 0.0 {
+        return def.clamp(min, max);
+    }
+    font_size.clamp(min, max)
+}
+
 /// `FontCustomPlatformData::GetFontPlatformData`：单个文件在给定请求下的实例。
 /// `bold` / `italic` 是 `CSSSegmentedFontFace` 按整组能力给出的合成请求。
 pub fn instance_for(
@@ -860,10 +874,13 @@ pub fn instance_for(
         let explicit_opsz = query.variations.iter().any(|(tag, _)| tag == b"opsz");
         variations.extend(query.variations.iter().copied());
         if !explicit_opsz {
-            if query.optical_sizing {
-                variations.push((*b"opsz", query.font_size));
-            } else if let Some(a) = axis(&face, b"opsz") {
-                variations.push((*b"opsz", a.def_value));
+            if let Some(a) = axis(&face, b"opsz") {
+                let opsz = if query.optical_sizing {
+                    resolve_optical_size(query.font_size, a.min_value, a.def_value, a.max_value)
+                } else {
+                    a.def_value
+                };
+                variations.push((*b"opsz", opsz));
             }
         }
     }
@@ -1207,5 +1224,22 @@ mod tests {
         // 端点与默认值不变。
         assert_eq!(compensate_fvar_truncation(62.5, 100.0, 100.0, 100.0), 100.0);
         assert_eq!(compensate_fvar_truncation(62.5, 100.0, 100.0, 62.5), 62.5);
+    }
+
+    #[test]
+    fn optical_size_preserves_exact_size_and_clamps_to_axis_bounds() {
+        // 精确字号不经 1/100 px 截断，落在轴区间内时原样保留。
+        assert_eq!(resolve_optical_size(14.375, 8.0, 12.0, 144.0), 14.375);
+        assert_eq!(resolve_optical_size(16.125, 8.0, 12.0, 144.0), 16.125);
+        // 超出轴区间时钳制到 [min, max]。
+        assert_eq!(resolve_optical_size(4.0, 8.0, 12.0, 144.0), 8.0);
+        assert_eq!(resolve_optical_size(200.0, 8.0, 12.0, 144.0), 144.0);
+        assert_eq!(resolve_optical_size(f32::INFINITY, 8.0, 12.0, 144.0), 144.0);
+        // 无效或非正字号回退到轴默认值。
+        assert_eq!(resolve_optical_size(0.0, 8.0, 12.0, 144.0), 12.0);
+        assert_eq!(resolve_optical_size(-10.0, 8.0, 12.0, 144.0), 12.0);
+        assert_eq!(resolve_optical_size(f32::NAN, 8.0, 12.0, 144.0), 12.0);
+        // 畸形轴（min > max）安全回退到 def，不 panic。
+        assert_eq!(resolve_optical_size(16.0, 144.0, 12.0, 8.0), 12.0);
     }
 }

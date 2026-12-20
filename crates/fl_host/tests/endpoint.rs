@@ -412,3 +412,185 @@ fn appended_text_keeps_its_dom_index_when_hit_after_reflow() {
         );
     }
 }
+
+#[test]
+fn interactive_sync_layout_aligns_host_typography_and_author_overrides() {
+    let mut host = Endpoint::interactive(std::sync::Arc::new(TestFonts));
+    let body = r#"<style>
+        body{margin:0}
+        p{margin:0;line-height:20px}
+        #p:lang(zh-hans){color:rgb(1,2,3)}
+        #p:lang(ja){color:rgb(4,5,6)}
+        #author:lang(en){color:rgb(7,8,9)}
+        </style>
+        <body>
+        <p id="p"><span id="s">HOST</span></p>
+        <p id="author" lang="en" style="line-grid:create;hanging-punctuation:none;-fl-font-harmonize:none;-fl-punctuation-style:fullwidth;text-autospace:no-autospace;text-spacing-trim:space-all;ruby-overhang:none"><span id="sa">AUTH</span></p>
+        <p id="out" style="font-size:1px;white-space:nowrap"></p>
+        <script>
+        function sample(tag) {
+            const root = getComputedStyle(document.documentElement);
+            const body = getComputedStyle(document.body);
+            const p = getComputedStyle(document.getElementById('p'));
+            const a = getComputedStyle(document.getElementById('author'));
+            const sLeft = document.getElementById('s').getBoundingClientRect().left;
+            const aLeft = document.getElementById('sa').getBoundingClientRect().left;
+            document.getElementById('out').textContent = [
+                tag,
+                body.getPropertyValue('line-grid'),
+                body.getPropertyValue('line-snap'),
+                p.getPropertyValue('hanging-punctuation'),
+                root.getPropertyValue('-fl-font-harmonize'),
+                root.getPropertyValue('-fl-punctuation-style'),
+                p.getPropertyValue('text-autospace'),
+                p.getPropertyValue('text-spacing-trim'),
+                p.getPropertyValue('ruby-overhang'),
+                p.getPropertyValue('color'),
+                String(sLeft),
+                a.getPropertyValue('line-grid'),
+                a.getPropertyValue('hanging-punctuation'),
+                a.getPropertyValue('-fl-font-harmonize'),
+                a.getPropertyValue('-fl-punctuation-style'),
+                a.getPropertyValue('text-autospace'),
+                a.getPropertyValue('text-spacing-trim'),
+                a.getPropertyValue('ruby-overhang'),
+                a.getPropertyValue('color'),
+                String(aLeft)
+            ].join('|');
+        }
+        window.addEventListener('load', () => sample('load'));
+        window.addEventListener('resize', () => sample('resize'));
+        document.getElementById('s').onclick = () => sample('click');
+        </script>
+        </body>"#;
+    let html = format!("<!doctype html>{FONT}{body}");
+
+    let view_on = json!({
+        "width": 210,
+        "height": 380,
+        "dpr": 1,
+        "font_size": 20,
+        "writing_mode": "horizontal-tb",
+        "theme": "light",
+        "default_lang": "zh-Hans",
+        "kihon_hanmen": true,
+        "hanging_punctuation": true,
+        "harmonize_fonts": true,
+        "punctuation_style": "kaiming"
+    });
+    let initial = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":view_on}),
+    )
+    .unwrap();
+    let v0 = json!({"document":initial.metadata["document"],"revision":0});
+    assert_eq!(initial.metadata["semantics"][0]["label"], "HOST");
+    assert_eq!(initial.metadata["semantics"][1]["label"], "AUTH");
+    assert_eq!(
+        initial.metadata["semantics"][2]["label"],
+        "load|create kihon-hanmen|baseline|first allow-end|auto|kaiming|normal|normal|auto|rgb(1, 2, 3)|5|create|none|none|fullwidth|no-autospace|space-all|none|rgb(7, 8, 9)|0"
+    );
+    let host_mark = call(
+        &mut host,
+        json!({"op":"search","version":v0,"query":"HOST"}),
+    )
+    .unwrap();
+    assert_eq!(host_mark.metadata["matches"], 1);
+    assert!(
+        (host_mark.metadata["overlay"][1]["rect"]["x"]
+            .as_f64()
+            .unwrap()
+            - 5.0)
+            .abs()
+            < 1e-3,
+        "最终渲染帧中 #s 的左缘应与 JS getBoundingClientRect().left（5px）完全一致"
+    );
+    let auth_mark = call(
+        &mut host,
+        json!({"op":"search","version":v0,"query":"AUTH"}),
+    )
+    .unwrap();
+    assert_eq!(auth_mark.metadata["matches"], 1);
+    assert!(
+        auth_mark.metadata["overlay"][1]["rect"]["x"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            < 1e-3,
+        "作者显式 line-grid: create 段落中 #sa 应保持 0px 起排"
+    );
+
+    // 通过 reflow 关闭宿主排版开关并切换 default_lang/punctuation_style（同步改变视口高度触发 resize）。
+    let view_off = json!({
+        "width": 210,
+        "height": 384,
+        "dpr": 1,
+        "font_size": 20,
+        "writing_mode": "horizontal-tb",
+        "theme": "light",
+        "default_lang": "ja",
+        "kihon_hanmen": false,
+        "hanging_punctuation": false,
+        "harmonize_fonts": false,
+        "punctuation_style": "fullwidth"
+    });
+    let resized = call(
+        &mut host,
+        json!({"op":"reflow","version":v0,"view":view_off}),
+    )
+    .unwrap();
+    assert_eq!(resized.metadata["revision"], 1);
+    let v1 = json!({"document":initial.metadata["document"],"revision":1});
+    assert_eq!(
+        resized.metadata["semantics"][2]["label"],
+        "resize|match-parent|none|none|none|fullwidth|normal|normal|auto|rgb(4, 5, 6)|0|create|none|none|fullwidth|no-autospace|space-all|none|rgb(7, 8, 9)|0"
+    );
+    let host_mark_off = call(
+        &mut host,
+        json!({"op":"search","version":v1,"query":"HOST"}),
+    )
+    .unwrap();
+    assert!(
+        host_mark_off.metadata["overlay"][1]["rect"]["x"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            < 1e-3,
+        "关闭 kihon_hanmen 后最终渲染帧与 JS 读到的 0px 左缘应保持一致"
+    );
+
+    // 仅切换宿主排版配置（不改变宽高）再触发交互点击，确认同步布局已拿到最新排版视图。
+    let mut view_re_enabled = view_on;
+    view_re_enabled["height"] = json!(384);
+    let toggled = call(
+        &mut host,
+        json!({"op":"reflow","version":v1,"view":view_re_enabled}),
+    )
+    .unwrap();
+    assert_eq!(toggled.metadata["revision"], 2);
+    let v2 = json!({"document":initial.metadata["document"],"revision":2});
+    let clicked = call(
+        &mut host,
+        json!({"op":"activate","version":v2,"x":20,"y":10}),
+    )
+    .unwrap();
+    assert_eq!(clicked.metadata["revision"], 3);
+    assert_eq!(
+        clicked.metadata["semantics"][2]["label"],
+        "click|create kihon-hanmen|baseline|first allow-end|auto|kaiming|normal|normal|auto|rgb(1, 2, 3)|5|create|none|none|fullwidth|no-autospace|space-all|none|rgb(7, 8, 9)|0"
+    );
+    let v3 = json!({"document":initial.metadata["document"],"revision":3});
+    let host_mark_click = call(
+        &mut host,
+        json!({"op":"search","version":v3,"query":"HOST"}),
+    )
+    .unwrap();
+    assert!(
+        (host_mark_click.metadata["overlay"][1]["rect"]["x"]
+            .as_f64()
+            .unwrap()
+            - 5.0)
+            .abs()
+            < 1e-3
+    );
+}

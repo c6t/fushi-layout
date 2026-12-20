@@ -118,7 +118,7 @@ pub(crate) fn parse_unicode_bidi(val: &str, parent: UnicodeBidi) -> Option<Unico
 /// `@supports` 判定：引擎能处理的 `writing-mode` / `text-orientation` / `unicode-bidi` 取值。
 pub(crate) fn supports(name: &str, value: &str) -> Option<bool> {
     Some(match name {
-        "text-orientation" => {
+        "text-orientation" | "-epub-text-orientation" | "-webkit-text-orientation" => {
             parse_text_orientation(value, TextOrientation::Mixed).is_some()
                 && !matches!(value, "inherit" | "initial" | "unset")
         }

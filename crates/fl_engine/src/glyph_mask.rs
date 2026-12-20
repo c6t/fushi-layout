@@ -44,9 +44,12 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
-/// 参考端 Chrome 所在平台：决定 Fontations 字形的 hinting 与文字 gamma / 对比度。
+/// 字形光栅化平台参数：决定 Fontations 字形的 hinting、蒙版格式与文字 gamma / 对比度。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Platform {
+    /// 出版级高精灰阶渲染：无微调线性轮廓（仅强制解释器字体保留 Strong）、纯 A8 灰阶抗锯齿、
+    /// sRGB 2.4 线性光传递曲线与适度字干对比度（0.45）。
+    Publication,
     /// fontconfig 默认 hintslight；`SK_GAMMA_EXPONENT=1.2`、`SK_GAMMA_CONTRAST=0.2`。
     Linux,
     /// SkFont 默认 `kNormal` hinting；`SK_GAMMA_SRGB`、`SK_GAMMA_CONTRAST=1.0`。
@@ -59,7 +62,6 @@ pub(crate) enum Platform {
 #[derive(Clone, Copy)]
 enum Luminance {
     Power(f32),
-    #[cfg(feature = "windows-skia")]
     Srgb,
 }
 
@@ -67,7 +69,6 @@ impl Luminance {
     fn to_luma(self, v: f32) -> f32 {
         match self {
             Luminance::Power(g) => libm::powf(v, g),
-            #[cfg(feature = "windows-skia")]
             Luminance::Srgb => {
                 if v <= 0.04045 {
                     v / 12.92
@@ -81,7 +82,6 @@ impl Luminance {
     fn luma_inverse(self, v: f32) -> f32 {
         match self {
             Luminance::Power(g) => libm::powf(v, 1. / g),
-            #[cfg(feature = "windows-skia")]
             Luminance::Srgb => {
                 if v <= 0.0031308 {
                     v * 12.92
@@ -95,6 +95,7 @@ impl Luminance {
 
 /// `SkTMaskGamma<3,3,3>`：8 张按亮度分档的校正表（`SkTMaskGamma_build_correcting_lut`）。
 fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
+    static PUBLICATION: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
     static LINUX: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
     #[cfg(feature = "windows-skia")]
     static WINDOWS: OnceLock<[[u8; 256]; 8]> = OnceLock::new();
@@ -102,6 +103,9 @@ fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
     // 对比度取 round(c × 255) / 255。
     let contrast_of = |c: f32| ((c * 255. + 0.5) as u8) as f32 / 255.;
     match platform {
+        Platform::Publication => {
+            PUBLICATION.get_or_init(|| build_mask_gamma(Luminance::Srgb, contrast_of(0.45)))
+        }
         Platform::Linux => LINUX.get_or_init(|| {
             let gamma = ((1.2_f32 * 64.) as u8) as f32 / 64.;
             build_mask_gamma(Luminance::Power(gamma), contrast_of(0.2))
@@ -316,7 +320,11 @@ impl<'a> FaceState<'a> {
     }
 
     /// `make_hinting_instance`（Linux slight / Windows normal）或依赖指令的字体的 `make_mono_hinting_instance`。
+    /// `Platform::Publication` 保持无微调线性轮廓（`DrawSettings::unhinted`），仅在字体强制要求解释器时保留 `HintingMode::Strong`。
     fn instance(&mut self, size: f32, platform: Platform) -> Option<&HintingInstance> {
+        if platform == Platform::Publication && !self.outlines.require_interpreter() {
+            return None;
+        }
         let outlines = &self.outlines;
         let coords = LocationRef::new(&self.coords);
         let styles = &self.styles;
@@ -335,6 +343,7 @@ impl<'a> FaceState<'a> {
                 // kSlight 对 glyf 强制自动 hinting（`AutoHintingControl::ForceForGlyf`）；
                 // kNormal 保持 `Fallback`：有 fpgm / prep 指令的 TrueType 走解释器，否则自动 hinting。
                 let (engine, mode) = match platform {
+                    Platform::Publication => unreachable!("出版模式非强制解释器字体已提前返回"),
                     Platform::Linux => (
                         match outlines.format() {
                             Some(skrifa::outline::OutlineGlyphFormat::Glyf) => Engine::Auto(Some(
@@ -792,7 +801,15 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     let [a, b, c, d] = run.linear;
     let horizontal = b == 0. && run.glyphs.iter().all(|g| g.y_advance == 0.);
     // Blink 字体缓存把字号截断到 1/100 CSS px；竖排直立的字形由画布逆旋转，不经过这一步。
-    let size = if horizontal {
+    // 出版级渲染直接使用精确字号（仅钳制到合法范围，不经 1/100 px 截断）。
+    let size = if platform == Platform::Publication {
+        if run.font_size.is_nan() || run.font_size <= 0.0 {
+            0.0
+        } else {
+            run.font_size
+                .min(f64::from(crate::fonts::MAXIMUM_ALLOWED_FONT_SIZE))
+        }
+    } else if horizontal {
         crate::fonts::cached_font_size(run.font_size)
     } else {
         run.font_size
@@ -839,7 +856,10 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     // 蒙版分配内存；彩色与位图字形被路径拒收，仍走下面的字形图。
     let as_path = draws_as_path(ppem, remaining);
     let mut paths = Vec::new();
-    let lcd = run.opaque_target && (ppem * remaining[0]) * ppem <= 48. * 48.;
+    // 出版级灰阶模式始终走纯 A8 解析式抗锯齿蒙版，禁用横向 RGB565 LCD 蒙版以消除彩边。
+    let lcd = platform != Platform::Publication
+        && run.opaque_target
+        && (ppem * remaining[0]) * ppem <= 48. * 48.;
     let color = run.color;
     let tables = mask_gamma(platform);
     let [lut_r, lut_g, lut_b] =
@@ -1194,5 +1214,89 @@ mod tests {
         assert_eq!(out[1], [172, 207, 172]);
         assert_eq!(pack_4x(&[255_u8; 12], 12)[2], [255, 255, 255]);
         assert!(out[0][2] > out[0][0] && out[2][0] > out[2][2]);
+    }
+
+    #[test]
+    fn publication_gamma_tables_are_monotonic_and_non_degenerate() {
+        let tables = mask_gamma(Platform::Publication);
+        for table in tables {
+            assert_eq!(table[0], 0);
+            assert_eq!(table[255], 255);
+            assert!(table.windows(2).all(|w| w[0] <= w[1]));
+            assert!(table[64] < table[128] && table[128] < table[192]);
+        }
+        // sRGB 2.4 线性光校正表非恒等映射：暗色字（桶 0）半覆盖压低，浅色字（桶 7）半覆盖抬高，
+        // 平衡浅色纸面细笔画对比度并消除深色模式下白字发粗发糊。
+        assert!(tables[0][128] < 128);
+        assert!(tables[7][128] > 128);
+        assert!(tables[0][128] < mask_gamma(Platform::Linux)[0][128]);
+    }
+
+    #[test]
+    fn publication_renders_pure_grayscale_without_lcd_fringing() {
+        let mut fonts = crate::fonts::FontRegistry::new();
+        fonts
+            .load_bytes(
+                "Ahem",
+                include_bytes!("../tests/corpus/assets/ahem.woff").to_vec(),
+            )
+            .unwrap();
+        let font = fonts.get("Ahem").unwrap();
+        let glyph_id = font
+            .rustybuzz_face(400)
+            .unwrap()
+            .glyph_index('X')
+            .unwrap()
+            .0;
+        let glyphs = [PositionedGlyph {
+            glyph_id,
+            x: 4.25,
+            y: 20.0,
+            x_advance: 16.0,
+            y_advance: 0.0,
+        }];
+        let run = Run {
+            font,
+            font_index: 0,
+            font_weight: 400,
+            font_size: 16.0,
+            dpr: 1.0,
+            linear: [1., 0., 0., 1.],
+            glyphs: &glyphs,
+            color: [0, 0, 0, 255],
+            opaque_target: true,
+        };
+
+        let mut pub_surface = Pixmap::new(32, 32).unwrap();
+        pub_surface.fill(tiny_skia::Color::WHITE);
+        let mut pub_cache = Cache::new(Platform::Publication);
+        assert_eq!(
+            draw(&mut pub_surface, &mut pub_cache, &run).unwrap(),
+            Outcome::Drawn
+        );
+        // 出版级灰阶模式：全部像素保持纯灰（R == G == B），无红蓝彩边，
+        // 同时存在实心墨水像素与抗锯齿过渡灰阶像素。
+        assert!(pub_surface
+            .pixels()
+            .iter()
+            .all(|p| p.red() == p.green() && p.green() == p.blue()));
+        assert!(pub_surface.pixels().iter().any(|p| p.red() == 0));
+        assert!(pub_surface
+            .pixels()
+            .iter()
+            .any(|p| p.red() > 0 && p.red() < 255));
+
+        // 对照 Linux 平台：同条件下启用横向 RGB565 LCD 蒙版，边缘出现分通道彩边。
+        let mut linux_surface = Pixmap::new(32, 32).unwrap();
+        linux_surface.fill(tiny_skia::Color::WHITE);
+        let mut linux_cache = Cache::new(Platform::Linux);
+        assert_eq!(
+            draw(&mut linux_surface, &mut linux_cache, &run).unwrap(),
+            Outcome::Drawn
+        );
+        assert!(linux_surface
+            .pixels()
+            .iter()
+            .any(|p| p.red() != p.green() || p.green() != p.blue()));
     }
 }

@@ -126,14 +126,20 @@ fn fractional_size_uses_a_shared_rounded_em() {
     let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
       <style>body{font-family:var(--fl-font-japanese);font-size:16.8px}</style>
       <body><ruby>灯<rt>とう</rt></ruby></body></html>"#;
-    let frame = render_html(
-        html,
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts"),
-        &options(),
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    // 默认 Exact 后端保留 16.8px 与 8.4px 双精度（不截断为 16.79px），间距为 8px；
+    // 归档 Blink 后端经 1/100 px 截断后为 7px。
+    let exact = render_html(html, &base, &options()).unwrap();
+    let exact_ruby = &exact.layout_dump.root.children[1].children[0];
+    assert_eq!(exact_ruby.rect.y - exact_ruby.children[0].rect.y, 8.);
+
+    let legacy = fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::FreeType,
+        || render_html(html, &base, &options()),
     )
     .unwrap();
-    let ruby = &frame.layout_dump.root.children[1].children[0];
-    assert_eq!(ruby.rect.y - ruby.children[0].rect.y, 7.);
+    let legacy_ruby = &legacy.layout_dump.root.children[1].children[0];
+    assert_eq!(legacy_ruby.rect.y - legacy_ruby.children[0].rect.y, 7.);
 }
 
 #[test]

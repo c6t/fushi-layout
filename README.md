@@ -1,10 +1,12 @@
 # fushi-layout
 
-**A native HTML/CSS layout engine in Rust, built for text in every script, and checked against real browsers automatically.**
+**A native HTML/CSS typesetting & layout engine in Rust, built for publication-grade display quality across scripts according to W3C international layout specifications ([JLREQ](https://www.w3.org/TR/jlreq/), CLREQ, KLREQ, ALREQ, and more).**
 
-It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. Hosts can draw the positioned glyphs and rectangles in the display list with their own renderer. The command-line tool also includes CPU renderers for pixel comparisons.
+It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS cards) and typesets them with precision metrics, multi-script typography rules, line breaking, shaping, bidi, vertical writing, and ruby—delivering better display quality than a general-purpose WebView while staying deterministic across platforms.
 
 ## 项目进度 Progress
+
+**需求重定（2026-12-19）**：替换 WebView 的核心目标升级为**参照各语言 W3C 排版规范做出超越通用浏览器的显示效果**（详见[多语种排版规范设计](docs/typography-specs.md)、[路线图](docs/roadmap.md)与[治理规则](GOVERNANCE.md)）。文字排版与度量优先遵循语言规范（默认启用 `Exact` 双精度精确字形度量与规范排版增强，导入的 MDX 词典与 Anki 模板同样默认开启）；旧版为迁就 Blink `1/64 px` 对照而复刻的浏览器文字怪癖已归档。下方保留历史浏览器对照快照与语料诊断表备查。
 
 **总体交付进度　0/6 类内容通过切换验收**　·　2026-12-19 快照
 
@@ -70,32 +72,32 @@ It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical 
 
 ## Why
 
-A WebView is a whole browser. Using one just to show your own HTML costs a lot:
+A WebView is a general-purpose browser burdened by legacy web-compatibility compromises. Replacing WebView for controlled content (books, dictionary entries, lyrics, flashcard templates) serves two goals—**dramatically better typographic display quality** and **lean, predictable host integration**:
 
-- a heavy process and slow first paint;
-- focus and keyboard trouble at the boundary with the host UI;
-- rendering that differs from platform to platform;
-- layout you cannot inspect or test from the host side.
+- **Publication-grade typography browsers omit:** full W3C [JLREQ](https://www.w3.org/TR/jlreq/) / [CLREQ](https://www.w3.org/TR/clreq/) punctuation spacing matrices, `hanging-punctuation`, `kihon-hanmen` line-grid locking, paragraph-optimal Knuth-Plass line breaking that works *with* `<ruby>`, ruby overhang that never intrudes onto adjacent Kanji, Bopomofo tone columns, Arabic Kashida & non-destructive cluster highlights, and Indic Akshara integrity;
+- **Exact, deterministic metrics & crisp glyph blending:** IEEE 754 exact glyph scaling (`GlyphMetricsBackend::Exact`) without FreeType/Blink fixed-point truncation drift, identical layout across Linux / Windows / macOS / Android / iOS, and gamma-correct text blending across light, dark, and sepia themes;
+- **No browser-process boundary pain:** fast first paint, lower memory, direct hit-testing/selection/overlays from the host UI, and inspectable layout trees.
 
-This engine is for content you control: reader pages, dictionary entries, lyrics, card templates. It is not a general-purpose browser. Arbitrary websites still belong in a real browser engine.
+This engine is for content you control (including imported dictionaries and card templates, where typographic enhancements are enabled by default unless explicitly turned off by author CSS). Arbitrary websites still belong in a full browser engine.
 
 ## Goals
 
-- **Every major script.** The first tier is Latin, Cyrillic, Arabic, Thai, Japanese, Simplified Chinese, Traditional Chinese and Korean. Eighteen more follow, including Hebrew, Devanagari, Bengali, Tamil, Khmer, Myanmar, Mongolian and Tibetan.
-- **East Asian typography done properly.** This covers `writing-mode: vertical-rl`, ruby, line-breaking rules (kinsoku), punctuation compression and tate-chū-yoko.
-- **Real-world dictionary content.** Entries from MDX/MDD, Yomitan, DSL and StarDict dictionaries must render correctly, including their CSS. The offline harness runs trusted MDX test scripts, including jQuery, with an embedded JS engine and a DOM subset. Keep scripting disabled for imported content.
+- **Specification-first multilingual typesetting.** Tier A focuses on Japanese ([JLREQ](https://www.w3.org/TR/jlreq/)), Simplified/Traditional/HK/TW Chinese ([CLREQ](https://www.w3.org/TR/clreq/)), and CJK-Western mixed composition; Tier B covers Western micro-typography (Latin/Cyrillic/Greek), Korean ([KLREQ](https://www.w3.org/TR/klreq/)), and Arabic/Persian/Urdu/Hebrew ([ALREQ](https://www.w3.org/TR/alreq/)); Tier C covers Southeast Asian (SEALREQ), Indic Akshara scripts (ILREQ), Tibetan (TLREQ), and traditional Mongolian (MLREQ). See [docs/typography-specs.md](docs/typography-specs.md).
+- **East Asian book typography done right.** `kihon-hanmen` grid alignment, `writing-mode: vertical-rl`, mono/group/jukugo ruby, Bopomofo vertical tone placement, kinsoku, `cl-01`..`cl-30` yakumono compression, hanging punctuation, priority-ordered line adjustment, and OpenType-first tate-chū-yoko.
+- **Real-world dictionary & card content.** Entries from MDX/MDD, Yomitan, DSL, StarDict, and Anki templates render with full CSS container compatibility and default-on typographic enhancements, plus a sandboxed QuickJS DOM subset for trusted/controlled scripts.
 
-## How correctness is measured
+## How quality & correctness are measured
 
-Correctness is not judged by eye. Every test page is rendered by reference browsers (headless Chromium, with WebKit as a second opinion) and by this engine, and the results are compared automatically. Each page runs across a matrix of viewport size, pixel density, font size, line height, writing mode, theme and UI scale.
+Verification is automated across four complementary layers rather than blindly copying browser quirks:
 
-| Layer | What is compared | Pass condition |
+| Layer | What is verified | Pass condition |
 |---|---|---|
-| L1 geometry | the rect of every box and every grapheme cluster | within 1/64 px of the reference |
-| L2 pixels | the final frame vs a reference screenshot | identical except at glyph edges |
-| L3 spec | WPT reftests | pixel-identical |
+| V1 spec invariants | encoded `*LREQ` & CSS typography rules (zero kinsoku violations, zero ruby-on-Kanji overhang, exact yakumono fractions, line-grid lock, Akshara integrity) | 100% invariant pass |
+| V2 typographic quality | quantitative paragraph metrics on real books & dictionaries (line-gap variance, stretch peaks, hyphen ladders, widows/orphans) | outperforms WebView baseline |
+| V3 container & reftests | CSS box/flex/grid/table geometry guards + self-rendered specification reftests | zero regressions |
+| V4 determinism | 8-way cross-platform layout, display frame, and raster digests | byte-for-byte identical |
 
-Fonts are pinned and hash-checked. A test that falls back to a system font fails instead of producing a reference. Each "script × feature" cell has a ratchet (Q2, 1/64 px), so its pass count can only go up. Production switching is gated per content type by Q0 (100% renderable / visible text), Q1 (≥95% structural & line/column break match within 1 CSS px), Q3 (on-device Flutter final frame without blocking defects), plus interaction, accessibility, sandbox and performance criteria. Details: [GOVERNANCE.md](GOVERNANCE.md#切换门槛) and [docs/conformance.md](docs/conformance.md).
+Fonts are pinned and hash-checked for reproducible tests. Historical browser comparison tools (`fl-conformance diff` / `pixel-diff`) remain available for CSS container diagnostics. Details: [docs/typography-specs.md](docs/typography-specs.md), [GOVERNANCE.md](GOVERNANCE.md#切换门槛), and [docs/conformance.md](docs/conformance.md).
 
 ## Status
 
@@ -117,9 +119,11 @@ cargo run -p fl_conformance -- diff reference.json actual.json
 
 ## Documentation
 
+- [docs/typography-specs.md](docs/typography-specs.md): multilingual publication typography specifications (JLREQ, CLREQ, KLREQ, ALREQ, etc.)
+- [docs/roadmap.md](docs/roadmap.md): phased implementation roadmap and language tiers
 - [docs/architecture.md](docs/architecture.md): engine design and crate layout
-- [docs/conformance.md](docs/conformance.md): comparison rules, matrix, arbitration between browsers
-- [docs/scripts.md](docs/scripts.md): script tiers and per-feature progress
+- [docs/conformance.md](docs/conformance.md): verification layers, cross-platform determinism, and diagnostic harnesses
+- [docs/scripts.md](docs/scripts.md): script tiers and per-language typographic targets
 - [docs/dictionaries.md](docs/dictionaries.md): dictionary formats and capabilities
 - [docs/matrix-injection.md](docs/matrix-injection.md), [docs/interaction-steps.md](docs/interaction-steps.md): how test variants and scripted interactions are defined
 
@@ -142,7 +146,7 @@ Third-party code and data keep their original licenses:
 
 ## 中文简介
 
-用 Rust 写的原生 HTML/CSS 排版引擎，目标是覆盖所有主要文字，包括竖排、注音和词典条目，并且全自动地与真实浏览器对照验证。引擎已接入七维布局、绘制和 WPT 对照，宿主切换仍需通过所有验收项，三层对照和切换门槛见[项目进度](#项目进度-progress)。欢迎认领文字或特性，中英文 issue / PR 都可以。本项目代码以 MPL-2.0 发布；`third_party/*` 下内置的 crate（含 QuickJS-ng 及移植自 V8 / fdlibm 的数学代码）、`crates/fl_blur` / `crates/fl_aaa` / `crates/fl_engine` 里移植自 Skia、Chromium / Blink 与 Arm optimized-routines 的代码，以及 `crates/fl_engine/data/*` 下的词典数据各自保留原许可（默认编入的断字词典为 MIT / Unicode-DFS-2015 / FSFAP / BSD-3-Clause 等，LGPL-2.1 的俄语断字词典只在开启 `hyphenation-lgpl` feature 时编入），汇总见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
+用 Rust 编写的原生 HTML/CSS 多语种出版级排版引擎。替换 WebView 的核心目的是参照 W3C 各语种排版规范（日文 [JLREQ](https://www.w3.org/TR/jlreq/)、中文 [CLREQ](https://www.w3.org/TR/clreq/)、韩文 KLREQ、阿拉伯文 ALREQ 等）做出超越通用浏览器的显示效果——涵盖精确浮点字形度量、基本版面行网格、约物精细挤压与悬挂载、含注音段落全局最优断行、不探入相邻汉字的 Ruby 与台式直排注音、多语混排字体协调及跨平台逐字节确定性渲染，并对导入的词典与卡片模板默认启用规范增强。规范蓝图与路线图见 [docs/typography-specs.md](docs/typography-specs.md) 与 [docs/roadmap.md](docs/roadmap.md)。本项目代码以 MPL-2.0 发布；`third_party/*` 下内置的 crate（含 QuickJS-ng 及移植自 V8 / fdlibm 的数学代码）、`crates/fl_blur` / `crates/fl_aaa` / `crates/fl_engine` 里移植自 Skia、Chromium / Blink 与 Arm optimized-routines 的代码，以及 `crates/fl_engine/data/*` 下的词典数据各自保留原许可（默认编入的断字词典为 MIT / Unicode-DFS-2015 / FSFAP / BSD-3-Clause 等，LGPL-2.1 的俄语断字词典只在开启 `hyphenation-lgpl` feature 时编入），汇总见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
 ---
 

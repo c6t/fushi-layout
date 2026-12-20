@@ -332,8 +332,17 @@ impl LayoutContext<'_> {
                 if replaced {
                     return None;
                 }
-                if !vertical && s.width_max_content {
-                    return Some(self.intrinsic_widths(id).1);
+                if !vertical {
+                    if let Some(kw) = s.width_keyword {
+                        let (mn, mx) = self.intrinsic_widths(id);
+                        let avail =
+                            (i_cb - i_m - i_pb - i0.unwrap_or(0.) - i1.unwrap_or(0.)).max(0.);
+                        return Some(match kw {
+                            crate::style::IntrinsicSize::MinContent => mn,
+                            crate::style::IntrinsicSize::MaxContent => mx,
+                            crate::style::IntrinsicSize::FitContent => mx.min(mn.max(avail)),
+                        });
+                    }
                 }
                 let avail = (i_cb - i_m - i_pb - i0.unwrap_or(0.) - i1.unwrap_or(0.)).max(0.);
                 // aspect-ratio（Blink ComputeOofInlineDimensions）：块尺寸确定时按 fit-content 取比例
@@ -383,8 +392,17 @@ impl LayoutContext<'_> {
             .resolve_length_raw(b_len, Some(b_cb))
             .map(|v| Self::to_content_size(v, b_pb, s.box_sizing))
             .or_else(|| {
-                if vertical && !replaced && s.width_max_content {
-                    return Some(self.intrinsic_widths(id).1);
+                if vertical && !replaced {
+                    if let Some(kw) = s.width_keyword {
+                        let (mn, mx) = self.intrinsic_widths(id);
+                        let avail =
+                            (b_cb - b_m - b_pb - b0.unwrap_or(0.) - b1.unwrap_or(0.)).max(0.);
+                        return Some(match kw {
+                            crate::style::IntrinsicSize::MinContent => mn,
+                            crate::style::IntrinsicSize::MaxContent => mx,
+                            crate::style::IntrinsicSize::FitContent => mx.min(mn.max(avail)),
+                        });
+                    }
                 }
                 // 有比例的盒在块尺寸 auto 时由行内尺寸换算，不随块轴两侧偏移拉伸。
                 if replaced || table || self.aspect_applies(id, &s) {

@@ -42,16 +42,24 @@ fn dictionary_uses_lookahead_and_preserves_surrounding_text() {
 
 #[test]
 fn break_all_protects_conjuncts_and_handles_sa_clusters() {
-    assert_eq!(
-        fragments("น้ำใจดี", WordBreak::BreakAll),
-        ["น", "้", "ำ", "ใ", "จ", "ด", "ี"]
-    );
-    assert_eq!(
-        zero_width_fragments("น้ำใจดี", WordBreak::BreakAll),
-        ["น้", "ำ", "ใ", "จ", "ด", "ี"]
-    );
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    // 默认 Exact 模式遵循 SEALREQ / ILREQ 音节簇完整性：绝不在泰语前置元音（ใ）或附标（้ำ / ี）中间拆碎。
+    assert_eq!(fragments("น้ำใจดี", WordBreak::BreakAll), ["น้ำ", "ใจ", "ดี"]);
     assert_eq!(fragments("नमस्ते", WordBreak::BreakAll), ["न", "म", "स्ते"]);
     assert_eq!(fragments("👨‍👩‍👧中文", WordBreak::BreakAll), ["👨‍👩‍👧", "中", "文"]);
+
+    // 归档 Blink UTF-16 SA÷SA 探测行为保留在 FreeType 诊断后端下。
+    with_backend(GlyphMetricsBackend::FreeType, || {
+        assert_eq!(
+            fragments("น้ำใจดี", WordBreak::BreakAll),
+            ["น", "้", "ำ", "ใ", "จ", "ด", "ี"]
+        );
+        assert_eq!(
+            zero_width_fragments("น้ำใจดี", WordBreak::BreakAll),
+            ["น้", "ำ", "ใ", "จ", "ด", "ี"]
+        );
+    });
 }
 
 #[test]
@@ -68,6 +76,7 @@ fn ascii_punctuation_is_contextual() {
 #[test]
 #[ignore = "需要锁定字体，见 crates/fl_engine/README.md"]
 fn fragments_of_a_thai_cluster_share_one_dom_offset() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
     use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
     use std::path::Path;
     let opts = RenderOptions {
@@ -88,7 +97,15 @@ fn fragments_of_a_thai_cluster_share_one_dom_offset() {
         <style>div{font-family:var(--fl-font-thai);word-break:break-all}</style>
         <div style="width:0">น้ำ</div><div>น้ำ</div>"#;
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
-    let output = render_html(html, &dir, &opts).unwrap();
+    // 默认 Exact 模式遵循 SEALREQ，单音节 น้ำ 绝不在簇内断成两行。
+    let exact_out = render_html(html, &dir, &opts).unwrap();
+    for node in &exact_out.layout_dump.root.children[1].children {
+        assert_eq!(node.texts[0].clusters[0].rects.len(), 1);
+    }
+    let output = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(html, &dir, &opts)
+    })
+    .unwrap();
     let body = &output.layout_dump.root.children[1];
     for (node, expected) in body.children.iter().zip([2, 1]) {
         let clusters = &node.texts[0].clusters;
@@ -177,16 +194,22 @@ fn khmer_dictionary_resynchronizes_at_independent_letters() {
 
 #[test]
 fn consecutive_complex_marks_across_graphemes_allow_only_a_final_split() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
     let wb = WordBreak::BreakAll;
-    assert_eq!(zero_width_fragments("တေ", wb), ["တ", "ေ"]);
-    assert_eq!(zero_width_fragments("တော", wb), ["တေ", "ာ"]);
-    assert_eq!(zero_width_fragments("တော်", wb), ["တော", "်"]);
-    assert_eq!(
-        zero_width_fragments("ကျွန်တော်", wb),
-        ["ကျ", "ွ", "န", "်", "တော", "်"]
-    );
-    // 整段断行机会里每个 SA 标量前都可断，取舍交给字形簇。
-    assert_eq!(fragments("တော", wb), ["တ", "ေ", "ာ"]);
+    // 默认 Exact 模式按 SEALREQ 保护完整缅甸语开/闭音节簇，不把从属元音与杀音符拆出。
+    assert_eq!(fragments("တော်", wb), ["တော်"]);
+    assert_eq!(fragments("ကျွန်တော်", wb), ["ကျွန်", "တော်"]);
+    with_backend(GlyphMetricsBackend::FreeType, || {
+        assert_eq!(zero_width_fragments("တေ", wb), ["တ", "ေ"]);
+        assert_eq!(zero_width_fragments("တော", wb), ["တေ", "ာ"]);
+        assert_eq!(zero_width_fragments("တော်", wb), ["တော", "်"]);
+        assert_eq!(
+            zero_width_fragments("ကျွန်တော်", wb),
+            ["ကျ", "ွ", "န", "်", "တော", "်"]
+        );
+        // 整段断行机会里每个 SA 标量前都可断，取舍交给字形簇。
+        assert_eq!(fragments("တော", wb), ["တ", "ေ", "ာ"]);
+    });
 }
 
 #[test]
@@ -316,10 +339,18 @@ fn space_run_always_ends_with_a_break() {
 /// `+` 按 AL 处理；字母、SA 及部分标点后可在 HY 前断。均为 Chromium 160 `width: 0` 实测。
 #[test]
 fn break_all_follows_blink_class_pair_table() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    // 默认 Exact 模式保护泰语前置元音 ไ 与后随辅音 ท 的音节粘连。
     assert_eq!(
         fragments("ไทย.ไทย%ไทย", WordBreak::BreakAll),
-        ["ไ", "ท", "ย.ไ", "ท", "ย%ไ", "ท", "ย"]
+        ["ไท", "ย.ไท", "ย%ไท", "ย"]
     );
+    with_backend(GlyphMetricsBackend::FreeType, || {
+        assert_eq!(
+            fragments("ไทย.ไทย%ไทย", WordBreak::BreakAll),
+            ["ไ", "ท", "ย.ไ", "ท", "ย%ไ", "ท", "ย"]
+        );
+    });
     assert_eq!(fragments("x+é", WordBreak::BreakAll), ["x", "+", "é"]);
     assert_eq!(fragments("b+中", WordBreak::BreakAll), ["b", "+中"]);
     assert_eq!(fragments("b.-1", WordBreak::BreakAll), ["b.", "-", "1"]);

@@ -1,7 +1,7 @@
 //! CSS Fonts / Values：字体最终选定后解析依赖字形度量的单位。
 //! 仅查询实际加载的字体，不回退到平台字体；未提供度量时采用 CSS 规定的后备比例。
 
-use super::{split_top_level, split_top_level_ws, ComputedStyle, FontRegistry};
+use super::{split_top_level, split_top_level_ws, ComputedStyle, FontRegistry, FontSizeAdjust};
 
 /// 轴标签为区分大小写的四个可打印 ASCII 字符，重复轴最后出现的值优先。
 /// 外层 None 表示声明无效，内层 None 代表没有 wght 覆盖。
@@ -53,16 +53,46 @@ impl FontUnits {
                 (height > 0).then(|| f64::from(height) / f64::from(face.units_per_em()))
             })
             .unwrap_or(0.5);
-        let size = style
-            .font_size_adjust
-            .map_or(style.font_size, |v| style.font_size * v / aspect);
-        let used_size = if size.is_finite() {
+        let ic_aspect = || {
+            fonts
+                .resolve_for_char(&style.font_family, '\u{6C34}')
+                .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
+                .or_else(|| {
+                    fonts
+                        .resolve_for_char(&style.font_family, '\u{3007}')
+                        .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
+                })
+                .unwrap_or(1.0)
+        };
+        let size = match style.font_size_adjust {
+            None => style.font_size,
+            Some(FontSizeAdjust::ExHeight(v)) => style.font_size * v / aspect,
+            Some(FontSizeAdjust::ExFromFont) => fonts
+                .primary_font(&style.font_family)
+                .and_then(crate::fonts::LoadedFont::x_height_ratio)
+                .map_or(style.font_size, |target| style.font_size * target / aspect),
+            Some(FontSizeAdjust::IcWidth(v)) => style.font_size * v / ic_aspect(),
+            Some(FontSizeAdjust::IcFromFont) => fonts
+                .primary_font(&style.font_family)
+                .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
+                .or_else(|| {
+                    style
+                        .font_family
+                        .iter()
+                        .find_map(|fam| fonts.get(fam))
+                        .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
+                })
+                .map_or(style.font_size, |target| {
+                    style.font_size * target / ic_aspect()
+                }),
+        };
+        let used_size = if size.is_finite() && size >= 0.0 {
             size
         } else {
             style.font_size
         };
-        // `ch` 来自 Blink `SimpleFontData` 对 '0' 的 `SkFont::getWidths`，随字体后端变化：
-        // FreeType 下是 linearHoriAdvance 的 16.16 值（Ahem 20px 为 19.99998px）。
+        // 默认 `Exact` 与 `DirectWrite` 下 `ch` 为 `'0'` 的设计前进线性缩放值；
+        // 归档 `FreeType` 后端取 linearHoriAdvance 的 16.16 定点值（Ahem 20px 为 19.99998px）。
         let freetype =
             crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
         let ch = face('0')

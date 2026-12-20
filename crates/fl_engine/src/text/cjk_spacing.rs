@@ -1,11 +1,12 @@
-//! 中日文排版间距的字符分类与判定，逐条对齐 Blink（CfT 158，分支 8127）：
+//! 中日文排版间距的字符分类与判定：
 //!
 //! - `text-spacing-trim`：`platform/fonts/shaping/text_spacing_trim.h` 的四个判定函数，
 //!   以及 `HanKerning` 的原始字符类别（`character_property_data_generator.cc::SetHanKerning`）；
+//! - `JlreqCharClass`：JLREQ 字符类别分类器（`cl-01`..`cl-27`）与 CSS Text 4 §9.2 悬挂载字符判定；
 //! - `text-autospace`：UTR #59 East Asian Spacing 分类（同文件 `SetEastAsianSpacing`）与
 //!   `core/layout/inline/text_auto_space.cc` 的插入位置规则；
-//! - `text-justify`：`platform/text/justification_opportunity.cc` 的 `JustificationContext`
-//!   与 `shape_result_spacing.cc` 的均分规则。
+//! - `text-justify`：`JustificationContext`（含 `cl-08` 不可分割对保护与 JLREQ §3.8 多级优先级）、
+//!   精确加权误差扩散分配（`Exact` 后端）及 Blink 16.16 定点均分（归档后端）。
 //!
 //! 本模块只做与排版状态无关的纯判定；整形结果的改写与行内布局的接线见
 //! `cjk_spacing_layout.rs`。
@@ -33,14 +34,11 @@ pub(crate) fn should_trim_start_of_paragraph(value: TextSpacingTrim) -> bool {
     value == TextSpacingTrim::TrimStart
 }
 
-/// Blink `ShouldTrimStartOfWrappedLine`：自动折行后的行首开标点挤压，`space-first` 与 `trim-start`。
-/// 注意 Blink 的 `normal` 不挤压折行行首。
+/// 自动折行后的行首开标点挤压（遵循 CSS Text 4 §8.2 与 JLREQ §3.1.5「折返し行頭二分」）：
+/// 除 `space-all` 显式保留全角外，`normal`、`space-first` 与 `trim-start` 均默认挤压折行行首开标点。
 #[inline]
 pub(crate) fn should_trim_start_of_wrapped_line(value: TextSpacingTrim) -> bool {
-    matches!(
-        value,
-        TextSpacingTrim::SpaceFirst | TextSpacingTrim::TrimStart
-    )
+    value != TextSpacingTrim::SpaceAll
 }
 
 /// Blink `ShouldTrimEnd`：放不下时允许行末闭标点挤压（`space-all` 以外都做）。
@@ -109,6 +107,206 @@ pub(crate) fn maybe_han_kerning_close(ch: char) -> bool {
         han_kerning_char_type(ch),
         HanKerningCharType::Close | HanKerningCharType::CloseQuote
     )
+}
+
+// ---------------------------------------------------------------------------
+// JLREQ 字符类别（cl-01..cl-27）与悬挂载标点判定（JLREQ §3.8.2 & CSS Text 4 §9.2）
+// ---------------------------------------------------------------------------
+
+/// JLREQ / CLREQ 约物与正文字符分类（参照 W3C JLREQ 附属书表 1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JlreqCharClass {
+    /// `cl-01`：开括弧与开引号（`「『（〔［｛〈《【〖〘〚〝“‘` 等）。
+    Cl01OpenBracket,
+    /// `cl-02`：闭括弧与闭引号（`」』）〕］｝〉》】〗〙〛〞〟”’` 等）。
+    Cl02CloseBracket,
+    /// `cl-03`：连接号（`‐〜゠–` 等）。
+    Cl03Hyphen,
+    /// `cl-04`：叹问区切约物（`！？⁉⁇⁈‼` 等）。
+    Cl04DividingPunct,
+    /// `cl-05`：中点、冒号与分号（`・：；:;·‧` 等）。
+    Cl05MiddleDot,
+    /// `cl-06`：句点类（`。．.` 等）。
+    Cl06FullStop,
+    /// `cl-07`：读点类（`、，,` 等）。
+    Cl07Comma,
+    /// `cl-08`：不可分割字符（`—` U+2014、`―` U+2015、`…` U+2026、`‥` U+2025 等，成对不可拆分）。
+    Cl08Inseparable,
+    /// `cl-09`：迭代记号（`々ゝゞヽヾ〻`）。
+    Cl09Iteration,
+    /// `cl-10`：音引（`ー`）。
+    Cl10ProlongedSound,
+    /// `cl-11`：小假名（`ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ` 等）。
+    Cl11SmallKana,
+    /// `cl-15`：平假名。
+    Cl15Hiragana,
+    /// `cl-16`：片假名。
+    Cl16Katakana,
+    /// `cl-19`：汉字表意文字。
+    Cl19Ideograph,
+    /// `cl-26`：欧文词间空格。
+    Cl26Space,
+    /// `cl-27`：西文字母、数字与半角西文符号。
+    Cl27Western,
+    /// 其余字符。
+    Other,
+}
+
+/// 将单个字符分类到 JLREQ / CLREQ 字符类别。
+pub(crate) fn jlreq_char_class(ch: char) -> JlreqCharClass {
+    match ch {
+        '\u{300C}' | '\u{300E}' | '\u{FF08}' | '\u{3014}' | '\u{FF3B}' | '\u{FF5B}'
+        | '\u{3008}' | '\u{300A}' | '\u{3010}' | '\u{3016}' | '\u{3018}' | '\u{301A}'
+        | '\u{301D}' | '\u{201C}' | '\u{2018}' | '\u{2985}' | '\u{FF5F}' | '\u{FF62}' => {
+            return JlreqCharClass::Cl01OpenBracket;
+        }
+        '\u{300D}' | '\u{300F}' | '\u{FF09}' | '\u{3015}' | '\u{FF3D}' | '\u{FF5D}'
+        | '\u{3009}' | '\u{300B}' | '\u{3011}' | '\u{3017}' | '\u{3019}' | '\u{301B}'
+        | '\u{301E}' | '\u{301F}' | '\u{201D}' | '\u{2019}' | '\u{2986}' | '\u{FF60}'
+        | '\u{FF63}' => {
+            return JlreqCharClass::Cl02CloseBracket;
+        }
+        '\u{2010}' | '\u{301C}' | '\u{30A0}' | '\u{2013}' | '\u{FF5E}' => {
+            return JlreqCharClass::Cl03Hyphen;
+        }
+        '\u{FF01}' | '\u{FF1F}' | '\u{2049}' | '\u{2047}' | '\u{2048}' | '\u{203C}'
+        | '\u{FE15}' | '\u{FE16}' | '\u{FE56}' | '\u{FE57}' => {
+            return JlreqCharClass::Cl04DividingPunct;
+        }
+        '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{003A}' | '\u{003B}' | '\u{00B7}'
+        | '\u{2027}' | '\u{FF65}' | '\u{FE13}' | '\u{FE14}' | '\u{FE54}' | '\u{FE55}' => {
+            return JlreqCharClass::Cl05MiddleDot;
+        }
+        '\u{3002}' | '\u{FF0E}' | '\u{002E}' | '\u{FF61}' | '\u{FE12}' | '\u{FE52}' => {
+            return JlreqCharClass::Cl06FullStop;
+        }
+        '\u{3001}' | '\u{FF0C}' | '\u{002C}' | '\u{FF64}' | '\u{FE10}' | '\u{FE11}'
+        | '\u{FE50}' | '\u{FE51}' => {
+            return JlreqCharClass::Cl07Comma;
+        }
+        '\u{2014}' | '\u{2015}' | '\u{2026}' | '\u{2025}' | '\u{2E3A}' | '\u{FE19}'
+        | '\u{FE30}' | '\u{FE31}' => {
+            return JlreqCharClass::Cl08Inseparable;
+        }
+        '\u{3005}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}' | '\u{303B}' => {
+            return JlreqCharClass::Cl09Iteration;
+        }
+        '\u{30FC}' | '\u{FF70}' => {
+            return JlreqCharClass::Cl10ProlongedSound;
+        }
+        'ぁ'
+        | 'ぃ'
+        | 'ぅ'
+        | 'ぇ'
+        | 'ぉ'
+        | 'っ'
+        | 'ゃ'
+        | 'ゅ'
+        | 'ょ'
+        | 'ゎ'
+        | 'ゕ'
+        | 'ゖ'
+        | 'ァ'
+        | 'ィ'
+        | 'ゥ'
+        | 'ェ'
+        | 'ォ'
+        | 'ッ'
+        | 'ャ'
+        | 'ュ'
+        | 'ョ'
+        | 'ヮ'
+        | 'ヵ'
+        | 'ヶ'
+        | '\u{31F0}'..='\u{31FF}'
+        | '\u{FF67}'..='\u{FF6F}'
+        | '\u{1B132}'
+        | '\u{1B150}'..='\u{1B152}'
+        | '\u{1B155}'
+        | '\u{1B164}'..='\u{1B167}' => {
+            return JlreqCharClass::Cl11SmallKana;
+        }
+        _ => {}
+    }
+
+    let gc = maps::general_category().get(ch);
+    if treat_as_space(ch) || (gc == GeneralCategory::SpaceSeparator && ch != '\u{3000}') {
+        return JlreqCharClass::Cl26Space;
+    }
+
+    // 竖排/全角兼容括弧统一归入 cl-01 / cl-02。
+    let cjk_or_fullwidth = ('\u{3000}'..='\u{303F}').contains(&ch)
+        || ('\u{FE10}'..='\u{FE6F}').contains(&ch)
+        || maps::east_asian_width().get(ch) == EastAsianWidth::Fullwidth;
+    if cjk_or_fullwidth {
+        match gc {
+            GeneralCategory::OpenPunctuation => return JlreqCharClass::Cl01OpenBracket,
+            GeneralCategory::ClosePunctuation => return JlreqCharClass::Cl02CloseBracket,
+            _ => {}
+        }
+    }
+
+    match maps::script().get(ch) {
+        Script::Hiragana => return JlreqCharClass::Cl15Hiragana,
+        Script::Katakana => return JlreqCharClass::Cl16Katakana,
+        Script::Han => return JlreqCharClass::Cl19Ideograph,
+        _ => {}
+    }
+
+    if east_asian_spacing_type(ch) == EastAsianSpacing::Narrow || ch.is_ascii_graphic() {
+        return JlreqCharClass::Cl27Western;
+    }
+
+    JlreqCharClass::Other
+}
+
+/// CSS Text 4 §9.2 `hanging-punctuation: first`：允许悬挂于段首的开标点
+/// （Unicode `Ps` / `Pi` 以及西文直引号 `'` / `"`）。
+#[inline]
+pub(crate) fn is_hanging_open_punct(ch: char) -> bool {
+    matches!(ch, '\'' | '"')
+        || matches!(
+            maps::general_category().get(ch),
+            GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation
+        )
+}
+
+/// CSS Text 4 §9.2 `hanging-punctuation: allow-end | force-end` 与 JLREQ §3.8.2：允许悬挂于行末的句逗；
+/// 在 `Exact` 度量后端下额外包含西文光学边缘连字符 `'-'`（`U+002D`）与 `'\u{2010}'`。
+#[inline]
+pub(crate) fn is_hanging_stop_or_comma(ch: char) -> bool {
+    if matches!(ch, '-' | '\u{2010}')
+        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+    {
+        return true;
+    }
+    matches!(
+        ch,
+        '\u{002C}'
+            | '\u{002E}'
+            | '\u{060C}'
+            | '\u{06D4}'
+            | '\u{3001}'
+            | '\u{3002}'
+            | '\u{FE50}'
+            | '\u{FE51}'
+            | '\u{FE52}'
+            | '\u{FF0C}'
+            | '\u{FF0E}'
+            | '\u{FF61}'
+            | '\u{FF64}'
+    )
+}
+
+/// CSS Text 4 §9.2 `hanging-punctuation: last`：允许悬挂于段末的闭标点
+/// （Unicode `Pe` / `Pf` 以及西文直引号 `'` / `"`）。
+#[inline]
+pub(crate) fn is_hanging_close_punct(ch: char) -> bool {
+    matches!(ch, '\'' | '"')
+        || matches!(
+            maps::general_category().get(ch),
+            GeneralCategory::ClosePunctuation | GeneralCategory::FinalPunctuation
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -497,10 +695,21 @@ enum JustifyCharType {
     Cursive,
 }
 
-/// Blink `JustificationContext`：按逻辑顺序逐字符求两端对齐的扩展机会。
+/// Unicode `Default_Ignorable_Code_Point`（两端对齐判定时跳过，不更新前一字符状态）。
+#[inline]
+pub(crate) fn is_default_ignorable(ch: char) -> bool {
+    sets::default_ignorable_code_point().contains(ch)
+}
+
+/// Blink `JustificationContext` 扩展：按逻辑顺序逐字符求两端对齐的扩展机会，
+/// 同时保护 JLREQ `cl-08` 不可分割对（`——`、`――`、`……`、`‥‥` 等）不在两者之间拉裂。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct JustificationContext {
     previous_type: JustifyCharType,
+    previous_char: Option<char>,
+    /// 前一字符为 `Cl08Inseparable` 且本应在其后方生成机会时，延迟到看到下一字符再释放：
+    /// 若下一字符是相同的 `Cl08Inseparable` 则吞掉，否则在下一字符前释放。
+    pending_inseparable_after: bool,
     is_after_opportunity: bool,
 }
 
@@ -509,8 +718,16 @@ impl JustificationContext {
     pub(crate) fn line_start() -> Self {
         Self {
             previous_type: JustifyCharType::Normal,
+            previous_char: None,
+            pending_inseparable_after: false,
             is_after_opportunity: true,
         }
+    }
+
+    /// 上一个参与判定的非忽略字符（行首为 `None`）。
+    #[inline]
+    pub(crate) fn previous_char(&self) -> Option<char> {
+        self.previous_char
     }
 
     /// 当前是否处于「刚有后置机会」的状态（决定行末那个后置机会是否要去掉）。
@@ -518,10 +735,13 @@ impl JustificationContext {
         self.is_after_opportunity
     }
 
-    /// Blink `CheckOpportunity16`：返回（字符前是否扩展，字符后是否扩展）。
+    /// Blink `CheckOpportunity16` 扩展：返回（字符前是否扩展，字符后是否扩展）。
     /// 原子行内盒传 U+FFFC，纵中横传 U+3042（Blink `kTextCombineItemMarker`）。
+    ///
+    /// 当两个相同的 `Cl08Inseparable` 相邻（如 `——`、`――`、`……`、`‥‥`）时，
+    /// 绝不在它们中间产生扩展机会，确保破折号和省略号永远连贯。
     pub(crate) fn check(&mut self, method: TextJustify, ch: char) -> (bool, bool) {
-        if sets::default_ignorable_code_point().contains(ch) {
+        if is_default_ignorable(ch) {
             return (false, false);
         }
         let ty = if ch == '\u{FFFC}' {
@@ -531,24 +751,42 @@ impl JustificationContext {
         } else {
             JustifyCharType::Normal
         };
+        let is_inseparable = jlreq_char_class(ch) == JlreqCharClass::Cl08Inseparable;
+        let same_inseparable = is_inseparable && self.previous_char == Some(ch);
+        let pending_after = self.pending_inseparable_after;
+        self.pending_inseparable_after = false;
+
         let previous = self.previous_type;
         self.previous_type = ty;
+        self.previous_char = Some(ch);
+
         match method {
             TextJustify::None => {
                 self.is_after_opportunity = false;
                 (false, false)
             }
             TextJustify::InterCharacter => {
+                if same_inseparable {
+                    self.pending_inseparable_after = true;
+                    self.is_after_opportunity = false;
+                    return (false, false);
+                }
                 if ty != JustifyCharType::Normal {
-                    let before = !self.is_after_opportunity && previous != ty;
+                    let before = (!self.is_after_opportunity && previous != ty) || pending_after;
                     self.is_after_opportunity = false;
                     return (before, false);
                 }
-                let before = !self.is_after_opportunity;
-                self.is_after_opportunity = true;
-                (before, true)
+                let before = !self.is_after_opportunity || pending_after;
+                if is_inseparable {
+                    self.pending_inseparable_after = true;
+                    self.is_after_opportunity = false;
+                    (before, false)
+                } else {
+                    self.is_after_opportunity = true;
+                    (before, true)
+                }
             }
-            TextJustify::InterWord => {
+            TextJustify::InterWord | TextJustify::Kashida => {
                 if treat_as_space(ch) {
                     self.is_after_opportunity = true;
                     (false, true)
@@ -562,24 +800,143 @@ impl JustificationContext {
                     self.is_after_opportunity = true;
                     return (false, true);
                 }
-                // Blink 对 8 位（Latin-1）字符串直接返回；Latin-1 范围内不会有 CJK 表意 / 符号。
-                if !is_cjk_ideograph_or_symbol(ch) {
+                if same_inseparable {
+                    self.pending_inseparable_after = is_cjk_ideograph_or_symbol(ch);
                     self.is_after_opportunity = false;
                     return (false, false);
                 }
-                let before = !self.is_after_opportunity;
-                self.is_after_opportunity = true;
-                (before, true)
+                // Blink 对 8 位（Latin-1）字符串直接返回；Latin-1 范围内不会有 CJK 表意 / 符号。
+                if !is_cjk_ideograph_or_symbol(ch) {
+                    self.is_after_opportunity = false;
+                    return (pending_after, false);
+                }
+                let before = !self.is_after_opportunity || pending_after;
+                if is_inseparable {
+                    self.pending_inseparable_after = true;
+                    self.is_after_opportunity = false;
+                    (before, false)
+                } else {
+                    self.is_after_opportunity = true;
+                    (before, true)
+                }
             }
         }
     }
 }
 
-/// 一个扩展机会：所属单元下标与位置（前 / 后）。
+/// JLREQ §3.8 与 SEALREQ 两端对齐扩展优先级档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum JustifyPriority {
+    /// 优先级 1（最高优先扩展）：词间空格（`Cl26Space`）。
+    WordSpace = 1,
+    /// 优先级 2（次优先扩展）：中点类（`Cl05MiddleDot`）两侧、开闭括弧外侧、和欧/中西文交界处。
+    PunctOrScriptBoundary = 2,
+    /// 优先级 3（基础字间扩展）：假名与汉字普通表意字间。
+    Ideograph = 3,
+    /// 优先级 4（柔和音节分担扩展）：东南亚无空格文字（泰/老挝/高棉/缅甸）正字法音节簇边界，
+    /// 仅在 `Exact` 后端下分担行尾余白，保护泰文短语空格不被拉裂。
+    SeaSyllable = 4,
+}
+
+impl JustifyPriority {
+    /// 返回对应档位的扩展权重。
+    #[inline]
+    pub(crate) fn weight(self) -> f64 {
+        match self {
+            Self::WordSpace => 3.0,
+            Self::PunctOrScriptBoundary => 1.5,
+            Self::Ideograph => 1.0,
+            Self::SeaSyllable => 0.35,
+        }
+    }
+}
+
+/// 根据相邻两字符的 JLREQ 类别判定该处两端对齐扩展机会的优先级档位。
+pub(crate) fn justify_boundary_priority(
+    left: Option<char>,
+    right: Option<char>,
+) -> JustifyPriority {
+    let lc = left.map(jlreq_char_class);
+    let rc = right.map(jlreq_char_class);
+    if lc == Some(JlreqCharClass::Cl26Space) || rc == Some(JlreqCharClass::Cl26Space) {
+        return JustifyPriority::WordSpace;
+    }
+    let is_cjk_letter = |c: Option<JlreqCharClass>| {
+        matches!(
+            c,
+            Some(
+                JlreqCharClass::Cl09Iteration
+                    | JlreqCharClass::Cl10ProlongedSound
+                    | JlreqCharClass::Cl11SmallKana
+                    | JlreqCharClass::Cl15Hiragana
+                    | JlreqCharClass::Cl16Katakana
+                    | JlreqCharClass::Cl19Ideograph
+            )
+        )
+    };
+    let is_middle_dot =
+        lc == Some(JlreqCharClass::Cl05MiddleDot) || rc == Some(JlreqCharClass::Cl05MiddleDot);
+    let is_bracket_outer =
+        rc == Some(JlreqCharClass::Cl01OpenBracket) || lc == Some(JlreqCharClass::Cl02CloseBracket);
+    let is_cjk_western = (is_cjk_letter(lc) && rc == Some(JlreqCharClass::Cl27Western))
+        || (lc == Some(JlreqCharClass::Cl27Western) && is_cjk_letter(rc));
+    if is_middle_dot || is_bracket_outer || is_cjk_western {
+        JustifyPriority::PunctOrScriptBoundary
+    } else {
+        JustifyPriority::Ideograph
+    }
+}
+
+/// 一个扩展机会：所属单元下标、位置（前 / 后）及 JLREQ §3.8 优先级档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JustifySlot {
     pub unit: usize,
     pub before: bool,
+    pub priority: JustifyPriority,
+}
+
+/// 按权重比例使用累积误差扩散把 `extra` 精确分配给各槽位（`GlyphMetricsBackend::Exact`）：
+/// 连续双精度按权重比例分配，总和严格等于 `extra`，不在末尾槽位堆积定点截断余数。
+pub(crate) fn distribute_weighted_justification(extra: f64, weights: &[f64]) -> Vec<f64> {
+    let n = weights.len();
+    if n == 0 || extra <= 0.0 || !extra.is_finite() {
+        return vec![0.0; n];
+    }
+    let sanitize = |w: f64| if w.is_finite() && w > 0.0 { w } else { 0.0 };
+    let total_weight: f64 = weights.iter().map(|&w| sanitize(w)).sum();
+    if total_weight <= 0.0 || !total_weight.is_finite() {
+        return vec![0.0; n];
+    }
+    let last_positive = weights
+        .iter()
+        .rposition(|&w| sanitize(w) > 0.0)
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(n);
+    let mut cum_weight = 0.0_f64;
+    let mut prev_pos = 0.0_f64;
+    for (i, &raw_w) in weights.iter().enumerate() {
+        let w = sanitize(raw_w);
+        if w == 0.0 {
+            out.push(0.0);
+            continue;
+        }
+        cum_weight += w;
+        let next_pos = if i == last_positive {
+            extra
+        } else {
+            extra * (cum_weight / total_weight)
+        };
+        let share = (next_pos - prev_pos).max(0.0);
+        prev_pos = next_pos;
+        out.push(share);
+    }
+    out
+}
+
+/// 按 JLREQ §3.8 优先级权重把 `extra` 分配给 `slots`（`GlyphMetricsBackend::Exact` 使用）。
+pub(crate) fn distribute_priority_justification(extra: f64, slots: &[JustifySlot]) -> Vec<f64> {
+    let weights: Vec<f64> = slots.iter().map(|s| s.priority.weight()).collect();
+    distribute_weighted_justification(extra, &weights)
 }
 
 /// 按 Blink `ShapeResultSpacing` 把 `extra` 分给各机会：每处
@@ -661,5 +1018,220 @@ mod tests {
             ]
         );
         assert_eq!(distribute_justification(1.0, 3).len(), 3);
+    }
+
+    #[test]
+    fn jlreq_char_class_covers_all_punctuation_and_script_groups() {
+        for ch in "「『（〔［｛〈《【〖〘〚〝“‘".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl01OpenBracket,
+                "{ch:?}"
+            );
+        }
+        for ch in "」』）〕］｝〉》】〗〙〛〞〟”’".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl02CloseBracket,
+                "{ch:?}"
+            );
+        }
+        for ch in "‐〜゠–".chars() {
+            assert_eq!(jlreq_char_class(ch), JlreqCharClass::Cl03Hyphen, "{ch:?}");
+        }
+        for ch in "！？⁉⁇⁈‼".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl04DividingPunct,
+                "{ch:?}"
+            );
+        }
+        for ch in "・：；:;·‧".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl05MiddleDot,
+                "{ch:?}"
+            );
+        }
+        for ch in "。．.".chars() {
+            assert_eq!(jlreq_char_class(ch), JlreqCharClass::Cl06FullStop, "{ch:?}");
+        }
+        for ch in "、，,".chars() {
+            assert_eq!(jlreq_char_class(ch), JlreqCharClass::Cl07Comma, "{ch:?}");
+        }
+        for ch in "—―…‥".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl08Inseparable,
+                "{ch:?}"
+            );
+        }
+        for ch in "々ゝゞヽヾ〻".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl09Iteration,
+                "{ch:?}"
+            );
+        }
+        assert_eq!(jlreq_char_class('ー'), JlreqCharClass::Cl10ProlongedSound);
+        for ch in "ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ".chars() {
+            assert_eq!(
+                jlreq_char_class(ch),
+                JlreqCharClass::Cl11SmallKana,
+                "{ch:?}"
+            );
+        }
+        assert_eq!(jlreq_char_class('あ'), JlreqCharClass::Cl15Hiragana);
+        assert_eq!(jlreq_char_class('ア'), JlreqCharClass::Cl16Katakana);
+        assert_eq!(jlreq_char_class('漢'), JlreqCharClass::Cl19Ideograph);
+        assert_eq!(jlreq_char_class(' '), JlreqCharClass::Cl26Space);
+        assert_eq!(jlreq_char_class('A'), JlreqCharClass::Cl27Western);
+        assert_eq!(jlreq_char_class('7'), JlreqCharClass::Cl27Western);
+        assert_eq!(jlreq_char_class('　'), JlreqCharClass::Other);
+    }
+
+    #[test]
+    fn hanging_punctuation_character_predicates() {
+        for ch in "「『（【“‘«(".chars() {
+            assert!(is_hanging_open_punct(ch), "{ch:?}");
+            assert!(!is_hanging_close_punct(ch), "{ch:?}");
+        }
+        for ch in "」』）】”’»)".chars() {
+            assert!(is_hanging_close_punct(ch), "{ch:?}");
+            assert!(!is_hanging_open_punct(ch), "{ch:?}");
+        }
+        for ch in [
+            '\u{002C}', '\u{002E}', '\u{060C}', '\u{06D4}', '\u{3001}', '\u{3002}', '\u{FF0C}',
+            '\u{FF0E}', '\u{FE50}', '\u{FE51}', '\u{FE52}', '\u{FF61}', '\u{FF64}',
+        ] {
+            assert!(is_hanging_stop_or_comma(ch), "{ch:?}");
+        }
+        assert!(!is_hanging_stop_or_comma('！'));
+        assert!(!is_hanging_stop_or_comma('漢'));
+        assert!(!is_hanging_open_punct('。'));
+        assert!(!is_hanging_close_punct('。'));
+        for ch in ['\'', '"'] {
+            assert!(is_hanging_open_punct(ch), "{ch:?}");
+            assert!(is_hanging_close_punct(ch), "{ch:?}");
+        }
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::Exact,
+            || {
+                assert!(is_hanging_stop_or_comma('-'));
+                assert!(is_hanging_stop_or_comma('\u{2010}'));
+            },
+        );
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+            || {
+                assert!(!is_hanging_stop_or_comma('-'));
+                assert!(!is_hanging_stop_or_comma('\u{2010}'));
+            },
+        );
+    }
+
+    #[test]
+    fn cl08_inseparable_pairs_never_split_during_justification() {
+        for pair in ["——", "――", "……", "‥‥", "︱︱", "︙︙"] {
+            for method in [TextJustify::Auto, TextJustify::InterCharacter] {
+                let text = format!("あ{pair}い");
+                let mut ctx = JustificationContext::line_start();
+                let ops: Vec<(bool, bool)> = text.chars().map(|c| ctx.check(method, c)).collect();
+                // 字符下标：0='あ'，1=首破折/省略号，2=次破折/省略号，3='い'。
+                // 1 之后与 2 之前不得出现任何扩展机会。
+                assert!(
+                    !ops[1].1 && !ops[2].0,
+                    "不可分割对 {pair:?} 在 {method:?} 下被拉裂：{ops:?}"
+                );
+                // 破折号/省略号对前后仍可正常扩展。
+                assert!(ops[0].1 || ops[1].0, "{pair:?} {method:?} {ops:?}");
+                assert!(ops[2].1 || ops[3].0, "{pair:?} {method:?} {ops:?}");
+            }
+        }
+        // 单独两个不可分割字在行内不产生任何扩展机会。
+        let mut ctx = JustificationContext::line_start();
+        let ops: Vec<(bool, bool)> = "——"
+            .chars()
+            .map(|c| ctx.check(TextJustify::InterCharacter, c))
+            .collect();
+        assert_eq!(ops, vec![(false, false), (false, false)]);
+    }
+
+    #[test]
+    fn priority_and_weighted_justification_distribution() {
+        assert_eq!(
+            justify_boundary_priority(Some(' '), Some('A')),
+            JustifyPriority::WordSpace
+        );
+        assert_eq!(
+            justify_boundary_priority(Some('日'), Some('・')),
+            JustifyPriority::PunctOrScriptBoundary
+        );
+        assert_eq!(
+            justify_boundary_priority(Some('あ'), Some('「')),
+            JustifyPriority::PunctOrScriptBoundary
+        );
+        assert_eq!(
+            justify_boundary_priority(Some('「'), Some('い')),
+            JustifyPriority::Ideograph
+        );
+        assert_eq!(
+            justify_boundary_priority(Some('」'), Some('う')),
+            JustifyPriority::PunctOrScriptBoundary
+        );
+        assert_eq!(
+            justify_boundary_priority(Some('漢'), Some('A')),
+            JustifyPriority::PunctOrScriptBoundary
+        );
+        assert_eq!(
+            justify_boundary_priority(Some('漢'), Some('字')),
+            JustifyPriority::Ideograph
+        );
+
+        // 连续双精度加权误差扩散：总和严格等于 extra，比例严格符合 3.0 : 1.5 : 1.0。
+        let extra = 11.0;
+        let shares = distribute_weighted_justification(extra, &[3.0, 1.5, 1.0]);
+        let sum: f64 = shares.iter().sum();
+        assert!((sum - extra).abs() < 1e-12, "sum={sum}");
+        assert!((shares[0] - 6.0).abs() < 1e-12);
+        assert!((shares[1] - 3.0).abs() < 1e-12);
+        assert!((shares[2] - 2.0).abs() < 1e-12);
+
+        // 不可整除值：不在末位堆积 16.16 定点截断余数。
+        let thirds = distribute_weighted_justification(1.0, &[1.0, 1.0, 1.0]);
+        assert!((thirds.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!((thirds[2] - thirds[0]).abs() < 1e-12);
+
+        // 含零权与非法输入边界。
+        assert_eq!(
+            distribute_weighted_justification(0.0, &[1.0, 2.0]),
+            vec![0.0, 0.0]
+        );
+        assert_eq!(
+            distribute_weighted_justification(5.0, &[0.0, 0.0]),
+            vec![0.0, 0.0]
+        );
+        assert_eq!(
+            distribute_weighted_justification(6.0, &[1.0, 0.0, 2.0]),
+            vec![2.0, 0.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn kashida_justify_preserves_cursive_words_and_expands_spaces() {
+        let mut ctx = JustificationContext::line_start();
+        let ops: Vec<(bool, bool)> = "سلام عليكم"
+            .chars()
+            .map(|c| ctx.check(TextJustify::Kashida, c))
+            .collect();
+        // 仅空格处产生后置扩展机会，阿拉伯连写词内绝不插入字间断口。
+        let space_idx = "سلام عليكم".chars().position(|c| c == ' ').unwrap();
+        for (i, &op) in ops.iter().enumerate() {
+            if i == space_idx {
+                assert_eq!(op, (false, true));
+            } else {
+                assert_eq!(op, (false, false), "idx={i}");
+            }
+        }
     }
 }

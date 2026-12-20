@@ -377,3 +377,193 @@ fn c_abi_interactive_script_handoff_and_concurrency() {
     }
     assert_eq!(state.drops.load(Ordering::Acquire), 1);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn c_abi_propagates_multilingual_typography_view_controls_and_rejects_invalid_settings() {
+    let state = Arc::new(HostState {
+        reads: AtomicU32::new(0),
+        drops: AtomicU32::new(0),
+        reenter_target: AtomicU32::new(0),
+        reenter_code: AtomicU32::new(0),
+    });
+    let (code, id) = open_with_state(0, &state);
+    assert_eq!(code, FL_OK);
+    assert_ne!(id, 0);
+
+    let read_png = |out: FlOutput| -> Vec<u8> {
+        let mut png = vec![0_u8; out.png_len as usize];
+        let rc =
+            unsafe { fl_session_read(id, out.handle, FL_PART_PNG, 0, png.as_mut_ptr(), png.len()) };
+        assert_eq!(rc, FL_OK);
+        png
+    };
+
+    let html = r#"<!doctype html><style>@font-face{font-family:A;src:url(a.woff)}body{font-family:A;margin:0}p{margin:0}</style><p>hello</p>"#;
+    let view_ja_kaiming = json!({
+        "width": 210,
+        "height": 160,
+        "font_size": 20,
+        "dpr": 1,
+        "writing_mode": "horizontal-tb",
+        "theme": "light",
+        "default_lang": "ja",
+        "kihon_hanmen": true,
+        "hanging_punctuation": true,
+        "harmonize_fonts": true,
+        "punctuation_style": "kaiming"
+    });
+
+    // 1. 携带多语种排版配置加载文档：返回 FL_OK、合法 PNG 签名且 revision == 0。
+    let load_req = serde_json::to_vec(&json!({
+        "op": "load",
+        "html": html,
+        "view": view_ja_kaiming
+    }))
+    .unwrap();
+    let mut out = FlOutput::default();
+    assert_eq!(
+        unsafe {
+            fl_session_send(
+                id,
+                fl_protocol_version(),
+                load_req.as_ptr(),
+                load_req.len(),
+                &mut out,
+            )
+        },
+        FL_OK
+    );
+    assert_ne!(out.handle, 0);
+    assert!(out.metadata_len > 0);
+    assert!(out.png_len > 8);
+    let png_initial = read_png(out);
+    assert!(png_initial.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let meta0 = read_metadata(id, out);
+    let document = meta0["document"].as_u64().unwrap();
+    assert_eq!(meta0["revision"], 0);
+    assert_eq!(meta0["semantics"][0]["label"], "hello");
+    assert_eq!(fl_session_release(id, out.handle), FL_OK);
+
+    // 2. 相同 view 再次 reflow：保持 revision == 0 不变。
+    let same_req = serde_json::to_vec(&json!({
+        "op": "reflow",
+        "version": { "document": document, "revision": 0 },
+        "view": view_ja_kaiming
+    }))
+    .unwrap();
+    let mut same_out = FlOutput::default();
+    assert_eq!(
+        unsafe {
+            fl_session_send(
+                id,
+                fl_protocol_version(),
+                same_req.as_ptr(),
+                same_req.len(),
+                &mut same_out,
+            )
+        },
+        FL_OK
+    );
+    let png_same = read_png(same_out);
+    assert!(png_same.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(png_same, png_initial);
+    let meta_same = read_metadata(id, same_out);
+    assert_eq!(meta_same["document"], document);
+    assert_eq!(meta_same["revision"], 0);
+    assert_eq!(fl_session_release(id, same_out.handle), FL_OK);
+
+    // 3. 切换 punctuation_style 与 kihon_hanmen 再次 reflow：revision 递增为 1 且位图更新。
+    let mut view_updated = view_ja_kaiming.clone();
+    view_updated["punctuation_style"] = json!("fullwidth");
+    view_updated["kihon_hanmen"] = json!(false);
+    let updated_req = serde_json::to_vec(&json!({
+        "op": "reflow",
+        "version": { "document": document, "revision": 0 },
+        "view": view_updated
+    }))
+    .unwrap();
+    let mut updated_out = FlOutput::default();
+    assert_eq!(
+        unsafe {
+            fl_session_send(
+                id,
+                fl_protocol_version(),
+                updated_req.as_ptr(),
+                updated_req.len(),
+                &mut updated_out,
+            )
+        },
+        FL_OK
+    );
+    let png_updated = read_png(updated_out);
+    assert!(png_updated.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_ne!(png_updated, png_initial);
+    let meta1 = read_metadata(id, updated_out);
+    assert_eq!(meta1["document"], document);
+    assert_eq!(meta1["revision"], 1);
+    assert_eq!(fl_session_release(id, updated_out.handle), FL_OK);
+
+    // 4. 非法 punctuation_style 与含控制字符的 default_lang 均精确返回 InvalidView (18)，
+    //    不破坏当前正常快照。
+    assert_eq!(Failure::InvalidView as u32, 18);
+    let mut bad_punct = view_updated.clone();
+    bad_punct["punctuation_style"] = json!("invalid-mode");
+    let mut bad_lang = view_updated.clone();
+    bad_lang["default_lang"] = json!("ja\0");
+    for invalid_view in [bad_punct, bad_lang] {
+        let bad_req = serde_json::to_vec(&json!({
+            "op": "reflow",
+            "version": { "document": document, "revision": 1 },
+            "view": invalid_view
+        }))
+        .unwrap();
+        let mut bad_out = FlOutput {
+            handle: 1,
+            metadata_len: 2,
+            png_len: 3,
+        };
+        assert_eq!(
+            unsafe {
+                fl_session_send(
+                    id,
+                    fl_protocol_version(),
+                    bad_req.as_ptr(),
+                    bad_req.len(),
+                    &mut bad_out,
+                )
+            },
+            Failure::InvalidView as u32
+        );
+        assert_eq!(bad_out, FlOutput::default());
+    }
+
+    // 拒绝非法配置后，原 revision 1 快照仍可继续读取，随后正常销毁释放。
+    let frame_req = serde_json::to_vec(&json!({
+        "op": "frame",
+        "version": { "document": document, "revision": 1 }
+    }))
+    .unwrap();
+    let mut frame_out = FlOutput::default();
+    assert_eq!(
+        unsafe {
+            fl_session_send(
+                id,
+                fl_protocol_version(),
+                frame_req.as_ptr(),
+                frame_req.len(),
+                &mut frame_out,
+            )
+        },
+        FL_OK
+    );
+    let png_after = read_png(frame_out);
+    assert_eq!(png_after, png_updated);
+    let meta_after = read_metadata(id, frame_out);
+    assert_eq!(meta_after["document"], document);
+    assert_eq!(meta_after["revision"], 1);
+    assert_eq!(fl_session_release(id, frame_out.handle), FL_OK);
+
+    assert_eq!(fl_session_destroy(id), FL_OK);
+    assert_eq!(state.drops.load(Ordering::Acquire), 1);
+}

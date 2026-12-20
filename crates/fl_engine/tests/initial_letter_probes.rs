@@ -11,6 +11,7 @@
 //!   ::first-letter 计算字号的 ascent + descent；
 //! - `InitialLetterClearanceOffset`：段落以首字下沉开头时首行越过前一段伸出来的下沉盒
 //!   （各行高组的首段 size 2 紧跟前一组 size 5 的段落，17px 行高 2.25 紧跟 size 4）。
+use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
 use fl_engine::style::MatrixInjection;
 use fl_engine::{render_html, RenderOptions};
 use std::path::Path;
@@ -95,24 +96,27 @@ fn initial_letter_matches_cft158_probes() {
         p {{margin:0 0 8px; width:220px}}
         {css}</style></head><body>{body}</body></html>"#
     );
-    let out = render_html(
-        &html,
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &RenderOptions {
-            case_id: "initial-letter-probes".into(),
-            viewport_width: 800.0,
-            viewport_height: 600.0,
-            device_pixel_ratio: 1.0,
-            font_size_px: 16.0,
-            line_height: "normal".into(),
-            matrix_injection: MatrixInjection::Layer,
-            hyphen_data_dir: None,
-            resource_root: Some(std::path::PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../.."
-            ))),
-        },
-    )
+    // 本表期望值取自 Linux CfT 158（FreeType hintslight 轮廓边界），显式在归档 FreeType 后端下核对。
+    let out = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(
+            &html,
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &RenderOptions {
+                case_id: "initial-letter-probes".into(),
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                device_pixel_ratio: 1.0,
+                font_size_px: 16.0,
+                line_height: "normal".into(),
+                matrix_injection: MatrixInjection::Layer,
+                hyphen_data_dir: None,
+                resource_root: Some(std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../.."
+                ))),
+            },
+        )
+    })
     .unwrap();
     let paragraphs = &out.layout_dump.root.children[1].children;
     assert_eq!(paragraphs.len(), PROBES.len());
@@ -144,4 +148,37 @@ fn initial_letter_matches_cft158_probes() {
         mismatches.len(),
         mismatches.join("\n")
     );
+}
+
+#[test]
+fn initial_letter_uses_unhinted_exact_bounds_by_default() {
+    let html = r#"<!DOCTYPE html><html lang="en"><head><style>
+        @font-face {font-family:"Ahem"; src:url("tests/corpus/assets/ahem.woff") format("woff")}
+        body {margin:0; font:10px/15px "Ahem"}
+        p {margin:0; width:220px}
+        p::first-letter {initial-letter: 4}
+    </style></head><body><p>Fxx yy zz</p></body></html>"#;
+    let out = render_html(
+        html,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &RenderOptions {
+            case_id: "initial-letter-exact".into(),
+            viewport_width: 800.0,
+            viewport_height: 600.0,
+            device_pixel_ratio: 1.0,
+            font_size_px: 16.0,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
+        },
+    )
+    .unwrap();
+    let p = &out.layout_dump.root.children[1].children[0];
+    let letter = p.texts[0].clusters[0].rects[0];
+    assert!(letter.width > 60.0);
+    assert_eq!(letter.height, 10.0);
 }

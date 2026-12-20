@@ -26,6 +26,8 @@ impl<'a> LayoutContext<'a> {
                 .chain(&style.padding)
                 .chain(&style.border_width)
                 .any(|&v| v != 0.)
+            || style.margin_pct.iter().any(Option::is_some)
+            || style.padding_pct.iter().any(Option::is_some)
         {
             flow.push(id);
             return self.is_block_box(id) && self.participates_in_flow(id);
@@ -107,12 +109,7 @@ impl<'a> LayoutContext<'a> {
         is_bfc_root: bool,
     ) -> BlockResult {
         let mut style = self.style(id).clone();
-        for (i, val) in style.vertical_padding.iter().enumerate() {
-            if let Some(value) = val {
-                style.padding[i * 2] =
-                    floor_layout_unit(value.resolve(Some(containing_width)).max(0.));
-            }
-        }
+        style.resolve_box_percentages(containing_width);
         if style.display == Display::None {
             self.box_rects.insert(id, zero_rect());
             return BlockResult::empty();
@@ -200,11 +197,29 @@ impl<'a> LayoutContext<'a> {
         }
 
         // 内在宽度使用内容盒度量，边框和内边距只在最终边框盒中加一次。
-        if style.width_max_content {
+        if let Some(kw) = style.width_keyword {
             let hp = pl + pr + bl + br;
-            let max_width = self.intrinsic_widths(id).1;
+            let (min_w, max_w) = self.intrinsic_widths(id);
+            let content_w = match kw {
+                crate::style::IntrinsicSize::MinContent => min_w,
+                crate::style::IntrinsicSize::MaxContent => max_w,
+                crate::style::IntrinsicSize::FitContent => {
+                    let ml = if style.margin_auto[3] {
+                        0.0
+                    } else {
+                        style.margin[3]
+                    };
+                    let mr = if style.margin_auto[1] {
+                        0.0
+                    } else {
+                        style.margin[1]
+                    };
+                    let avail = (containing_width - hp - ml - mr).max(0.0);
+                    max_w.min(avail.max(min_w))
+                }
+            };
             style.width = LengthOrAuto::Px(
-                max_width
+                content_w
                     + if style.box_sizing == BoxSizing::BorderBox {
                         hp
                     } else {

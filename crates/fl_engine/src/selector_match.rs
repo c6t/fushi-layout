@@ -52,18 +52,26 @@ pub(super) struct MatchEnv {
     pub(super) quirks: bool,
 }
 
-/// 解析样式规则的选择器列表（`nest_parent` 为 CSS 嵌套的父规则选择器）。非法时返回 `None`，
-/// 调用方应丢弃整条规则。
+/// 解析样式规则的选择器列表（`nest_parent` 为 CSS 嵌套的父规则选择器，`namespaces` 为当前
+/// 样式表经 `@namespace` 声明的前缀列表）。非法时返回 `None`，调用方应丢弃整条规则。
 pub(super) fn parse_rule_selectors(
     text: &str,
     nest_parent: Option<&[Complex]>,
+    namespaces: &[String],
 ) -> Option<Vec<Complex>> {
-    fl_selectors::parse_selector_list(text, &ParseOptions { nest_parent }).ok()
+    fl_selectors::parse_selector_list(
+        text,
+        &ParseOptions {
+            nest_parent,
+            namespaces,
+        },
+    )
+    .ok()
 }
 
 /// `@supports selector(...)`：选择器在本引擎里是否合法。
 pub(super) fn selector_supported(text: &str) -> bool {
-    parse_rule_selectors(text, None).is_some()
+    parse_rule_selectors(text, None, &[]).is_some()
 }
 
 /// 元素 `id` 是否作为主体匹配 `sel`（伪元素部分由调用方按规则的伪元素分流，这里只看原始元素）。

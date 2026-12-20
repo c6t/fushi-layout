@@ -36,6 +36,7 @@ const MAX_EXTERNAL: usize = 256;
 pub(crate) fn layout(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
+    selected_images: &BTreeMap<NodeId, crate::images::srcset::Selected>,
     rects: &mut BTreeMap<NodeId, Rect>,
 ) -> BTreeMap<NodeId, String> {
     // 只处理已参与 HTML 排版的最外层 svg，内层 svg 有自己的坐标转换。
@@ -51,10 +52,10 @@ pub(crate) fn layout(
         };
         let viewport = content_box(rect, style);
         if viewport.width <= 0. || viewport.height <= 0. {
-            empty_viewport_geometry(dom, styles, &ids, id, viewport, rects);
+            empty_viewport_geometry(dom, styles, &ids, selected_images, id, viewport, rects);
             continue;
         }
-        let mut first = Serializer::new(dom, styles, &ids, id, BTreeMap::new());
+        let mut first = Serializer::new(dom, styles, &ids, selected_images, id, BTreeMap::new());
         let Some(xml) = first.document(viewport) else {
             continue;
         };
@@ -65,7 +66,7 @@ pub(crate) fn layout(
             xml
         } else {
             let strokes = non_scaling_strokes(tree.root(), &first.non_scaling);
-            let mut second = Serializer::new(dom, styles, &ids, id, strokes);
+            let mut second = Serializer::new(dom, styles, &ids, selected_images, id, strokes);
             match second.document(viewport) {
                 Some(xml) if svg_tree(&xml).is_ok() => xml,
                 _ => xml,
@@ -95,6 +96,7 @@ fn empty_viewport_geometry(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     ids: &BTreeMap<String, NodeId>,
+    selected_images: &BTreeMap<NodeId, crate::images::srcset::Selected>,
     root: NodeId,
     viewport: Rect,
     rects: &mut BTreeMap<NodeId, Rect>,
@@ -102,7 +104,7 @@ fn empty_viewport_geometry(
     let Some([vx, vy, vw, vh]) = dom.attr(root, "viewbox").and_then(crate::images::view_box) else {
         return;
     };
-    let mut doc = Serializer::new(dom, styles, ids, root, BTreeMap::new());
+    let mut doc = Serializer::new(dom, styles, ids, selected_images, root, BTreeMap::new());
     let Some(xml) = doc.document(Rect {
         width: vw,
         height: vh,
@@ -145,6 +147,14 @@ fn node_id(name: &str) -> Option<NodeId> {
     name.strip_prefix('n')?.parse().ok()
 }
 
+fn group_has_visible_image(group: &usvg::Group) -> bool {
+    group.children().iter().any(|child| match child {
+        usvg::Node::Image(img) => img.is_visible(),
+        usvg::Node::Group(g) => group_has_visible_image(g),
+        _ => false,
+    })
+}
+
 fn collect(
     group: &usvg::Group,
     viewport: Rect,
@@ -157,6 +167,16 @@ fn collect(
         // `use` 实例化出来的副本带着被引用元素的编号（Blink 里它们在 use 的影子树中），
         // 不能让实例的位置冒充原元素的包围盒；defs / symbol 里的原元素本身不绘制。
         let id = node_id(node.id());
+        match node {
+            usvg::Node::Image(img) if !img.is_visible() => continue,
+            usvg::Node::Group(g)
+                if id.is_some_and(|nid| doc.dom.tag_name(nid) == Some("image"))
+                    && !group_has_visible_image(g) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
         if let Some(id) = id.filter(|id| !instance && !doc.hidden.contains(id)) {
             // getBoundingClientRect 变换本地包围盒的四角。旋转后不能再取曲线
             // 的紧包围盒，否则倾斜边缘在目标坐标中的投影会丢失一段。
@@ -261,13 +281,14 @@ pub(crate) fn svg_tag(tag: &str) -> Option<&'static str> {
         "defs" => "defs",
         "symbol" => "symbol",
         "use" => "use",
+        "image" => "image",
         "marker" => "marker",
         "pattern" => "pattern",
         "lineargradient" => "linearGradient",
         "radialgradient" => "radialGradient",
         "stop" => "stop",
         // 滤镜、遮罩与裁剪路径（Filter Effects 1、CSS Masking 1）由 usvg / resvg 解析与绘制。
-        // feImage 可以引用外部资源，与不放行 <image> 的边界一致，不收录。
+        // feImage 可以引用外部资源，不收录；<image> 仅放行经 srcset 沙箱解析的内嵌位图。
         "filter" => "filter",
         "mask" => "mask",
         "clippath" => "clipPath",
@@ -433,7 +454,7 @@ fn geometry_applies(prop: &str, tag: &str) -> bool {
         "cx" | "cy" => matches!(tag, "circle" | "ellipse"),
         "r" => tag == "circle",
         "rx" | "ry" => matches!(tag, "rect" | "ellipse"),
-        "x" | "y" => matches!(tag, "rect" | "svg"),
+        "x" | "y" => matches!(tag, "rect" | "svg" | "image"),
         "d" => tag == "path",
         _ => false,
     }
@@ -443,6 +464,7 @@ struct Serializer<'a> {
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
     ids: &'a BTreeMap<String, NodeId>,
+    selected_images: &'a BTreeMap<NodeId, crate::images::srcset::Selected>,
     root: NodeId,
     /// 第二遍才有：要拆出描边的元素。
     strokes: BTreeMap<NodeId, (String, String)>,
@@ -459,6 +481,7 @@ impl<'a> Serializer<'a> {
         dom: &'a DomTree,
         styles: &'a BTreeMap<NodeId, ComputedStyle>,
         ids: &'a BTreeMap<String, NodeId>,
+        selected_images: &'a BTreeMap<NodeId, crate::images::srcset::Selected>,
         root: NodeId,
         strokes: BTreeMap<NodeId, (String, String)>,
     ) -> Self {
@@ -466,6 +489,7 @@ impl<'a> Serializer<'a> {
             dom,
             styles,
             ids,
+            selected_images,
             root,
             strokes,
             non_scaling: BTreeSet::new(),
@@ -476,7 +500,7 @@ impl<'a> Serializer<'a> {
 
     fn document(&mut self, viewport: Rect) -> Option<String> {
         let mut xml = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}""#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{}" height="{}""#,
             viewport.width, viewport.height
         );
         self.element(self.root, 0, false, &mut xml)?;
@@ -548,6 +572,10 @@ impl<'a> Serializer<'a> {
             return Some(());
         };
         if depth > 0 && style.display == Display::None && !referenced_only(tag) {
+            return Some(());
+        }
+        // 未通过沙箱选图校验的 `<image>`（外部路径、超预算、嵌套 SVG 等）直接跳过。
+        if tag == "image" && !self.selected_images.contains_key(&id) {
             return Some(());
         }
         let hidden = hidden || (depth > 0 && referenced_only(tag));
@@ -642,6 +670,9 @@ impl<'a> Serializer<'a> {
                 continue;
             }
             if attr_name == "href" {
+                if tag == "image" {
+                    continue;
+                }
                 let target = value
                     .trim()
                     .strip_prefix('#')
@@ -650,6 +681,11 @@ impl<'a> Serializer<'a> {
                 attr(xml, "href", &format!("#{target}"));
             } else {
                 attr(xml, attr_name, value);
+            }
+        }
+        if tag == "image" {
+            if let Some(sel) = self.selected_images.get(&id) {
+                attr(xml, "href", &sel.url);
             }
         }
         for (k, v) in &geometry {
@@ -904,6 +940,95 @@ mod tests {
         assert_eq!(
             (div.children[2].rect.width, div.children[2].rect.height),
             (300., 150.)
+        );
+    }
+
+    #[test]
+    fn inline_svg_image_parses_usvg_node_records_bbox_and_rasterizes() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        fn contains_usvg_image(group: &usvg::Group) -> bool {
+            group.children().iter().any(|n| match n {
+                usvg::Node::Image(_) => true,
+                usvg::Node::Group(g) => contains_usvg_image(g),
+                _ => false,
+            })
+        }
+
+        let mut tile = tiny_skia::Pixmap::new(4, 4).unwrap();
+        tile.fill(tiny_skia::Color::from_rgba8(15, 160, 220, 255));
+        let png_url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(tile.encode_png().unwrap())
+        );
+
+        let opts = RenderOptions {
+            case_id: "unit/svg-image.html".into(),
+            viewport_width: 360.,
+            viewport_height: 640.,
+            device_pixel_ratio: 1.,
+            font_size_px: 16.,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
+        };
+        let html = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <html xmlns="http://www.w3.org/1999/xhtml">
+            <head><style>body{{margin:0}}svg{{display:block;width:80px;height:80px}}</style></head>
+            <body>
+              <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10">
+                <image width="10" height="10" xlink:href="{png_url}"/>
+                <image width="10" height="10" xlink:href="data:image/svg+xml;base64,PHN2Zy8+"/>
+              </svg>
+            </body></html>"#
+        );
+        let (out, _, frame) = render_frame(
+            DomTree::parse(&html),
+            Path::new("."),
+            &opts,
+            &Axes::default(),
+        )
+        .unwrap();
+        assert_eq!(frame.images.len(), 1);
+        let xml = crate::data_url::parse_data_url(&frame.images[0])
+            .unwrap()
+            .decode_text();
+        assert!(!xml.contains("PHN2Zy8+"));
+        let tree = svg_tree(&xml).unwrap();
+        assert!(contains_usvg_image(tree.root()));
+
+        let svg = &out.layout_dump.root.children[1].children[0];
+        let image = &svg.children[0];
+        assert_eq!(image.tag, "image");
+        assert_eq!(
+            (
+                image.rect.x,
+                image.rect.y,
+                image.rect.width,
+                image.rect.height
+            ),
+            (0., 0., 80., 80.)
+        );
+        // 嵌套 SVG `<image>` 被拦截，不生成包围盒。
+        let blocked_svg_img = &svg.children[1];
+        assert_eq!(
+            (blocked_svg_img.rect.width, blocked_svg_img.rect.height),
+            (0., 0.)
+        );
+
+        let raster = Image::from_data_url(&frame.images[0])
+            .unwrap()
+            .rasterize(80, 80)
+            .unwrap();
+        let center = raster.pixel(40, 40).unwrap();
+        assert_eq!(
+            (center.red(), center.green(), center.blue(), center.alpha()),
+            (15, 160, 220, 255)
         );
     }
 }

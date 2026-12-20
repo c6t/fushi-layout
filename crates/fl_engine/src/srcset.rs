@@ -43,7 +43,7 @@ struct Candidate {
     descriptor: Option<Descriptor>,
 }
 
-/// 对文档中所有 `img` 与带 poster 的 `video` 选图。
+/// 对文档中所有 `img`、带 poster 的 `video` 与内联 SVG `<image>` 选图。
 pub(crate) fn select_all(
     dom: &DomTree,
     env: Env,
@@ -56,12 +56,22 @@ pub(crate) fn select_all(
         let NodeKind::Element { tag, .. } = &node.kind else {
             continue;
         };
+        let is_svg_image = tag == "image" && crate::style::svg_style::in_svg(dom, node.id);
         let picked = match tag.as_str() {
             "img" => select_img(dom, node.id, env),
             "video" => dom.attr(node.id, "poster").map(|p| Selected {
                 url: p.trim().to_owned(),
                 density: 1.,
             }),
+            "image" if is_svg_image => dom
+                .attr(node.id, "href")
+                .or_else(|| dom.attr(node.id, "xlink:href"))
+                .map(str::trim)
+                .filter(|url| !url.is_empty() && !url.starts_with('#'))
+                .map(|url| Selected {
+                    url: url.to_owned(),
+                    density: 1.,
+                }),
             _ => None,
         };
         if let Some(mut sel) = picked {
@@ -72,6 +82,10 @@ pub(crate) fn select_all(
                     continue;
                 };
                 sel.url = url;
+            }
+            // 防递归炸弹：内联 SVG `<image>` 仅放行位图 data URL，拒绝嵌套 SVG。
+            if is_svg_image && !crate::images::is_raster_data_url(&sel.url) {
+                continue;
             }
             if resources.is_none_or(|(root, _)| root.valid_image(&sel.url)) {
                 out.insert(node.id, sel);

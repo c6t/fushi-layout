@@ -385,9 +385,9 @@ impl LayoutContext<'_> {
     }
 
     /// 表格行内尺寸是否为 `max-content`（Blink `Length::HasMaxContent`）。引擎只为横排的
-    /// `width` 记录这个关键字（`width_max_content`），竖排的 `height: max-content` 尚未表达。
+    /// `width` 记录固有尺寸关键字（`width_keyword`），竖排的 `height: max-content` 尚未表达。
     fn width_is_max_content(style: &ComputedStyle, vertical: bool) -> bool {
-        !vertical && style.width_max_content
+        !vertical && style.width_keyword == Some(crate::style::IntrinsicSize::MaxContent)
     }
 
     /// `TableNode::AllowColumnPercentages`（求内在尺寸时）：表格行内尺寸为 `max-content` 时列百分比

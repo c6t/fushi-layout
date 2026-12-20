@@ -1498,29 +1498,67 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
         join_breaks("co-operate", LineBreak::Auto, WordBreak::KeepAll, None),
         "co-|operate"
     );
+    // 默认 Exact 模式遵循 W3C SEALREQ：保护泰、老挝、缅、高棉完整正字法音节簇（前置元音、声调、
+    // Coeng 叠辅音与缅甸语闭音节韵尾），绝不把附标或杀音韵尾拆成孤立碎片。
     assert_eq!(
         join_zero_width_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+        "น้ำ|ใจ|ดี|ม|า|ก"
     );
     assert_eq!(
         join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "กิ|้"
+        "กิ้"
     );
-    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。width:0 时每行都
-    // 溢出，Blink 只在行首所在字形簇的最后一个字符之后找断点。
     assert_eq!(
         join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
-        "မ|ြ|န|်|မ|ာ"
+        "မြန်|မာ"
     );
     assert_eq!(
         join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
-        "ນ້|ຳ|ໃ|ຈ"
+        "ນ້ຳ|ໃຈ"
     );
-    // 高棉 coeng（隐形叠加符）前不断，下一行不会以孤立的 U+17D2 开头。按 Unicode 17.0 GB9c，
-    // coeng 与后一个辅音同簇，结果与 Chrome 160 width:0 实测一致。
     assert_eq!(
         join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
-        "ក្|ក|ខ្ម|ែ|រ"
+        "ក្ក|ខ្មែ|រ"
+    );
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "ขี"
+    );
+
+    // 归档 Blink UTF-16 SA÷SA 探测行为保留在 FreeType 诊断后端下。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::FreeType,
+        || {
+            assert_eq!(
+                join_zero_width_breaks(
+                    "น้ำใจดีมาก",
+                    LineBreak::Auto,
+                    WordBreak::BreakAll,
+                    Some("th")
+                ),
+                "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+            );
+            assert_eq!(
+                join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+                "กิ|้"
+            );
+            assert_eq!(
+                join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+                "မ|ြ|န|်|မ|ာ"
+            );
+            assert_eq!(
+                join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+                "ນ້|ຳ|ໃ|ຈ"
+            );
+            assert_eq!(
+                join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+                "ក្|ក|ខ្ម|ែ|រ"
+            );
+            assert_eq!(
+                join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+                "ข|ี"
+            );
+        },
     );
     assert_eq!(
         join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),
@@ -1534,13 +1572,6 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
     assert_eq!(
         join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
         "中-|文"
-    );
-
-    // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
-    // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
-    assert_eq!(
-        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "ข|ี"
     );
     assert_eq!(
         join_breaks(

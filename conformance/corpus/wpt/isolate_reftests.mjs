@@ -48,7 +48,7 @@ function parseArgs(argv) {
  * 本工具不和参考端比：WPT 的测试页与参考页都由同一个引擎、同一组参数渲染，再在引擎内部做 `pixel-diff --exact`，
  * 不调用 Chrome、不读官方参考画面，所以没有「参考端平台」需要对齐，也就不像其他工具那样在未指定时报错。
  * 两侧必须用同一个字形度量后端（否则比的是两种字宽），因此后端只解析一次，原样传给每一页的渲染请求：
- * 显式参数 > `FL_GLYPH_METRICS` > 引擎的默认后端 `freetype`（`GlyphMetricsBackend::DEFAULT`）。
+ * 显式参数 > `FL_GLYPH_METRICS` > 引擎的默认后端 `exact`（`GlyphMetricsBackend::DEFAULT`）。
  * 用的是哪个、来自哪里都写进 inputs.json / report.json 并打印出来，不同后端的成绩不能混在一起比较。
  * @param {string | undefined} flag `--glyph-metrics` 的值
  * @param {string | undefined} env `FL_GLYPH_METRICS`
@@ -57,7 +57,7 @@ function parseArgs(argv) {
 export function isolateGlyphMetrics(flag, env) {
   if (flag != null) return { glyphMetrics: resolveGlyphMetrics({ explicit: flag }), glyphMetricsSource: '--glyph-metrics' };
   if (env != null && env !== '') return { glyphMetrics: resolveGlyphMetrics({ env }), glyphMetricsSource: 'FL_GLYPH_METRICS' };
-  return { glyphMetrics: resolveGlyphMetrics({ explicit: 'freetype' }), glyphMetricsSource: 'engine-default' };
+  return { glyphMetrics: resolveGlyphMetrics({ explicit: 'exact' }), glyphMetricsSource: 'engine-default' };
 }
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');

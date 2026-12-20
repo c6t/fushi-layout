@@ -21,7 +21,7 @@ use std::str::FromStr;
 
 use crate::grapheme::grapheme_boundaries;
 use icu_properties::{
-    maps, EastAsianWidth, GeneralCategory, IndicSyllabicCategory, LineBreak as UaxLb,
+    maps, sets, EastAsianWidth, GeneralCategory, IndicSyllabicCategory, LineBreak as UaxLb,
 };
 use icu_segmenter::{
     LineBreakOptions, LineBreakStrictness, LineBreakWordOption, LineSegmenter, WordSegmenter,
@@ -102,12 +102,171 @@ fn turkic_lowercase(text: &str) -> String {
     out
 }
 
-/// 按 CSS `text-transform` 与语言转换单个字素簇，含土耳其语和阿塞拜疆语的 I 映射。
+/// 判断语言标签的主子标签是否匹配目标代码（大小写不敏感，兼容 `-` 与 `_`）。
+fn primary_lang_is(lang: Option<&str>, target: &str) -> bool {
+    lang.and_then(|tag| tag.split(['-', '_']).next())
+        .is_some_and(|primary| primary.eq_ignore_ascii_case(target))
+}
+
+/// 判断是否为立陶宛语（`lang` 主子标签为 `lt`）。
+fn is_lithuanian_lang(lang: Option<&str>) -> bool {
+    primary_lang_is(lang, "lt")
+}
+
+/// 判断 `rest` 开头是否满足 Unicode `SpecialCasing.txt` 的 `More_Above` 上下文：
+/// 跳过非 0 且非 230 组合类的附标后，首个组合类 0 / 230 的字符为 230（Above）。
+fn has_more_above(rest: &str) -> bool {
+    for ch in rest.chars() {
+        match get_canonical_combining_class(ch) {
+            CanonicalCombiningClass::Above => return true,
+            CanonicalCombiningClass::NotReordered => return false,
+            _ => continue,
+        }
+    }
+    false
+}
+
+/// 立陶宛语（`lang="lt"`）小写映射（Unicode `SpecialCasing.txt`）：
+/// 预组合 `Ì`/`Í`/`Ĩ` 及后跟上方附标（`More_Above`）的 `I`/`J`/`Į` 保留显式组合上点 `U+0307`。
+fn lithuanian_lowercase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, ch) in text.char_indices() {
+        let rest = &text[i + ch.len_utf8()..];
+        match ch {
+            '\u{00CC}' => out.push_str("i\u{0307}\u{0300}"),
+            '\u{00CD}' => out.push_str("i\u{0307}\u{0301}"),
+            '\u{0128}' => out.push_str("i\u{0307}\u{0303}"),
+            'I' if has_more_above(rest) => out.push_str("i\u{0307}"),
+            'J' if has_more_above(rest) => out.push_str("j\u{0307}"),
+            '\u{012E}' if has_more_above(rest) => out.push_str("\u{012F}\u{0307}"),
+            _ => out.extend(ch.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// 立陶宛语（`lang="lt"`）大写映射（Unicode `SpecialCasing.txt`）：
+/// `Soft_Dotted` 字母（`i`/`j`/`į` 等）后紧跟显式 `U+0307`（无间隔 0 / 230 组合类）时消去该上点。
+fn lithuanian_uppercase(text: &str) -> String {
+    let soft_dotted = sets::soft_dotted();
+    let mut out = String::with_capacity(text.len());
+    let mut after_soft_dotted = false;
+    for ch in text.chars() {
+        if ch == '\u{0307}' && after_soft_dotted {
+            after_soft_dotted = false;
+            continue;
+        }
+        out.extend(ch.to_uppercase());
+        if soft_dotted.contains(ch) {
+            after_soft_dotted = true;
+        } else if matches!(
+            get_canonical_combining_class(ch),
+            CanonicalCombiningClass::NotReordered | CanonicalCombiningClass::Above
+        ) {
+            after_soft_dotted = false;
+        }
+    }
+    out
+}
+
+/// 半角片假名与标点 `U+FF61..=U+FF9F` 对应的全角字符表（CSS Text 3 §2.1）。
+const HALFWIDTH_KATAKANA_TO_FULLWIDTH: [char; 63] = [
+    '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー',
+    'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
+    'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
+    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+];
+
+/// CSS Text 3 §2.1 `text-transform: full-width` 单字符全角映射。
+fn to_full_width_char(ch: char) -> char {
+    match ch {
+        ' ' => '\u{3000}',
+        '\u{0021}'..='\u{007E}' => char::from_u32(ch as u32 + 0xFEE0).unwrap_or(ch),
+        '\u{FF61}'..='\u{FF9F}' => HALFWIDTH_KATAKANA_TO_FULLWIDTH[(ch as usize) - 0xFF61],
+        '\u{00A2}' => '\u{FFE0}',
+        '\u{00A3}' => '\u{FFE1}',
+        '\u{00AC}' => '\u{FFE2}',
+        '\u{00AF}' => '\u{FFE3}',
+        '\u{00A6}' => '\u{FFE4}',
+        '\u{00A5}' => '\u{FFE5}',
+        '\u{20A9}' => '\u{FFE6}',
+        '\u{2985}' => '\u{FF5F}',
+        '\u{2986}' => '\u{FF60}',
+        '\u{FFE8}' => '│',
+        '\u{FFE9}' => '←',
+        '\u{FFEA}' => '↑',
+        '\u{FFEB}' => '→',
+        '\u{FFEC}' => '↓',
+        '\u{FFED}' => '■',
+        '\u{FFEE}' => '○',
+        _ => ch,
+    }
+}
+
+/// 片假名语音扩展 `U+31F0..=U+31FF` 对应的大字片假名表（CSS Text 3 §2.1）。
+const SMALL_KATAKANA_EXT_TO_FULL: [char; 16] = [
+    'ク', 'シ', 'ス', 'ト', 'ヌ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'ム', 'ラ', 'リ', 'ル', 'レ', 'ロ',
+];
+
+/// CSS Text 3 §2.1 `text-transform: full-size-kana` 小书写假名到大字假名的映射。
+fn to_full_size_kana_char(ch: char) -> char {
+    match ch {
+        // 小书写平假名
+        'ぁ' => 'あ',
+        'ぃ' => 'い',
+        'ぅ' => 'う',
+        'ぇ' => 'え',
+        'ぉ' => 'お',
+        'っ' => 'つ',
+        'ゃ' => 'や',
+        'ゅ' => 'ゆ',
+        'ょ' => 'よ',
+        'ゎ' => 'わ',
+        'ゕ' => 'か',
+        'ゖ' => 'け',
+        // 小书写片假名
+        'ァ' => 'ア',
+        'ィ' => 'イ',
+        'ゥ' => 'ウ',
+        'ェ' => 'エ',
+        'ォ' => 'オ',
+        'ッ' => 'ツ',
+        'ャ' => 'ヤ',
+        'ュ' => 'ユ',
+        'ョ' => 'ヨ',
+        'ヮ' => 'ワ',
+        'ヵ' => 'カ',
+        'ヶ' => 'ケ',
+        // 片假名语音扩展 U+31F0..=U+31FF
+        '\u{31F0}'..='\u{31FF}' => SMALL_KATAKANA_EXT_TO_FULL[(ch as usize) - 0x31F0],
+        // 半角小片假名 U+FF67..=U+FF6F
+        'ｧ' => 'ｱ',
+        'ｨ' => 'ｲ',
+        'ｩ' => 'ｳ',
+        'ｪ' => 'ｴ',
+        'ｫ' => 'ｵ',
+        'ｬ' => 'ﾔ',
+        'ｭ' => 'ﾕ',
+        'ｮ' => 'ﾖ',
+        'ｯ' => 'ﾂ',
+        // Unicode 12.0 小假名扩展
+        '\u{1B132}' => 'こ',
+        '\u{1B150}' => 'ゐ',
+        '\u{1B151}' => 'ゑ',
+        '\u{1B152}' => 'を',
+        '\u{1B155}' => 'コ',
+        '\u{1B164}' => 'ヰ',
+        '\u{1B165}' => 'ヱ',
+        '\u{1B166}' => 'ヲ',
+        '\u{1B167}' => 'ン',
+        _ => ch,
+    }
+}
+
+/// 按 CSS `text-transform` 与语言转换单个字素簇，含土耳其语/阿塞拜疆语、立陶宛语及日文全角/大字假名映射。
 pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&str>) -> String {
-    let is_turkic = lang.is_some_and(|tag| {
-        let primary = tag.split('-').next().unwrap_or_default();
-        primary.eq_ignore_ascii_case("tr") || primary.eq_ignore_ascii_case("az")
-    });
+    let is_turkic = primary_lang_is(lang, "tr") || primary_lang_is(lang, "az");
+    let is_lithuanian = is_lithuanian_lang(lang);
     match transform {
         TextTransform::None => text.to_owned(),
         TextTransform::Uppercase => {
@@ -121,6 +280,8 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
                     }
                 }
                 out
+            } else if is_lithuanian {
+                lithuanian_uppercase(text)
             } else {
                 text.to_uppercase()
             }
@@ -128,11 +289,15 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
         TextTransform::Lowercase => {
             if is_turkic {
                 turkic_lowercase(text)
+            } else if is_lithuanian {
+                lithuanian_lowercase(text)
             } else {
                 text.to_lowercase()
             }
         }
         TextTransform::Capitalize => text.to_owned(),
+        TextTransform::FullWidth => text.chars().map(to_full_width_char).collect(),
+        TextTransform::FullSizeKana => text.chars().map(to_full_size_kana_char).collect(),
     }
 }
 
@@ -159,7 +324,8 @@ pub(crate) fn capitalize_boundaries(text: &str, previous: Option<char>) -> BTree
         .collect()
 }
 
-/// 仅在词首转换字素簇中的首字符，其余字符保持原样。
+/// 仅在词首转换字素簇中的首字符，其余字符保持原样（立陶宛语下同时按 `After_Soft_Dotted`
+/// 消去紧跟在 `i`/`j`/`į` 等软点字母后的显式 `U+0307`）。
 pub fn capitalize_cluster(text: &str, continues_word: bool, lang: Option<&str>) -> String {
     if continues_word {
         return text.to_owned();
@@ -168,9 +334,26 @@ pub fn capitalize_cluster(text: &str, continues_word: bool, lang: Option<&str>) 
     let Some(first) = chars.next() else {
         return String::new();
     };
-    let head = apply_text_transform(&first.to_string(), TextTransform::Uppercase, lang);
-    let mut out = head;
-    out.push_str(chars.as_str());
+    let mut out = apply_text_transform(&first.to_string(), TextTransform::Uppercase, lang);
+    let rest = chars.as_str();
+    if is_lithuanian_lang(lang) && sets::soft_dotted().contains(first) {
+        let mut after_soft_dotted = true;
+        for ch in rest.chars() {
+            if ch == '\u{0307}' && after_soft_dotted {
+                after_soft_dotted = false;
+                continue;
+            }
+            out.push(ch);
+            if matches!(
+                get_canonical_combining_class(ch),
+                CanonicalCombiningClass::NotReordered | CanonicalCombiningClass::Above
+            ) {
+                after_soft_dotted = false;
+            }
+        }
+    } else {
+        out.push_str(rest);
+    }
     out
 }
 
@@ -1077,6 +1260,54 @@ fn is_css_white_space(ch: char, lb: UaxLb) -> bool {
 /// `line-break: anywhere` 下都不悬挂、其前可断，这里按参考端取 U+3000。
 const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 
+/// `Exact` 度量后端下的多语种规范断行边界守卫（W3C ILREQ / SEALREQ / TLREQ / MLREQ）。
+///
+/// 仅对文本内部偏移 `0 < pos < text.len()` 生效，且始终保留 UAX #14 强制换行（`BK/CR/LF/NL`）：
+/// 1. 保护正字法音节簇（Akshara）内部不被拆碎（婆罗米系连写、缅甸闭音节、高棉 `Coeng`、
+///    泰老前置元音及 `ๆ`/`ฯ` 粘连）；
+/// 2. 保护传统蒙古文 `NNBS` / `MVS` / `FVS1..4` 词格后缀粘连不断行；
+/// 3. 邻接藏文区（`U+0F00..=U+0FFF`）时执行 TLREQ 断行禁则（`NB-tsek` 两侧、`shad` 前、
+///    音节内部均禁断）。
+fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
+    if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
+        || text.is_ascii()
+        || breaks.is_empty()
+    {
+        return;
+    }
+    let akshara_bounds = crate::akshara::akshara_boundaries(text);
+    let lb_map = maps::line_break();
+    breaks.retain(|&pos| {
+        if pos == 0 || pos >= text.len() {
+            return true;
+        }
+        if !text.is_char_boundary(pos) {
+            return false;
+        }
+        let (Some(prev_ch), Some(next_ch)) =
+            (text[..pos].chars().next_back(), text[pos..].chars().next())
+        else {
+            return false;
+        };
+        if is_uax14_mandatory_break(lb_map.get(prev_ch)) {
+            return true;
+        }
+        if akshara_bounds.binary_search(&pos).is_err() {
+            return false;
+        }
+        if crate::akshara::mongolian_forbids_break_or_spacing(prev_ch, next_ch) {
+            return false;
+        }
+        if (matches!(prev_ch, '\u{0F00}'..='\u{0FFF}')
+            || matches!(next_ch, '\u{0F00}'..='\u{0FFF}'))
+            && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false)
+        {
+            return false;
+        }
+        true
+    });
+}
+
 /// CSS Text 3 §5.3 `line-break: anywhere`：任意扩展字素簇边界都是软换行机会，
 /// 但在行尾会悬挂 / 移除的字符前不断（断在它们前面等于把它们挤到下一行行首，与悬挂矛盾）。
 ///
@@ -1093,7 +1324,7 @@ const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTreeSet<usize> {
     let lb_map = maps::line_break();
 
-    grapheme_boundaries(text)
+    let mut breaks: BTreeSet<usize> = grapheme_boundaries(text)
         .into_iter()
         .filter(|&pos| {
             if pos == 0 || pos > text.len() {
@@ -1136,7 +1367,9 @@ fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTr
                 WhiteSpace::Nowrap | WhiteSpace::Pre => false,
             }
         })
-        .collect()
+        .collect();
+    filter_exact_script_line_breaks(text, &mut breaks);
+    breaks
 }
 
 /// 仅提取 UAX #14 强制换行类（`BK | CR | LF | NL`）之后的断点（用于 `white-space: pre`）。
@@ -1179,12 +1412,16 @@ pub fn line_break_opportunities(
 /// `overflow_break_floor`）：Blink 溢出时只在候选偏移之后找断点，候选偏移是与行首同一 x 位置的
 /// 最后一个字符，HarfBuzz 字形簇内的字符共用簇首的 x，所以宽度为 0 时簇内只剩最后一个标量前可断。
 pub(crate) fn complex_break_offsets(cluster: &str) -> Vec<usize> {
+    let exact = crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
     let lb = maps::line_break();
     let mut out = Vec::new();
     let mut prev_sa: Option<bool> = None;
     for (offset, ch) in cluster.char_indices() {
         let sa = lb.get(ch) == UaxLb::ComplexContext;
-        if prev_sa == Some(true) && sa {
+        if prev_sa == Some(true)
+            && sa
+            && (!exact || !crate::akshara::is_inside_akshara(cluster, offset))
+        {
             out.push(offset);
         }
         prev_sa = Some(sa);
@@ -1383,6 +1620,116 @@ mod tests {
         assert_eq!(capitalize("ami", Some(' ')), "Ami");
     }
 
+    #[test]
+    fn lithuanian_case_mapping_follows_special_casing() {
+        use super::apply_text_transform;
+        use crate::style::TextTransform;
+
+        for lang in ["lt", "lt-LT", "LT"] {
+            let lo = |s| apply_text_transform(s, TextTransform::Lowercase, Some(lang));
+            let up = |s| apply_text_transform(s, TextTransform::Uppercase, Some(lang));
+            assert_eq!(lo("\u{00CC}"), "i\u{0307}\u{0300}");
+            assert_eq!(lo("\u{00CD}"), "i\u{0307}\u{0301}");
+            assert_eq!(lo("\u{0128}"), "i\u{0307}\u{0303}");
+            assert_eq!(lo("I\u{0301}"), "i\u{0307}\u{0301}");
+            assert_eq!(lo("J\u{0301}"), "j\u{0307}\u{0301}");
+            assert_eq!(lo("\u{012E}\u{0301}"), "\u{012F}\u{0307}\u{0301}");
+            assert_eq!(lo("I\u{0323}\u{0301}"), "i\u{0307}\u{0323}\u{0301}");
+            assert_eq!(lo("IJ\u{012E}"), "ij\u{012F}");
+            assert_eq!(up("i\u{0307}"), "I");
+            assert_eq!(up("j\u{0307}"), "J");
+            assert_eq!(up("\u{012F}\u{0307}"), "\u{012E}");
+            assert_eq!(up("i\u{0307}\u{0301}"), "I\u{0301}");
+            assert_eq!(up("i\u{0323}\u{0307}"), "I\u{0323}");
+            assert_eq!(up("i\u{0301}\u{0307}"), "I\u{0301}\u{0307}");
+            assert_eq!(capitalize_cluster("i\u{0307}", false, Some(lang)), "I");
+            assert_eq!(
+                capitalize_cluster("i\u{0307}\u{0301}", false, Some(lang)),
+                "I\u{0301}"
+            );
+            assert_eq!(capitalize_cluster("j\u{0307}", false, Some(lang)), "J");
+            assert_eq!(
+                capitalize_cluster("i\u{0307}", true, Some(lang)),
+                "i\u{0307}"
+            );
+        }
+        // 非立陶宛语保持标准 Unicode 映射。
+        assert_eq!(
+            apply_text_transform("\u{00CC}", TextTransform::Lowercase, Some("en")),
+            "\u{00EC}"
+        );
+        assert_eq!(
+            apply_text_transform("i\u{0307}", TextTransform::Uppercase, Some("en")),
+            "I\u{0307}"
+        );
+    }
+
+    #[test]
+    fn full_width_and_full_size_kana_transforms() {
+        use super::apply_text_transform;
+        use crate::style::TextTransform;
+
+        // ASCII 空格与可打印字符转全角（W3C css-epub-text-transform 竖排直立场景）。
+        assert_eq!(
+            apply_text_transform("123456abcdef !~", TextTransform::FullWidth, Some("ja")),
+            "１２３４５６ａｂｃｄｅｆ\u{3000}！～"
+        );
+        // 半角标点、半角片假名、浊音半浊音记号。
+        assert_eq!(
+            apply_text_transform("｡｢｣､･ｦｧｨｩｪｫｬｭｮｯｰｱｶﾀﾅﾊﾏﾔﾗﾜﾝﾞﾟ", TextTransform::FullWidth, None),
+            "。「」、・ヲァィゥェォャュョッーアカタナハマヤラワン゛゜"
+        );
+        // 半角货币/符号与框线箭头图形。
+        assert_eq!(
+            apply_text_transform(
+                "¢£¬¯¦¥₩\u{FFE8}\u{FFE9}\u{FFEA}\u{FFEB}\u{FFEC}\u{FFED}\u{FFEE}",
+                TextTransform::FullWidth,
+                None
+            ),
+            "￠￡￢￣￤￥￦│←↑→↓■○"
+        );
+        // 汉字及非映射字符保持原样。
+        assert_eq!(
+            apply_text_transform("漢字あア", TextTransform::FullWidth, None),
+            "漢字あア"
+        );
+
+        // 小书写平假名、小书写片假名、片假名语音扩展与半角小片假名。
+        assert_eq!(
+            apply_text_transform(
+                "ぁぃぅぇぉっゃゅょゎゕゖ",
+                TextTransform::FullSizeKana,
+                Some("ja")
+            ),
+            "あいうえおつやゆよわかけ"
+        );
+        assert_eq!(
+            apply_text_transform(
+                "ァィゥェォッャュョヮヵヶ",
+                TextTransform::FullSizeKana,
+                Some("ja")
+            ),
+            "アイウエオツヤユヨワカケ"
+        );
+        assert_eq!(
+            apply_text_transform(
+                "ㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ",
+                TextTransform::FullSizeKana,
+                Some("ja")
+            ),
+            "クシストヌハヒフヘホムラリルレロ"
+        );
+        assert_eq!(
+            apply_text_transform("ｧｨｩｪｫｯｬｭｮ", TextTransform::FullSizeKana, Some("ja")),
+            "ｱｲｳｴｵﾂﾔﾕﾖ"
+        );
+        // 大字假名与非假名字符保持不变。
+        assert_eq!(
+            apply_text_transform("あアABC123", TextTransform::FullSizeKana, None),
+            "あアABC123"
+        );
+    }
+
     /// Chrome 160 `width: 0` 实测。
     #[test]
     fn initial_hyphen_joins_al_unless_both_ascii() {
@@ -1465,69 +1812,235 @@ mod tests {
         assert!(!breaks_between("-", "é", Auto, "en"));
     }
 
-    /// 每一行都溢出（`width: 0`）时，簇内只有字形簇最后一个标量前的断行机会被取用。
+    /// 每一行都溢出（`width: 0`）时，归档 Blink 后端下簇内只有字形簇最后一个标量前的断行机会被取用。
     #[test]
     fn overflow_floor_keeps_only_the_last_scalar_of_each_glyph_cluster_breakable() {
         use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
-        let check = |parts: &[&str], lang: &str| {
-            let text = parts.concat();
-            let expected: Vec<_> = parts
-                .iter()
-                .scan(0, |end, part| {
-                    *end += part.len();
-                    Some(*end)
-                })
-                .collect();
-            let mut breaks = line_break_opportunities_for_lang(
-                &text,
-                LineBreak::Auto,
-                WordBreak::BreakAll,
-                Some(lang),
-            );
-            apply_overflow_cluster_floor(&text, &mut breaks);
-            assert_eq!(breaks.into_iter().collect::<Vec<_>>(), expected, "{text}");
-        };
-        // 同一元音单独使用、带 AA 元音和再带 asat 时，最后一个可断的附标不同：
-        // UAX #29 把 AA（U+102C）、ါ（U+102B）、း（U+1038）切成新字素簇，HarfBuzz 仍按标记并入。
-        check(&["တ", "ေ"], "my");
-        check(&["တေ", "ာ"], "my");
-        check(&["တော", "်"], "my");
-        check(&["ပေ", "ါ", "င်", "း"], "my");
-        check(&["ကျ", "ွ", "န", "်", "တော", "်"], "my");
-        check(&["မ", "ြ", "န", "်", "မ", "ာ"], "my");
-        check(&["န", "ေ", "ကေ", "ာ", "င်", "း"], "my");
-        // 行从簇中间开始时行首 x 仍是簇首 x：剩下的标量各自成行。
-        check(&["กิ", "้"], "th");
-        check(&["น้", "ำ", "ใ", "จ", "ด", "ี"], "th");
-        // 隐形叠加符把后一个辅音并入同一字形簇，叠加符前的机会被跳过。
-        check(&["က\u{1039}", "က"], "my");
-        check(&["ក្", "ក", "ខ្ម", "ែ", "រ"], "km");
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+            || {
+                let check = |parts: &[&str], lang: &str| {
+                    let text = parts.concat();
+                    let expected: Vec<_> = parts
+                        .iter()
+                        .scan(0, |end, part| {
+                            *end += part.len();
+                            Some(*end)
+                        })
+                        .collect();
+                    let mut breaks = line_break_opportunities_for_lang(
+                        &text,
+                        LineBreak::Auto,
+                        WordBreak::BreakAll,
+                        Some(lang),
+                    );
+                    apply_overflow_cluster_floor(&text, &mut breaks);
+                    assert_eq!(breaks.into_iter().collect::<Vec<_>>(), expected, "{text}");
+                };
+                // 同一元音单独使用、带 AA 元音和再带 asat 时，最后一个可断的附标不同：
+                // UAX #29 把 AA（U+102C）、ါ（U+102B）、း（U+1038）切成新字素簇，HarfBuzz 仍按标记并入。
+                check(&["တ", "ေ"], "my");
+                check(&["တေ", "ာ"], "my");
+                check(&["တော", "်"], "my");
+                check(&["ပေ", "ါ", "င်", "း"], "my");
+                check(&["ကျ", "ွ", "န", "်", "တော", "်"], "my");
+                check(&["မ", "ြ", "န", "်", "မ", "ာ"], "my");
+                check(&["န", "ေ", "ကေ", "ာ", "င်", "း"], "my");
+                // 行从簇中间开始时行首 x 仍是簇首 x：剩下的标量各自成行。
+                check(&["กิ", "้"], "th");
+                check(&["น้", "ำ", "ใ", "จ", "ด", "ี"], "th");
+                // 隐形叠加符把后一个辅音并入同一字形簇，叠加符前的机会被跳过。
+                check(&["က\u{1039}", "က"], "my");
+                check(&["ក្", "ក", "ខ្ម", "ែ", "រ"], "km");
+            },
+        );
     }
 
-    /// break-all 的整段断行机会保留簇内每个 `SA` 标量前的位置（Blink 类对表 `SA` 对 `SA` 置位），
-    /// 取舍交给整形结果。
+    /// 归档 Blink 后端下 break-all 的整段断行机会保留簇内每个 `SA` 标量前的位置
+    /// （Blink 类对表 `SA` 对 `SA` 置位），取舍交给整形结果。
     #[test]
     fn break_all_reports_every_sa_scalar_boundary_inside_a_cluster() {
         use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
-        let breaks = |text: &str| {
-            line_break_opportunities_for_lang(text, LineBreak::Auto, WordBreak::BreakAll, None)
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(breaks("กิ้"), ["ก".len(), "กิ".len(), "กิ้".len()]);
-        assert_eq!(breaks("ក្ក"), ["ក".len(), "ក្".len(), "ក្ក".len()]);
-        // 非 SA 字素簇内部（天城文连写、拉丁字母加 CM 标记）仍不可断。
-        assert_eq!(breaks("स्ते"), ["स्ते".len()]);
-        assert_eq!(breaks("e\u{301}"), ["e\u{301}".len()]);
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+            || {
+                let breaks = |text: &str| {
+                    line_break_opportunities_for_lang(
+                        text,
+                        LineBreak::Auto,
+                        WordBreak::BreakAll,
+                        None,
+                    )
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                };
+                assert_eq!(breaks("กิ้"), ["ก".len(), "กิ".len(), "กิ้".len()]);
+                assert_eq!(breaks("ក្ក"), ["ក".len(), "ក្".len(), "ក្ក".len()]);
+                // 非 SA 字素簇内部（天城文连写、拉丁字母加 CM 标记）仍不可断。
+                assert_eq!(breaks("स्ते"), ["स्ते".len()]);
+                assert_eq!(breaks("e\u{301}"), ["e\u{301}".len()]);
+            },
+        );
     }
 
     #[test]
     fn complex_break_offsets_cover_adjacent_sa_scalars_only() {
-        assert_eq!(complex_break_offsets("น้ำ"), ["น".len(), "น้".len()]);
-        assert_eq!(complex_break_offsets("ក្"), ["ក".len()]);
-        assert!(complex_break_offsets("ก").is_empty());
-        assert!(complex_break_offsets("é").is_empty());
-        assert!(complex_break_offsets("स्ते").is_empty());
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+            || {
+                assert_eq!(complex_break_offsets("น้ำ"), ["น".len(), "น้".len()]);
+                assert_eq!(complex_break_offsets("ក្"), ["ក".len()]);
+                assert!(complex_break_offsets("ก").is_empty());
+                assert!(complex_break_offsets("é").is_empty());
+                assert!(complex_break_offsets("स्ते").is_empty());
+            },
+        );
+    }
+
+    /// `Exact` 模式下 `break-all` 与 `line-break: anywhere` 严格保护 ILREQ / SEALREQ 音节簇完整性。
+    #[test]
+    fn exact_mode_preserves_ilreq_and_sealreq_akshara_in_break_all_and_anywhere() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::Exact,
+            || {
+                fn parts(text: &str, lb: LineBreak, wb: WordBreak) -> Vec<&str> {
+                    let mut start = 0;
+                    line_break_opportunities_for_lang(text, lb, wb, None)
+                        .into_iter()
+                        .map(|end| {
+                            let seg = &text[start..end];
+                            start = end;
+                            seg
+                        })
+                        .collect()
+                }
+
+                // 单音节 SA 字素簇内部在 Exact 模式下不再拆碎。
+                assert!(complex_break_offsets("น้ำ").is_empty());
+                assert!(complex_break_offsets("ក្").is_empty());
+
+                // 天城文 `क्षत्रिय` 按完整 Akshara 切分，绝不拆碎 `क्ष` 或 `त्रि`。
+                assert_eq!(
+                    parts("क्षत्रिय", LineBreak::Auto, WordBreak::BreakAll),
+                    ["क्ष", "त्रि", "य"]
+                );
+                assert_eq!(
+                    parts("क्षत्रिय", LineBreak::Anywhere, WordBreak::Normal),
+                    ["क्ष", "त्रि", "य"]
+                );
+
+                // 缅甸文 `အင်္ဂလိပ်` 保护闭音节 `လိပ်` 与叠辅音 `င်္ဂ` 整体不断。
+                assert_eq!(
+                    parts("အင်္ဂလိပ်", LineBreak::Auto, WordBreak::BreakAll),
+                    ["အ", "င်္ဂ", "လိပ်"]
+                );
+                assert_eq!(
+                    parts("အင်္ဂလိပ်", LineBreak::Anywhere, WordBreak::Normal),
+                    ["အ", "င်္ဂ", "လိပ်"]
+                );
+                assert!(!line_break_opportunities_for_lang(
+                    "အင်္ဂလိပ်",
+                    LineBreak::Auto,
+                    WordBreak::Normal,
+                    Some("my"),
+                )
+                .contains(&"အင်္ဂလိ".len()));
+
+                // 泰文前置元音与 `ๆ`/`ฯ` 粘连不断；高棉文 `Coeng` 叠辅音不断。
+                assert_eq!(
+                    parts("เมือง", LineBreak::Auto, WordBreak::BreakAll),
+                    ["เมื", "อ", "ง"]
+                );
+                assert_eq!(
+                    parts("เมือง", LineBreak::Anywhere, WordBreak::Normal),
+                    ["เมื", "อ", "ง"]
+                );
+                assert_eq!(
+                    parts("เด็กๆ", LineBreak::Anywhere, WordBreak::Normal),
+                    ["เด็", "กๆ"]
+                );
+                assert!(!line_break_opportunities_for_lang(
+                    "เด็กๆ",
+                    LineBreak::Auto,
+                    WordBreak::BreakAll,
+                    Some("th"),
+                )
+                .contains(&"เด็ก".len()));
+                assert_eq!(
+                    parts("หวานฯลฯ", LineBreak::Anywhere, WordBreak::Normal),
+                    ["ห", "ว", "า", "นฯ", "ลฯ"]
+                );
+                assert_eq!(parts("ស្ត្រី", LineBreak::Auto, WordBreak::BreakAll), ["ស្ត្រី"]);
+                assert_eq!(parts("ក្ក", LineBreak::Auto, WordBreak::BreakAll), ["ក្ក"]);
+            },
+        );
+    }
+
+    /// `Exact` 模式下藏文遵守 TLREQ：`tsek` 后可断、`NB-tsek` 两侧禁断、`shad` 不落下行首。
+    #[test]
+    fn exact_mode_enforces_tlreq_tibetan_line_break_rules() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::Exact,
+            || {
+                fn parts(text: &str, lb: LineBreak, wb: WordBreak) -> Vec<&str> {
+                    let mut start = 0;
+                    line_break_opportunities_for_lang(text, lb, wb, Some("bo"))
+                        .into_iter()
+                        .map(|end| {
+                            let seg = &text[start..end];
+                            start = end;
+                            seg
+                        })
+                        .collect()
+                }
+
+                for (lb, wb) in [
+                    (LineBreak::Auto, WordBreak::Normal),
+                    (LineBreak::Auto, WordBreak::BreakAll),
+                    (LineBreak::Anywhere, WordBreak::Normal),
+                ] {
+                    assert_eq!(parts("བོད་སྐད་", lb, wb), ["བོད་", "སྐད་"]);
+                    assert_eq!(parts("བོད\u{0F0C}སྐད་", lb, wb), ["བོད\u{0F0C}སྐད་"]);
+                    assert_eq!(parts("བོད་།", lb, wb), ["བོད་།"]);
+                    assert_eq!(parts("བོད་༎", lb, wb), ["བོད་༎"]);
+                    assert_eq!(parts("བོད་།སྐད་", lb, wb), ["བོད་།", "སྐད་"]);
+                    assert_eq!(parts("བོད་། སྐད་", lb, wb), ["བོད་། ", "སྐད་"]);
+                }
+            },
+        );
+    }
+
+    /// `Exact` 模式下传统蒙古文遵守 MLREQ：`NNBS` / `MVS` / `FVS` 两侧均禁止断行。
+    #[test]
+    fn exact_mode_enforces_mlreq_mongolian_joiner_protection() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::Exact,
+            || {
+                for (lb, wb) in [
+                    (LineBreak::Auto, WordBreak::Normal),
+                    (LineBreak::Auto, WordBreak::BreakAll),
+                    (LineBreak::Anywhere, WordBreak::Normal),
+                ] {
+                    let nnbs = "ᠮᠣᠩᠭᠣᠯ\u{202F}ᠤᠨ";
+                    let nnbs_breaks = line_break_opportunities_for_lang(nnbs, lb, wb, Some("mn"));
+                    assert!(!nnbs_breaks.contains(&"ᠮᠣᠩᠭᠣᠯ".len()));
+                    assert!(!nnbs_breaks.contains(&"ᠮᠣᠩᠭᠣᠯ\u{202F}".len()));
+
+                    let mvs = "ᠪᠠᠶᠢᠨ\u{180E}ᠠ";
+                    let mvs_breaks = line_break_opportunities_for_lang(mvs, lb, wb, Some("mn"));
+                    assert!(!mvs_breaks.contains(&"ᠪᠠᠶᠢᠨ".len()));
+                    assert!(!mvs_breaks.contains(&"ᠪᠠᠶᠢᠨ\u{180E}".len()));
+
+                    let fvs = "ᠮᠣᠩ\u{180B}ᠭᠣᠯ";
+                    let fvs_breaks = line_break_opportunities_for_lang(fvs, lb, wb, Some("mn"));
+                    assert!(!fvs_breaks.contains(&"ᠮᠣᠩ".len()));
+                    assert!(!fvs_breaks.contains(&"ᠮᠣᠩ\u{180B}".len()));
+                }
+            },
+        );
     }
 
     #[test]
@@ -2040,6 +2553,7 @@ pub fn line_break_opportunities_with_white_space(
             start = end;
         }
     }
+    filter_exact_script_line_breaks(text, &mut breaks);
     breaks
 }
 
@@ -2066,7 +2580,11 @@ pub fn resegment_dictionary_at_line_start(
     {
         return None;
     }
-    dictbe::resegment_from(text, line_start, breaks)
+    let changed = dictbe::resegment_from(text, line_start, breaks);
+    if changed.is_some() {
+        filter_exact_script_line_breaks(text, breaks);
+    }
+    changed
 }
 
 /// 单个整形后的字形及其归属的字符字节偏移。
@@ -2744,8 +3262,8 @@ pub(crate) struct ShapeKey {
     word_spacing: u64,
     /// 每个 OpenType 特性的 (tag, value, start, end)，即交给 HarfBuzz 的最终列表。
     features: Vec<(u32, u32, u32, u32)>,
-    /// 字形度量后端是否为 FreeType（线程级设置，决定前进量的取法）。
-    freetype: bool,
+    /// 字形度量后端（线程级设置，决定前进量的缩放模型）。
+    metrics_backend: crate::glyph_metrics::GlyphMetricsBackend,
 }
 
 impl ShapeKey {
@@ -2820,8 +3338,7 @@ fn shape_script(
             .iter()
             .map(|f| (f.tag.0, f.value, f.start, f.end))
             .collect(),
-        freetype: crate::glyph_metrics::backend()
-            == crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+        metrics_backend: crate::glyph_metrics::backend(),
     };
     if shape_cache_enabled() {
         if let Some(hit) = font.cached_shape(&key) {
@@ -2867,26 +3384,38 @@ fn shape_script_uncached(
     };
 
     let upem = f64::from(face.units_per_em()).max(1.0);
-    // Blink 字体缓存用百分之一 CSS px 为精度截断有效字号。只影响字体整形，
-    // 不改变盒模型的 em 基准和行高。例如 17.5px × 1.15 以 20.12px 整形。
+    let metrics_backend = crate::glyph_metrics::backend();
+    let exact = metrics_backend == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+    let freetype = metrics_backend == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
     let size = crate::fonts::cached_font_size(opts.font_size);
-    // 字距和词距从计算样式进入 ShapeResultSpacing 时，先转为 16.16 CSS 像素。
-    // 负字距向零截断；累加后再量化会改变后续字形的设备像素相位。
     let text_unit = |px: f32| f64::from(px * 65536.0).trunc() / 65536.0;
-    let letter_spacing = text_unit(opts.letter_spacing as f32);
-    let word_spacing = text_unit(opts.word_spacing as f32);
-    // HarfBuzz 以 16.16 有符号定点像素返回字形度量，先逐字截断再累加。
-    // 例如 17.5px 下恰落在 1/64 边界的游标，在放大后会暴露过早舍入的偏差。
+    let letter_spacing = if exact {
+        opts.letter_spacing
+    } else {
+        text_unit(opts.letter_spacing as f32)
+    };
+    let word_spacing = if exact {
+        opts.word_spacing
+    } else {
+        text_unit(opts.word_spacing as f32)
+    };
     let scaled = |units: i32| -> f64 {
-        // 字体后端以单精度返回 CSS 像素。先还原这个精度再转为定点，
-        // 否则临近整数的尾数截断后会让绘制笔尖跨过设备子像素边界。
-        let pixels = (f64::from(units) * size / upem) as f32;
-        text_unit(pixels)
+        if exact {
+            f64::from(units) * size / upem
+        } else {
+            let pixels = (f64::from(units) * size / upem) as f32;
+            text_unit(pixels)
+        }
     };
 
-    // GPOS 锚点和附标偏移按字体的 em 缩放到最近的 16.16 定点，
-    // 与字体后端返回的字形前进量分开处理。负偏移也不能直接向零截断。
-    let offset = |units: i32| (f64::from(units) * size * 65536.0 / upem).round() / 65536.0;
+    // GPOS 锚点和附标偏移：`Exact` 直接双精度线性缩放；归档浏览器后端缩放到最近的 16.16 定点。
+    let offset = |units: i32| {
+        if exact {
+            f64::from(units) * size / upem
+        } else {
+            (f64::from(units) * size * 65536.0 / upem).round() / 65536.0
+        }
+    };
     // 同一缓冲区可能要整形两次（见下方连笔附着探测），构建过程放进闭包。
     let make_buffer = || {
         let mut buffer = UnicodeBuffer::new();
@@ -2937,8 +3466,6 @@ fn shape_script_uncached(
     let output = rustybuzz::shape(&face, features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
-    let freetype =
-        crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::FreeType;
     // FreeType 后端的标称前进与 HarfBuzz 按字号缩放的锚点不在同一尺度。连笔附着
     // 改写的前进只含锚点，不能再拆出 FreeType 标称前进；用探测字体找出这些字形。
     // 探测结果按整形输入缓存在字体上（同一字节的字体在进程内共用），命中时不再解析探测字体、
@@ -3017,12 +3544,36 @@ fn shape_script_uncached(
     let fontations_color = (!opts.vertical)
         .then(|| font.windows_color_face())
         .flatten();
+    // `Exact` 模式下开启 `letter-spacing` 时预计算正字法音节簇（Akshara）边界，
+    // 确保多字形音节簇仅在最后一个有正向前进量的字形上施加一次字距（W3C ILREQ / SEALREQ）。
+    let akshara_bounds = (exact && letter_spacing != 0.0 && !text.is_ascii())
+        .then(|| crate::akshara::akshara_boundaries(text));
     for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
         let cluster_byte = info.cluster as usize;
         // 字体后端返回的标称前进先截断到 16.16，GPOS 字距则单独缩放、舍入后
         // 累加。在设计单位合并再缩放会让子像素相位临界点跨越一档。
         // 非默认变体轴的字距保留下方的插值余量；拆分其整数分量会额外舍入一次。
-        let mut x_adv = if let Some(color) = fontations_color
+        let mut x_adv = if exact {
+            if let Some(color) = fontations_color
+                .as_ref()
+                .filter(|_| !opts.vertical && pos.x_advance > 0)
+            {
+                let glyph = skrifa::GlyphId::new(info.glyph_id);
+                let bitmap_adv = (!crate::colr::has_color_glyph(color, glyph))
+                    .then(|| crate::bitmap_glyph::horizontal_advance(color, glyph, size as f32))
+                    .flatten();
+                if let Some(bmp) = bitmap_adv {
+                    let base = face
+                        .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                        .map_or(pos.x_advance, i32::from);
+                    f64::from(bmp) + offset(pos.x_advance - base)
+                } else {
+                    scaled(pos.x_advance)
+                }
+            } else {
+                scaled(pos.x_advance)
+            }
+        } else if let Some(color) = fontations_color
             .as_ref()
             .filter(|_| !freetype && pos.x_advance > 0)
         {
@@ -3110,7 +3661,39 @@ fn shape_script_uncached(
             }
         }
 
-        let letter_spacing = if cursive && !spaces_cursive_run(&text[cluster_byte..]) {
+        let mongolian_joiner = exact
+            && letter_spacing != 0.0
+            && text
+                .get(cluster_byte..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(crate::akshara::is_mongolian_formatting_joiner);
+        let inside_akshara_non_final = if let Some(bounds) = akshara_bounds.as_deref() {
+            let cur_ak = bounds
+                .partition_point(|&b| b <= cluster_byte)
+                .saturating_sub(1);
+            infos[idx + 1..]
+                .iter()
+                .zip(&positions[idx + 1..])
+                .find(|&(_, p)| {
+                    if opts.vertical {
+                        p.y_advance < 0
+                    } else {
+                        p.x_advance > 0
+                    }
+                })
+                .is_some_and(|(next_info, _)| {
+                    let next_ak = bounds
+                        .partition_point(|&b| b <= next_info.cluster as usize)
+                        .saturating_sub(1);
+                    next_ak == cur_ak
+                })
+        } else {
+            false
+        };
+        let letter_spacing = if (cursive && !spaces_cursive_run(&text[cluster_byte..]))
+            || mongolian_joiner
+            || inside_akshara_non_final
+        {
             0.0
         } else {
             letter_spacing
@@ -3741,11 +4324,15 @@ pub fn pick_font_for_cluster<'a>(
     if let Some(font) = variation {
         return Some(font);
     }
+    let is_single_scalar = base_ch.len_utf8() == cluster_text.len();
     let mut first = None;
     let mut first_drawable = None;
+    let mut first_decomposed_fits = None;
+    let mut first_decomposed_drawable = None;
     for font in fonts.candidates_for_char(stack, base_ch) {
         first.get_or_insert(font);
-        let drawable = if base_ch.len_utf8() == cluster_text.len() && font.has_glyph(base_ch) {
+        let direct_cmap = is_single_scalar && font.has_glyph(base_ch);
+        let drawable = if direct_cmap {
             true
         } else {
             // cmap 没有预组字符时，HarfBuzz 仍可能用基字和组合符号绘出整簇。
@@ -3763,12 +4350,26 @@ pub fn pick_font_for_cluster<'a>(
         if !drawable {
             continue;
         }
+        // 单标量预组字符若当前字体 cmap 未收录、仅靠 HarfBuzz 拆成基字+组合符绘制，
+        // 须先扫描后续回退字体寻找原生预组字形（对齐 Blink 全栈 cmap 优先策略，避免无拉丁
+        // GPOS 锚点的中日文字体抢占带变音符拉丁字母而使组合符落到下一字母上方）。
+        if is_single_scalar && !direct_cmap {
+            if fits(font) {
+                first_decomposed_fits.get_or_insert(font);
+            } else {
+                first_decomposed_drawable.get_or_insert(font);
+            }
+            continue;
+        }
         if fits(font) {
             return Some(font);
         }
         first_drawable.get_or_insert(font);
     }
-    first_drawable.or(first)
+    first_decomposed_fits
+        .or(first_drawable)
+        .or(first_decomposed_drawable)
+        .or(first)
 }
 
 /// 按 Blink `LayoutUnit`（1/64 CSS px）量化坐标。

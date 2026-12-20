@@ -57,14 +57,16 @@ impl<'a> LayoutContext<'a> {
                     }
                     let slice = &line_items[start..i];
                     let run = self.shape_ruby_run(slice, false);
-                    let end = self.place_ruby_run(
+                    let (end, origins) = self.place_ruby_run_on_line(
                         slice,
                         &run,
                         cursor_x,
                         geom.baseline,
+                        Some(geom.top),
                         false,
                         inline_elem_bounds,
                     );
+                    self.paint_ruby_emphasis(slice, &run, &origins, geom.baseline, false, 0.0, 0.0);
                     cursor_x = ceil_layout_unit(end);
                 }
                 InlinePayload::RubyColumn { .. } => {
@@ -221,6 +223,35 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
         bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
+        self.place_ruby_run_with_origins(items, run, start, baseline, vertical, bounds)
+            .0
+    }
+
+    /// 同 [`Self::place_ruby_run`]，同时返回各字素簇实际字形起笔原点，供基文着重号精确定位。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_ruby_run_with_origins(
+        &mut self,
+        items: &[InlineItem],
+        run: &RubyRun,
+        start: f64,
+        baseline: f64,
+        vertical: bool,
+        bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> (f64, Vec<f64>) {
+        self.place_ruby_run_on_line(items, run, start, baseline, None, vertical, bounds)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_ruby_run_on_line(
+        &mut self,
+        items: &[InlineItem],
+        run: &RubyRun,
+        start: f64,
+        baseline: f64,
+        line_top: Option<f64>,
+        vertical: bool,
+        bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> (f64, Vec<f64>) {
         let mut pen = start;
         let mut origins = Vec::with_capacity(items.len());
         for (i, it) in items[..run.advances.len()].iter().enumerate() {
@@ -313,6 +344,7 @@ impl<'a> LayoutContext<'a> {
                                 fragment,
                                 &shaped.font_family,
                                 baseline,
+                                line_top,
                                 std::mem::take(&mut glyphs),
                             );
                             fragment = &items[idx];
@@ -332,9 +364,134 @@ impl<'a> LayoutContext<'a> {
                 });
                 origin += g.inline_advance(false);
             }
-            self.emit_ruby_glyphs(fragment, &shaped.font_family, baseline, glyphs);
+            self.emit_ruby_glyphs(fragment, &shaped.font_family, baseline, line_top, glyphs);
         }
-        pen
+        (pen, origins)
+    }
+
+    /// 按 `RubyRun` 的字形起笔原点与自然前进宽度，为每个带有 `text-emphasis` 的基文或普通文本字素簇
+    /// 绘制着重号（JLREQ §3.3.8）；当同侧存在非空注音层时，按 `over_shift` / `under_shift` 向外避让。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_ruby_emphasis(
+        &mut self,
+        items: &[InlineItem],
+        run: &RubyRun,
+        origins: &[f64],
+        baseline: f64,
+        vertical: bool,
+        over_shift: f64,
+        under_shift: f64,
+    ) {
+        if !items
+            .iter()
+            .any(|it| it.is_plain_text() && self.style(it.owner_elem).emphasis_mark().is_some())
+        {
+            return;
+        }
+        // 由整形结果还原每个字素簇的自然前进宽度，避免 space-around 均分空隙带偏着重号中心。
+        let mut nat_advs = vec![0.0_f64; items.len()];
+        for (sub, shaped) in &run.shaped {
+            let shape_vert = vertical && sub.upright;
+            let advs = distribute_glyph_advances(
+                |pos| items[sub.item_indices[pos]].paint_owner(),
+                &shaped.glyphs,
+                &sub.local_ranges,
+                false,
+                shape_vert,
+            );
+            for (&li, adv) in sub.item_indices.iter().zip(advs) {
+                if li < nat_advs.len() {
+                    nat_advs[li] = adv;
+                }
+            }
+        }
+        for (i, it) in items.iter().enumerate().take(origins.len()) {
+            if !it.is_plain_text() {
+                continue;
+            }
+            let style = self.style(it.owner_elem);
+            if style.emphasis_mark().is_none() {
+                continue;
+            }
+            let under = if vertical {
+                style.emphasis_left
+            } else {
+                style.emphasis_under
+            };
+            let shift = if under { under_shift } else { over_shift };
+            let metrics = self.resolve_font_metrics(style);
+            let box_cross = metrics.line_height_normal;
+            let nat = if nat_advs[i] > 0.0 {
+                nat_advs[i]
+            } else {
+                run.advances.get(i).copied().unwrap_or(0.0)
+            };
+            let rect = if vertical {
+                Rect {
+                    x: baseline - box_cross / 2.0,
+                    y: origins[i],
+                    width: box_cross,
+                    height: nat,
+                }
+            } else {
+                Rect {
+                    x: origins[i],
+                    y: baseline - metrics.ascent,
+                    width: nat,
+                    height: box_cross,
+                }
+            };
+            self.paint_emphasis_with_offset(it, rect, vertical, shift);
+        }
+    }
+
+    /// 记录注音轨道的父 `<rtc>` 盒以及合并复合柱内次级 `<rt>` 元素的盒边界。
+    pub(super) fn record_annotation_extra_bounds(
+        &self,
+        ann_id: NodeId,
+        ann_rect: Rect,
+        vis_items: &[InlineItem],
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) {
+        if let Some(parent_rtc) = self
+            .dom
+            .node(ann_id)
+            .parent
+            .filter(|&p| self.dom.tag_name(p) == Some("rtc"))
+        {
+            record_inline_bound(inline_elem_bounds, parent_rtc, ann_rect);
+        }
+        for it in vis_items {
+            if it.owner_elem == ann_id || self.dom.tag_name(it.owner_elem).is_none() {
+                continue;
+            }
+            if self.style(it.owner_elem).display == Display::RubyText {
+                if let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = it.payload
+                {
+                    if let Some(r) = self
+                        .text_clusters
+                        .get(&text_node_id)
+                        .and_then(|tc| tc.rects.get(cluster_idx))
+                        .and_then(|v| v.last())
+                        .copied()
+                    {
+                        record_inline_bound(inline_elem_bounds, it.owner_elem, r);
+                        if let Some(parent_rtc) = self
+                            .dom
+                            .node(it.owner_elem)
+                            .parent
+                            .filter(|&p| self.dom.tag_name(p) == Some("rtc"))
+                        {
+                            record_inline_bound(inline_elem_bounds, parent_rtc, r);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 以实际文本节点归属绘制命令，避免共享整形结果时丢失内嵌 span 的颜色和变换。
@@ -343,6 +500,7 @@ impl<'a> LayoutContext<'a> {
         item: &InlineItem,
         family: &str,
         baseline: f64,
+        line_top: Option<f64>,
         glyphs: Vec<PositionedGlyph>,
     ) {
         if glyphs.is_empty() {
@@ -363,7 +521,153 @@ impl<'a> LayoutContext<'a> {
                 source: style.glyph_paint().source,
             },
         );
-        self.display_items.record_horizontal(paint_start, 0.);
+        let local_baseline = line_top.map_or(0.0, |top| baseline - top);
+        self.display_items
+            .record_horizontal(paint_start, local_baseline);
+    }
+
+    /// 横排放置单条注音轨道（主 `<rt>` 或副 `<rtc>`），返回 `(轨道盒矩形, 轨道基线, 注音 em 盒, 着重号外推高度)`。
+    #[allow(clippy::too_many_arguments)]
+    fn place_horizontal_annotation_track(
+        &mut self,
+        ruby_elem: NodeId,
+        base_items: &[InlineItem],
+        ann_id: NodeId,
+        ann_items: &[InlineItem],
+        ann_run: &RubyRun,
+        col_start_x: f64,
+        col_size: f64,
+        text_top_y: f64,
+        geom: LineGeom,
+        base_metrics: FontMetrics,
+        under: bool,
+        stacked_from: Option<(f64, VExtent)>,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> (Rect, f64, VExtent, f64) {
+        let ann_style = self.style(ann_id).clone();
+        let ann_metrics = self.resolve_font_metrics(&ann_style);
+        let vis = visible_ruby_text(ann_items);
+        let ann_em = self.ruby_run_extent(vis, ann_id);
+
+        let (ann_y, ann_h, ann_baseline) = if let Some((prev_baseline, prev_em)) = stacked_from {
+            let baseline = if under {
+                prev_baseline + prev_em.descent + ann_em.ascent
+            } else {
+                prev_baseline - prev_em.ascent - ann_em.descent
+            };
+            if ann_items.is_empty() {
+                (baseline, 0.0, baseline)
+            } else {
+                (
+                    baseline - ann_metrics.ascent,
+                    ann_metrics.line_height_normal,
+                    baseline,
+                )
+            }
+        } else if let Some(baseline) = geom.under_rt_baseline.filter(|_| under) {
+            if ann_items.is_empty() {
+                (baseline, 0.0, baseline)
+            } else {
+                (
+                    baseline - ann_metrics.ascent,
+                    ann_metrics.line_height_normal,
+                    baseline,
+                )
+            }
+        } else if !under {
+            // 上置注音的 em 下沿紧贴基文 em 上沿；同行上置注音共用一条基线（见 `annotation_overflow`）。
+            let baseline = geom.over_rt_baseline.unwrap_or_else(|| {
+                let base = self.ruby_run_extent(base_items, ruby_elem);
+                geom.baseline - base.ascent - ann_em.descent
+            });
+            if ann_items.is_empty() {
+                (baseline, 0.0, baseline)
+            } else {
+                (
+                    baseline - ann_metrics.ascent,
+                    ann_metrics.line_height_normal,
+                    baseline,
+                )
+            }
+        } else {
+            let (y, h) = horizontal_rt_vertical_span(
+                text_top_y,
+                base_metrics,
+                ann_metrics,
+                ann_items.is_empty(),
+                true,
+            );
+            let baseline = if ann_items.is_empty() {
+                y
+            } else {
+                y + ann_metrics.ascent
+            };
+            (y, h, baseline)
+        };
+
+        let ann_y = snap_layout_unit(ann_y);
+        let ann_h = snap_layout_unit(ann_h);
+        let ann_x0 = snap_layout_unit(col_start_x);
+        let ann_x1 = snap_layout_unit(col_start_x + col_size);
+        // 断行处的注音空格在行尾和下行行首各有一个零宽光标矩形。
+        for (boundary, x) in [(ann_items.first(), ann_x0), (ann_items.last(), ann_x1)] {
+            if let Some(InlineItem {
+                payload:
+                    InlinePayload::Text {
+                        text_node_id,
+                        cluster_idx,
+                        is_space: true,
+                        ..
+                    },
+                ..
+            }) = boundary
+            {
+                if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
+                    tc.rects[*cluster_idx].push(Rect {
+                        x,
+                        y: ann_y,
+                        width: 0.0,
+                        height: ann_h,
+                    });
+                }
+            }
+        }
+        self.place_ruby_run_on_line(
+            vis,
+            ann_run,
+            col_start_x,
+            ann_y + ann_metrics.ascent,
+            Some(geom.top),
+            false,
+            inline_elem_bounds,
+        );
+        let rect = Rect {
+            x: ann_x0,
+            y: ann_y,
+            width: snap_layout_unit((ann_x1 - ann_x0).max(0.0)),
+            height: ann_h,
+        };
+        record_inline_bound(inline_elem_bounds, ann_id, rect);
+        self.record_annotation_extra_bounds(ann_id, rect, vis, inline_elem_bounds);
+
+        // 着重号外推高度与 `annotation_overflow.rs` 中 `rt_height` 对齐；空注音不产生外推。
+        let shift = if vis.is_empty() {
+            0.0
+        } else {
+            let em_h = ann_em.ascent + ann_em.descent;
+            if stacked_from.is_some() {
+                em_h
+            } else {
+                let base_em = self.ruby_run_extent(base_items, ruby_elem);
+                let actual = if under {
+                    (ann_baseline + ann_em.descent) - (geom.baseline + base_em.descent)
+                } else {
+                    (geom.baseline - base_em.ascent) - (ann_baseline - ann_em.ascent)
+                };
+                actual.max(em_h)
+            }
+        };
+        (rect, ann_baseline, ann_em, shift)
     }
 
     pub(super) fn place_ruby_column_horizontal(
@@ -380,6 +684,8 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem,
             rt_items,
+            rtc_elem,
+            rtc_items,
             ..
         } = &item.payload
         else {
@@ -389,13 +695,15 @@ impl<'a> LayoutContext<'a> {
         let text_top_y = snap_layout_unit(geom.baseline - base_metrics.ascent);
         let base_h = snap_layout_unit(base_metrics.line_height_normal);
         let col_start_x = cursor_x - m.start_overhang;
+        let base_baseline = text_top_y + base_metrics.ascent;
 
         // 放置基文字素簇。
-        self.place_ruby_run(
+        let (_, base_origins) = self.place_ruby_run_on_line(
             base_items,
             &m.base,
             col_start_x,
-            text_top_y + base_metrics.ascent,
+            base_baseline,
+            Some(geom.top),
             false,
             inline_elem_bounds,
         );
@@ -436,7 +744,7 @@ impl<'a> LayoutContext<'a> {
                                 child,
                                 Rect {
                                     x: ruby_x1,
-                                    y: text_top_y + base_metrics.ascent - metrics.ascent,
+                                    y: base_baseline - metrics.ascent,
                                     width: 0.,
                                     height: metrics.ascent + metrics.descent,
                                 },
@@ -447,108 +755,109 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        // 放置 `<rt>` 盒与其注音字素簇。
+
+        let (rt_under, rtc_side) = self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+        let mut over_shift = 0.0_f64;
+        let mut under_shift = 0.0_f64;
+
+        // 放置主 `<rt>` 盒与其注音字素簇。
         let mut rt_rect = None;
+        let mut rt_layer: Option<(f64, VExtent)> = None;
         if let Some(rt_id) = rt_elem {
-            let rt_style = self.style(*rt_id).clone();
-            let rt_metrics = self.resolve_font_metrics(&rt_style);
-            let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
-            let (rt_y, rt_h) = if let Some(baseline) = geom.under_rt_baseline.filter(|_| under) {
-                if rt_items.is_empty() {
-                    (baseline, 0.0)
-                } else {
-                    (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
-                }
-            } else if !under {
-                // 上置注音的 em 下沿紧贴基文 em 上沿；两者都按实际排字片段的字号合并，
-                // 与行间避让（`line_annotations`）使用同一组 em 盒。
-                // 同行上置注音共用一条基线（基文 em 盒与注音 em 盒分别取全行并集，见
-                // `annotation_overflow`）；没有行级结果时按本柱计算。
-                let baseline = geom.over_rt_baseline.unwrap_or_else(|| {
-                    let base = self.ruby_run_extent(base_items, *ruby_elem);
-                    let rt = self.ruby_run_extent(rt_items, *rt_id);
-                    geom.baseline - base.ascent - rt.descent
-                });
-                if rt_items.is_empty() {
-                    (baseline, 0.0)
-                } else {
-                    (baseline - rt_metrics.ascent, rt_metrics.line_height_normal)
-                }
-            } else {
-                horizontal_rt_vertical_span(
-                    text_top_y,
-                    base_metrics,
-                    rt_metrics,
-                    rt_items.is_empty(),
-                    under,
-                )
-            };
-            let rt_y = snap_layout_unit(rt_y);
-            let rt_h = snap_layout_unit(rt_h);
-            let rt_x0 = snap_layout_unit(col_start_x);
-            let rt_x1 = snap_layout_unit(col_start_x + m.col_size);
-            // 断行处的注音空格在行尾和下行行首各有一个零宽光标矩形。
-            for (boundary, x) in [(rt_items.first(), rt_x0), (rt_items.last(), rt_x1)] {
-                if let Some(InlineItem {
-                    payload:
-                        InlinePayload::Text {
-                            text_node_id,
-                            cluster_idx,
-                            is_space: true,
-                            ..
-                        },
-                    ..
-                }) = boundary
-                {
-                    if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
-                        tc.rects[*cluster_idx].push(Rect {
-                            x,
-                            y: rt_y,
-                            width: 0.0,
-                            height: rt_h,
-                        });
-                    }
-                }
-            }
-            self.place_ruby_run(
-                visible_ruby_text(rt_items),
+            let (rect, bl, em, shift) = self.place_horizontal_annotation_track(
+                *ruby_elem,
+                base_items,
+                *rt_id,
+                rt_items,
                 &m.rt,
                 col_start_x,
-                rt_y + rt_metrics.ascent,
-                false,
+                m.col_size,
+                text_top_y,
+                geom,
+                base_metrics,
+                rt_under,
+                None,
                 inline_elem_bounds,
             );
-            let rect = Rect {
-                x: rt_x0,
-                y: rt_y,
-                width: snap_layout_unit((rt_x1 - rt_x0).max(0.0)),
-                height: rt_h,
-            };
-            record_inline_bound(inline_elem_bounds, *rt_id, rect);
             rt_rect = Some(rect);
+            if !visible_ruby_text(rt_items).is_empty() {
+                rt_layer = Some((bl, em));
+                if rt_under {
+                    under_shift += shift;
+                } else {
+                    over_shift += shift;
+                }
+            }
         }
+
+        // 放置副 `<rtc>` 盒与其注音字素簇（默认对侧；显式同侧时向外叠放第二层）。
+        let mut rtc_rect = None;
+        if let (Some(rtc_id), Some((rtc_under, stacked_same_side))) = (rtc_elem, rtc_side) {
+            let stacked_from = rt_layer.filter(|_| stacked_same_side);
+            let (rect, _, _, shift) = self.place_horizontal_annotation_track(
+                *ruby_elem,
+                base_items,
+                *rtc_id,
+                rtc_items,
+                &m.rtc,
+                col_start_x,
+                m.col_size,
+                text_top_y,
+                geom,
+                base_metrics,
+                rtc_under,
+                stacked_from,
+                inline_elem_bounds,
+            );
+            rtc_rect = Some(rect);
+            if rtc_under {
+                under_shift += shift;
+            } else {
+                over_shift += shift;
+            }
+        }
+
+        // JLREQ §3.3.8：为基文绘制着重号，与同侧注音自动分层外推避让。
+        self.paint_ruby_emphasis(
+            base_items,
+            &m.base,
+            &base_origins,
+            base_baseline,
+            false,
+            over_shift,
+            under_shift,
+        );
+
         if let Some(parent) = self.dom.node(*ruby_elem).parent {
             self.record_ruby_ancestors(
                 parent,
                 ruby_rect,
-                self.ruby_descendant_rect(*ruby_elem, ruby_rect, rt_rect),
-                Some(text_top_y + base_metrics.ascent),
+                self.ruby_descendant_rect(*ruby_elem, ruby_rect, rt_rect, rtc_rect),
+                Some(base_baseline),
                 inline_elem_bounds,
             );
         }
     }
 
     /// 外层被裁剪的行内盒从 `<ruby>` 这一层得到的片段并集：ruby 有盒片段时只有该片段；
-    /// 被裁剪时为基文片段并集（`ruby_rect`）与注音片段。
+    /// 被裁剪时为基文片段并集（`ruby_rect`）与主/副注音片段。
     pub(super) fn ruby_descendant_rect(
         &self,
         ruby: NodeId,
         ruby_rect: Rect,
         rt_rect: Option<Rect>,
+        rtc_rect: Option<Rect>,
     ) -> Rect {
-        match rt_rect {
-            Some(rt) if !self.inline_has_box_fragment(ruby) => union_rect(ruby_rect, rt),
-            _ => ruby_rect,
+        if self.inline_has_box_fragment(ruby) {
+            return ruby_rect;
         }
+        let mut out = ruby_rect;
+        if let Some(rt) = rt_rect {
+            out = union_rect(out, rt);
+        }
+        if let Some(rtc) = rtc_rect {
+            out = union_rect(out, rtc);
+        }
+        out
     }
 }

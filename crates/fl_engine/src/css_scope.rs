@@ -36,10 +36,14 @@ pub(super) struct ScopeRule {
 }
 
 /// 宽容选择器列表：逐项解析，丢弃非法项。
-fn forgiving_list(text: &str, nest_parent: Option<&[Complex]>) -> Vec<Complex> {
+fn forgiving_list(
+    text: &str,
+    nest_parent: Option<&[Complex]>,
+    namespaces: &[String],
+) -> Vec<Complex> {
     fl_selectors::parse::split_top_level_commas(text)
         .into_iter()
-        .filter_map(|part| parse_rule_selectors(part.trim(), nest_parent))
+        .filter_map(|part| parse_rule_selectors(part.trim(), nest_parent, namespaces))
         .flatten()
         .collect()
 }
@@ -50,6 +54,7 @@ impl ScopeRule {
     pub(super) fn parse(
         prelude: &str,
         nest_parent: Option<&[Complex]>,
+        namespaces: &[String],
         implicit_root: Option<NodeId>,
         parent: Option<usize>,
     ) -> Option<Self> {
@@ -66,7 +71,7 @@ impl ScopeRule {
             _ => return None,
         };
         let start = match start {
-            Some(s) => ScopeStart::Selectors(forgiving_list(&s, nest_parent)),
+            Some(s) => ScopeStart::Selectors(forgiving_list(&s, nest_parent, namespaces)),
             None => match nest_parent {
                 Some(p) => ScopeStart::Selectors(p.to_vec()),
                 None => ScopeStart::Implicit(implicit_root),
@@ -74,7 +79,7 @@ impl ScopeRule {
         };
         Some(ScopeRule {
             start,
-            end: end.map(|e| forgiving_list(&e, None)),
+            end: end.map(|e| forgiving_list(&e, None, namespaces)),
             parent,
         })
     }
@@ -111,15 +116,15 @@ fn where_scope() -> Vec<Complex> {
 
 /// 作用域内样式规则的选择器：逐项判断，不提到 `:scope` / `&` 的项隐式加 `:where(:scope)` 前缀。
 /// 列表任一项非法则整条规则失效。
-pub(super) fn parse_scoped_selectors(text: &str) -> Option<Vec<Complex>> {
+pub(super) fn parse_scoped_selectors(text: &str, namespaces: &[String]) -> Option<Vec<Complex>> {
     let anchor = where_scope();
     let mut out = Vec::new();
     for part in fl_selectors::parse::split_top_level_commas(text) {
         let part = part.trim();
-        match parse_rule_selectors(part, None) {
+        match parse_rule_selectors(part, None, namespaces) {
             Some(list) if list.iter().all(mentions_scope) => out.extend(list),
             // 不提到作用域根（或以组合器开头）：作为相对选择器接到 `:where(:scope)` 后面。
-            _ => out.extend(parse_rule_selectors(part, Some(&anchor))?),
+            _ => out.extend(parse_rule_selectors(part, Some(&anchor), namespaces)?),
         }
     }
     (!out.is_empty()).then_some(out)

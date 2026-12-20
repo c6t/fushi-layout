@@ -20,6 +20,8 @@ use crate::nth::Nth;
 pub struct ParseOptions<'a> {
     /// CSS 嵌套的父规则选择器列表（见模块文档）。
     pub nest_parent: Option<&'a [Complex]>,
+    /// 当前样式表通过 `@namespace <prefix> <url|string>;` 声明的命名空间前缀（CSS Namespaces 3）。
+    pub namespaces: &'a [String],
 }
 
 /// 解析失败（DOM 查询据此抛 `SyntaxError`）。
@@ -300,12 +302,14 @@ impl Parser<'_> {
         };
         if cur.peek() == Some('|') && cur.peek_at(1) != Some('=') {
             cur.bump();
-            if first.is_some() {
-                // 未用 @namespace 声明的前缀：Blink 视为非法。
-                cur.pos = start;
-                return err("未声明的命名空间前缀");
+            if let Some(prefix) = first {
+                if !self.opts.namespaces.iter().any(|ns| ns == &prefix) {
+                    // 未用 @namespace 声明的前缀：Blink 视为非法。
+                    cur.pos = start;
+                    return err("未声明的命名空间前缀");
+                }
             }
-            // `*|x`：任意命名空间。
+            // `*|x` 或已声明的 `prefix|x`。
             self.type_name(cur, c)?;
             return Ok(true);
         }
@@ -339,11 +343,19 @@ impl Parser<'_> {
         } else if cur.peek() == Some('|') && cur.peek_at(1) != Some('=') {
             cur.bump();
         }
-        let Some(raw_name) = cur.try_ident() else {
+        let Some(mut raw_name) = cur.try_ident() else {
             return err("属性选择器缺少属性名");
         };
         if cur.peek() == Some('|') && cur.peek_at(1) != Some('=') {
-            return err("未声明的命名空间前缀");
+            let prefix = raw_name;
+            if !self.opts.namespaces.iter().any(|ns| ns == &prefix) {
+                return err("未声明的命名空间前缀");
+            }
+            cur.bump();
+            let Some(local) = cur.try_ident() else {
+                return err("命名空间前缀后缺少属性名");
+            };
+            raw_name = format!("{prefix}:{local}");
         }
         cur.skip_ws();
         let op = match (cur.peek(), cur.peek_at(1)) {
@@ -819,6 +831,7 @@ mod tests {
         let parent = css(".card").unwrap();
         let opts = ParseOptions {
             nest_parent: Some(&parent),
+            namespaces: &[],
         };
         let a = parse_selector_list("> p", &opts).unwrap();
         assert_eq!(a[0].parts.len(), 2);
@@ -828,5 +841,25 @@ mod tests {
         let c = parse_selector_list("p", &opts).unwrap();
         assert_eq!(c[0].parts[1].0, Combinator::Descendant);
         assert_eq!(c[0].specificity, crate::ast::Specificity(0, 1, 1));
+    }
+
+    #[test]
+    fn declared_namespace_prefix_parses_attribute_and_type_selectors() {
+        let ns = [String::from("epub")];
+        let opts = ParseOptions {
+            nest_parent: None,
+            namespaces: &ns,
+        };
+        let attr = parse_selector_list(r#"div[epub|type="chapter"]"#, &opts).unwrap();
+        assert_eq!(attr[0].parts[0].1.attrs[0].name, "epub:type");
+        assert_eq!(attr[0].parts[0].1.attrs[0].value, "chapter");
+        let exists = parse_selector_list("[epub|type]", &opts).unwrap();
+        assert_eq!(exists[0].parts[0].1.attrs[0].name, "epub:type");
+        assert!(parse_selector_list("epub|section", &opts).is_ok());
+        // 未声明前缀仍报错。
+        assert!(parse_selector_list(r#"div[other|type="chapter"]"#, &opts).is_err());
+        assert!(
+            parse_selector_list(r#"div[epub|type="chapter"]"#, &ParseOptions::default()).is_err()
+        );
     }
 }
