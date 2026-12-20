@@ -197,6 +197,9 @@ jobs:
       - name: ratchet 守卫（引擎接入前用基线自检格式）
         if: steps.unit.outputs.run == 'true'
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
+      - name: 关键 L2 / L3 回归清单校验（G7）
+        if: steps.unit.outputs.run == 'true'
+        run: cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
       - name: 登记工作单元已绿（供本机门分摊跳过）
         if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
         shell: bash
@@ -1285,6 +1288,18 @@ jobs:
           FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored
           "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
+      - name: 关键 L2 / L3 回归守卫（G7，回退或漏跑均阻断）
+        if: steps.unit.outputs.run == 'true'
+        run: |
+          crit_status=0
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" critical check \
+            conformance/critical_regressions.toml conformance/out/engine-checks.json \
+            --json-out conformance/out/engine-critical.json \
+            --markdown-out conformance/out/engine-critical.md || crit_status=$?
+          if [ -f conformance/out/engine-critical.md ]; then
+            cat conformance/out/engine-critical.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$crit_status"
       - name: L1 差异摘要（供主线建单，PR 上演练）
         id: l1
         if: steps.unit.outputs.run == 'true'
@@ -1315,6 +1330,7 @@ jobs:
           name: engine-conformance
           path: |
             conformance/out/engine-summary.md
+            conformance/out/engine-critical.md
             conformance/out/engine-*.json
             conformance/out/engine*/**/*.diff
             conformance/out/engine*/**/*.pixel.json

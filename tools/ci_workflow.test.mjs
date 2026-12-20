@@ -8,6 +8,7 @@ import { PR_UNITS, UNIT_SCHEME } from './unit_status.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CI_YML = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+const CODEOWNERS = readFileSync(resolve(REPO_ROOT, '.github/CODEOWNERS'), 'utf8');
 
 test('ci.yml 彻底不派发到 self-hosted runner', () => {
   const runsOnLines = CI_YML.split(/\r?\n/).filter((l) => /^\s+runs-on:/.test(l));
@@ -73,4 +74,11 @@ test('ci.yml 的 READ_ONLY 表达式不得使用会落入空串假值的 `&& \'\
   for (const line of readOnlyLines) {
     assert.ok(line.includes("&& '--read-only' || ''"), `READ_ONLY 写法须为 !<cond> && '--read-only' || ''：${line.trim()}`);
   }
+});
+
+test('G7：CODEOWNERS 保护关键回归清单，ci.yml 接入清单校验与阻断守卫', () => {
+  assert.match(CODEOWNERS, /^\/conformance\/critical_regressions\.toml\s+@\S+/m, 'CODEOWNERS 缺少 critical_regressions.toml 评审保护');
+  assert.ok(CI_YML.includes('critical validate conformance/critical_regressions.toml'), 'ci.yml rust job 缺少 critical validate');
+  assert.ok(CI_YML.includes('critical check'), 'ci.yml reference job 缺少 critical check 阻断守卫');
+  assert.ok(CI_YML.includes('conformance/critical_regressions.toml'), 'ci.yml 缺少关键清单路径');
 });

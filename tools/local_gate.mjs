@@ -509,6 +509,7 @@ sync_fonts
 cargo test
 cargo run -q -p fl_conformance -- coverage conformance
 cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
+cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
 `;
   }
 
@@ -618,6 +619,8 @@ FL_ENGINE="$CARGO_TARGET_DIR/release/fl-engine" node --test conformance/hosts/fu
 FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \\
   cargo test --release --locked -p fl_engine -- --ignored
 "$CARGO_TARGET_DIR/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
+"$CARGO_TARGET_DIR/release/fl-conformance" critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \\
+  --json-out conformance/out/engine-critical.json --markdown-out conformance/out/engine-critical.md
 node crates/fl_engine/scripts/conformance_report.mjs conformance/out conformance/out/engine-l1-issues.json
 `;
   }
