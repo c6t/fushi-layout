@@ -24,13 +24,17 @@ use super::{
     line_indent, trim_trailing_spaces, CollapsedMark, InlineItem, InlinePayload, LayoutContext,
     LineInfo, NodeId, ParagraphContext,
 };
-use crate::style::{ComputedStyle, TextAlign, TextWrapStyle, WhiteSpace};
+use crate::style::{ComputedStyle, HyphenateLimitLast, TextAlign, TextWrapStyle, WhiteSpace};
 use crate::text::{shape_run, ShapeOptions};
 
 /// Blink `kMaxLinesForBalance`（`score_line_break_context.h`）。
 const MAX_LINES_FOR_BALANCE: usize = 6;
+/// `Exact` 模式下 `balance` 支持的最大平衡行数。
+const MAX_LINES_FOR_BALANCE_EXACT: usize = 16;
 /// Blink `kMaxLinesForOptimal`：pretty 只对段落末尾这么多行打分。
 const MAX_LINES_FOR_OPTIMAL: usize = 4;
+/// `Exact` 模式下 `pretty` 与两端对齐全段最优打分的最大窗口行数。
+const MAX_LINES_FOR_OPTIMAL_EXACT: usize = 64;
 /// Blink `ScoreLineBreaker::kScoreInfinity`。
 const SCORE_INFINITY: f32 = f32::MAX;
 /// Blink `ScoreLineBreaker::kScoreOverfull`。
@@ -45,6 +49,8 @@ const SHORT_LINE_DENOMINATOR: i64 = 3;
 const NUM_LAST_HYPHENATED_LINES: usize = 2;
 /// Blink `Optimize` 的 `kMinCandidates`（不含首尾两个哨兵）。
 const MIN_CANDIDATES: usize = 3;
+/// `Exact` 模式下的最小内部候选断点数（允许对较短的两行段落与连字符限制求优）。
+const MIN_CANDIDATES_EXACT: usize = 2;
 
 /// 贪心断行的旁路记录（`compute_line_breaks_ext` 填写）。
 #[derive(Debug, Default)]
@@ -98,6 +104,10 @@ struct Score {
     score: f32,
     prev: usize,
     line_index: usize,
+    /// 截至当前候选断点已连续以连字符结尾的行数（用于 `hyphenate-limit-lines`）。
+    consecutive_hyphens: u16,
+    /// 截至当前候选断点的最优路径中是否存在超宽溢出行。
+    overfull: bool,
 }
 
 /// 行内尺寸换成 LayoutUnit 原始值（1/64 px）。
@@ -110,19 +120,28 @@ fn lu_to_f32(raw: i64) -> f32 {
     raw as f32 / 64.0
 }
 
-/// 按强制断行把行切成段落（Blink `LineInfo::IsEndParagraph`），返回各段的行下标区间。
-fn paragraph_ranges(lines: &[LineInfo], items: &[InlineItem]) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for (i, line) in lines.iter().enumerate() {
-        let forced =
-            line.range.end > line.range.start && items[line.range.end - 1].is_forced_break();
-        if forced || i + 1 == lines.len() {
-            out.push(start..i + 1);
-            start = i + 1;
+/// 按强制断行、已拆分的 ruby 柱断行及分页续排强制行首（`resumes_line_at`）切分独立打分区间。
+impl LayoutContext<'_> {
+    fn paragraph_ranges(
+        &self,
+        container: NodeId,
+        lines: &[LineInfo],
+        items: &[InlineItem],
+    ) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let forced = line.range.end > line.range.start
+                && (items[line.range.end - 1].is_forced_break()
+                    || items[line.range.end - 1].ends_line_in_ruby()
+                    || self.resumes_line_at(container, items, line.range.end));
+            if forced || i + 1 == lines.len() {
+                out.push(start..i + 1);
+                start = i + 1;
+            }
         }
+        out
     }
-    out
 }
 
 /// 段落里是否有溢出行（Blink 在该段 `SuspendUntilEndParagraph`，不打分）。
@@ -177,8 +196,14 @@ impl LayoutContext<'_> {
     ) -> Vec<LineInfo> {
         let style = self.style(container);
         let wrap = style.text_wrap_style;
-        // `stable` 与 `auto` 一样贪心（Blink `ShouldWrapLineGreedy`）；不自动换行时只有强制断行。
-        let applies = matches!(wrap, TextWrapStyle::Balance | TextWrapStyle::Pretty)
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        // `stable` 显式退回贪心；`Exact` 模式下两端对齐段落也默认启用全段最优打分断行，
+        // 消除贪心断行引发的松散字距“河流效应”，常规 `text-align: start` + `auto` 保持不变。
+        let exact_justify_optimal =
+            exact && style.text_align == TextAlign::Justify && wrap != TextWrapStyle::Stable;
+        let applies = (matches!(wrap, TextWrapStyle::Balance | TextWrapStyle::Pretty)
+            || exact_justify_optimal)
             && width.is_finite()
             && !matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
         // 二分平衡要在未拆分的 ruby 柱上以不同宽度重新断行，先留一份原始行内项与折叠标记。
@@ -201,15 +226,23 @@ impl LayoutContext<'_> {
             false,
             Some(&mut probe),
         );
-        let score_disabled = self.score_line_break_disabled(style, items);
-        let paragraphs = paragraph_ranges(&greedy, items);
+        let score_disabled = self.score_line_break_disabled(style, items, exact);
+        let paragraphs = self.paragraph_ranges(container, &greedy, items);
 
         if wrap == TextWrapStyle::Balance {
-            // `LineBreakStrategy::Balance`：先在首段试打分平衡。
+            let max_lines_for_balance = if exact {
+                MAX_LINES_FOR_BALANCE_EXACT
+            } else {
+                MAX_LINES_FOR_BALANCE
+            };
+            // `LineBreakStrategy::Balance`：先在首段试打分平衡（若首段以分页续排点结尾则跳过前导区）。
             let first = paragraphs[0].clone();
+            let ends_at_resume =
+                self.resumes_line_at(container, items, greedy[first.end - 1].range.end);
             if !score_disabled
+                && !ends_at_resume
                 && first.len() > 1
-                && first.len() <= MAX_LINES_FOR_BALANCE
+                && first.len() <= max_lines_for_balance
                 && !paragraph_overflowed(&probe, &greedy[first.clone()])
             {
                 if let Some(balanced) = self.score_line_breaks(
@@ -222,15 +255,17 @@ impl LayoutContext<'_> {
                     first.start,
                     vertical,
                     true,
+                    exact,
                 ) {
                     let mut lines = greedy;
                     lines[first].clone_from_slice(&balanced);
                     return lines;
                 }
             }
-            // 再试二分：只支持单个布局机会、没有强制断行与溢出的整块内容。
+            // 再试二分：只支持单个布局机会、没有强制断行、分页续排点与溢出的整块内容。
             let bisect_disabled = float_band.is_some()
                 || !probe.overflow_starts.is_empty()
+                || self.tracks.forced_line_starts.contains_key(&container)
                 || items.iter().any(InlineItem::is_forced_break);
             if bisect_disabled {
                 return greedy;
@@ -247,6 +282,7 @@ impl LayoutContext<'_> {
                 text,
                 width,
                 vertical,
+                max_lines_for_balance,
             ) else {
                 return greedy;
             };
@@ -265,40 +301,65 @@ impl LayoutContext<'_> {
             );
         }
 
-        // pretty：逐段对末尾至多 4 行打分。
+        // `pretty`（以及 `Exact` 模式下的两端对齐段落）：逐段求全段/末尾窗口的最优断点。
         if score_disabled {
             return greedy;
         }
-        let mut lines = greedy.clone();
+        let max_optimal = if exact {
+            MAX_LINES_FOR_OPTIMAL_EXACT
+        } else {
+            MAX_LINES_FOR_OPTIMAL
+        };
+        let mut lines = Vec::with_capacity(greedy.len());
         for para in &paragraphs {
-            if paragraph_overflowed(&probe, &greedy[para.clone()]) {
+            // 分页续排记号之前的前导区间只用于推进胶片带前导区，保持原贪心断点不变。
+            if self.resumes_line_at(container, items, greedy[para.end - 1].range.end)
+                || paragraph_overflowed(&probe, &greedy[para.clone()])
+            {
+                lines.extend_from_slice(&greedy[para.clone()]);
                 continue;
             }
-            let start = para
-                .end
-                .saturating_sub(MAX_LINES_FOR_OPTIMAL)
-                .max(para.start);
+            let start = para.end.saturating_sub(max_optimal).max(para.start);
             let window = &greedy[start..para.end];
             if window.len() <= 1
-                || !self.should_optimize(style, items, window, &probe, width, vertical)
+                || (!exact && !self.should_optimize(style, items, window, &probe, width, vertical))
             {
+                lines.extend_from_slice(&greedy[para.clone()]);
                 continue;
             }
+            let window_start = lines.len() + (start - para.start);
             if let Some(optimal) = self.score_line_breaks(
-                style, items, window, &probe, width, float_band, start, vertical, false,
+                style,
+                items,
+                window,
+                &probe,
+                width,
+                float_band,
+                window_start,
+                vertical,
+                false,
+                exact,
             ) {
-                lines[start..para.end].clone_from_slice(&optimal);
+                lines.extend_from_slice(&greedy[para.start..start]);
+                lines.extend(optimal);
+            } else {
+                lines.extend_from_slice(&greedy[para.clone()]);
             }
         }
         lines
     }
 
     /// Blink `InlineNode::IsScoreLineBreakDisabled` 与 `LineBreaker::ShouldDisableScoreLineBreak`
-    /// 中与内容有关的条件：ruby（`kOpenRubyColumn`）、保留的制表符、`break-spaces`。
-    fn score_line_break_disabled(&self, style: &ComputedStyle, items: &[InlineItem]) -> bool {
+    /// 中与内容有关的条件：`Exact` 模式下放开 `<ruby>` 柱，仅对保留制表符与 `break-spaces` 禁用。
+    fn score_line_break_disabled(
+        &self,
+        style: &ComputedStyle,
+        items: &[InlineItem],
+        exact: bool,
+    ) -> bool {
         style.white_space == WhiteSpace::BreakSpaces
             || items.iter().any(|item| {
-                matches!(item.payload, InlinePayload::RubyColumn { .. })
+                (!exact && matches!(item.payload, InlinePayload::RubyColumn { .. }))
                     || item.shaped_text.contains('\t')
                     || self.style(item.owner_elem).white_space == WhiteSpace::BreakSpaces
             })
@@ -528,6 +589,7 @@ impl LayoutContext<'_> {
         window_start: usize,
         vertical: bool,
         balanced: bool,
+        exact: bool,
     ) -> Option<Vec<LineInfo>> {
         let s = window[0].range.start;
         let e = window[window.len() - 1].range.end;
@@ -554,12 +616,19 @@ impl LayoutContext<'_> {
         }
 
         // `SetupParameters`：与 Minikin `computePenalties()` 相同的启发式参数。缩放为 1。
+        // `Exact` 模式下两端对齐允许在必要时增减行数，给予行罚分以避免无谓拉长行数，
+        // 同时保持同行数方案间的相对排序完全不变。
         let zoom = 1.0_f32;
         let default_width = lu_to_f32(lu(float_band.unwrap_or(width)).max(0));
         let width_times_font_size = default_width * style.font_size as f32 / zoom;
         let justified = style.text_align == TextAlign::Justify;
         let (hyphen_penalty, line_penalty) = if justified {
-            (width_times_font_size / 2.0, 0.0)
+            let line = if exact {
+                width_times_font_size * 4.0
+            } else {
+                0.0
+            };
+            (width_times_font_size / 2.0, line)
         } else {
             let hyphen = width_times_font_size * 2.0;
             (hyphen, hyphen * 2.0)
@@ -644,7 +713,12 @@ impl LayoutContext<'_> {
             e,
             window[window.len() - 1].hyphen_owner,
         ));
-        if candidates.len() < MIN_CANDIDATES + 2 {
+        let min_candidates = if exact {
+            MIN_CANDIDATES_EXACT
+        } else {
+            MIN_CANDIDATES
+        };
+        if candidates.len() < min_candidates + 2 {
             return None;
         }
         // 提高末个断点（及其前连续的断字点）的罚分，避免末行只剩一个词。
@@ -679,6 +753,8 @@ impl LayoutContext<'_> {
             score: 0.0,
             prev: 0,
             line_index: 0,
+            consecutive_hyphens: 0,
+            overfull: false,
         }];
         let mut active = 0;
         for end in 1..n {
@@ -686,6 +762,7 @@ impl LayoutContext<'_> {
             let is_end_last_candidate = end == n - 1;
             let mut best = SCORE_INFINITY;
             let mut best_prev_index = 0;
+            let mut best_overfull = true;
             let mut last_line_index = scores[active].line_index;
             let mut available_width = available_to_fit(last_line_index);
             let mut start_edge = end_candidate.pos_if_break - lu_to_f32(available_width);
@@ -721,6 +798,37 @@ impl LayoutContext<'_> {
                 } else {
                     width_score = delta * delta / zoom;
                 }
+                // CSS Text 4 §6.3 `hyphenate-limit-lines`：限制连续连字符断行梯级，
+                // `Exact` 模式下无显式上限时也对连续断字施加递增软罚分。
+                if let Some(owner) = end_candidate.hyphen {
+                    let prev_hyphs = scores[start].consecutive_hyphens;
+                    let limit_lines = style
+                        .hyphenate
+                        .limit_lines
+                        .or(self.style(owner).hyphenate.limit_lines);
+                    if let Some(limit) = limit_lines {
+                        if limit == 0 || prev_hyphs.saturating_add(1) > limit {
+                            additional_penalty += SCORE_OVERFULL * 0.5;
+                        } else if exact && prev_hyphs >= 1 {
+                            additional_penalty += hyphen_penalty * 4.0 * f32::from(prev_hyphs);
+                        }
+                    } else if exact && prev_hyphs >= 1 {
+                        additional_penalty += hyphen_penalty * 4.0 * f32::from(prev_hyphs);
+                    }
+                }
+                // CSS Text 4 §6.4 `hyphenate-limit-last`：禁止段落倒数第二行以连字符结尾。
+                if is_end_last_candidate && start > 0 {
+                    if let Some(prev_owner) = start_candidate.hyphen {
+                        let limit_last = if style.hyphenate.limit_last != HyphenateLimitLast::None {
+                            style.hyphenate.limit_last
+                        } else {
+                            self.style(prev_owner).hyphenate.limit_last
+                        };
+                        if limit_last != HyphenateLimitLast::None {
+                            additional_penalty += SCORE_OVERFULL * 0.5;
+                        }
+                    }
+                }
                 if delta < 0.0 {
                     next_active = start + 1;
                 } else {
@@ -730,14 +838,24 @@ impl LayoutContext<'_> {
                 if score <= best {
                     best = score;
                     best_prev_index = start;
+                    best_overfull = scores[start].overfull || delta < 0.0;
                 }
             }
             active = next_active;
             let line_index = scores[best_prev_index].line_index + 1;
+            let consecutive_hyphens = if end_candidate.hyphen.is_some() {
+                scores[best_prev_index]
+                    .consecutive_hyphens
+                    .saturating_add(1)
+            } else {
+                0
+            };
             scores.push(Score {
                 score: best + end_candidate.penalty + line_penalty,
                 prev: best_prev_index,
                 line_index,
+                consecutive_hyphens,
+                overfull: best_overfull,
             });
         }
 
@@ -749,8 +867,19 @@ impl LayoutContext<'_> {
             i = scores[i].prev;
         }
         breaks.reverse();
-        // 行数与贪心不同则退回贪心（Blink 尚未支持改变行数）。
+        // 非 Exact 或 balance 保持与贪心相同的行数；Exact 下 pretty / 两端对齐允许在无溢出且
+        // 不超过 `window.len() + 1` 行时采纳最优解。
         if breaks.len() != window.len() {
+            let accept_changed = exact
+                && !balanced
+                && !breaks.is_empty()
+                && breaks.len() <= window.len() + 1
+                && !scores[n - 1].overfull
+                && scores[n - 1].score < SCORE_OVERFULL;
+            if !accept_changed {
+                return None;
+            }
+        } else if exact && !balanced && scores[n - 1].overfull {
             return None;
         }
         let mut out = Vec::with_capacity(breaks.len());
@@ -759,6 +888,9 @@ impl LayoutContext<'_> {
             let c = &candidates[b];
             while start < c.offset && items[start].is_space() {
                 start += 1;
+            }
+            if start >= c.offset {
+                return None;
             }
             out.push(LineInfo {
                 range: start..c.offset,
@@ -783,6 +915,7 @@ impl LayoutContext<'_> {
         text: &str,
         width: f64,
         vertical: bool,
+        max_lines_for_balance: usize,
     ) -> Option<f64> {
         let available = lu(width);
         if available <= 0 {
@@ -797,12 +930,12 @@ impl LayoutContext<'_> {
                 0 => u64::MAX,
                 n => chars.div_ceil(n),
             };
-            if estimated > (MAX_LINES_FOR_BALANCE * 2) as u64 {
+            if estimated > (max_lines_for_balance * 2) as u64 {
                 return None;
             }
         }
         let num_lines = greedy.len();
-        if num_lines <= 1 || num_lines > MAX_LINES_FOR_BALANCE {
+        if num_lines <= 1 || num_lines > max_lines_for_balance {
             return None;
         }
         // 下界取平均行宽的 80%；二分精度 1 CSS px（`FromFloatCeil(zoom)`）。

@@ -101,6 +101,7 @@ fn shorthand_of(key: &str) -> &'static [&'static str] {
         "border-image" => &["border-image-source"],
         "white-space" | "text-wrap" => &["white-space-collapse", "text-wrap-mode"],
         "text-emphasis" => &["text-emphasis-style"],
+        "text-spacing" => &["text-spacing-trim", "text-autospace"],
         "word-wrap" => &["overflow-wrap"],
         _ => &[],
     }
@@ -114,6 +115,7 @@ const FONT: &[&str] = &[
     "font-palette",
     "font-size",
     "font-size-adjust",
+    "-fl-font-harmonize",
     "font-stretch",
     "font-style",
     "font-variant-ligatures",
@@ -156,6 +158,7 @@ const LINE_COMMON: &[&str] = &[
     "text-decoration-style",
     "text-decoration-thickness",
     "text-justify",
+    "-fl-punctuation-style",
     "text-shadow",
     "text-transform",
     "text-underline-offset",
@@ -228,7 +231,7 @@ const FIRST_LETTER_ONLY: &[&str] = &[
 ];
 
 /// `valid_for_first_line` 独有。
-const FIRST_LINE_ONLY: &[&str] = &["ruby-position"];
+const FIRST_LINE_ONLY: &[&str] = &["ruby-position", "hanging-punctuation", "line-snap"];
 
 /// `valid_for_marker`（不含动画与过渡，它们不影响静态渲染）。
 const MARKER: &[&str] = &[
@@ -237,9 +240,15 @@ const MARKER: &[&str] = &[
     "-webkit-text-orientation",
     "content",
     "cursor",
+    "hanging-punctuation",
     "hyphens",
+    "hyphenate-character",
+    "hyphenate-limit-chars",
+    "hyphenate-limit-lines",
+    "hyphenate-limit-last",
     "letter-spacing",
     "line-height",
+    "line-snap",
     "overflow-wrap",
     "quotes",
     "tab-size",
@@ -253,6 +262,9 @@ const MARKER: &[&str] = &[
     "text-emphasis-color",
     "text-emphasis-position",
     "text-emphasis-style",
+    "text-spacing-trim",
+    "text-autospace",
+    "-fl-punctuation-style",
     "white-space-collapse",
     "text-wrap-mode",
     "text-wrap-style",
@@ -347,6 +359,7 @@ impl ComputedStyle {
         s.font_skew = line.font_skew;
         s.synthesize_style = line.synthesize_style;
         s.font_size_adjust = line.font_size_adjust;
+        s.font_harmonize = line.font_harmonize;
         s.weight_axis = line.weight_axis;
         s.line_height = line.line_height;
         s.letter_spacing = line.letter_spacing;
@@ -355,6 +368,9 @@ impl ComputedStyle {
         s.color = line.color;
         s.text_fill = line.text_fill;
         s.ruby_position = line.ruby_position;
+        s.hanging_punctuation = line.hanging_punctuation;
+        s.line_snap = line.line_snap;
+        s.punctuation_style = line.punctuation_style;
         s
     }
 }
@@ -581,5 +597,18 @@ mod tests {
         assert!(!allows(Pseudo::Selection, "font-size"));
         assert!(allows(Pseudo::Placeholder, "margin"));
         assert!(allows(Pseudo::FirstLine, "--x"));
+        assert!(allows(Pseudo::FirstLine, "hanging-punctuation"));
+        assert!(allows(Pseudo::FirstLine, "line-snap"));
+        assert!(allows(Pseudo::FirstLine, "-fl-font-harmonize"));
+        assert!(allows(Pseudo::FirstLine, "-fl-punctuation-style"));
+        assert!(!allows(Pseudo::FirstLine, "line-grid"));
+        assert!(allows(Pseudo::Marker, "hanging-punctuation"));
+        assert!(allows(Pseudo::Marker, "line-snap"));
+        assert!(allows(Pseudo::Marker, "-fl-font-harmonize"));
+        assert!(allows(Pseudo::Marker, "-fl-punctuation-style"));
+        assert!(allows(Pseudo::Marker, "hyphenate-limit-lines"));
+        assert!(allows(Pseudo::Marker, "hyphenate-limit-last"));
+        assert!(!allows(Pseudo::Marker, "line-grid"));
+        assert!(allows(Pseudo::Before, "line-grid"));
     }
 }

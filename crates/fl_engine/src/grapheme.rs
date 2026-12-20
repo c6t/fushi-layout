@@ -54,9 +54,22 @@ pub(crate) fn grapheme_boundaries(text: &str) -> Vec<usize> {
         .collect()
 }
 
+/// 返回文本首个扩展字素簇的 UTF-8 字节长度（空文本返回 0）。
+///
+/// 惰性推进到首个不被 Unicode 17.0 GB9c 禁止的边界，避免对整段文本分配边界数组。
+pub(crate) fn first_grapheme_len(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    GraphemeClusterSegmenter::new()
+        .segment_str(text)
+        .find(|&pos| pos > 0 && (pos >= text.len() || !gb9c_forbids_break(text, pos)))
+        .unwrap_or(text.len())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::grapheme_boundaries;
+    use super::{first_grapheme_len, grapheme_boundaries};
 
     fn clusters(text: &str) -> Vec<&str> {
         grapheme_boundaries(text)
@@ -82,5 +95,15 @@ mod tests {
         // 叠加符后不是 InCB 辅音（空格、拉丁字母）时照常断开。
         assert_eq!(clusters("ក្ a"), ["ក្", " ", "a"]);
         assert_eq!(clusters("😀a"), ["😀", "a"]);
+    }
+
+    #[test]
+    fn first_grapheme_len_matches_first_boundary() {
+        assert_eq!(first_grapheme_len(""), 0);
+        assert_eq!(first_grapheme_len("ab"), 1);
+        assert_eq!(first_grapheme_len("😀a"), "😀".len());
+        assert_eq!(first_grapheme_len("ស្ត្រី ក្រុម"), "ស្ត្រី".len());
+        assert_eq!(first_grapheme_len("क्षत्रिय"), "क्ष".len());
+        assert_eq!(first_grapheme_len("င်္ဂလိပ်"), "င်္ဂ".len());
     }
 }

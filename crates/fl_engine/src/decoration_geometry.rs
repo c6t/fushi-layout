@@ -89,7 +89,13 @@ impl FontFrame {
                 })
                 .filter(|&(a, d)| a > 0. && d >= 0.)
                 .unwrap_or((raw_asc, raw_desc));
-            let truncated = f64::from((size as f32 * 100.).floor()) / 100.;
+            let truncated = if crate::glyph_metrics::backend()
+                == crate::glyph_metrics::GlyphMetricsBackend::Exact
+            {
+                size
+            } else {
+                f64::from((size as f32 * 100.).floor()) / 100.
+            };
             let em = snap_layout_unit(truncated);
             if a + d > 0. {
                 frame.em_ascent = snap_layout_unit(a * truncated / (a + d));

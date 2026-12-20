@@ -70,6 +70,25 @@ fn is_svg_type(media_type: &str) -> bool {
     media_type == "image/svg+xml"
 }
 
+/// 校验 `src` 是否为合法的位图 `data:` URL（PNG / GIF / JPEG / WebP），
+/// 显式排除 SVG（含 `data:image/svg+xml`）以防内联 `<svg><image>` 递归炸弹。
+pub(crate) fn is_raster_data_url(src: &str) -> bool {
+    let trimmed = src.trim();
+    if trimmed
+        .get(..18)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
+    {
+        return false;
+    }
+    let Ok(url) = data(trimmed) else {
+        return false;
+    };
+    if is_svg_type(&url.media_type) {
+        return false;
+    }
+    bitmap_size(&url.bytes).ok().flatten().is_some()
+}
+
 /// `<source type>` 与 `image-set(type())` 可接受的类型：只列出本解码器支持的格式。
 pub(crate) fn supported_type(media_type: &str) -> bool {
     matches!(
@@ -152,16 +171,266 @@ pub(crate) fn svg_tree(text: &str) -> Result<usvg::Tree, String> {
 }
 
 fn parse_tree(doc: &roxmltree::Document<'_>) -> Result<usvg::Tree, String> {
-    // 即使禁用 resvg 默认特性，usvg 默认仍可访问文件；两个解析回调都必须显式关闭。
+    // 绝不允许 usvg 直接访问文件系统（resolve_string 恒返回 None）；
+    // resolve_data 仅放行已通过沙箱与尺寸校验的内存位图（PNG / GIF / JPEG / WebP），
+    // 显式拒绝嵌套 SVG data URL 以防递归炸弹。
+    let default_data = usvg::ImageHrefResolver::default_data_resolver();
     let opt = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_string: Box::new(|_, _| None),
-            resolve_data: Box::new(|_, _, _| None),
+            resolve_data: Box::new(move |mime, data, opts| {
+                if mime.eq_ignore_ascii_case("image/svg+xml") || data.len() > MAX_BYTES {
+                    return None;
+                }
+                let kind = decode::sniff(&data)?;
+                bitmap_size(&data).ok().flatten()?;
+                match default_data(mime, data.clone(), opts) {
+                    Some(usvg::ImageKind::SVG(_)) => None,
+                    Some(resolved) => Some(resolved),
+                    None => match kind {
+                        decode::Kind::Png => Some(usvg::ImageKind::PNG(data)),
+                        decode::Kind::Gif => Some(usvg::ImageKind::GIF(data)),
+                        decode::Kind::Jpeg => Some(usvg::ImageKind::JPEG(data)),
+                        decode::Kind::WebP => Some(usvg::ImageKind::WEBP(data)),
+                    },
+                }
+            }),
         },
         ..Default::default()
     };
     let tree = usvg::Tree::from_xmltree(doc, &opt).map_err(|e| e.to_string())?;
     Ok(tree)
+}
+
+fn group_has_image(group: &usvg::Group) -> bool {
+    group.children().iter().any(|node| match node {
+        usvg::Node::Image(_) => true,
+        usvg::Node::Group(g) => group_has_image(g),
+        _ => false,
+    })
+}
+
+fn svg_blend_mode(mode: usvg::BlendMode) -> tiny_skia::BlendMode {
+    match mode {
+        usvg::BlendMode::Normal => tiny_skia::BlendMode::SourceOver,
+        usvg::BlendMode::Multiply => tiny_skia::BlendMode::Multiply,
+        usvg::BlendMode::Screen => tiny_skia::BlendMode::Screen,
+        usvg::BlendMode::Overlay => tiny_skia::BlendMode::Overlay,
+        usvg::BlendMode::Darken => tiny_skia::BlendMode::Darken,
+        usvg::BlendMode::Lighten => tiny_skia::BlendMode::Lighten,
+        usvg::BlendMode::ColorDodge => tiny_skia::BlendMode::ColorDodge,
+        usvg::BlendMode::ColorBurn => tiny_skia::BlendMode::ColorBurn,
+        usvg::BlendMode::HardLight => tiny_skia::BlendMode::HardLight,
+        usvg::BlendMode::SoftLight => tiny_skia::BlendMode::SoftLight,
+        usvg::BlendMode::Difference => tiny_skia::BlendMode::Difference,
+        usvg::BlendMode::Exclusion => tiny_skia::BlendMode::Exclusion,
+        usvg::BlendMode::Hue => tiny_skia::BlendMode::Hue,
+        usvg::BlendMode::Saturation => tiny_skia::BlendMode::Saturation,
+        usvg::BlendMode::Color => tiny_skia::BlendMode::Color,
+        usvg::BlendMode::Luminosity => tiny_skia::BlendMode::Luminosity,
+    }
+}
+
+/// 渲染含 `<image>` 的 SVG 树：本仓 `resvg` 关闭了 `raster-images` 特性，
+/// 这里按文档绘制顺序用本引擎确定性位图解码器绘制 `Node::Image`，其余矢量节点仍交 `resvg`。
+fn render_svg_group_children(group: &usvg::Group, ts: Transform, dst: &mut Pixmap) {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) if group_has_image(g) => {
+                let child_ts = ts.pre_concat(g.transform());
+                if !g.should_isolate() {
+                    render_svg_group_children(g, child_ts, dst);
+                    continue;
+                }
+                let Some(mut sub) = Pixmap::new(dst.width(), dst.height()) else {
+                    continue;
+                };
+                render_svg_group_children(g, child_ts, &mut sub);
+                for filter in g.filters() {
+                    resvg::apply_filter(filter, child_ts, &mut sub);
+                }
+                if let Some(clip) = g.clip_path() {
+                    apply_svg_clip_path(clip, child_ts, &mut sub);
+                }
+                if let Some(mask) = g.mask() {
+                    apply_svg_mask(mask, child_ts, &mut sub);
+                }
+                let paint = PixmapPaint {
+                    opacity: g.opacity().get(),
+                    blend_mode: svg_blend_mode(g.blend_mode()),
+                    quality: FilterQuality::Nearest,
+                };
+                dst.draw_pixmap(0, 0, sub.as_ref(), &paint, Transform::identity(), None);
+            }
+            usvg::Node::Image(img) => {
+                render_svg_image(img, ts, dst);
+            }
+            usvg::Node::Path(path) if path.abs_bounding_box().to_non_zero_rect().is_none() => {
+                if !path.is_visible() {
+                    continue;
+                }
+                if let Some(stroke) = path.stroke() {
+                    if let usvg::Paint::Color(c) = stroke.paint() {
+                        let mut paint = tiny_skia::Paint {
+                            anti_alias: path.rendering_mode().use_shape_antialiasing(),
+                            ..Default::default()
+                        };
+                        paint.set_color_rgba8(
+                            c.red,
+                            c.green,
+                            c.blue,
+                            (stroke.opacity().get() * 255.0).round() as u8,
+                        );
+                        dst.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), ts, None);
+                    }
+                }
+            }
+            _ => {
+                if let Some(bbox) = node.abs_layer_bounding_box() {
+                    resvg::render_node(
+                        node,
+                        ts.pre_translate(bbox.x(), bbox.y()),
+                        &mut dst.as_mut(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn render_svg_image(img: &usvg::Image, ts: Transform, dst: &mut Pixmap) {
+    if !img.is_visible() {
+        return;
+    }
+    let bytes = match img.kind() {
+        usvg::ImageKind::PNG(d)
+        | usvg::ImageKind::JPEG(d)
+        | usvg::ImageKind::GIF(d)
+        | usvg::ImageKind::WEBP(d) => d.as_slice(),
+        usvg::ImageKind::SVG(_) => return,
+    };
+    let Some(kind) = decode::sniff(bytes) else {
+        return;
+    };
+    if bitmap_size(bytes).ok().flatten().is_none() {
+        return;
+    }
+    let Ok(raster) = decode::decode(kind, bytes) else {
+        return;
+    };
+    let Some(rect) =
+        tiny_skia::Rect::from_xywh(0.0, 0.0, raster.width() as f32, raster.height() as f32)
+    else {
+        return;
+    };
+    let quality = match img.rendering_mode() {
+        usvg::ImageRendering::OptimizeSpeed
+        | usvg::ImageRendering::CrispEdges
+        | usvg::ImageRendering::Pixelated => FilterQuality::Nearest,
+        usvg::ImageRendering::Smooth => FilterQuality::Bilinear,
+        usvg::ImageRendering::OptimizeQuality | usvg::ImageRendering::HighQuality => {
+            FilterQuality::Bicubic
+        }
+    };
+    let paint = tiny_skia::Paint {
+        shader: tiny_skia::Pattern::new(
+            raster.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            quality,
+            1.0,
+            Transform::identity(),
+        ),
+        ..Default::default()
+    };
+    dst.fill_rect(rect, &paint, ts, None);
+}
+
+fn apply_svg_clip_path(clip: &usvg::ClipPath, ts: Transform, pixmap: &mut Pixmap) {
+    let Some(mut clip_pixmap) = Pixmap::new(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    clip_pixmap.fill(tiny_skia::Color::BLACK);
+    draw_svg_clip_children(
+        clip.root(),
+        ts.pre_concat(clip.transform()),
+        &mut clip_pixmap,
+    );
+    if let Some(sub_clip) = clip.clip_path() {
+        apply_svg_clip_path(sub_clip, ts, pixmap);
+    }
+    let mut mask = tiny_skia::Mask::from_pixmap(clip_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
+    mask.invert();
+    pixmap.apply_mask(&mask);
+}
+
+fn draw_svg_clip_children(group: &usvg::Group, ts: Transform, pixmap: &mut Pixmap) {
+    for child in group.children() {
+        match child {
+            usvg::Node::Path(path) if path.is_visible() => {
+                let Some(fill) = path.fill() else {
+                    continue;
+                };
+                let rule = match fill.rule() {
+                    usvg::FillRule::NonZero => tiny_skia::FillRule::Winding,
+                    usvg::FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
+                };
+                let mut paint = tiny_skia::Paint {
+                    anti_alias: path.rendering_mode().use_shape_antialiasing(),
+                    blend_mode: tiny_skia::BlendMode::Clear,
+                    ..Default::default()
+                };
+                paint.set_color(tiny_skia::Color::BLACK);
+                pixmap.fill_path(path.data(), &paint, rule, ts, None);
+            }
+            usvg::Node::Group(g) => {
+                let child_ts = ts.pre_concat(g.transform());
+                if let Some(sub_clip) = g.clip_path() {
+                    let Some(mut sub) = Pixmap::new(pixmap.width(), pixmap.height()) else {
+                        continue;
+                    };
+                    draw_svg_clip_children(g, child_ts, &mut sub);
+                    apply_svg_clip_path(sub_clip, child_ts, &mut sub);
+                    let paint = PixmapPaint {
+                        blend_mode: tiny_skia::BlendMode::Xor,
+                        ..Default::default()
+                    };
+                    pixmap.draw_pixmap(0, 0, sub.as_ref(), &paint, Transform::identity(), None);
+                } else {
+                    draw_svg_clip_children(g, child_ts, pixmap);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_svg_mask(mask: &usvg::Mask, ts: Transform, pixmap: &mut Pixmap) {
+    if mask.root().children().is_empty() {
+        pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        return;
+    }
+    let Some(mut mask_pixmap) = Pixmap::new(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    if let Some(mut alpha_mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) {
+        alpha_mask.fill_path(
+            &tiny_skia::PathBuilder::from_rect(mask.rect().to_rect()),
+            tiny_skia::FillRule::Winding,
+            true,
+            ts,
+        );
+        render_svg_group_children(mask.root(), ts, &mut mask_pixmap);
+        mask_pixmap.apply_mask(&alpha_mask);
+    }
+    if let Some(sub_mask) = mask.mask() {
+        apply_svg_mask(sub_mask, ts, pixmap);
+    }
+    let mask_type = match mask.kind() {
+        usvg::MaskType::Luminance => tiny_skia::MaskType::Luminance,
+        usvg::MaskType::Alpha => tiny_skia::MaskType::Alpha,
+    };
+    let applied = tiny_skia::Mask::from_pixmap(mask_pixmap.as_ref(), mask_type);
+    pixmap.apply_mask(&applied);
 }
 
 fn svg_viewport(text: &str, width: f64, height: f64) -> Result<std::borrow::Cow<'_, str>, String> {
@@ -476,11 +745,12 @@ impl Image {
                 let viewport = svg_viewport(text, f64::from(width), f64::from(height))?;
                 let tree = svg_tree(&viewport)?;
                 let size = tree.size();
-                resvg::render(
-                    &tree,
-                    scale(size.width(), size.height()),
-                    &mut frame.as_mut(),
-                );
+                let root_ts = scale(size.width(), size.height());
+                if group_has_image(tree.root()) {
+                    render_svg_group_children(tree.root(), root_ts, &mut frame);
+                } else {
+                    resvg::render(&tree, root_ts, &mut frame.as_mut());
+                }
             }
             Source::Png(pixmap) => {
                 let paint = PixmapPaint {
@@ -910,5 +1180,42 @@ mod tests {
             .rasterize(30, 10)
             .unwrap();
         assert!(bitmap.pixels().iter().all(|p| p.alpha() == 0));
+
+        // 嵌套 SVG data URL 同样拒绝，仅放行位图 data URL。
+        assert!(!is_raster_data_url(SVG));
+        let with_nested_svg = SVG.replace(
+            "rect width='30' height='10' fill='green'",
+            "image width='30' height='10' href='data:image/svg+xml;base64,PHN2Zy8+'",
+        );
+        let nested_bitmap = Image::from_data_url(&with_nested_svg)
+            .unwrap()
+            .rasterize(30, 10)
+            .unwrap();
+        assert!(nested_bitmap.pixels().iter().all(|p| p.alpha() == 0));
+    }
+
+    #[test]
+    fn svg_embedded_bitmap_image_rasterizes_through_sandboxed_decoder() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut tile = Pixmap::new(4, 4).unwrap();
+        tile.fill(tiny_skia::Color::from_rgba8(20, 180, 60, 255));
+        let png_url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(tile.encode_png().unwrap())
+        );
+        assert!(is_raster_data_url(&png_url));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><image width="10" height="10" xlink:href="{png_url}"/></svg>"#
+        );
+        let svg_url = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg));
+        let rendered = Image::from_data_url(&svg_url)
+            .unwrap()
+            .rasterize(20, 20)
+            .unwrap();
+        let center = rendered.pixel(10, 10).unwrap();
+        assert_eq!(
+            (center.red(), center.green(), center.blue(), center.alpha()),
+            (20, 180, 60, 255)
+        );
     }
 }

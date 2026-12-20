@@ -96,8 +96,10 @@ text-wrap-mode: nowrap; word-break: break-all; line-break: anywhere; overflow-wr
 hyphens: none; -webkit-hyphens: none; vertical-align: top; direction: rtl; \
 writing-mode: vertical-rl; text-combine-upright: all; text-orientation: upright; \
 text-decoration: underline wavy red 3px; text-underline-offset: 1px; text-underline-position: under; \
-text-decoration-skip-ink: none; text-emphasis-color: red; text-emphasis-position: under left; \
-text-spacing-trim: space-all; ruby-align: center; ruby-position: under; \
+text-decoration-skip-ink: none; text-emphasis-style: dot; text-emphasis-color: red; text-emphasis-position: under left; \
+text-spacing-trim: space-all; ruby-align: center; ruby-position: under; ruby-overhang: none; \
+hanging-punctuation: first allow-end; line-grid: create; line-snap: baseline; \
+hyphenate-limit-lines: 2; hyphenate-limit-last: always; text-justify: inter-word; \
 list-style: square inside; counter-reset: probe; counter-increment: probe; counter-set: probe; \
 flex-direction: column; flex-wrap: wrap; justify-content: center; align-items: center; \
 align-self: center; flex-grow: 1; flex-shrink: 0; flex-basis: 1px; order: 1; row-gap: 1px; \
@@ -110,6 +112,23 @@ z-index: 1; top: 1px; right: 1px; bottom: 1px; left: 1px; widows: 3; orphans: 3;
 container-type: size; container-name: probe; color-scheme: dark; appearance: none; \
 -webkit-text-fill-color: red; fill: red; stroke: red; content: 'x'";
 
+/// `text-underline-position` 取值校验（与 `decoration::underline_position` 同语法）：
+/// `auto | [ from-font | under ] || [ left | right ]`。
+fn is_underline_position(lower: &str) -> bool {
+    if lower == "auto" {
+        return true;
+    }
+    let (mut block, mut side) = (false, false);
+    for token in lower.split_ascii_whitespace() {
+        match token {
+            "under" | "from-font" if !block => block = true,
+            "left" | "right" if !side => side = true,
+            _ => return false,
+        }
+    }
+    block || side
+}
+
 /// 由专门解析器认领的属性：值由该解析器裁定（包括与初始值相同、扰动比较观察不到的合法值）。
 /// 返回 `None` 表示不认领，交给扰动比较。`lower` 已小写，`raw` 保留原大小写（特性标签区分大小写）。
 fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
@@ -119,27 +138,87 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
             super::font_size::Keyword::parse(raw).is_some()
                 || super::parse_font_size(raw, INITIAL_FONT_SIZE_PX, probe_ctx()).is_some()
         }
-        "writing-mode" => crate::writing_modes::parse_writing_mode(raw).is_some(),
+        "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
+            crate::writing_modes::parse_writing_mode(raw).is_some()
+        }
         "direction" => matches!(lower, "rtl" | "ltr"),
         "user-select" | "-webkit-user-select" => super::UserSelect::parse(lower).is_some(),
         "pointer-events" => matches!(lower, "auto" | "none"),
-        "color" | "background-color" | "border-color" => super::css_colors::is_color(lower),
+        "color" | "background-color" => super::css_colors::is_color(lower),
+        "border-color" => {
+            let parts = super::split_top_level_ws(lower);
+            (1..=4).contains(&parts.len()) && parts.into_iter().all(super::css_colors::is_color)
+        }
         "accent-color" => lower == "auto" || super::css_colors::is_color(lower),
         "color-scheme" => super::color_scheme::parse(lower).is_some(),
         "forced-color-adjust" => matches!(lower, "auto" | "none" | "preserve-parent-color"),
-        "text-orientation" | "unicode-bidi" => {
+        "table-layout" => matches!(lower, "auto" | "fixed"),
+        "column-span" | "-webkit-column-span" => matches!(lower, "none" | "all"),
+        "text-orientation"
+        | "-epub-text-orientation"
+        | "-webkit-text-orientation"
+        | "unicode-bidi" => {
             return crate::writing_modes::supports(name, lower);
         }
-        // Chrome 158 已发布的 CJK 间距属性。`hanging-punctuation` 与 `text-spacing` 简写
-        // 在 Blink 仍是 test 状态的运行时开关，Chrome 不认，这里同样不认。
+        "line-break" | "-epub-line-break" | "-webkit-line-break" => {
+            matches!(lower, "auto" | "loose" | "normal" | "strict" | "anywhere")
+        }
+        "word-break" | "-epub-word-break" | "-webkit-word-break" => {
+            matches!(lower, "normal" | "break-all" | "keep-all" | "break-word")
+        }
+        "hyphens" | "-webkit-hyphens" | "-epub-hyphens" => {
+            matches!(lower, "none" | "manual" | "auto")
+        }
+        "text-align-last" | "-epub-text-align-last" | "-webkit-text-align-last" => matches!(
+            lower,
+            "auto" | "start" | "end" | "left" | "right" | "center" | "justify"
+        ),
+        "text-underline-position"
+        | "-epub-text-underline-position"
+        | "-webkit-text-underline-position" => is_underline_position(lower),
+        "text-combine-upright"
+        | "-epub-text-combine-horizontal"
+        | "-webkit-text-combine-upright" => super::parse_text_combine_upright(lower).is_some(),
+        "-epub-text-combine" | "-webkit-text-combine" => {
+            matches!(lower, "none" | "horizontal")
+        }
+        "ruby-position" | "-epub-ruby-position" | "-webkit-ruby-position" => {
+            super::parse_ruby_position(lower).is_some()
+        }
+        "text-transform" => matches!(
+            lower,
+            "none"
+                | "uppercase"
+                | "lowercase"
+                | "capitalize"
+                | "full-width"
+                | "-epub-fullwidth"
+                | "full-size-kana"
+        ),
+        // CSS Text 4 中日文间距属性与 `text-spacing` 简写。
+        "text-spacing" => super::parse_text_spacing_shorthand(lower).is_some(),
         "text-spacing-trim" => {
             matches!(lower, "normal" | "space-all" | "space-first" | "trim-start")
         }
         "text-autospace" => matches!(lower, "normal" | "no-autospace"),
         "text-justify" => matches!(
             lower,
-            "auto" | "none" | "inter-word" | "inter-character" | "distribute"
+            "auto"
+                | "none"
+                | "inter-word"
+                | "inter-character"
+                | "inter-ideograph"
+                | "distribute"
+                | "kashida"
         ),
+        "hanging-punctuation" => super::HangingPunctuation::parse(raw).is_some(),
+        "line-grid" => super::LineGrid::parse(raw).is_some(),
+        "line-snap" => matches!(lower, "none" | "baseline" | "contain"),
+        "font-size-adjust" => super::FontSizeAdjust::parse(raw).is_some(),
+        "-fl-font-harmonize" => matches!(lower, "none" | "auto"),
+        "-fl-punctuation-style" => matches!(lower, "normal" | "kaiming" | "fullwidth"),
+        "hyphenate-limit-lines" => super::hyphenate_style::parse_limit_lines(lower).is_some(),
+        "hyphenate-limit-last" => super::hyphenate_style::parse_limit_last(lower).is_some(),
         // font-kerning、font-variant-*、font-feature-settings 等由 font_features 模块解析；
         // 其余字体匹配负责的属性交给 font_match；两个模块认领的属性名互不相交。
         other => {
@@ -154,7 +233,17 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
     if name.starts_with("--") {
         return true;
     }
-    let name = name.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    // 着重号 8 个 `-epub-*` / `-webkit-*` 前缀别名归一化后走同一套扰动探测。
+    let name = match lower_name.as_str() {
+        "-epub-text-emphasis" | "-webkit-text-emphasis" => "text-emphasis",
+        "-epub-text-emphasis-style" | "-webkit-text-emphasis-style" => "text-emphasis-style",
+        "-epub-text-emphasis-color" | "-webkit-text-emphasis-color" => "text-emphasis-color",
+        "-epub-text-emphasis-position" | "-webkit-text-emphasis-position" => {
+            "text-emphasis-position"
+        }
+        other => other,
+    };
     let (value, _) = strip_important(raw_value);
     let value = value.trim();
     if value.is_empty() {
@@ -165,14 +254,14 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
         lower.as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
     ) || lower.contains("var(");
-    if let Some(ok) = claimed(&name, value, &lower) {
+    if let Some(ok) = claimed(name, value, &lower) {
         // 属性已认领：全局关键字与 var() 恒真（var() 在解析期不校验）。
         return ok || global;
     }
     let (base, probe) = bases();
     let ctx = probe_ctx();
     let mut scratch = base.clone();
-    if !apply_declaration(&mut scratch, &base, &name, value, ctx) {
+    if !apply_declaration(&mut scratch, &base, name, value, ctx) {
         return false;
     }
     if global {
@@ -182,7 +271,7 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
         return true;
     }
     let mut scratch = probe.clone();
-    apply_declaration(&mut scratch, &base, &name, value, ctx);
+    apply_declaration(&mut scratch, &base, name, value, ctx);
     format!("{scratch:?}") != format!("{probe:?}")
 }
 
@@ -284,5 +373,227 @@ mod tests {
         assert!(!enabled("unknown(1)"));
         assert!(enabled("not unknown(1)"));
         assert!(enabled("not (foo bar baz)"));
+    }
+
+    #[test]
+    fn text4_and_line_grid_supports_queries() {
+        assert!(enabled("(hanging-punctuation: none)"));
+        assert!(enabled("(hanging-punctuation: first allow-end last)"));
+        assert!(enabled("(hanging-punctuation: force-end)"));
+        assert!(enabled("(hanging-punctuation: inherit)"));
+        assert!(!enabled("(hanging-punctuation: allow-end force-end)"));
+        assert!(!enabled("(hanging-punctuation: first first)"));
+        assert!(!enabled("(hanging-punctuation: bogus)"));
+
+        assert!(enabled("(line-grid: match-parent)"));
+        assert!(enabled("(line-grid: create)"));
+        assert!(enabled("(line-grid: kihon-hanmen)"));
+        assert!(enabled("(line-grid: create kihon-hanmen)"));
+        assert!(enabled("(line-grid: kihon-hanmen create)"));
+        assert!(enabled("(line-grid: unset)"));
+        assert!(!enabled("(line-grid: auto)"));
+        assert!(!enabled("(line-grid: create create)"));
+
+        assert!(enabled("(font-size-adjust: none)"));
+        assert!(enabled("(font-size-adjust: from-font)"));
+        assert!(enabled("(font-size-adjust: 0.5)"));
+        assert!(enabled("(font-size-adjust: ex-height 0.5)"));
+        assert!(enabled("(font-size-adjust: ex-height from-font)"));
+        assert!(enabled("(font-size-adjust: ic-width 0.9)"));
+        assert!(enabled("(font-size-adjust: ic-width from-font)"));
+        assert!(!enabled("(font-size-adjust: -0.5)"));
+        assert!(!enabled("(font-size-adjust: ex-height)"));
+        assert!(!enabled("(font-size-adjust: bogus)"));
+
+        assert!(enabled("(-fl-font-harmonize: none)"));
+        assert!(enabled("(-fl-font-harmonize: auto)"));
+        assert!(enabled("(-fl-font-harmonize: inherit)"));
+        assert!(!enabled("(-fl-font-harmonize: bogus)"));
+
+        assert!(enabled("(-fl-punctuation-style: normal)"));
+        assert!(enabled("(-fl-punctuation-style: kaiming)"));
+        assert!(enabled("(-fl-punctuation-style: fullwidth)"));
+        assert!(enabled("(-fl-punctuation-style: unset)"));
+        assert!(!enabled("(-fl-punctuation-style: halfwidth)"));
+
+        assert!(enabled("(line-snap: none)"));
+        assert!(enabled("(line-snap: baseline)"));
+        assert!(enabled("(line-snap: contain)"));
+        assert!(!enabled("(line-snap: center)"));
+
+        assert!(enabled("(hyphenate-limit-lines: no-limit)"));
+        assert!(enabled("(hyphenate-limit-lines: 0)"));
+        assert!(enabled("(hyphenate-limit-lines: 2)"));
+        assert!(!enabled("(hyphenate-limit-lines: -1)"));
+        assert!(!enabled("(hyphenate-limit-lines: 1.5)"));
+
+        assert!(enabled("(hyphenate-limit-last: none)"));
+        assert!(enabled("(hyphenate-limit-last: always)"));
+        assert!(enabled("(hyphenate-limit-last: column)"));
+        assert!(enabled("(hyphenate-limit-last: page)"));
+        assert!(enabled("(hyphenate-limit-last: spread)"));
+        assert!(!enabled("(hyphenate-limit-last: line)"));
+
+        assert!(enabled("(text-justify: kashida)"));
+        assert!(enabled("(text-justify: auto)"));
+        assert!(!enabled("(text-justify: bogus)"));
+
+        assert!(enabled("(text-combine-upright: none)"));
+        assert!(enabled("(text-combine-upright: all)"));
+        assert!(enabled("(text-combine-upright: digits)"));
+        assert!(enabled("(text-combine-upright: digits 2)"));
+        assert!(enabled("(text-combine-upright: digits 3)"));
+        assert!(enabled("(text-combine-upright: digits 4)"));
+        assert!(enabled("(text-combine-upright: digits +2)"));
+        assert!(enabled("(text-combine-upright: inherit)"));
+        assert!(!enabled("(text-combine-upright: digits 0)"));
+        assert!(!enabled("(text-combine-upright: digits 1)"));
+        assert!(!enabled("(text-combine-upright: digits 5)"));
+        assert!(!enabled("(text-combine-upright: digits -2)"));
+        assert!(!enabled("(text-combine-upright: digits 2.0)"));
+        assert!(!enabled("(text-combine-upright: digits 2 3)"));
+    }
+
+    #[test]
+    fn epub3_prefixes_text_transform_box_percentages_and_false_negative_fixes() {
+        // EPUB 3 与 WebKit 前缀属性
+        for prop in ["writing-mode", "-epub-writing-mode", "-webkit-writing-mode"] {
+            assert!(enabled(&format!("({prop}: vertical-rl)")));
+            assert!(enabled(&format!("({prop}: horizontal-tb)")));
+            assert!(!enabled(&format!("({prop}: diagonal)")));
+        }
+        for prop in [
+            "text-orientation",
+            "-epub-text-orientation",
+            "-webkit-text-orientation",
+        ] {
+            assert!(enabled(&format!("({prop}: upright)")));
+            assert!(enabled(&format!("({prop}: mixed)")));
+            assert!(!enabled(&format!("({prop}: bogus)")));
+        }
+        for prop in ["line-break", "-epub-line-break", "-webkit-line-break"] {
+            assert!(enabled(&format!("({prop}: auto)")));
+            assert!(enabled(&format!("({prop}: strict)")));
+            assert!(!enabled(&format!("({prop}: bogus)")));
+        }
+        for prop in ["word-break", "-epub-word-break", "-webkit-word-break"] {
+            assert!(enabled(&format!("({prop}: normal)")));
+            assert!(enabled(&format!("({prop}: keep-all)")));
+            assert!(enabled(&format!("({prop}: break-word)")));
+            assert!(!enabled(&format!("({prop}: bogus)")));
+        }
+        for prop in ["hyphens", "-webkit-hyphens", "-epub-hyphens"] {
+            assert!(enabled(&format!("({prop}: auto)")));
+            assert!(enabled(&format!("({prop}: manual)")));
+            assert!(enabled(&format!("({prop}: none)")));
+            assert!(!enabled(&format!("({prop}: bogus)")));
+        }
+        for prop in [
+            "text-align-last",
+            "-epub-text-align-last",
+            "-webkit-text-align-last",
+        ] {
+            assert!(enabled(&format!("({prop}: auto)")));
+            assert!(enabled(&format!("({prop}: justify)")));
+            assert!(!enabled(&format!("({prop}: bogus)")));
+        }
+        for prop in [
+            "text-underline-position",
+            "-epub-text-underline-position",
+            "-webkit-text-underline-position",
+        ] {
+            assert!(enabled(&format!("({prop}: auto)")));
+            assert!(enabled(&format!("({prop}: under left)")));
+            assert!(enabled(&format!("({prop}: right)")));
+            assert!(!enabled(&format!("({prop}: auto left)")));
+            assert!(!enabled(&format!("({prop}: left right)")));
+        }
+        for prop in [
+            "text-combine-upright",
+            "-epub-text-combine-horizontal",
+            "-webkit-text-combine-upright",
+        ] {
+            assert!(enabled(&format!("({prop}: all)")));
+            assert!(enabled(&format!("({prop}: digits 2)")));
+            assert!(!enabled(&format!("({prop}: horizontal)")));
+        }
+        for prop in ["-epub-text-combine", "-webkit-text-combine"] {
+            assert!(enabled(&format!("({prop}: none)")));
+            assert!(enabled(&format!("({prop}: horizontal)")));
+            assert!(enabled(&format!("({prop}: inherit)")));
+            assert!(!enabled(&format!("({prop}: all)")));
+            assert!(!enabled(&format!("({prop}: digits 2)")));
+        }
+        for prefix in ["", "-epub-", "-webkit-"] {
+            assert!(enabled(&format!("({prefix}text-emphasis: filled dot red)")));
+            assert!(enabled(&format!("({prefix}text-emphasis: none)")));
+            assert!(enabled(&format!("({prefix}text-emphasis-style: sesame)")));
+            assert!(enabled(&format!("({prefix}text-emphasis-style: none)")));
+            assert!(!enabled(&format!("({prefix}text-emphasis-style: bogus)")));
+            assert!(enabled(&format!("({prefix}text-emphasis-color: red)")));
+            assert!(enabled(&format!(
+                "({prefix}text-emphasis-color: currentcolor)"
+            )));
+            assert!(enabled(&format!(
+                "({prefix}text-emphasis-position: over right)"
+            )));
+            assert!(enabled(&format!(
+                "({prefix}text-emphasis-position: under left)"
+            )));
+            assert!(!enabled(&format!("({prefix}text-emphasis-position: left)")));
+        }
+        for prop in [
+            "ruby-position",
+            "-epub-ruby-position",
+            "-webkit-ruby-position",
+        ] {
+            assert!(enabled(&format!("({prop}: over)")));
+            assert!(enabled(&format!("({prop}: under)")));
+            assert!(enabled(&format!("({prop}: before)")));
+            assert!(enabled(&format!("({prop}: after)")));
+            assert!(enabled(&format!("({prop}: inter-character)")));
+            assert!(enabled(&format!("({prop}: alternate under)")));
+            assert!(!enabled(&format!("({prop}: over under)")));
+            assert!(!enabled(&format!("({prop}: bogus)")));
+        }
+        assert!(enabled("(text-justify: inter-ideograph)"));
+        for prop in ["column-span", "-webkit-column-span"] {
+            assert!(enabled(&format!("({prop}: none)")));
+            assert!(enabled(&format!("({prop}: all)")));
+            assert!(!enabled(&format!("({prop}: 2)")));
+        }
+
+        // text-transform 新取值
+        assert!(enabled("(text-transform: full-width)"));
+        assert!(enabled("(text-transform: -epub-fullwidth)"));
+        assert!(enabled("(text-transform: full-size-kana)"));
+        assert!(enabled("(text-transform: none)"));
+        assert!(!enabled("(text-transform: bogus)"));
+
+        // 四边百分比 margin / padding 与负 padding 校验
+        assert!(enabled("(margin: 10% auto)"));
+        assert!(enabled("(margin: 40% -2em auto)"));
+        assert!(enabled("(margin-left: -5%)"));
+        assert!(enabled("(padding: 5%)"));
+        assert!(enabled("(padding: 12% 0 12% 0)"));
+        assert!(enabled("(padding-left: 10%)"));
+        assert!(enabled("(padding: calc(-5px))"));
+        assert!(!enabled("(padding: -5%)"));
+        assert!(!enabled("(padding: -4px)"));
+        assert!(!enabled("(padding-top: -1px)"));
+        assert!(!enabled("(padding-left: -1%)"));
+
+        // border-color 多值与 table-layout: auto 假阴性修复
+        assert!(enabled("(border-color: red)"));
+        assert!(enabled("(border-color: blue yellow)"));
+        assert!(enabled("(border-color: red green blue)"));
+        assert!(enabled(
+            "(border-color: red rgb(0, 255, 0) currentcolor transparent)"
+        ));
+        assert!(!enabled("(border-color: red green blue yellow black)"));
+        assert!(!enabled("(border-color: blue not-a-color)"));
+        assert!(enabled("(table-layout: auto)"));
+        assert!(enabled("(table-layout: fixed)"));
+        assert!(!enabled("(table-layout: bogus)"));
     }
 }

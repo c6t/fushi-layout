@@ -808,7 +808,7 @@ pub(crate) fn inner_line_height(host: &ComputedStyle) -> LineHeight {
     };
     let tall = match host.height {
         LengthOrAuto::Px(h) => h > px,
-        LengthOrAuto::Percent(_) => true,
+        LengthOrAuto::Percent(_) | LengthOrAuto::Calc { .. } => true,
         _ => false,
     };
     if host.font_size >= px || tall {

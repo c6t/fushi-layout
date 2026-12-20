@@ -1324,6 +1324,12 @@ enum FlPointer {
   final String wire;
 }
 
+const Object _unset = Object();
+
+/// 宿主视图与多语种排版增强参数。
+///
+/// 排版增强开关经低优先级零特指度宿主矩阵级联层注入，页面作者显式编写的 CSS 始终优先覆盖；
+/// [punctuationStyle] 支持 `'normal'`、`'kaiming'` 或 `'fullwidth'`。
 class FlSettings {
   const FlSettings(
       {this.size = const ui.Size(360, 640),
@@ -1331,11 +1337,107 @@ class FlSettings {
       this.fontSize = 16,
       this.mode = 'horizontal-tb',
       this.theme = 'light',
-      this.pointers = const []});
+      this.pointers = const [],
+      this.defaultLang,
+      this.kihonHanmen = false,
+      this.hangingPunctuation = false,
+      this.harmonizeFonts = false,
+      this.punctuationStyle});
   final List<FlPointer> pointers;
   final ui.Size size;
   final double dpr, fontSize;
   final String mode, theme;
+
+  /// 可选 BCP 47 文档级默认语种回退（如 `'ja'`、`'zh-Hans'`）。
+  final String? defaultLang;
+
+  /// 是否启用东亚基本版面网格（`line-grid: create kihon-hanmen; line-snap: baseline`）。
+  final bool kihonHanmen;
+
+  /// 是否启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
+  final bool hangingPunctuation;
+
+  /// 是否启用跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
+  final bool harmonizeFonts;
+
+  /// 可选东亚标点宽度制度：`'normal'`、`'kaiming'` 或 `'fullwidth'`。
+  final String? punctuationStyle;
+
+  /// 返回按指定字段覆写后的新配置实例。
+  ///
+  /// 可空字段 [defaultLang] 与 [punctuationStyle] 省略时保留原值，显式传入 `null` 时清空为 `null`。
+  FlSettings copyWith({
+    ui.Size? size,
+    double? dpr,
+    double? fontSize,
+    String? mode,
+    String? theme,
+    List<FlPointer>? pointers,
+    Object? defaultLang = _unset,
+    bool? kihonHanmen,
+    bool? hangingPunctuation,
+    bool? harmonizeFonts,
+    Object? punctuationStyle = _unset,
+  }) =>
+      FlSettings(
+        size: size ?? this.size,
+        dpr: dpr ?? this.dpr,
+        fontSize: fontSize ?? this.fontSize,
+        mode: mode ?? this.mode,
+        theme: theme ?? this.theme,
+        pointers: pointers ?? this.pointers,
+        defaultLang: identical(defaultLang, _unset)
+            ? this.defaultLang
+            : defaultLang as String?,
+        kihonHanmen: kihonHanmen ?? this.kihonHanmen,
+        hangingPunctuation: hangingPunctuation ?? this.hangingPunctuation,
+        harmonizeFonts: harmonizeFonts ?? this.harmonizeFonts,
+        punctuationStyle: identical(punctuationStyle, _unset)
+            ? this.punctuationStyle
+            : punctuationStyle as String?,
+      );
+
+  static bool _pointersEqual(List<FlPointer> a, List<FlPointer> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FlSettings &&
+          runtimeType == other.runtimeType &&
+          size == other.size &&
+          dpr == other.dpr &&
+          fontSize == other.fontSize &&
+          mode == other.mode &&
+          theme == other.theme &&
+          _pointersEqual(pointers, other.pointers) &&
+          defaultLang == other.defaultLang &&
+          kihonHanmen == other.kihonHanmen &&
+          hangingPunctuation == other.hangingPunctuation &&
+          harmonizeFonts == other.harmonizeFonts &&
+          punctuationStyle == other.punctuationStyle;
+
+  @override
+  int get hashCode => Object.hash(
+        size,
+        dpr,
+        fontSize,
+        mode,
+        theme,
+        Object.hashAll(pointers),
+        defaultLang,
+        kihonHanmen,
+        hangingPunctuation,
+        harmonizeFonts,
+        punctuationStyle,
+      );
+
   Map<String, dynamic> toJson() => {
         'width': size.width,
         'height': size.height,
@@ -1343,6 +1445,11 @@ class FlSettings {
         'font_size': fontSize,
         'writing_mode': mode,
         'theme': theme,
-        if (pointers.isNotEmpty) 'pointers': [for (final p in pointers) p.wire]
+        if (pointers.isNotEmpty) 'pointers': [for (final p in pointers) p.wire],
+        if (defaultLang != null) 'default_lang': defaultLang,
+        if (kihonHanmen) 'kihon_hanmen': true,
+        if (hangingPunctuation) 'hanging_punctuation': true,
+        if (harmonizeFonts) 'harmonize_fonts': true,
+        if (punctuationStyle != null) 'punctuation_style': punctuationStyle,
       };
 }

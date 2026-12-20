@@ -53,7 +53,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         container_id: NodeId,
         children: &[NodeId],
-        (origin_x, origin_y, max_width): (f64, f64, f64),
+        (mut origin_x, origin_y, mut max_width): (f64, f64, f64),
         marker_width: Option<f64>,
         first_line: Option<inline_lines::FirstLine>,
         letter: Option<f64>,
@@ -108,6 +108,23 @@ impl<'a> LayoutContext<'a> {
                 first_baseline: None,
                 last_baseline: None,
             };
+        }
+
+        // JLREQ §2.2 / §4.2 东亚基本版面（`line-grid: create kihon-hanmen`）：
+        // 将有限可用行长收紧至正文全角字宽的整数倍，剩余零碎像素对称分摊到行内两侧。
+        if max_width.is_finite() && self.uses_kihon_hanmen(container_id, &container_style) {
+            let fullwidth_advance = self.kihon_hanmen_fullwidth_advance(&container_style, false);
+            let grid_step = self
+                .resolve_line_height(&container_style)
+                .max(container_style.font_size);
+            if let Some(kh) =
+                crate::line_grid::compute_kihon_hanmen(max_width, fullwidth_advance, grid_step)
+            {
+                if kh.line_length > 0.0 {
+                    origin_x += kh.inline_margin_adjust;
+                    max_width = kh.line_length;
+                }
+            }
         }
 
         // 首字下沉（Blink `InlineLayoutAlgorithm::PositionLeadingFloats` 对 initial letter box
@@ -476,6 +493,234 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 判断当前行内格式化上下文是否处于东亚基本版面（`line-grid: create kihon-hanmen`）中。
+    ///
+    /// - 容器自身显式声明 `LineGrid::CreateKihonHanmen` 时立即生效；
+    /// - 否则沿同书写模式的普通流内块祖先链向上查找 `LineGrid::CreateKihonHanmen`；
+    /// - 遇到 `LineGrid::Create`、浮动、脱流、独立格式化上下文、行内块/表格/注音盒、
+    ///   或显式指定非 `auto` 行内宽度的内层盒时停止，避免改动固定宽度小卡片或徽章。
+    pub(super) fn uses_kihon_hanmen(
+        &self,
+        container: NodeId,
+        container_style: &ComputedStyle,
+    ) -> bool {
+        let vertical = container_style.writing_mode.is_vertical();
+        let mut cur = Some(container);
+        while let Some(id) = cur {
+            let st = if id == container {
+                container_style
+            } else if let Some(s) = self.styles.get(&id) {
+                s
+            } else {
+                break;
+            };
+            if st.writing_mode != container_style.writing_mode {
+                return false;
+            }
+            match st.line_grid {
+                crate::style::LineGrid::CreateKihonHanmen => return true,
+                crate::style::LineGrid::Create => return false,
+                crate::style::LineGrid::MatchParent => {}
+            }
+            let inline_size = if vertical { st.height } else { st.width };
+            if st.float != FloatSide::None
+                || st.position.out_of_flow()
+                || self.establishes_independent_fc(id)
+                || matches!(
+                    st.display,
+                    Display::InlineBlock | Display::InlineFlex | Display::Ruby | Display::RubyText
+                )
+                || st.table.role != crate::style::TableRole::Other
+                || inline_size != LengthOrAuto::Auto
+                || (!vertical && st.width_keyword.is_some())
+            {
+                return false;
+            }
+            cur = self.dom.node(id).parent;
+        }
+        false
+    }
+
+    /// 测量容器主字体全角字 `'水'`（U+6C34）沿行内方向的自然前进宽度；
+    /// 字体不含 `'水'` 或前进非正时回退为 `style.font_size`。
+    pub(super) fn kihon_hanmen_fullwidth_advance(
+        &self,
+        style: &ComputedStyle,
+        vertical: bool,
+    ) -> f64 {
+        let ideographic = self
+            .fonts
+            .primary_font(&style.font_family)
+            .filter(|font| font.has_glyph('\u{6C34}'))
+            .map(|font| {
+                shape_run(
+                    "\u{6C34}",
+                    font,
+                    ShapeOptions {
+                        font_size: style.font_size,
+                        font_weight: style.font_weight,
+                        rtl: false,
+                        vertical,
+                        lang: None,
+                        letter_spacing: 0.0,
+                        word_spacing: 0.0,
+                        han_kerning: false,
+                        prev_char: None,
+                        next_char: None,
+                        extra_features: &[],
+                        font: crate::font_features::FontContext::normal(),
+                    },
+                )
+                .total_advance
+            })
+            .filter(|&adv| adv.is_finite() && adv > 0.0);
+        ideographic.unwrap_or(style.font_size)
+    }
+
+    /// 查找当前容器或最近建立行网格（`line-grid: create` / `kihon-hanmen` 且书写模式相同）
+    /// 的祖先块的行网格步长；若无显式行网格祖先，则回退至当前容器自身行高。
+    pub(super) fn resolve_line_grid_step(
+        &self,
+        container: NodeId,
+        container_style: &ComputedStyle,
+    ) -> f64 {
+        let mut cur = Some(container);
+        while let Some(id) = cur {
+            let st = if id == container {
+                container_style
+            } else if let Some(s) = self.styles.get(&id) {
+                s
+            } else {
+                break;
+            };
+            if st.writing_mode == container_style.writing_mode
+                && matches!(
+                    st.line_grid,
+                    crate::style::LineGrid::Create | crate::style::LineGrid::CreateKihonHanmen
+                )
+            {
+                // 基本版面若挂载于祖先（如宿主为 `body` 注入默认 `kihon-hanmen` 与默认行高，
+                // 而正文行高由书籍样式表写在 `p` / `.main_text` 上），当祖先未声明行高或当前
+                // 同字号正文段落显式改写了行高时，沿用段落自身行高作为网格步长，同时保留不同字号
+                // 标题（如 `h1 { font-size: 2em }`）向 `body` 基本版面网格吸附的 JLREQ §4.2 行为。
+                if id != container
+                    && st.line_grid == crate::style::LineGrid::CreateKihonHanmen
+                    && container_style.line_height != crate::style::LineHeight::Normal
+                    && (st.line_height == crate::style::LineHeight::Normal
+                        || (container_style.line_height != st.line_height
+                            && (container_style.font_size - st.font_size).abs() < 0.5))
+                {
+                    return self.resolve_line_height(container_style);
+                }
+                return self.resolve_line_height(st);
+            }
+            cur = self.dom.node(id).parent;
+        }
+        self.resolve_line_height(container_style)
+    }
+
+    /// 计算本行不含 `line-height` 行距留白与注音 / 着重号的自然内容上下伸展（供行网格吸附使用）。
+    ///
+    /// 使用 OpenType 排版度量（`typo_ascent` / `typo_descent`，约 `1.0em`）而非含内置行间距的
+    /// `hhea` 度量（中日文字体常见 `1.45em`），确保 `<rt>`（`0.5em`）能如 JLREQ §3.3.3 落入
+    /// `1.5em`–`1.75em` 行间空白而不误触发 2 倍跳格。
+    fn natural_line_extent(
+        &self,
+        line_items: &[InlineItem],
+        container_id: NodeId,
+        strut_style: &ComputedStyle,
+        hyphen_owner: Option<NodeId>,
+    ) -> VExtent {
+        let typo_extent = |m: crate::fonts::FontMetrics| {
+            if m.typo_ascent > 0.0 || m.typo_descent > 0.0 {
+                (m.typo_ascent, m.typo_descent)
+            } else {
+                (m.ascent, m.descent)
+            }
+        };
+        let (sa, sd) = typo_extent(self.resolve_font_metrics(strut_style));
+        let mut ext = VExtent {
+            ascent: sa,
+            descent: sd,
+        };
+        let mut top_height: f64 = 0.0;
+        let mut bottom_height: f64 = 0.0;
+        let mut seen_elems: BTreeSet<NodeId> = BTreeSet::new();
+        let mut unite_owner = |owner: NodeId, ext: &mut VExtent| {
+            let mut cur = Some(owner);
+            while let Some(e) = cur {
+                if e == container_id {
+                    break;
+                }
+                if seen_elems.insert(e) {
+                    let (a, d) = typo_extent(self.resolve_font_metrics(self.style(e)));
+                    let shift = self.inline_shift(e, container_id, None);
+                    ext.unite(VExtent {
+                        ascent: (a + shift).max(0.0),
+                        descent: (d - shift).max(0.0),
+                    });
+                }
+                cur = self.dom.node(e).parent;
+            }
+        };
+        for it in line_items {
+            match &it.payload {
+                InlinePayload::Text { is_space, .. } => {
+                    if *is_space || it.shaped_text.is_empty() {
+                        continue;
+                    }
+                    unite_owner(it.owner_elem, &mut ext);
+                    let style = self.style(it.owner_elem);
+                    if style.line_height == LineHeight::Normal {
+                        if let Some(f) =
+                            pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
+                        {
+                            let (a, d) = typo_extent(f.metrics(style.font_size));
+                            let shift = self.inline_shift(it.owner_elem, container_id, None);
+                            ext.unite(VExtent {
+                                ascent: (a + shift).max(0.0),
+                                descent: (d - shift).max(0.0),
+                            });
+                        }
+                    }
+                }
+                InlinePayload::RubyColumn { base_items, .. } => {
+                    unite_owner(it.owner_elem, &mut ext);
+                    for base in base_items {
+                        if base.is_plain_text() && !base.is_space() && !base.shaped_text.is_empty()
+                        {
+                            unite_owner(base.owner_elem, &mut ext);
+                        }
+                    }
+                }
+                InlinePayload::Atomic { elem_id } => {
+                    if let Some(a) = self.atomic_boxes.get(elem_id) {
+                        let st = self.style(*elem_id);
+                        if st.align_top {
+                            top_height = top_height.max(a.margin_height);
+                        } else if st.align_bottom {
+                            bottom_height = bottom_height.max(a.margin_height);
+                        } else {
+                            let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                            let shift = self.inline_shift(owner, container_id, None);
+                            ext.unite(VExtent {
+                                ascent: (a.baseline + shift).max(0.0),
+                                descent: (a.margin_height - a.baseline - shift).max(0.0),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(owner) = hyphen_owner {
+            unite_owner(owner, &mut ext);
+        }
+        ext.descent = ext.descent.max(top_height - ext.ascent);
+        ext.ascent = ext.ascent.max(bottom_height - ext.descent);
+        ext
+    }
+
     /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。`slots` 非空时各行先按浮动排除区下移。
     /// `first_line` 为首行样式时首行按首行样式求行高（支柱也取首行样式）。
     /// 返回各行几何、末行之后的块向位置与留给后继兄弟的注解空白。
@@ -501,11 +746,28 @@ impl<'a> LayoutContext<'a> {
             false,
             anonymous_after_sibling,
         );
+        let snap_mode = container_style.line_snap;
+        let grid_step = if snap_mode != crate::style::LineSnap::None {
+            self.resolve_line_grid_step(container, container_style)
+        } else {
+            0.0
+        };
+        let snap_enabled = snap_mode != crate::style::LineSnap::None && grid_step > 0.0;
         let mut y = origin_y;
         for (idx, line) in lines.iter().enumerate() {
             // 被浮动挤到下方的行整体下移（见 floats.rs）。
             y += slots.get(idx).map_or(0., |s| s.skip);
-            y += annotations[idx].gap_before;
+            let gap_before = if snap_enabled {
+                0.0
+            } else {
+                annotations[idx].gap_before
+            };
+            let fragment_lead = if snap_enabled {
+                0.0
+            } else {
+                annotations[idx].fragment_lead
+            };
+            y += gap_before;
             let trim_end = trim_trailing_spaces(items, line.range.start, line.range.end);
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             let line_items = merged.as_ref();
@@ -540,10 +802,106 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+            // CSS Line Grid 1 / JLREQ §3.3.3：行盒吸附至行网格，标准 50% `<ruby>` 落入行间留白，
+            // 保持与普通正文行完全相等的基线步进 `grid_step`，彻底消除「行間ムラ」。
+            if snap_enabled {
+                let compute_snapped = |ctx: &Self,
+                                       strut: &ComputedStyle,
+                                       cur_ext: VExtent|
+                 -> VExtent {
+                    let mut nat =
+                        ctx.natural_line_extent(line_items, container, strut, line.hyphen_owner);
+                    if strut.line_height == LineHeight::Normal {
+                        let strut_m = ctx.resolve_font_metrics(strut);
+                        let base_box = ctx.box_extent(strut);
+                        if cur_ext.ascent > base_box.ascent {
+                            nat.ascent = nat
+                                .ascent
+                                .max(strut_m.ascent + (cur_ext.ascent - base_box.ascent));
+                        }
+                        if cur_ext.descent > base_box.descent {
+                            nat.descent = nat
+                                .descent
+                                .max(strut_m.descent + (cur_ext.descent - base_box.descent));
+                        }
+                    }
+                    if idx == 0 && container_style.display == Display::ListItem {
+                        let (marker, text) = container_style.marker_content();
+                        let visible = text.map_or(
+                            container_style.list_style_type != ListStyleType::None,
+                            |s| !s.is_empty(),
+                        );
+                        if visible && marker.font_size > 0.0 {
+                            let mm = ctx.resolve_font_metrics(marker);
+                            if marker_width.is_some() {
+                                nat.unite(VExtent {
+                                    ascent: mm.ascent,
+                                    descent: mm.descent,
+                                });
+                            } else if container_style.list_style_position
+                                == ListStylePosition::Outside
+                            {
+                                nat.ascent = nat.ascent.max(mm.ascent);
+                            }
+                        }
+                    }
+                    let has_annotations = items[line.range.clone()].iter().any(|it| {
+                        matches!(it.payload, InlinePayload::RubyColumn { .. })
+                            || (it.is_plain_text()
+                                && ctx.style(it.owner_elem).emphasis_mark().is_some())
+                    });
+                    let (ann_over, ann_under) = if has_annotations {
+                        let overflow = ctx.horizontal_annotation_overflow(
+                            &items[line.range.clone()],
+                            container,
+                            cur_ext,
+                            strut.font_size,
+                        );
+                        let over = if overflow.has_over {
+                            ((cur_ext.ascent - overflow.start) - nat.ascent).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let under = if overflow.has_under {
+                            ((cur_ext.descent - overflow.end) - nat.descent).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        (over, under)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let (snapped_asc, snapped_desc) = crate::line_grid::snap_line_box_to_grid(
+                        nat.ascent,
+                        nat.descent,
+                        ann_over,
+                        ann_under,
+                        grid_step,
+                        snap_mode,
+                    );
+                    VExtent {
+                        ascent: snapped_asc,
+                        descent: snapped_desc,
+                    }
+                };
+                ext = match first_line.filter(|_| idx == 0) {
+                    Some(line_style) => {
+                        let strut = line_style
+                            .overlay
+                            .get(&container)
+                            .cloned()
+                            .unwrap_or_else(|| container_style.clone());
+                        self.with_overlay(line_style.overlay.clone(), |ctx| {
+                            compute_snapped(ctx, &strut, ext)
+                        })
+                    }
+                    None => compute_snapped(self, container_style, ext),
+                };
+            }
             let baseline = y + ext.ascent;
             geoms.push(LineGeom {
-                fragment_lead: annotations[idx].fragment_lead,
-                fragment_gap: annotations[idx].gap_before,
+                fragment_lead,
+                fragment_gap: gap_before,
                 top: y,
                 bottom: baseline + ext.descent,
                 baseline,
@@ -554,7 +912,9 @@ impl<'a> LayoutContext<'a> {
             });
             y += ext.ascent + ext.descent;
         }
-        y += annotations[lines.len()].gap_before;
+        if !snap_enabled {
+            y += annotations[lines.len()].gap_before;
+        }
         // 栏坐标排版：越过栏底的行移到下一栏的栏顶（见 floats.rs）。
         let tops: Vec<f64> = geoms.iter().map(|g| g.top).collect();
         let push = self.align_lines_to_columns(container_style, &tops, y);
@@ -572,7 +932,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
         y += push.last().copied().unwrap_or(0.);
-        (geoms, y, annot_end)
+        (geoms, y, if snap_enabled { 0.0 } else { annot_end })
     }
 
     /// 逻辑位置 `after_item` 之后的光标：前一个已排版文本项的行内末端，否则下一个已排版文本项的起点。

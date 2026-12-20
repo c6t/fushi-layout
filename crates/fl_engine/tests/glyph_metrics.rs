@@ -36,9 +36,11 @@ fn body(backend: GlyphMetricsBackend, css: &str, html: &str) -> BoxNode {
 
 #[test]
 fn freetype_inline_box_rounds_up_the_fixed_point_excess() {
-    // 12px：linearHoriAdvance = 786438 / 65536 ≈ 12.0000916，行内盒宽上取整为 12.015625。
+    // 默认 Exact 后端保持精确 12px，无定点余量；归档 FreeType 后端因 16.16 定点上取整为 12.015625。
     let css = "body{font-size:12px}";
     let html = "<div><span>X</span></div>";
+    let exact = body(GlyphMetricsBackend::Exact, css, html);
+    assert_eq!(exact.children[0].children[0].rect.width, 12.);
     let ft = body(GlyphMetricsBackend::FreeType, css, html);
     assert_eq!(ft.children[0].children[0].rect.width, 12.015625);
     let dw = body(GlyphMetricsBackend::DirectWrite, css, html);
@@ -47,8 +49,10 @@ fn freetype_inline_box_rounds_up_the_fixed_point_excess() {
 
 #[test]
 fn freetype_ch_is_truncated_below_the_em() {
-    // 20px：'0' 的前进为 1310719 / 65536 ≈ 19.9999847，`1ch` 换算为 LayoutUnit 后为 19.984375。
+    // 默认 Exact 后端 `1ch` 精确等于 20px；归档 FreeType 后端截断为 19.984375。
     let css = "body{font-size:20px}div{width:1ch;height:1px}";
+    let exact = body(GlyphMetricsBackend::Exact, css, "<div></div>");
+    assert_eq!(exact.children[0].rect.width, 20.);
     let ft = body(GlyphMetricsBackend::FreeType, css, "<div></div>");
     assert_eq!(ft.children[0].rect.width, 19.984375);
     let dw = body(GlyphMetricsBackend::DirectWrite, css, "<div></div>");

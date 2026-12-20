@@ -8,14 +8,14 @@
 
 | 调用 | 成功结果 | 异常与失效规则 |
 |---|---|---|
-| load(html, root, view) | HTML5 解析一次，返回进程内唯一文档代号及修订号 0 | 仅宿主可指定每本文档的资源目录。无效目录或渲染错误保持旧状态 |
-| reflow(version, view) | 复用解析树，统一更新宽高、字号、行高、主题、书写方向、缩放和 DPR | 视图相同不重排。成功换帧才递增修订号并清空旧坐标事件 |
+| load(html, root, view) | HTML5 / XHTML 解析一次，返回进程内唯一文档代号及修订号 0；包模式 `Endpoint` 的 `load` 可选传包内条目路径 `entry` 以解析子目录相对样式/字体/图片 | 仅宿主可指定每本文档的资源目录；目录模式传 `entry` 或越界路径拒绝，无效目录或渲染错误保持旧状态 |
+| reflow(version, view) | 复用解析树，统一更新宽高、字号、行高、主题、书写方向、默认语种（`default_lang`）、宿主排版增强开关（`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）、缩放和 DPR | 视图相同不重排。成功换帧才递增修订号并清空旧坐标事件 |
 | scroll_to(version, offset) | 使用现有视口滚动原点，夹取后重排。固定元素按引擎规则保留位置 | 越界夹取，非有限数报错，无变化保留版本。切换书写方向时回到新原点 |
 | snapshot(version) | 只读借用同次排版的几何、滚动范围、字体和 fl-display 帧 | 拒绝空会话、跨窗口、旧版本和已关闭请求，借用期间不能销毁 |
 | enqueue / next_input | 按序接收或取出点击与滚动量 | 非有限坐标、队列超过 256 项返回错误。仅接收输入，视口移动通过 scroll_to 显式提交 |
 | hit(version, x, y) | 沿现有 HitMap 取变换和裁剪后的最上层元素、链接、图片及字素起点 | 视口外返回空，非有限输入报错，不自动导航 |
 | snapshot.text | 基文和注音分别映射到 UTF-16 字素起点，可取范围矩形、Unicode 句界和 HTML 语义段落 | 省略无矩形字素，br 用合成换行。已核对浏览器插入点与跨栏样例，混合双向文字尚待验证 |
-| overlay_commands / highlighted_frame | 按每层 UTF-16 范围、正文或注音通道及 RGBA 生成独立高亮或完整帧 | 字素内偏移、越界与过期版本整批拒绝。同层共享透明度，移除后原文档和原帧不变 |
+| overlay_commands / highlighted_frame | 按每层 UTF-16 范围、正文或注音通道及 RGBA 生成独立高亮或完整帧；支持阿拉伯语连写词/合字子簇与婆罗米系 Akshara 无损叠加 | 字素或 Akshara 内偏移、越界与过期版本整批拒绝。同层共享透明度，不拆散 DOM 节点、不改变正文 `GlyphRun`，移除后原文档和原帧不变 |
 | close | 释放文档、资源及队列 | 可重复关闭，关闭后禁止复用 |
 
 进程内版本不写入存档。重排会复制解析树并完整布局，尚未做局部失效、分块或字体缓存。目录模式关闭脚本，根目录由可信宿主单独提供，不得指向整个用户目录。任何读取失败不得升级权限。
@@ -129,7 +129,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 调用方可以在线程间交接会话。每个端点及 QuickJS 实例始终由同一个工作线程构造、使用和销毁。查表后释放全局锁，独占当前会话直到本次操作结束。资源回调必须及时返回，不得同步重入内核或等待正在请求它的调用线程。直接从工作线程重入返回 Busy。全部 `extern "C"` 导出函数均在 `catch_unwind` 边界内执行，panic 不会展开穿越 C 边界；回调中的可展开 panic 让该会话停止，首次观察到异常返回 Panic（`9`）。内存耗尽、进程终止、栈溢出和阻塞不返回的外部回调不在恢复范围内。
 
-C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证；移动端静态链接与 Flutter 真机 FFI 切换由 H6 / H11 接续完成。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
+C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证，覆盖协议 1 多语种排版视图配置（`default_lang`、`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）经 `load`/`reflow` 的端到端透传、相同视图修订号保稳与切换配置递增、以及非法 `punctuation_style` 或含控制字符 `default_lang` 精确返回 `InvalidView`（`18`）且保留原有正常快照；移动端静态链接与 Flutter 真机 FFI 切换由 H6 / H11 接续完成。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
 
 ## 滚动请求的可选复用字段
 
@@ -149,11 +149,11 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 
 `ResourceProvider::read` 接收用途、相对包根且以斜杠分隔的键和字节上限。主 HTML 以包根为基准，外链样式、导入和子文档分别使用自己的目录。地址先去查询和片段，再解码百分号。禁止越出根、盘符和远程访问。只允许从预先授权的条目表取值，缺失返回 None，不拼接到本机文件路径，也不向网络请求。宿主应限制解压大小并保证同一版内容稳定。字体单项最多 256 MiB，图片 8 MiB，其他用途 16 MiB。CSS 背景和边框每份样式树共用 32 MiB 原始图片额度，img 与视频封面每次选图另有 32 MiB。重复引用重复计费。这些限制不覆盖全进程内存。
 
-静态渲染自动读取样式表、字体、图片和框架。外链 CSS 的直接 url 和 image-set 候选保留规则目录，复杂自定义属性替换和伪元素尚未全覆盖。`Session::media` 按当前版本读取脚本或音频字节。宿主负责执行和播放决策。静态文档不能直接发起这两类调用。[本机卡面测量](dom-gaps.md)尚未覆盖完整资源库，真实 EPUB、MDD 和 Anki 媒体仍待验收。
+静态渲染自动读取样式表、字体、图片（含 `<img>` 与内联 `<svg><image>` 位图封面/插图，严禁嵌套 SVG 或绕过资源根直读文件系统）和框架。外链 CSS 的直接 url 和 image-set 候选保留规则目录，复杂自定义属性替换和伪元素尚未全覆盖。`Session::media` 按当前版本读取脚本或音频字节。宿主负责执行和播放决策。静态文档不能直接发起这两类调用。端到端多格式包集成回归见 [`crates/fl_host/tests/epub_and_dict_integration.rs`](../crates/fl_host/tests/epub_and_dict_integration.rs)。
 
 ## 容错首帧与加载诊断（X3 原型）
 
-协议 1 的 `load_resilient` 需要 html、view 和布尔值 scripts。Dart 的 `loadResilient` 默认关闭脚本。只有显式允许脚本的包端点才能传 true。脚本执行或快照提取失败时，销毁临时脚本会话，从未修改的 HTML 静态排版，丢弃动作与事件处理器。替换图片、背景与边框在选图时额外校验可解码性，重排沿用该策略。无效请求、超出脚本预算、布局或最终绘制失败仍会拒绝换页并保留旧帧。原有三种 load 行为不变。
+协议 1 的 `load_resilient` 需要 html、view 和布尔值 scripts；包模式静态加载（`scripts: false`）可选传包内条目路径 `entry`（不可与交互子文档的 `frame_document` 同传，且目录模式拒绝 `entry`），使 `OEBPS/Text/*.xhtml` 等子目录章节可按自身目录解析 `../Styles/*.css` 与 `../Images/*`；脚本开启但回退静态排版时同样优先沿用 `frame_document` 或 `entry` 的包内父目录。Dart 的 `loadResilient` 默认关闭脚本。只有显式允许脚本的包端点才能传 true。脚本执行或快照提取失败时，销毁临时脚本会话，从未修改的 HTML 静态排版，丢弃动作与事件处理器。替换图片、背景与边框在选图时额外校验可解码性，重排沿用该策略。无效请求、超出脚本预算、布局或最终绘制失败仍会拒绝换页并保留旧帧。原有三种 load 行为不变。
 
 首帧带 diagnostics。宿主按文档号保存，滚动和重排不刷新。字段只含汇总，不能用它还原属性名、地址、脚本文本或异常消息。正常返回的语义节点仍含正文，切勿记录整份回复。
 
@@ -187,7 +187,7 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 
 ### 主文档脚本的同步排版
 
-交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`。主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时使用与绘制相同的资源包、基准目录、视口、字号、书写方向、主题与设备像素比。每条交互命令执行脚本前更新布局提供者并清空旧几何。重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。子窗口尚无独立的同步布局提供者。
+交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`，并通过 `with_pointers`、`with_default_lang` 与 `with_host_matrix_css` 将当前视图的指针环境、文档级默认语种回退（`default_lang`）与零特指度宿主排版矩阵层（`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）同步注入同步排版的 `DomTree`。`getComputedStyle` 已解析样式表同步序列化 `text-autospace`、`text-spacing-trim`、`ruby-overhang`、`line-snap`、`line-grid`、`hanging-punctuation`、`-fl-font-harmonize` 与 `-fl-punctuation-style`，确保主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时与最终渲染帧零漂移，且作者显式 CSS 仍按标准层叠优先覆盖。每条交互命令执行脚本前更新布局提供者并清空旧几何；重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。子窗口尚无独立的同步布局提供者。
 
 ### 脚本快照中的文本节点边界
 
@@ -202,6 +202,29 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 省略或传空数组沿用锁定的无指针对照环境。每次 load 和 reflow 都传完整视图，重排时省略该字段会清除之前的设备能力。主指针或汇总能力变化会触发重新排版，已创建的媒体查询仅在匹配结果改变时收到 change。单独切换设备不派发窗口 resize，也不授予用户激活。未知枚举值或非数组输入拒绝执行。
 
 主文档的 CSS、脚本同步布局、matchMedia、容器查询复算、子文档 CSS 和 picture / sizes 选图共用相同设置。设备能力不包含当前位置，不能据此判断元素是否正被悬停。子文档脚本仍缺少独立的布局提供者。
+
+### 文档级默认语种（`default_lang`）
+
+Rust 端 `View.default_lang: Option<String>` 与协议 1 JSON `view.default_lang` 提供可选的 BCP 47 默认语种标签（如 `"ja"`、`"zh-Hans"`、`"zh-Hant"`、`"ar"`），为未显式声明 `<html lang="...">` 的词典词条、SRS 卡片与章节片段提供 OpenType `locl` 字形、约物挤压、`text-autospace`、断行与自动连字符词典上下文。
+
+- 仅当元素整条祖先链均未声明 `xml:lang` 或 `lang` 属性时回退至 `default_lang`；文档节点显式声明的 `xml:lang="..."` / `lang="..."`（含表示语言未知的空值 `xml:lang=""` / `lang=""`）始终优先，绝不被宿主默认值覆盖。
+- 协议 1 校验 `view.default_lang`：拒绝超过 64 字节或包含任意控制字符的非法标签（返回 `Error::InvalidView`）；合法字符串自动去除首尾空白，空串、纯空白与省略/null 均归一为 `None`。
+- `Session` 的连续排版与原生分页（`native_page` / `Deck`）均透传 `View.default_lang`；通过 `reflow` 变更 `default_lang` 会递增修订号并按新语种重新排版。引擎库另提供无破坏加法入口 `fl_engine::render_html_with_lang` 与命令行选项 `--lang <bcp47>`。
+
+### 宿主多语种排版增强开关与层叠退回规则
+
+Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-engine` 统一支持四项可选的多语种排版增强开关（均默认为关闭/`None`，零开销且向后兼容）：
+
+| Rust `View` / 协议 1 JSON | Flutter `FlSettings` | `fl-engine` CLI | 注入的零特指度矩阵规则 |
+|---|---|---|---|
+| `kihon_hanmen: bool` | `kihonHanmen` | `--kihon-hanmen` | `:where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }` |
+| `hanging_punctuation: bool` | `hangingPunctuation` | `--hanging-punctuation` | `:where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }` |
+| `harmonize_fonts: bool` | `harmonizeFonts` | `--harmonize-fonts` | `:where(:root) { -fl-font-harmonize: auto; }` |
+| `punctuation_style: Option<String>` | `punctuationStyle` | `--punctuation-style <normal\|kaiming\|fullwidth>` | `:where(:root) { -fl-punctuation-style: <mode>; }` |
+
+- **默认尊重作者显式 CSS 退回**：上述规则全部以零特指度 `:where(...)` 注入到位于所有作者 `@layer` 与未分层样式表之前的最低优先级宿主矩阵级联层（`fl-matrix`）中。页面作者在 `<style>`、外链样式表、作者 `@layer` 或行内 `style="..."` 中显式声明的任何属性（例如 `p { hanging-punctuation: none; }`、`body { line-grid: match-parent; }` 或 `:root { -fl-punctuation-style: fullwidth; }`）都将按标准 CSS 层叠优先级无条件覆盖宿主默认值。
+- **输入白名单校验**：协议 1 的 `view.punctuation_style` 去除首尾空白后仅接受 `"normal"`、`"kaiming"`、`"fullwidth"`（大小写不敏感归一为小写），空串、纯空白与省略/null 均归一为 `None`；含控制字符或其他任意字符串一律返回 `Error::InvalidView`，杜绝任何 CSS 注入风险。
+- **会话一致性与跨层闭环**：`Session` 的连续视图、原生分页（`native_page` / `Deck`）与交互脚本同步排版（`EngineLayout`）均同步注入 `default_lang` 与 `host_matrix_css`；经 `reflow` 切换任意开关时自动递增修订号并触发重排，`fl_ffi` C ABI 端到端透传上述字段并对非法输入精确返回 `InvalidView`（`18`）。Flutter `FlSettings` 提供全字段 `copyWith`（省略可空字段 `defaultLang` / `punctuationStyle` 保留原值，显式传 `null` 清空）与 11 字段值相等比较（`operator ==` / `hashCode`，按序比对 `pointers`），`FlSpineReader` 据此在值相等的新实例间复用会话并在任意排版开关变化时精确重建重排；`FlSettings.toJson()` 仅在字段非默认/非空时才序列化对应 JSON 键，未开启时消息报文保持不变。
 
 ### 视口变化
 
@@ -232,3 +255,10 @@ timeline.next_ms 是下一次采样的最早时间。动画运行时可在下一
 pointer-events:none 与不可见的盒不进入命中区域。仍逐个检查后代，允许显式恢复 auto 或 visible。透明度为零本身不禁用点击。已实现的是 HTML 盒的 auto 和 none，不覆盖 SVG 图形内部按填充或描边判定的取值。
 
 用户点选高亮遵循 user-select 和 -webkit-user-select。none 禁止点选该文本并从跨越它的高亮中排除相应片段，显式 text 或 auto 可恢复。all 将同组的连续字素作为整体。分开的高亮片段仍算一次点选。链接操作、全文查找、朗读、显式范围高亮和 DOM 偏移不依赖这项选择策略。本机对照见 [CSS 缺口](css-gaps.md)。
+
+### 阿拉伯语连写与婆罗米系 Akshara 无损覆盖层高亮
+
+`Session::overlay_commands` 与 `Session::highlighted_frame` 直接读取完整整形后生成的字素簇几何矩形并在正文帧之上追加独立高亮图层（`Command::Push` / `Command::Box` / `Command::Pop`），无需改写或拆分 DOM：
+
+- **阿拉伯语连写词与合字子簇**：对阿拉伯语词中连写字母以及 `لا` / `لإ` 等强制合字的前后两个逻辑字符，覆盖层按各自逻辑 UTF-16 区间分别生成独立不重合的正宽度选区矩形；`highlighted_frame` 中的正文字形绘制命令（`GlyphRun`）与原始 `snapshot.frame` 完全一致，绝不破坏阿拉伯语连写形态（`init` / `medi` / `fina`）。
+- **婆罗米系正字法音节簇（Akshara）**：天城文等婆罗米系复合音节（如 `क्ष`、`त्रि`）作为不可拆分的原子字素簇整块高亮；传入落入 Akshara 内部的 UTF-16 偏移时返回 `Error::InvalidRange`。

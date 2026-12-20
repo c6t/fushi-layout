@@ -126,6 +126,7 @@ pub(crate) mod generated;
 pub(crate) use fl_blur::glibc_mathf;
 #[path = "hyphenate_style.rs"]
 pub(crate) mod hyphenate_style;
+pub use hyphenate_style::HyphenateLimitLast;
 #[path = "paint_color.rs"]
 pub mod paint_color;
 #[path = "pseudo_style.rs"]
@@ -238,6 +239,8 @@ pub enum TextTransform {
     Uppercase,
     Lowercase,
     Capitalize,
+    FullWidth,
+    FullSizeKana,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,12 +258,15 @@ pub enum RubyAlign {
     SpaceAround,
 }
 
-/// `ruby-overhang`（CSS Ruby 1）。`none` 是 `spaces` 的旧值别名：Blink
-/// `RubyOverhang::ParseSingleValue` 把 `none` 解析为 `spaces`，计算值里没有 `none`。
+/// `ruby-overhang`（CSS Ruby 1 §4.3 与扩展 `spaces`）：
+/// - `Auto`：按 JLREQ §3.3.7 向假名、空格及特定约物探出，严禁探入相邻汉字；
+/// - `Spaces`：仅向相邻空格与可挤压 CJK 标点探出；
+/// - `None`：完全禁止向任何相邻字符探出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RubyOverhang {
     Auto,
     Spaces,
+    None,
 }
 
 /// `tab-size` 的计算值，对齐 Blink `TabSize`：`spaces` 为真时 `value` 是空格宽度的倍数，
@@ -487,12 +493,37 @@ pub enum LineHeight {
     LengthPx(f64),
 }
 
+/// CSS Sizing 3 固有尺寸关键字（`width` / `inline-size` 等）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntrinsicSize {
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
+impl IntrinsicSize {
+    fn parse(val: &str) -> Option<Self> {
+        let lower = val.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "min-content" => Some(Self::MinContent),
+            "max-content" => Some(Self::MaxContent),
+            "fit-content" => Some(Self::FitContent),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LengthOrAuto {
     Auto,
     Px(f64),
     Percent(f64),
     Cqw(f64),
+    /// 含百分比的线性数学表达式 `base * percent / 100.0 + px`（如 `calc(50% + 0.25em + 1px)`）。
+    Calc {
+        percent: f64,
+        px: f64,
+    },
 }
 
 /// CSS Sizing 3 `min-width` / `min-height`。
@@ -553,10 +584,91 @@ pub enum TransformOp {
     Scale(f64, f64),
 }
 
+/// CSS Writing Modes 4 §9.1 `text-combine-upright`（纵中横）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextCombineUpright {
     None,
     All,
+    /// `digits <integer [2,4]>?`：竖排自动合并连续 1..=n 位 ASCII 数字（省略整数时默认 2）。
+    Digits(u8),
+}
+
+/// 解析 CSS Writing Modes 4 §9.1 `text-combine-upright` 声明值（不含 CSS 全局关键字）。
+///
+/// 接受 `none`、`all`、`digits`（默认 `2`）及 `digits <integer [2,4]>`（允许可选前导 `+`）。
+pub(crate) fn parse_text_combine_upright(val: &str) -> Option<TextCombineUpright> {
+    let mut parts = val.trim().split_ascii_whitespace();
+    let first = parts.next()?;
+    if first.eq_ignore_ascii_case("none") {
+        return parts.next().is_none().then_some(TextCombineUpright::None);
+    }
+    if first.eq_ignore_ascii_case("all") {
+        return parts.next().is_none().then_some(TextCombineUpright::All);
+    }
+    if first.eq_ignore_ascii_case("digits") {
+        let Some(num_tok) = parts.next() else {
+            return Some(TextCombineUpright::Digits(2));
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        let digits = num_tok.strip_prefix('+').unwrap_or(num_tok);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u8 = digits.parse().ok()?;
+        return (2..=4)
+            .contains(&n)
+            .then_some(TextCombineUpright::Digits(n));
+    }
+    None
+}
+
+/// 解析 CSS Ruby 1 `ruby-position` 及 EPUB 3 / WebKit 旧别名取值（不含 CSS 全局关键字）。
+///
+/// 接受 `over` / `before` / `under` / `after` / `inter-character`，以及 `alternate` 与 `over` / `under` 的无重复组合。
+pub(crate) fn parse_ruby_position(val: &str) -> Option<RubyPosition> {
+    let lower = val.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
+    match tokens.as_slice() {
+        ["over"] | ["before"] | ["inter-character"] | ["alternate"] => Some(RubyPosition::Over),
+        ["under"] | ["after"] => Some(RubyPosition::Under),
+        ["alternate", "over"] | ["over", "alternate"] => Some(RubyPosition::Over),
+        ["alternate", "under"] | ["under", "alternate"] => Some(RubyPosition::Under),
+        _ => None,
+    }
+}
+
+/// 解析 CSS Text 4 `text-spacing` 简写（`none | normal | auto | [ <spacing-trim> || <autospace> ]`）。
+pub(crate) fn parse_text_spacing_shorthand(
+    lower: &str,
+) -> Option<(TextSpacingTrim, TextAutospace)> {
+    match lower {
+        "none" => return Some((TextSpacingTrim::SpaceAll, TextAutospace::NoAutospace)),
+        "normal" | "auto" => return Some((TextSpacingTrim::Normal, TextAutospace::Normal)),
+        _ => {}
+    }
+    let mut trim: Option<TextSpacingTrim> = None;
+    let mut autospace: Option<TextAutospace> = None;
+    for tok in lower.split_whitespace() {
+        match tok {
+            "space-all" if trim.is_none() => trim = Some(TextSpacingTrim::SpaceAll),
+            "space-first" if trim.is_none() => trim = Some(TextSpacingTrim::SpaceFirst),
+            "trim-start" if trim.is_none() => trim = Some(TextSpacingTrim::TrimStart),
+            "no-autospace" if autospace.is_none() => autospace = Some(TextAutospace::NoAutospace),
+            "normal" if autospace.is_none() && trim.is_some() => {
+                autospace = Some(TextAutospace::Normal);
+            }
+            _ => return None,
+        }
+    }
+    if trim.is_none() && autospace.is_none() {
+        return None;
+    }
+    Some((
+        trim.unwrap_or(TextSpacingTrim::Normal),
+        autospace.unwrap_or(TextAutospace::Normal),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,13 +687,143 @@ pub enum TextAutospace {
     Normal,
 }
 
-/// CSS Text 4 `text-justify`（Blink `TextJustify`）；`distribute` 在解析时映射为 `inter-character`。
+/// CSS Text 4 `text-justify`（含阿拉伯/波斯文书法延展 `kashida`）；`distribute` 在解析时映射为 `inter-character`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextJustify {
     Auto,
     None,
     InterWord,
     InterCharacter,
+    Kashida,
+}
+
+/// CSS Text 4 §9.2 `hanging-punctuation`（继承属性，初始值 `NONE`）。
+///
+/// 语法：`none | [ first || [ force-end | allow-end ] || last ]`，其中 `force-end` 与 `allow-end` 互斥。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HangingPunctuation {
+    pub first: bool,
+    pub last: bool,
+    pub allow_end: bool,
+    pub force_end: bool,
+}
+
+impl HangingPunctuation {
+    pub const NONE: Self = Self {
+        first: false,
+        last: false,
+        allow_end: false,
+        force_end: false,
+    };
+
+    #[inline]
+    pub fn is_none(self) -> bool {
+        !self.first && !self.last && !self.allow_end && !self.force_end
+    }
+
+    /// 解析 `hanging-punctuation` 声明值（不含 CSS 全局关键字）。
+    ///
+    /// 仅接受 `none`，或 `first`、`last` 与互斥的 `force-end` / `allow-end` 的无重复组合；
+    /// 出现重复关键字、未知关键字、空串或同时出现 `force-end` 与 `allow-end` 均判无效返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        if tokens.len() == 1 && tokens[0] == "none" {
+            return Some(Self::NONE);
+        }
+        let mut out = Self::NONE;
+        for tok in tokens {
+            match tok {
+                "first" if !out.first => out.first = true,
+                "last" if !out.last => out.last = true,
+                "allow-end" if !out.allow_end && !out.force_end => out.allow_end = true,
+                "force-end" if !out.allow_end && !out.force_end => out.force_end = true,
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
+/// CSS Line Grid 1 `line-grid`（非继承属性，供东亚基本版面 `kihon-hanmen` 建立行网格）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineGrid {
+    #[default]
+    MatchParent,
+    Create,
+    /// 东亚基本版面（JLREQ §2.2 / §4.2 `kihon-hanmen`）：建立行网格并将行长对齐至整数全角字宽。
+    CreateKihonHanmen,
+}
+
+impl LineGrid {
+    /// 解析 `line-grid` 的非全局关键字值。
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
+        match tokens.as_slice() {
+            ["match-parent"] => Some(Self::MatchParent),
+            ["create"] => Some(Self::Create),
+            ["kihon-hanmen"] | ["create", "kihon-hanmen"] | ["kihon-hanmen", "create"] => {
+                Some(Self::CreateKihonHanmen)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// CSS Fonts 5 `font-size-adjust` 的非 `none` 计算值。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FontSizeAdjust {
+    /// `ex-height <number>` 或 `<number>`。
+    ExHeight(f64),
+    /// `from-font` 或 `ex-height from-font`。
+    ExFromFont,
+    /// `ic-width <number>`。
+    IcWidth(f64),
+    /// `ic-width from-font`。
+    IcFromFont,
+}
+
+impl FontSizeAdjust {
+    /// 解析 `font-size-adjust` 的非全局关键字值；`Some(None)` 表示 `none`。
+    pub(crate) fn parse(raw: &str) -> Option<Option<Self>> {
+        let lower = raw.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
+        let parse_num = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        match tokens.as_slice() {
+            ["none"] => Some(None),
+            ["from-font"] | ["ex-height", "from-font"] => Some(Some(Self::ExFromFont)),
+            ["ic-width", "from-font"] => Some(Some(Self::IcFromFont)),
+            [num] | ["ex-height", num] => Some(Some(Self::ExHeight(parse_num(num)?))),
+            ["ic-width", num] => Some(Some(Self::IcWidth(parse_num(num)?))),
+            _ => None,
+        }
+    }
+}
+
+/// CLREQ 东亚标点宽度制度（`-fl-punctuation-style`，继承属性）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PunctuationStyle {
+    /// 默认制度：连续约物挤压 + 折行行首开括弧挤压。
+    #[default]
+    Normal,
+    /// CLREQ 开明制：保留连续约物挤压，句末全角句号/叹号/问号（`。！？`）收窄为半宽，
+    /// 逗号/顿号/分号/冒号保持全角 `1em`。
+    Kaiming,
+    /// 严格全身制：除行末超宽应急挤压外，关闭句内连续标点挤压与折行行首开括弧挤压。
+    Fullwidth,
+}
+
+/// CSS Line Grid 1 `line-snap`（继承属性，控制行盒向行网格吸附的方式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineSnap {
+    #[default]
+    None,
+    Baseline,
+    Contain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,7 +875,10 @@ pub struct ComputedStyle {
     pub(crate) align_text_bottom: bool,
     /// `vertical-align: text-top`：盒顶对齐父元素主字体的上缘（Blink `kTextTop`）。
     pub(crate) align_text_top: bool,
-    pub(crate) vertical_padding: [Option<LengthPercentage>; 2],
+    /// 四边含百分比的内边距（上、右、下、左）；布局时按包含块行内尺寸解析，不继承。
+    pub(crate) padding_pct: [Option<LengthPercentage>; 4],
+    /// 四边含百分比的外边距（上、右、下、左）；布局时按包含块行内尺寸解析，不继承。
+    pub(crate) margin_pct: [Option<LengthPercentage>; 4],
     generated: Vec<(Pseudo, generated::Text, ComputedStyle)>,
     /// `::first-letter` 的 `initial-letter`（非继承，见 pseudo_style.rs）。
     pub(crate) initial_letter: Option<InitialLetter>,
@@ -663,7 +908,9 @@ pub struct ComputedStyle {
     /// 字体匹配的请求与合成开关（CSS Fonts 4 §5.2），见 [`crate::fonts::font_match`]。
     pub(crate) font_match: crate::fonts::font_match::FontMatchStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
-    font_size_adjust: Option<f64>,
+    pub(crate) font_size_adjust: Option<FontSizeAdjust>,
+    /// 跨脚本回退字体自动视觉字号协调（`-fl-font-harmonize: none | auto`，继承）。
+    pub font_harmonize: bool,
     weight_axis: Option<u16>,
     pub(crate) legacy_break_word: bool,
     pub line_height: LineHeight,
@@ -680,6 +927,14 @@ pub struct ComputedStyle {
     pub text_spacing_trim: TextSpacingTrim,
     pub text_autospace: TextAutospace,
     pub text_justify: TextJustify,
+    /// CSS Text 4 §9.2 `hanging-punctuation`（继承）。
+    pub hanging_punctuation: HangingPunctuation,
+    /// CSS Line Grid 1 `line-grid`（非继承）。
+    pub line_grid: LineGrid,
+    /// CSS Line Grid 1 `line-snap`（继承）。
+    pub line_snap: LineSnap,
+    /// CLREQ 东亚标点宽度制度（`-fl-punctuation-style`，继承）。
+    pub punctuation_style: PunctuationStyle,
     pub(crate) text_emphasis: Option<emphasis_style::EmphasisMark>,
     pub(crate) emphasis_color: Option<[u8; 4]>,
     pub(crate) emphasis_under: bool,
@@ -704,7 +959,7 @@ pub struct ComputedStyle {
     pub text_overline: bool,
     pub text_line_through: bool,
     pub width: LengthOrAuto,
-    pub(crate) width_max_content: bool,
+    pub(crate) width_keyword: Option<IntrinsicSize>,
     pub height: LengthOrAuto,
     pub min_width: MinSize,
     pub max_width: MaxSize,
@@ -740,12 +995,15 @@ pub struct ComputedStyle {
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
     pub(crate) columns: columns::Columns,
+    /// CSS Multi-column Layout 1 `column-span: all`（含 `-webkit-column-span`，不继承）。
+    pub(crate) column_span_all: bool,
     /// CSS Shapes 1：浮动的 `shape-outside` / `shape-margin` / `shape-image-threshold`（不继承）。
     pub(crate) shape: shape_style::ShapeStyle,
     pub(crate) orphans: u32,
     pub(crate) widows: u32,
     pub hyphens: Hyphens,
-    /// `hyphenate-character` 与 `hyphenate-limit-chars`（继承）。
+    /// `hyphenate-character`、`hyphenate-limit-chars`、`hyphenate-limit-lines` 与
+    /// `hyphenate-limit-last`（继承）。
     pub(crate) hyphenate: hyphenate_style::Hyphenate,
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
@@ -821,7 +1079,8 @@ impl ComputedStyle {
             align_bottom: false,
             align_text_bottom: false,
             align_text_top: false,
-            vertical_padding: [None, None],
+            padding_pct: [const { None }; 4],
+            margin_pct: [const { None }; 4],
             generated: Vec::new(),
             initial_letter: None,
             counters: Default::default(),
@@ -839,6 +1098,7 @@ impl ComputedStyle {
             font_variant: crate::font_features::FontVariantStyle::NORMAL,
             font_match: Default::default(),
             font_size_adjust: None,
+            font_harmonize: false,
             font_monospace: false,
             font_size_origin: font_size::SizeOrigin::INITIAL,
             weight_axis: None,
@@ -855,8 +1115,12 @@ impl ComputedStyle {
             ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
-            text_autospace: TextAutospace::NoAutospace,
+            text_autospace: TextAutospace::Normal,
             text_justify: TextJustify::Auto,
+            hanging_punctuation: HangingPunctuation::NONE,
+            line_grid: LineGrid::MatchParent,
+            line_snap: LineSnap::None,
+            punctuation_style: PunctuationStyle::Normal,
             text_emphasis: None,
             emphasis_color: None,
             emphasis_under: false,
@@ -882,7 +1146,7 @@ impl ComputedStyle {
             text_overline: false,
             text_line_through: false,
             width: LengthOrAuto::Auto,
-            width_max_content: false,
+            width_keyword: None,
             height: LengthOrAuto::Auto,
             min_width: MinSize::Auto,
             max_width: MaxSize::None,
@@ -902,6 +1166,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             grid: grid_style::Grid::default(),
             columns: columns::Columns::default(),
+            column_span_all: false,
             shape: shape_style::ShapeStyle::default(),
             orphans: 2,
             widows: 2,
@@ -998,7 +1263,8 @@ impl ComputedStyle {
             align_bottom: false,
             align_text_bottom: false,
             align_text_top: false,
-            vertical_padding: [None, None],
+            padding_pct: [const { None }; 4],
+            margin_pct: [const { None }; 4],
             generated: Vec::new(),
             initial_letter: None,
             counters: Default::default(),
@@ -1018,6 +1284,7 @@ impl ComputedStyle {
             font_variant: parent.font_variant.clone(),
             font_match: parent.font_match.clone(),
             font_size_adjust: parent.font_size_adjust,
+            font_harmonize: parent.font_harmonize,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
             line_height: parent.line_height,
@@ -1034,6 +1301,10 @@ impl ComputedStyle {
             text_spacing_trim: parent.text_spacing_trim,
             text_autospace: parent.text_autospace,
             text_justify: parent.text_justify,
+            hanging_punctuation: parent.hanging_punctuation,
+            line_grid: LineGrid::MatchParent,
+            line_snap: parent.line_snap,
+            punctuation_style: parent.punctuation_style,
             text_emphasis: parent.text_emphasis.clone(),
             emphasis_color: parent.emphasis_color,
             emphasis_under: parent.emphasis_under,
@@ -1059,7 +1330,7 @@ impl ComputedStyle {
             text_overline: false,
             text_line_through: false,
             width: LengthOrAuto::Auto,
-            width_max_content: false,
+            width_keyword: None,
             height: LengthOrAuto::Auto,
             min_width: MinSize::Auto,
             max_width: MaxSize::None,
@@ -1079,6 +1350,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             grid: grid_style::Grid::default(),
             columns: columns::Columns::default(),
+            column_span_all: false,
             shape: shape_style::ShapeStyle::default(),
             orphans: parent.orphans,
             widows: parent.widows,
@@ -2214,11 +2486,14 @@ impl StyleEngine {
                         style.font_size_origin = font_size::SizeOrigin::keyword(keyword);
                         declared_keyword = true;
                     } else if let Some(px) = parse_font_size(t, parent_fs, early_ctx) {
-                        // Blink 在计算字号时保存为 float。先收敛到同一精度，避免
-                        // 25px × 1.15em 的双精度尾差把后续边距向下截到 28.734375px。
-                        // 指定字号截到 Blink 上限（`FontBuilder::SetSize`）。
-                        style.font_size =
-                            f64::from((px as f32).min(crate::fonts::MAXIMUM_ALLOWED_FONT_SIZE));
+                        // `Exact` 默认后端保留双精度计算字号；归档浏览器后端模拟 Blink 保存为单精度 float。
+                        style.font_size = if crate::glyph_metrics::backend()
+                            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+                        {
+                            px.min(f64::from(crate::fonts::MAXIMUM_ALLOWED_FONT_SIZE))
+                        } else {
+                            f64::from((px as f32).min(crate::fonts::MAXIMUM_ALLOWED_FONT_SIZE))
+                        };
                         // ch / ex 已换算成 px，「是否跟随父字号」按换算前的写法判断。
                         let source = resolve_vars(raw_v, &style.custom_props);
                         let relative = font_size::is_font_relative_length(&source)
@@ -2239,14 +2514,19 @@ impl StyleEngine {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
                     apply_declaration(&mut style, parent_style, k, &resolved, early_ctx);
                 }
-                "writing-mode" => {
+                "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
-                    if let Some((wm, sideways)) =
-                        crate::writing_modes::parse_writing_mode(&resolved)
+                    let trimmed = resolved.trim();
+                    if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(trimmed)
                     {
                         style.writing_mode = wm;
                         style.sideways = sideways;
-                    } else if resolved.trim().eq_ignore_ascii_case("inherit") {
+                    } else if trimmed.eq_ignore_ascii_case("initial") {
+                        style.writing_mode = WritingMode::HorizontalTb;
+                        style.sideways = false;
+                    } else if trimmed.eq_ignore_ascii_case("inherit")
+                        || trimmed.eq_ignore_ascii_case("unset")
+                    {
                         style.writing_mode = parent_style.writing_mode;
                         style.sideways = parent_style.sideways;
                     }
@@ -2266,14 +2546,27 @@ impl StyleEngine {
             }
         }
 
-        style.font_size = f64::from(font_size::resolve(
-            style.font_size as f32,
-            style.font_size_origin,
-            declared_keyword,
-            style.font_monospace,
-            parent_style.font_monospace,
-            self.quirks,
-        ));
+        style.font_size = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            font_size::resolve_f64(
+                style.font_size,
+                style.font_size_origin,
+                declared_keyword,
+                style.font_monospace,
+                parent_style.font_monospace,
+                self.quirks,
+            )
+        } else {
+            f64::from(font_size::resolve(
+                style.font_size as f32,
+                style.font_size_origin,
+                declared_keyword,
+                style.font_monospace,
+                parent_style.font_monospace,
+                self.quirks,
+            ))
+        };
 
         let cur_root_fs = if is_root {
             style.font_size
@@ -2302,6 +2595,8 @@ impl StyleEngine {
                 k,
                 "font-size"
                     | "writing-mode"
+                    | "-epub-writing-mode"
+                    | "-webkit-writing-mode"
                     | "direction"
                     | "font-family"
                     | "font-weight"
@@ -2750,8 +3045,9 @@ a:any-link, u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
 ruby, table { text-indent: 0; }
 ruby { display: ruby; }
-/* 实测值（Chrome for Testing 158）：ruby 内的 rt 字号为父元素的一半（规范只给 display）。 */
-ruby > rt { display: ruby-text; font-size: 50%; }
+/* CSS Ruby 1：ruby 内的 rt 与 rtc 注音容器默认字号为基文的一半；rtc 内嵌套的 rt 不重复缩小。 */
+ruby > rt, ruby > rtc { display: ruby-text; font-size: 50%; }
+ruby > rtc > rt { display: inline; font-size: 100%; }
 iframe { border: 2px inset; }
 video { object-fit: contain; }
 /* 实测值（Chrome for Testing 158）：标记用等宽数字，不随列表项做大小写变换。 */
@@ -2858,7 +3154,7 @@ fn apply_declaration(
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
-        || apply_margin_padding_declaration(style, key, val, ctx)
+        || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
         || quotes::apply(style, parent, key, val)
@@ -2948,6 +3244,14 @@ fn apply_display_declaration(
                 "border-box" => BoxSizing::BorderBox,
                 "content-box" => BoxSizing::ContentBox,
                 _ => style.box_sizing,
+            };
+        }
+        "column-span" | "-webkit-column-span" => {
+            style.column_span_all = match val.to_ascii_lowercase().as_str() {
+                "none" | "initial" | "unset" => false,
+                "all" => true,
+                "inherit" => parent.column_span_all,
+                _ => return true,
             };
         }
         "list-style" | "list-style-type" => {
@@ -3068,13 +3372,22 @@ fn apply_writing_and_font_declaration(
                 style.direction = Direction::Ltr;
             }
         }
-        "writing-mode" => {
-            if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(val) {
+        "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
+            let trimmed = val.trim();
+            if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(trimmed) {
                 style.writing_mode = wm;
                 style.sideways = sideways;
+            } else if trimmed.eq_ignore_ascii_case("initial") {
+                style.writing_mode = WritingMode::HorizontalTb;
+                style.sideways = false;
+            } else if trimmed.eq_ignore_ascii_case("inherit")
+                || trimmed.eq_ignore_ascii_case("unset")
+            {
+                style.writing_mode = parent.writing_mode;
+                style.sideways = parent.sideways;
             }
         }
-        "text-orientation" => {
+        "text-orientation" | "-epub-text-orientation" | "-webkit-text-orientation" => {
             if let Some(v) =
                 crate::writing_modes::parse_text_orientation(val, parent.text_orientation)
             {
@@ -3160,19 +3473,24 @@ fn apply_writing_and_font_declaration(
             }
         }
         "font-size-adjust" => {
-            let lower = val.to_ascii_lowercase();
+            let lower = val.trim().to_ascii_lowercase();
             match lower.as_str() {
                 "inherit" | "unset" => style.font_size_adjust = parent.font_size_adjust,
-                "none" | "initial" => style.font_size_adjust = None,
-                s => {
-                    let value = s.strip_prefix("ex-height ").unwrap_or(s).trim();
-                    if let Ok(n) = value.parse::<f64>() {
-                        if n.is_finite() && n >= 0. {
-                            style.font_size_adjust = Some(n)
-                        }
+                "initial" => style.font_size_adjust = None,
+                _ => {
+                    if let Some(parsed) = FontSizeAdjust::parse(val) {
+                        style.font_size_adjust = parsed;
                     }
                 }
             }
+        }
+        "-fl-font-harmonize" => {
+            style.font_harmonize = match val.trim().to_ascii_lowercase().as_str() {
+                "none" | "initial" => false,
+                "auto" => true,
+                "inherit" | "unset" => parent.font_harmonize,
+                _ => style.font_harmonize,
+            };
         }
         "line-height" => {
             if val.eq_ignore_ascii_case("inherit") {
@@ -3288,11 +3606,16 @@ fn apply_text_declaration(
                 style.text_align = a;
             }
         }
-        "text-align-last" => {
-            if val.eq_ignore_ascii_case("auto") {
-                style.text_align_last = None;
-            } else if let Some(a) = parse_text_align(val) {
-                style.text_align_last = Some(a);
+        "text-align-last" | "-epub-text-align-last" | "-webkit-text-align-last" => {
+            let lower = val.to_ascii_lowercase();
+            match lower.as_str() {
+                "auto" | "initial" => style.text_align_last = None,
+                "inherit" | "unset" => style.text_align_last = parent.text_align_last,
+                _ => {
+                    if let Some(a) = parse_text_align(val) {
+                        style.text_align_last = Some(a);
+                    }
+                }
             }
         }
         "text-transform" => {
@@ -3301,11 +3624,13 @@ fn apply_text_declaration(
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
                 "capitalize" => TextTransform::Capitalize,
-                "inherit" => parent.text_transform,
+                "full-width" | "-epub-fullwidth" => TextTransform::FullWidth,
+                "full-size-kana" => TextTransform::FullSizeKana,
+                "inherit" | "unset" => parent.text_transform,
                 _ => style.text_transform,
             };
         }
-        "word-break" => {
+        "word-break" | "-epub-word-break" | "-webkit-word-break" => {
             // CSS Text §5：旧 break-word 强制 anywhere，但不会改写 overflow-wrap 的继承值。
             let (mode, legacy) = match val.to_ascii_lowercase().as_str() {
                 "normal" | "initial" => (WordBreak::Normal, false),
@@ -3339,35 +3664,75 @@ fn apply_text_declaration(
         "ruby-overhang" => {
             style.ruby_overhang = match val.trim().to_ascii_lowercase().as_str() {
                 "auto" | "initial" => RubyOverhang::Auto,
-                "none" | "spaces" => RubyOverhang::Spaces,
+                "spaces" => RubyOverhang::Spaces,
+                "none" => RubyOverhang::None,
                 "inherit" | "unset" => parent.ruby_overhang,
                 _ => style.ruby_overhang,
             };
         }
-        "ruby-position" => {
-            let lower = val.to_ascii_lowercase();
-            if lower.contains("under") {
-                style.ruby_position = RubyPosition::Under;
-            } else if lower.contains("over") {
+        "ruby-position" | "-epub-ruby-position" | "-webkit-ruby-position" => {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("initial") {
                 style.ruby_position = RubyPosition::Over;
+            } else if trimmed.eq_ignore_ascii_case("inherit")
+                || trimmed.eq_ignore_ascii_case("unset")
+            {
+                style.ruby_position = parent.ruby_position;
+            } else if let Some(pos) = parse_ruby_position(trimmed) {
+                style.ruby_position = pos;
             }
         }
-        "line-break" => {
+        "line-break" | "-epub-line-break" | "-webkit-line-break" => {
             style.line_break = match val.to_ascii_lowercase().as_str() {
-                "auto" => LineBreak::Auto,
+                "auto" | "initial" => LineBreak::Auto,
                 "loose" => LineBreak::Loose,
                 "normal" => LineBreak::Normal,
                 "strict" => LineBreak::Strict,
                 "anywhere" => LineBreak::Anywhere,
+                "inherit" | "unset" => parent.line_break,
                 _ => style.line_break,
             };
         }
-        "text-combine-upright" => {
-            style.text_combine_upright = match val.to_ascii_lowercase().as_str() {
-                "all" => TextCombineUpright::All,
-                "none" => TextCombineUpright::None,
-                _ => style.text_combine_upright,
-            };
+        "text-combine-upright"
+        | "-epub-text-combine-horizontal"
+        | "-webkit-text-combine-upright" => {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("initial") {
+                style.text_combine_upright = TextCombineUpright::None;
+            } else if trimmed.eq_ignore_ascii_case("inherit")
+                || trimmed.eq_ignore_ascii_case("unset")
+            {
+                style.text_combine_upright = parent.text_combine_upright;
+            } else if let Some(parsed) = parse_text_combine_upright(trimmed) {
+                style.text_combine_upright = parsed;
+            }
+        }
+        "-epub-text-combine" | "-webkit-text-combine" => {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "none" | "initial" => style.text_combine_upright = TextCombineUpright::None,
+                "horizontal" => style.text_combine_upright = TextCombineUpright::All,
+                "inherit" | "unset" => style.text_combine_upright = parent.text_combine_upright,
+                _ => {}
+            }
+        }
+        "text-spacing" => {
+            let lower = val.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "initial" => {
+                    style.text_spacing_trim = TextSpacingTrim::Normal;
+                    style.text_autospace = TextAutospace::Normal;
+                }
+                "inherit" | "unset" => {
+                    style.text_spacing_trim = parent.text_spacing_trim;
+                    style.text_autospace = parent.text_autospace;
+                }
+                _ => {
+                    if let Some((trim, autospace)) = parse_text_spacing_shorthand(&lower) {
+                        style.text_spacing_trim = trim;
+                        style.text_autospace = autospace;
+                    }
+                }
+            }
         }
         "text-spacing-trim" => {
             style.text_spacing_trim = match val.to_ascii_lowercase().as_str() {
@@ -3387,18 +3752,77 @@ fn apply_text_declaration(
         }
         "text-justify" => {
             style.text_justify = match val.to_ascii_lowercase().as_str() {
-                "auto" => TextJustify::Auto,
+                "auto" | "inter-ideograph" | "initial" => TextJustify::Auto,
                 "none" => TextJustify::None,
                 "inter-word" => TextJustify::InterWord,
                 "inter-character" | "distribute" => TextJustify::InterCharacter,
+                "kashida" => TextJustify::Kashida,
+                "inherit" | "unset" => parent.text_justify,
                 _ => style.text_justify,
+            };
+        }
+        "hanging-punctuation" => {
+            let lower = val.to_ascii_lowercase();
+            match lower.as_str() {
+                "initial" => style.hanging_punctuation = HangingPunctuation::NONE,
+                "inherit" | "unset" => style.hanging_punctuation = parent.hanging_punctuation,
+                _ => {
+                    if let Some(hp) = HangingPunctuation::parse(val) {
+                        style.hanging_punctuation = hp;
+                    }
+                }
+            }
+        }
+        "line-grid" => {
+            // 非继承属性：`unset` 回退为初始值 `match-parent`。
+            let lower = val.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "initial" | "unset" => style.line_grid = LineGrid::MatchParent,
+                "inherit" => style.line_grid = parent.line_grid,
+                _ => {
+                    if let Some(lg) = LineGrid::parse(val) {
+                        style.line_grid = lg;
+                    }
+                }
+            }
+        }
+        "line-snap" => {
+            // 继承属性：`unset` 等同 `inherit`。
+            style.line_snap = match val.to_ascii_lowercase().as_str() {
+                "none" | "initial" => LineSnap::None,
+                "baseline" => LineSnap::Baseline,
+                "contain" => LineSnap::Contain,
+                "inherit" | "unset" => parent.line_snap,
+                _ => style.line_snap,
+            };
+        }
+        "-fl-punctuation-style" => {
+            // 继承属性：`unset` 等同 `inherit`。
+            style.punctuation_style = match val.trim().to_ascii_lowercase().as_str() {
+                "normal" | "initial" => PunctuationStyle::Normal,
+                "kaiming" => PunctuationStyle::Kaiming,
+                "fullwidth" => PunctuationStyle::Fullwidth,
+                "inherit" | "unset" => parent.punctuation_style,
+                _ => style.punctuation_style,
             };
         }
         "text-emphasis"
         | "text-emphasis-style"
         | "text-emphasis-color"
-        | "text-emphasis-position" => {
-            emphasis_style::apply(style, parent, key, val);
+        | "text-emphasis-position"
+        | "-epub-text-emphasis"
+        | "-epub-text-emphasis-style"
+        | "-epub-text-emphasis-color"
+        | "-epub-text-emphasis-position"
+        | "-webkit-text-emphasis"
+        | "-webkit-text-emphasis-style"
+        | "-webkit-text-emphasis-color"
+        | "-webkit-text-emphasis-position" => {
+            let canonical = key
+                .strip_prefix("-epub-")
+                .or_else(|| key.strip_prefix("-webkit-"))
+                .unwrap_or(key);
+            emphasis_style::apply(style, parent, canonical, val);
         }
         "text-indent" => {
             if val.eq_ignore_ascii_case("initial") {
@@ -3456,18 +3880,27 @@ fn apply_text_declaration(
         | "text-decoration-style"
         | "text-decoration-thickness"
         | "text-underline-position"
+        | "-epub-text-underline-position"
+        | "-webkit-text-underline-position"
         | "text-underline-offset"
         | "text-decoration-skip-ink"
         | "-webkit-text-stroke"
         | "-webkit-text-stroke-width"
         | "-webkit-text-stroke-color" => {
-            decoration::apply(style, parent, key, val, ctx);
+            let canonical = match key {
+                "-epub-text-underline-position" | "-webkit-text-underline-position" => {
+                    "text-underline-position"
+                }
+                other => other,
+            };
+            decoration::apply(style, parent, canonical, val, ctx);
         }
-        "hyphens" | "-webkit-hyphens" => {
+        "hyphens" | "-webkit-hyphens" | "-epub-hyphens" => {
             style.hyphens = match val.to_ascii_lowercase().as_str() {
                 "none" => Hyphens::None,
-                "manual" => Hyphens::Manual,
+                "manual" | "initial" => Hyphens::Manual,
                 "auto" => Hyphens::Auto,
+                "inherit" | "unset" => parent.hyphens,
                 _ => style.hyphens,
             };
         }
@@ -3577,6 +4010,46 @@ impl ComputedStyle {
                 0.0
             };
             self.border_width[i] = quantize(w);
+        }
+    }
+
+    /// 按包含块行内尺寸解析第 `side` 条物理边的外边距（`auto` 返回 `0.0`；非百分比直接返回 `self.margin[side]`）。
+    pub(crate) fn resolved_margin(&self, side: usize, containing_inline: f64) -> f64 {
+        if self.margin_auto[side] {
+            return 0.0;
+        }
+        if containing_inline.is_finite() {
+            if let Some(ref lp) = self.margin_pct[side] {
+                return quantize(lp.resolve(Some(containing_inline.max(0.0))));
+            }
+        }
+        self.margin[side]
+    }
+
+    /// 按包含块行内尺寸解析第 `side` 条物理边的内边距（非百分比直接返回 `self.padding[side]`）。
+    pub(crate) fn resolved_padding(&self, side: usize, containing_inline: f64) -> f64 {
+        if containing_inline.is_finite() {
+            if let Some(ref lp) = self.padding_pct[side] {
+                return crate::text::floor_layout_unit(
+                    lp.resolve(Some(containing_inline.max(0.0))).max(0.0),
+                );
+            }
+        }
+        self.padding[side]
+    }
+
+    /// 布局阶段按包含块行内尺寸解析四边百分比 `padding` 与 `margin`（CSS Box Model 3 §4/§5）。
+    pub(crate) fn resolve_box_percentages(&mut self, containing_inline: f64) {
+        if !containing_inline.is_finite() {
+            return;
+        }
+        for i in 0..4 {
+            if self.padding_pct[i].is_some() {
+                self.padding[i] = self.resolved_padding(i, containing_inline);
+            }
+            if !self.margin_auto[i] && self.margin_pct[i].is_some() {
+                self.margin[i] = self.resolved_margin(i, containing_inline);
+            }
         }
     }
 
@@ -3838,11 +4311,11 @@ fn apply_sizing_declaration(
 ) -> bool {
     match key {
         "width" => {
-            if val.eq_ignore_ascii_case("max-content") {
+            if let Some(kw) = IntrinsicSize::parse(val) {
                 style.width = LengthOrAuto::Auto;
-                style.width_max_content = true;
+                style.width_keyword = Some(kw);
             } else if let Some(l) = parse_length_or_auto(val, ctx) {
-                style.width_max_content = false;
+                style.width_keyword = None;
                 style.width = l;
             }
         }
@@ -3852,13 +4325,16 @@ fn apply_sizing_declaration(
             }
         }
         "inline-size" => {
-            if let Some(l) = parse_length_or_auto(val, ctx) {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.width_max_content = false;
+            if style.writing_mode == WritingMode::HorizontalTb {
+                if let Some(kw) = IntrinsicSize::parse(val) {
+                    style.width = LengthOrAuto::Auto;
+                    style.width_keyword = Some(kw);
+                } else if let Some(l) = parse_length_or_auto(val, ctx) {
+                    style.width_keyword = None;
                     style.width = l;
-                } else {
-                    style.height = l;
                 }
+            } else if let Some(l) = parse_length_or_auto(val, ctx) {
+                style.height = l;
             }
         }
         "block-size" => {
@@ -3866,7 +4342,7 @@ fn apply_sizing_declaration(
                 if style.writing_mode == WritingMode::HorizontalTb {
                     style.height = l;
                 } else {
-                    style.width_max_content = false;
+                    style.width_keyword = None;
                     style.width = l;
                 }
             }
@@ -3935,131 +4411,99 @@ fn apply_sizing_declaration(
 /// 外边距与内边距，含逻辑属性（CSS Box 3、CSS Logical 1）。返回 `key` 是否属于本类。
 fn apply_margin_padding_declaration(
     style: &mut ComputedStyle,
+    parent: &ComputedStyle,
     key: &str,
     val: &str,
     ctx: LengthContext,
 ) -> bool {
     match key {
         "margin" => {
-            if let Some((edges, autos)) = parse_margin_edges(val, ctx) {
-                style.margin = edges;
-                style.margin_auto = autos;
+            if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
+                style.margin = [0.0; 4];
+                style.margin_auto = [false; 4];
+                style.margin_pct = [const { None }; 4];
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.margin = parent.margin;
+                style.margin_auto = parent.margin_auto;
+                style.margin_pct = parent.margin_pct.clone();
+            } else if let Some(edges) = parse_margin_edges(val, ctx) {
+                for (side, edge) in edges.into_iter().enumerate() {
+                    set_margin_side(style, side, edge);
+                }
             }
         }
-        "margin-top" => apply_margin_side(style, 0, val, ctx),
-        "margin-right" => apply_margin_side(style, 1, val, ctx),
-        "margin-bottom" => apply_margin_side(style, 2, val, ctx),
-        "margin-left" => apply_margin_side(style, 3, val, ctx),
+        "margin-top" => apply_margin_side(style, parent, 0, val, ctx),
+        "margin-right" => apply_margin_side(style, parent, 1, val, ctx),
+        "margin-bottom" => apply_margin_side(style, parent, 2, val, ctx),
+        "margin-left" => apply_margin_side(style, parent, 3, val, ctx),
         "margin-block" => {
-            let toks = split_top_level_ws(val);
-            if let Some(&first) = toks.first() {
-                let second = toks.get(1).copied().unwrap_or(first);
-                let s = block_start_idx(style.writing_mode);
-                let e = block_end_idx(style.writing_mode);
-                apply_margin_side(style, s, first, ctx);
-                apply_margin_side(style, e, second, ctx);
-            }
+            let s = block_start_idx(style.writing_mode);
+            let e = block_end_idx(style.writing_mode);
+            apply_margin_pair(style, parent, s, e, val, ctx);
         }
         "margin-inline" => {
-            let toks = split_top_level_ws(val);
-            if let Some(&first) = toks.first() {
-                let second = toks.get(1).copied().unwrap_or(first);
-                let s = inline_start_of(style);
-                let e = inline_end_of(style);
-                apply_margin_side(style, s, first, ctx);
-                apply_margin_side(style, e, second, ctx);
-            }
+            let s = inline_start_of(style);
+            let e = inline_end_of(style);
+            apply_margin_pair(style, parent, s, e, val, ctx);
         }
         "margin-block-start" => {
             let idx = block_start_idx(style.writing_mode);
-            apply_margin_side(style, idx, val, ctx);
+            apply_margin_side(style, parent, idx, val, ctx);
         }
         "margin-block-end" => {
             let idx = block_end_idx(style.writing_mode);
-            apply_margin_side(style, idx, val, ctx);
+            apply_margin_side(style, parent, idx, val, ctx);
         }
         "margin-inline-start" => {
             let idx = inline_start_of(style);
-            apply_margin_side(style, idx, val, ctx);
+            apply_margin_side(style, parent, idx, val, ctx);
         }
         "margin-inline-end" => {
             let idx = inline_end_of(style);
-            apply_margin_side(style, idx, val, ctx);
+            apply_margin_side(style, parent, idx, val, ctx);
         }
         "padding" => {
-            if let Some(edges) = parse_box_edges(val, ctx) {
-                style.padding = edges;
-                style.vertical_padding = [None, None];
+            if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
+                style.padding = [0.0; 4];
+                style.padding_pct = [const { None }; 4];
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.padding = parent.padding;
+                style.padding_pct = parent.padding_pct.clone();
+            } else if let Some(edges) = parse_box_edges(val, ctx) {
+                for (side, edge) in edges.into_iter().enumerate() {
+                    set_padding_side(style, side, edge);
+                }
             }
         }
-        "padding-top" => {
-            if let Some(value) = parse_length_percentage(val, ctx) {
-                // 纵向百分比内边距也相对包含块的行内尺寸；到块布局时才有可用宽度。
-                style.padding[0] = value.resolve(None).max(0.);
-                style.vertical_padding[0] = if val.contains('%') { Some(value) } else { None };
-            }
-        }
-        "padding-right" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                style.padding[1] = px.max(0.0);
-            }
-        }
-        "padding-bottom" => {
-            if let Some(value) = parse_length_percentage(val, ctx) {
-                // 纵向百分比内边距也相对包含块的行内尺寸；到块布局时才有可用宽度。
-                style.padding[2] = value.resolve(None).max(0.);
-                style.vertical_padding[1] = if val.contains('%') { Some(value) } else { None };
-            }
-        }
-        "padding-left" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                style.padding[3] = px.max(0.0);
-            }
-        }
+        "padding-top" => apply_padding_side(style, parent, 0, val, ctx),
+        "padding-right" => apply_padding_side(style, parent, 1, val, ctx),
+        "padding-bottom" => apply_padding_side(style, parent, 2, val, ctx),
+        "padding-left" => apply_padding_side(style, parent, 3, val, ctx),
         "padding-block" => {
-            let toks = split_top_level_ws(val);
-            if let Some(s_px) = toks.first().and_then(|t| eval_length_px(t, ctx)) {
-                let e_px = toks
-                    .get(1)
-                    .and_then(|t| eval_length_px(t, ctx))
-                    .unwrap_or(s_px);
-                style.padding[block_start_idx(style.writing_mode)] = s_px.max(0.0);
-                style.padding[block_end_idx(style.writing_mode)] = e_px.max(0.0);
-            }
+            let s = block_start_idx(style.writing_mode);
+            let e = block_end_idx(style.writing_mode);
+            apply_padding_pair(style, parent, s, e, val, ctx);
         }
         "padding-inline" => {
-            let toks = split_top_level_ws(val);
-            if let Some(s_px) = toks.first().and_then(|t| eval_length_px(t, ctx)) {
-                let e_px = toks
-                    .get(1)
-                    .and_then(|t| eval_length_px(t, ctx))
-                    .unwrap_or(s_px);
-                let (s, e) = (inline_start_of(style), inline_end_of(style));
-                style.padding[s] = s_px.max(0.0);
-                style.padding[e] = e_px.max(0.0);
-            }
+            let s = inline_start_of(style);
+            let e = inline_end_of(style);
+            apply_padding_pair(style, parent, s, e, val, ctx);
         }
         "padding-block-start" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                style.padding[block_start_idx(style.writing_mode)] = px.max(0.0);
-            }
+            let idx = block_start_idx(style.writing_mode);
+            apply_padding_side(style, parent, idx, val, ctx);
         }
         "padding-block-end" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                style.padding[block_end_idx(style.writing_mode)] = px.max(0.0);
-            }
+            let idx = block_end_idx(style.writing_mode);
+            apply_padding_side(style, parent, idx, val, ctx);
         }
         "padding-inline-start" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                let idx = inline_start_of(style);
-                style.padding[idx] = px.max(0.0);
-            }
+            let idx = inline_start_of(style);
+            apply_padding_side(style, parent, idx, val, ctx);
         }
         "padding-inline-end" => {
-            if let Some(px) = eval_length_px(val, ctx) {
-                let idx = inline_end_of(style);
-                style.padding[idx] = px.max(0.0);
-            }
+            let idx = inline_end_of(style);
+            apply_padding_side(style, parent, idx, val, ctx);
         }
         _ => return false,
     }
@@ -4318,14 +4762,167 @@ fn apply_transform_declaration(
     true
 }
 
-fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: LengthContext) {
+/// 外边距单个边解析结果：`auto` 或 `<length-percentage>`（允许负值）。
+#[derive(Clone)]
+enum MarginValue {
+    Auto,
+    Length(LengthPercentage),
+}
+
+fn parse_margin_token(raw: &str, ctx: LengthContext) -> Option<MarginValue> {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("auto") {
+        Some(MarginValue::Auto)
+    } else {
+        parse_length_percentage(t, ctx).map(MarginValue::Length)
+    }
+}
+
+fn set_margin_side(style: &mut ComputedStyle, side: usize, val: MarginValue) {
+    match val {
+        MarginValue::Auto => {
+            style.margin[side] = 0.0;
+            style.margin_auto[side] = true;
+            style.margin_pct[side] = None;
+        }
+        MarginValue::Length(LengthPercentage::Px(px)) => {
+            style.margin[side] = px;
+            style.margin_auto[side] = false;
+            style.margin_pct[side] = None;
+        }
+        MarginValue::Length(lp) => {
+            style.margin[side] = lp.resolve(None);
+            style.margin_auto[side] = false;
+            style.margin_pct[side] = Some(lp);
+        }
+    }
+}
+
+fn apply_margin_side(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    side: usize,
+    raw: &str,
+    ctx: LengthContext,
+) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("initial") || t.eq_ignore_ascii_case("unset") {
         style.margin[side] = 0.0;
-        style.margin_auto[side] = true;
-    } else if let Some(px) = eval_length_px(t, ctx) {
-        style.margin[side] = px;
         style.margin_auto[side] = false;
+        style.margin_pct[side] = None;
+    } else if t.eq_ignore_ascii_case("inherit") {
+        style.margin[side] = parent.margin[side];
+        style.margin_auto[side] = parent.margin_auto[side];
+        style.margin_pct[side] = parent.margin_pct[side].clone();
+    } else if let Some(val) = parse_margin_token(t, ctx) {
+        set_margin_side(style, side, val);
+    }
+}
+
+fn apply_margin_pair(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    s: usize,
+    e: usize,
+    raw: &str,
+    ctx: LengthContext,
+) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("initial") || t.eq_ignore_ascii_case("unset") {
+        for side in [s, e] {
+            style.margin[side] = 0.0;
+            style.margin_auto[side] = false;
+            style.margin_pct[side] = None;
+        }
+        return;
+    }
+    if t.eq_ignore_ascii_case("inherit") {
+        for side in [s, e] {
+            style.margin[side] = parent.margin[side];
+            style.margin_auto[side] = parent.margin_auto[side];
+            style.margin_pct[side] = parent.margin_pct[side].clone();
+        }
+        return;
+    }
+    let toks = split_top_level_ws(t);
+    let parsed = match toks.as_slice() {
+        [a] => parse_margin_token(a, ctx).map(|v| [v.clone(), v]),
+        [a, b] => {
+            parse_margin_token(a, ctx).and_then(|va| parse_margin_token(b, ctx).map(|vb| [va, vb]))
+        }
+        _ => None,
+    };
+    if let Some([first, second]) = parsed {
+        set_margin_side(style, s, first);
+        set_margin_side(style, e, second);
+    }
+}
+
+fn set_padding_side(style: &mut ComputedStyle, side: usize, lp: LengthPercentage) {
+    match lp {
+        LengthPercentage::Px(px) => {
+            style.padding[side] = px.max(0.0);
+            style.padding_pct[side] = None;
+        }
+        lp => {
+            style.padding[side] = lp.resolve(None).max(0.0);
+            style.padding_pct[side] = Some(lp);
+        }
+    }
+}
+
+fn apply_padding_side(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    side: usize,
+    raw: &str,
+    ctx: LengthContext,
+) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("initial") || t.eq_ignore_ascii_case("unset") {
+        style.padding[side] = 0.0;
+        style.padding_pct[side] = None;
+    } else if t.eq_ignore_ascii_case("inherit") {
+        style.padding[side] = parent.padding[side];
+        style.padding_pct[side] = parent.padding_pct[side].clone();
+    } else if let Some(lp) = parse_non_neg_length_percentage(t, ctx) {
+        set_padding_side(style, side, lp);
+    }
+}
+
+fn apply_padding_pair(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    s: usize,
+    e: usize,
+    raw: &str,
+    ctx: LengthContext,
+) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("initial") || t.eq_ignore_ascii_case("unset") {
+        for side in [s, e] {
+            style.padding[side] = 0.0;
+            style.padding_pct[side] = None;
+        }
+        return;
+    }
+    if t.eq_ignore_ascii_case("inherit") {
+        for side in [s, e] {
+            style.padding[side] = parent.padding[side];
+            style.padding_pct[side] = parent.padding_pct[side].clone();
+        }
+        return;
+    }
+    let toks = split_top_level_ws(t);
+    let parsed = match toks.as_slice() {
+        [a] => parse_non_neg_length_percentage(a, ctx).map(|v| [v.clone(), v]),
+        [a, b] => parse_non_neg_length_percentage(a, ctx)
+            .and_then(|va| parse_non_neg_length_percentage(b, ctx).map(|vb| [va, vb])),
+        _ => None,
+    };
+    if let Some([first, second]) = parsed {
+        set_padding_side(style, s, first);
+        set_padding_side(style, e, second);
     }
 }
 
@@ -4334,7 +4931,15 @@ fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: Len
 /// 解析出的小数宽度（如 Linux 上 Ahem 20px 的 `1ch` = 19.984375px）同样取整。
 /// 对齐 Blink `LayoutUnit(float)`：确定长度按 1/64 CSS px 向零截断量化。
 fn quantize(v: f64) -> f64 {
-    (v * 64.0).trunc() / 64.0
+    if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        && v != 0.0
+    {
+        // `Exact` 双精度模式下吸收十进制小数（如 `1.15em * 17em`）的 IEEE 754 尾数 1-2 ULP 负偏差，
+        // 避免精确落在 1/64 px 网格点上的几何值被向零截断平白跌落 1/64 px。
+        ((v + v.signum() * 1e-11) * 64.0).trunc() / 64.0
+    } else {
+        (v * 64.0).trunc() / 64.0
+    }
 }
 
 fn clamp_line_width(width: f64) -> f64 {
@@ -4389,6 +4994,35 @@ pub(crate) enum Bevel {
     Flat,
     Inset,
     Outset,
+}
+
+/// 解析非负 `<length-percentage>`（供 `padding` 系列使用）：负字面长度或负百分比判无效返回 `None`，
+/// 数学函数（`calc()` / `min()` / `max()` / `clamp()`）在语法合法时保留并在计算/使用阶段钳制到 `0.0`。
+fn parse_non_neg_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercentage> {
+    let val = raw.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if let Some(pct) = val.strip_suffix('%') {
+        let n = pct.parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(LengthPercentage::Percent(n.max(0.0)));
+    }
+    if let Some(px) = eval_length_px(val, ctx) {
+        if px < 0.0 && !val.contains('(') {
+            return None;
+        }
+        return Some(LengthPercentage::Px(px.max(0.0)));
+    }
+    // 含 `%` 的数学表达式（如 `calc(50% - 10px)`）：先校验语法合法性，再延后到布局阶段按参照尺寸求值并钳制到 0。
+    let probe_ctx = LengthContext {
+        percent_base: Some(100.0),
+        ..ctx
+    };
+    eval_length_px(val, probe_ctx)?;
+    Some(LengthPercentage::Expr {
+        raw: val.to_owned(),
+        ctx,
+    })
 }
 
 fn parse_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercentage> {
@@ -4789,7 +5423,36 @@ fn parse_length_or_auto(raw: &str, ctx: LengthContext) -> Option<LengthOrAuto> {
             }
         }
     }
-    eval_length_px(val, ctx).map(LengthOrAuto::Px)
+    if let Some(px) = eval_length_px(val, ctx) {
+        return Some(LengthOrAuto::Px(px));
+    }
+    if val.contains('%') {
+        let lower = val.to_ascii_lowercase();
+        if !lower.contains("min(") && !lower.contains("max(") && !lower.contains("clamp(") {
+            let eval_at = |base: f64| {
+                eval_length_px(
+                    val,
+                    LengthContext {
+                        percent_base: Some(base),
+                        ..ctx
+                    },
+                )
+            };
+            if let (Some(v0), Some(v100), Some(v10000)) =
+                (eval_at(0.0), eval_at(100.0), eval_at(10_000.0))
+            {
+                let pct = v100 - v0;
+                if v0.is_finite() && pct.is_finite() && (v10000 - (v0 + pct * 100.0)).abs() <= 1e-3
+                {
+                    return Some(LengthOrAuto::Calc {
+                        percent: pct,
+                        px: v0,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_min_size(raw: &str, ctx: LengthContext) -> Option<MinSize> {
@@ -4841,42 +5504,34 @@ fn parse_max_size(raw: &str, ctx: LengthContext) -> Option<MaxSize> {
         .map(|px| MaxSize::Px(px.max(0.0)))
 }
 
-fn parse_box_edges(raw: &str, ctx: LengthContext) -> Option<[f64; 4]> {
+fn parse_box_edges(raw: &str, ctx: LengthContext) -> Option<[LengthPercentage; 4]> {
     let toks = split_top_level_ws(raw);
-    let mut parts: Vec<f64> = Vec::with_capacity(toks.len());
+    let mut parts: Vec<LengthPercentage> = Vec::with_capacity(toks.len());
     for t in toks {
-        parts.push(eval_length_px(t, ctx)?.max(0.0));
+        parts.push(parse_non_neg_length_percentage(t, ctx)?);
     }
     match parts.as_slice() {
-        [a] => Some([*a, *a, *a, *a]),
-        [v, h] => Some([*v, *h, *v, *h]),
-        [t, h, b] => Some([*t, *h, *b, *h]),
-        [t, r, b, l] => Some([*t, *r, *b, *l]),
+        [a] => Some([a.clone(), a.clone(), a.clone(), a.clone()]),
+        [v, h] => Some([v.clone(), h.clone(), v.clone(), h.clone()]),
+        [t, h, b] => Some([t.clone(), h.clone(), b.clone(), h.clone()]),
+        [t, r, b, l] => Some([t.clone(), r.clone(), b.clone(), l.clone()]),
         _ => None,
     }
 }
 
-fn parse_margin_edges(raw: &str, ctx: LengthContext) -> Option<([f64; 4], [bool; 4])> {
+fn parse_margin_edges(raw: &str, ctx: LengthContext) -> Option<[MarginValue; 4]> {
     let toks = split_top_level_ws(raw);
-    let mut parts: Vec<(f64, bool)> = Vec::with_capacity(toks.len());
+    let mut parts: Vec<MarginValue> = Vec::with_capacity(toks.len());
     for t in toks {
-        if t.eq_ignore_ascii_case("auto") {
-            parts.push((0.0, true));
-        } else {
-            parts.push((eval_length_px(t, ctx)?, false));
-        }
+        parts.push(parse_margin_token(t, ctx)?);
     }
-    let expanded = match parts.as_slice() {
-        [a] => [*a, *a, *a, *a],
-        [v, h] => [*v, *h, *v, *h],
-        [t, h, b] => [*t, *h, *b, *h],
-        [t, r, b, l] => [*t, *r, *b, *l],
-        _ => return None,
-    };
-    Some((
-        [expanded[0].0, expanded[1].0, expanded[2].0, expanded[3].0],
-        [expanded[0].1, expanded[1].1, expanded[2].1, expanded[3].1],
-    ))
+    match parts.as_slice() {
+        [a] => Some([a.clone(), a.clone(), a.clone(), a.clone()]),
+        [v, h] => Some([v.clone(), h.clone(), v.clone(), h.clone()]),
+        [t, h, b] => Some([t.clone(), h.clone(), b.clone(), h.clone()]),
+        [t, r, b, l] => Some([t.clone(), r.clone(), b.clone(), l.clone()]),
+        _ => None,
+    }
 }
 
 /// 按配对的括号展开 `var(--name, fallback)`（支持任意嵌套如 `var(--a, var(--b, 12px))`）。
@@ -5459,6 +6114,542 @@ mod tests {
         );
         decoration::apply(&mut style, &parent, "-webkit-text-stroke", "initial", ctx);
         assert_eq!(style.decoration.stroke.resolve([0; 4]), None);
+    }
+
+    #[test]
+    fn hanging_punctuation_grammar_and_exclusivity() {
+        assert!(HangingPunctuation::NONE.is_none());
+        assert_eq!(
+            HangingPunctuation::parse("none"),
+            Some(HangingPunctuation::NONE)
+        );
+        assert_eq!(
+            HangingPunctuation::parse("  FIRST  allow-end  LAST "),
+            Some(HangingPunctuation {
+                first: true,
+                last: true,
+                allow_end: true,
+                force_end: false,
+            })
+        );
+        assert_eq!(
+            HangingPunctuation::parse("last force-end"),
+            Some(HangingPunctuation {
+                first: false,
+                last: true,
+                allow_end: false,
+                force_end: true,
+            })
+        );
+        assert!(!HangingPunctuation::parse("first").unwrap().is_none());
+        // 互斥项、重复项、none 与其他词混用、未知词或空串均判无效。
+        for invalid in [
+            "",
+            "   ",
+            "allow-end force-end",
+            "force-end allow-end",
+            "first allow-end force-end",
+            "first first",
+            "last last",
+            "none first",
+            "first none",
+            "bogus",
+        ] {
+            assert_eq!(HangingPunctuation::parse(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn typography_text4_and_line_grid_inheritance_and_keywords() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                #p {
+                    hanging-punctuation: first allow-end;
+                    line-grid: create;
+                    line-snap: baseline;
+                    text-justify: kashida;
+                    hyphenate-limit-lines: 2;
+                    hyphenate-limit-last: page;
+                }
+                #c1 {
+                    line-grid: invalid-val;
+                    hanging-punctuation: allow-end force-end;
+                }
+                #c2 {
+                    hanging-punctuation: initial;
+                    line-grid: inherit;
+                    line-snap: contain;
+                    text-justify: inter-word;
+                }
+                #c3 {
+                    line-grid: create;
+                    line-grid: unset;
+                    line-snap: unset;
+                    hanging-punctuation: unset;
+                }
+            </style><body>
+                <div id="p">
+                    <div id="c1"></div>
+                    <div id="c2"></div>
+                    <div id="c3"></div>
+                </div>
+            </body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 480.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+
+        let p = &styles[&by_id("p")];
+        let expected_hp = HangingPunctuation {
+            first: true,
+            last: false,
+            allow_end: true,
+            force_end: false,
+        };
+        assert_eq!(p.hanging_punctuation, expected_hp);
+        assert_eq!(p.line_grid, LineGrid::Create);
+        assert_eq!(p.line_snap, LineSnap::Baseline);
+        assert_eq!(p.text_justify, TextJustify::Kashida);
+        assert_eq!(p.hyphenate.limit_lines, Some(2));
+        assert_eq!(p.hyphenate.limit_last, HyphenateLimitLast::Page);
+
+        // c1：line-grid 非继承回到 MatchParent；其余继承属性沿用父值，无效声明被忽略。
+        let c1 = &styles[&by_id("c1")];
+        assert_eq!(c1.hanging_punctuation, expected_hp);
+        assert_eq!(c1.line_grid, LineGrid::MatchParent);
+        assert_eq!(c1.line_snap, LineSnap::Baseline);
+        assert_eq!(c1.text_justify, TextJustify::Kashida);
+        assert_eq!(c1.hyphenate.limit_lines, Some(2));
+        assert_eq!(c1.hyphenate.limit_last, HyphenateLimitLast::Page);
+
+        // c2：显式覆盖与 inherit / initial。
+        let c2 = &styles[&by_id("c2")];
+        assert_eq!(c2.hanging_punctuation, HangingPunctuation::NONE);
+        assert_eq!(c2.line_grid, LineGrid::Create);
+        assert_eq!(c2.line_snap, LineSnap::Contain);
+        assert_eq!(c2.text_justify, TextJustify::InterWord);
+
+        // c3：非继承属性 line-grid 的 unset 回到 MatchParent；继承属性 unset 继承父值。
+        let c3 = &styles[&by_id("c3")];
+        assert_eq!(c3.line_grid, LineGrid::MatchParent);
+        assert_eq!(c3.line_snap, LineSnap::Baseline);
+        assert_eq!(c3.hanging_punctuation, expected_hp);
+    }
+
+    #[test]
+    fn kihon_hanmen_font_adjust_harmonize_and_punctuation_style_parsing() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                #root {
+                    line-grid: create kihon-hanmen;
+                    -fl-font-harmonize: auto;
+                    -fl-punctuation-style: kaiming;
+                    font-size-adjust: ic-width from-font;
+                }
+                #c1 {
+                    line-grid: kihon-hanmen;
+                    font-size-adjust: ex-height 0.52;
+                }
+                #c2 {
+                    line-grid: kihon-hanmen create;
+                    -fl-font-harmonize: none;
+                    -fl-punctuation-style: fullwidth;
+                    font-size-adjust: from-font;
+                }
+                #c3 {
+                    line-grid: create kihon-hanmen extra;
+                    -fl-font-harmonize: bogus;
+                    -fl-punctuation-style: bogus;
+                    font-size-adjust: ic-width 0.95;
+                }
+                #c4 {
+                    -fl-font-harmonize: initial;
+                    -fl-punctuation-style: initial;
+                    font-size-adjust: none;
+                }
+            </style><body>
+                <div id="root">
+                    <div id="c1"></div>
+                    <div id="c2"></div>
+                    <div id="c3"></div>
+                    <div id="c4"></div>
+                </div>
+            </body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 480.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+
+        let root = &styles[&by_id("root")];
+        assert_eq!(root.line_grid, LineGrid::CreateKihonHanmen);
+        assert!(root.font_harmonize);
+        assert_eq!(root.punctuation_style, PunctuationStyle::Kaiming);
+        assert_eq!(root.font_size_adjust, Some(FontSizeAdjust::IcFromFont));
+
+        let c1 = &styles[&by_id("c1")];
+        assert_eq!(c1.line_grid, LineGrid::CreateKihonHanmen);
+        assert!(c1.font_harmonize);
+        assert_eq!(c1.punctuation_style, PunctuationStyle::Kaiming);
+        assert_eq!(c1.font_size_adjust, Some(FontSizeAdjust::ExHeight(0.52)));
+
+        let c2 = &styles[&by_id("c2")];
+        assert_eq!(c2.line_grid, LineGrid::CreateKihonHanmen);
+        assert!(!c2.font_harmonize);
+        assert_eq!(c2.punctuation_style, PunctuationStyle::Fullwidth);
+        assert_eq!(c2.font_size_adjust, Some(FontSizeAdjust::ExFromFont));
+
+        let c3 = &styles[&by_id("c3")];
+        assert_eq!(c3.line_grid, LineGrid::MatchParent);
+        assert!(c3.font_harmonize);
+        assert_eq!(c3.punctuation_style, PunctuationStyle::Kaiming);
+        assert_eq!(c3.font_size_adjust, Some(FontSizeAdjust::IcWidth(0.95)));
+
+        let c4 = &styles[&by_id("c4")];
+        assert!(!c4.font_harmonize);
+        assert_eq!(c4.punctuation_style, PunctuationStyle::Normal);
+        assert_eq!(c4.font_size_adjust, None);
+    }
+
+    #[test]
+    fn text_combine_upright_digits_parse_and_cascade() {
+        assert_eq!(
+            parse_text_combine_upright("none"),
+            Some(TextCombineUpright::None)
+        );
+        assert_eq!(
+            parse_text_combine_upright("  ALL  "),
+            Some(TextCombineUpright::All)
+        );
+        assert_eq!(
+            parse_text_combine_upright("digits"),
+            Some(TextCombineUpright::Digits(2))
+        );
+        assert_eq!(
+            parse_text_combine_upright("Digits 2"),
+            Some(TextCombineUpright::Digits(2))
+        );
+        assert_eq!(
+            parse_text_combine_upright("digits\t+3"),
+            Some(TextCombineUpright::Digits(3))
+        );
+        assert_eq!(
+            parse_text_combine_upright("digits 4"),
+            Some(TextCombineUpright::Digits(4))
+        );
+        for bad in [
+            "",
+            "digits 0",
+            "digits 1",
+            "digits 5",
+            "digits -2",
+            "digits +",
+            "digits 2.0",
+            "digits 2 3",
+            "all 2",
+            "none 2",
+            "bogus",
+        ] {
+            assert_eq!(parse_text_combine_upright(bad), None, "{bad:?}");
+        }
+
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                #p { text-combine-upright: digits 3; }
+                #c1 { text-combine-upright: digits 5; }
+                #c2 { text-combine-upright: initial; }
+                #c3 { text-combine-upright: digits; }
+                #c4 { text-combine-upright: inherit; }
+            </style><body><div id="p"><span id="c1"></span><span id="c2"></span><span id="c3"></span><span id="c4"></span></div></body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 480.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+        assert_eq!(
+            styles[&by_id("p")].text_combine_upright,
+            TextCombineUpright::Digits(3)
+        );
+        assert_eq!(
+            styles[&by_id("c1")].text_combine_upright,
+            TextCombineUpright::Digits(3)
+        );
+        assert_eq!(
+            styles[&by_id("c2")].text_combine_upright,
+            TextCombineUpright::None
+        );
+        assert_eq!(
+            styles[&by_id("c3")].text_combine_upright,
+            TextCombineUpright::Digits(2)
+        );
+        assert_eq!(
+            styles[&by_id("c4")].text_combine_upright,
+            TextCombineUpright::Digits(3)
+        );
+    }
+
+    #[test]
+    fn epub3_and_webkit_prefixed_properties_cascade_correctly() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                body {
+                    -epub-writing-mode: vertical-rl;
+                    -epub-text-orientation: upright;
+                    -epub-line-break: strict;
+                    -epub-word-break: keep-all;
+                    -epub-hyphens: auto;
+                    -epub-text-align-last: center;
+                    -epub-text-underline-position: under left;
+                    -epub-text-combine-horizontal: digits 3;
+                    -epub-text-emphasis: filled sesame #112233;
+                    -epub-text-emphasis-position: under left;
+                    -epub-ruby-position: after;
+                    text-justify: inter-ideograph;
+                    text-transform: -epub-fullwidth;
+                }
+                #w {
+                    -webkit-writing-mode: vertical-lr;
+                    -webkit-text-orientation: sideways;
+                    -webkit-line-break: loose;
+                    -webkit-word-break: break-all;
+                    -webkit-hyphens: none;
+                    -webkit-text-align-last: right;
+                    -webkit-text-underline-position: right;
+                    -webkit-text-combine: horizontal;
+                    -webkit-text-emphasis-style: open dot;
+                    -webkit-text-emphasis-color: #445566;
+                    -webkit-text-emphasis-position: over right;
+                    -webkit-ruby-position: before;
+                    -webkit-column-span: all;
+                    text-transform: full-size-kana;
+                }
+                #comb {
+                    -epub-text-combine: horizontal;
+                }
+                #comb-none {
+                    -epub-text-combine: none;
+                }
+                #comb-bad {
+                    -epub-text-combine: digits 2;
+                }
+                #cspan {
+                    column-span: all;
+                }
+                #cspan-child {
+                    /* column-span 不继承 */
+                }
+                #ruby-alt {
+                    ruby-position: alternate under;
+                }
+                #ruby-ic {
+                    ruby-position: inter-character;
+                }
+                #ruby-bad {
+                    ruby-position: over under;
+                }
+            </style><body>
+                <div id="w"></div>
+                <div id="comb"><span id="comb-bad"></span><span id="comb-none"></span></div>
+                <div id="cspan"><span id="cspan-child"></span></div>
+                <div id="ruby-alt"><span id="ruby-bad"></span></div>
+                <div id="ruby-ic"></div>
+            </body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 480.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+        let body_id = dom
+            .nodes
+            .iter()
+            .find(|n| dom.tag_name(n.id) == Some("body"))
+            .unwrap()
+            .id;
+
+        let body = &styles[&body_id];
+        assert_eq!(body.writing_mode, WritingMode::VerticalRl);
+        assert_eq!(
+            body.text_orientation,
+            crate::writing_modes::TextOrientation::Upright
+        );
+        assert_eq!(body.line_break, LineBreak::Strict);
+        assert_eq!(body.word_break, WordBreak::KeepAll);
+        assert_eq!(body.hyphens, Hyphens::Auto);
+        assert_eq!(body.text_align_last, Some(TextAlign::Center));
+        assert_eq!(body.decoration.position(), decoration::Position::Under);
+        assert_eq!(body.decoration.side(), decoration::Side::Left);
+        assert_eq!(body.text_combine_upright, TextCombineUpright::Digits(3));
+        assert_eq!(body.emphasis_mark().as_deref(), Some("\u{FE45}"));
+        assert_eq!(body.emphasis_color, Some([0x11, 0x22, 0x33, 255]));
+        assert!(body.emphasis_under);
+        assert!(body.emphasis_left);
+        assert_eq!(body.ruby_position, RubyPosition::Under);
+        assert_eq!(body.text_justify, TextJustify::Auto);
+        assert_eq!(body.text_transform, TextTransform::FullWidth);
+        assert!(!body.column_span_all);
+
+        let w = &styles[&by_id("w")];
+        assert_eq!(w.writing_mode, WritingMode::VerticalLr);
+        assert_eq!(
+            w.text_orientation,
+            crate::writing_modes::TextOrientation::Sideways
+        );
+        assert_eq!(w.line_break, LineBreak::Loose);
+        assert_eq!(w.word_break, WordBreak::BreakAll);
+        assert_eq!(w.hyphens, Hyphens::None);
+        assert_eq!(w.text_align_last, Some(TextAlign::Right));
+        assert_eq!(w.decoration.position(), decoration::Position::Auto);
+        assert_eq!(w.decoration.side(), decoration::Side::Right);
+        assert_eq!(w.text_combine_upright, TextCombineUpright::All);
+        assert_eq!(w.emphasis_mark().as_deref(), Some("\u{25E6}"));
+        assert_eq!(w.emphasis_color, Some([0x44, 0x55, 0x66, 255]));
+        assert!(!w.emphasis_under);
+        assert!(!w.emphasis_left);
+        assert_eq!(w.ruby_position, RubyPosition::Over);
+        assert!(w.column_span_all);
+        assert_eq!(w.text_transform, TextTransform::FullSizeKana);
+
+        assert_eq!(
+            styles[&by_id("comb")].text_combine_upright,
+            TextCombineUpright::All
+        );
+        assert_eq!(
+            styles[&by_id("comb-bad")].text_combine_upright,
+            TextCombineUpright::All
+        );
+        assert_eq!(
+            styles[&by_id("comb-none")].text_combine_upright,
+            TextCombineUpright::None
+        );
+
+        assert!(styles[&by_id("cspan")].column_span_all);
+        assert!(!styles[&by_id("cspan-child")].column_span_all);
+
+        assert_eq!(
+            styles[&by_id("ruby-alt")].ruby_position,
+            RubyPosition::Under
+        );
+        assert_eq!(
+            styles[&by_id("ruby-bad")].ruby_position,
+            RubyPosition::Under
+        );
+        assert_eq!(styles[&by_id("ruby-ic")].ruby_position, RubyPosition::Over);
+    }
+
+    #[test]
+    fn four_side_percentage_margin_and_padding_resolution_and_validation() {
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                #a {
+                    margin: 10% auto;
+                    padding: 5%;
+                }
+                #b {
+                    margin: 40% -2em auto;
+                    padding: 12% 0 12% 0;
+                }
+                #neg-pad {
+                    padding: 8px;
+                    padding: -5%;
+                    padding-top: -4px;
+                    padding-left: -1%;
+                }
+                #calc-pad {
+                    padding-top: calc(-10px);
+                    padding-right: calc(10% - 50px);
+                    margin-left: calc(10% - 4px);
+                }
+                #override {
+                    padding: 10%;
+                    padding-left: 6px;
+                    margin: 5%;
+                    margin-right: auto;
+                }
+            </style><body style="font-size:16px">
+                <div id="a"></div>
+                <div id="b"></div>
+                <div id="neg-pad"></div>
+                <div id="calc-pad"></div>
+                <div id="override"></div>
+            </body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 400.0, 600.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+
+        let mut a = styles[&by_id("a")].clone();
+        assert_eq!(a.margin_auto, [false, true, false, true]);
+        assert!(a.margin_pct[0].is_some() && a.margin_pct[2].is_some());
+        assert!(a.margin_pct[1].is_none() && a.margin_pct[3].is_none());
+        assert!(a.padding_pct.iter().all(Option::is_some));
+        assert_eq!(a.resolved_margin(0, 200.0), 20.0);
+        assert_eq!(a.resolved_margin(1, 200.0), 0.0);
+        a.resolve_box_percentages(200.0);
+        assert_eq!(a.margin, [20.0, 0.0, 20.0, 0.0]);
+        assert_eq!(a.padding, [10.0, 10.0, 10.0, 10.0]);
+
+        let mut b = styles[&by_id("b")].clone();
+        b.resolve_box_percentages(200.0);
+        assert_eq!(b.margin, [80.0, -32.0, 0.0, -32.0]);
+        assert_eq!(b.margin_auto, [false, false, true, false]);
+        assert_eq!(b.padding, [24.0, 0.0, 24.0, 0.0]);
+
+        // 负字面值 padding 整条作废，保留原 8px。
+        let neg_pad = &styles[&by_id("neg-pad")];
+        assert_eq!(neg_pad.padding, [8.0, 8.0, 8.0, 8.0]);
+        assert!(neg_pad.padding_pct.iter().all(Option::is_none));
+
+        // calc() 负结果钳制到 0，含百分比的 calc 延后按包含块解析。
+        let mut calc_pad = styles[&by_id("calc-pad")].clone();
+        assert_eq!(calc_pad.padding[0], 0.0);
+        calc_pad.resolve_box_percentages(200.0);
+        assert_eq!(calc_pad.padding[1], 0.0);
+        assert_eq!(calc_pad.margin[3], 16.0);
+        let mut calc_wide = styles[&by_id("calc-pad")].clone();
+        calc_wide.resolve_box_percentages(1000.0);
+        assert_eq!(calc_wide.padding[1], 50.0);
+        assert_eq!(calc_wide.margin[3], 96.0);
+
+        // 确定长度或 auto 覆盖先前百分比声明时必须清除对应的 *_pct。
+        let mut ov = styles[&by_id("override")].clone();
+        assert!(ov.padding_pct[3].is_none());
+        assert!(ov.margin_pct[1].is_none());
+        assert!(ov.margin_auto[1]);
+        ov.resolve_box_percentages(200.0);
+        assert_eq!(ov.padding, [20.0, 20.0, 20.0, 6.0]);
+        assert_eq!(ov.margin, [10.0, 0.0, 10.0, 10.0]);
     }
 }
 

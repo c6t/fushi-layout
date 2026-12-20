@@ -729,7 +729,8 @@ impl LayoutContext<'_> {
         space: InlineSpace,
     ) -> Option<f64> {
         let s = ax.s;
-        if !matches!(ax.inline_size(), LengthOrAuto::Auto) || (!ax.vertical && s.width_max_content)
+        if !matches!(ax.inline_size(), LengthOrAuto::Auto)
+            || (!ax.vertical && s.width_keyword.is_some())
         {
             return None;
         }
@@ -1235,7 +1236,7 @@ impl LayoutContext<'_> {
             inline_len: self
                 .resolve_length_raw(ax.inline_size(), Some(containing))
                 .map(|v| border_box_length(v, ip, style.box_sizing)),
-            inline_keyword: !ax.vertical && style.width_max_content,
+            inline_keyword: !ax.vertical && style.width_keyword.is_some(),
             block_len: self
                 .resolve_length_raw(ax.block_size(), block_base)
                 .map(|v| border_box_length(v, bp, style.box_sizing)),

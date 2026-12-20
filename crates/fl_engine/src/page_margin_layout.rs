@@ -52,6 +52,8 @@ pub(super) fn paint_margin_boxes(
             kind: NodeKind::Document,
         }],
         document: 0,
+        default_lang: env.dom.effective_lang(env.root),
+        host_matrix_css: None,
     };
     dom.nodes.push(DomNode {
         id: 1,
@@ -196,6 +198,7 @@ impl LayoutContext<'_> {
         let v = match len {
             LengthOrAuto::Px(v) => v,
             LengthOrAuto::Percent(p) => base * p / 100.,
+            LengthOrAuto::Calc { percent, px } => base * percent / 100. + px,
             _ => return None,
         };
         Some(if sizing == BoxSizing::BorderBox {

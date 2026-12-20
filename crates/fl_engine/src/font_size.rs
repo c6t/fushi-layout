@@ -151,6 +151,33 @@ pub(crate) fn resolve(
     }
 }
 
+/// `Exact` 度量后端下的双精度字号解析（不经单精度 float 截断）。
+pub(crate) fn resolve_f64(
+    size: f64,
+    origin: SizeOrigin,
+    declared_keyword: bool,
+    monospace: bool,
+    parent_monospace: bool,
+    quirks: bool,
+) -> f64 {
+    let size = match origin.keyword {
+        Some(keyword) if declared_keyword => f64::from(keyword.size(monospace, quirks)),
+        _ => size,
+    };
+    if origin.absolute || monospace == parent_monospace {
+        return size;
+    }
+    if let Some(keyword) = origin.keyword {
+        return f64::from(keyword.size(monospace, quirks));
+    }
+    let fixed_scale = f64::from(DEFAULT_FIXED_FONT_SIZE) / f64::from(DEFAULT_FONT_SIZE);
+    if parent_monospace {
+        size / fixed_scale
+    } else {
+        size * fixed_scale
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

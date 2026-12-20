@@ -5,8 +5,8 @@
 | 角色 | 谁 | 权限 / 职责 |
 |---|---|---|
 | Maintainer | @hajisensai、@W1ght | 合并 PR、最终裁定、发布、改本文件 |
-| Script owner | `conformance/scripts.toml` 里各文字的 `owners` | 审该文字的 PR（CODEOWNERS 自动请求）、分歧初审 |
-| Contributor | 任何人 | 认领格子、提 PR、提用例、报对照失败 |
+| Script owner | `conformance/scripts.toml` 里各文字的 `owners` | 审该文字的 PR（CODEOWNERS 自动请求）、规范与分歧初审 |
+| Contributor | 任何人 | 认领格子、提 PR、提用例、报规范差距或回归 |
 
 Script owner 由本人在 PR 里自荐、Maintainer 合并即生效；连续 90 天无活动自动移出。
 
@@ -15,7 +15,7 @@ Script owner 由本人在 PR 里自荐、Maintainer 合并即生效；连续 90 
 - `main` 只收 PR，CI 全绿、审查对话全部解决才能合并。
 - 任一 Maintainer 可以直接合并，包括自己开的 PR，不要求第二个人审批。审查照常做，但只有阻断项和应修项挡合并；建议项另开 issue / PR 跟进。
 - 改到某文字的 PR 会自动请求该文字 owner（有的话）审查，owner 的意见由合并的 Maintainer 处理，不作为硬门槛。
-- 公共契约（`crates/fl_tree` 的格式、引擎对外 API）、容差、矩阵维度、仲裁顺序的变更由任一 Maintainer 决定。
+- 公共契约（`crates/fl_tree` 的格式、引擎对外 API）、排版规范基线、矩阵维度、仲裁顺序的变更由任一 Maintainer 决定。
 
 ## 维护流程
 
@@ -24,34 +24,19 @@ Script owner 由本人在 PR 里自荐、Maintainer 合并即生效；连续 90 
 - **审批 fork PR 的 CI 前先看工作流 diff**。仓库设置要求所有外部贡献者的 fork PR 经 Maintainer 审批才运行 Actions。审批前必须先看这个 PR 是否改了 `.github/`（工作流、composite action、`dependabot.yml`、CODEOWNERS）：改了就逐行审完再批，看不懂或不必要的改动先请作者拆出去。
 - dependabot 升级 action 的 PR 合并前同样看 diff：确认新版本的提交 SHA 与发布说明对得上；dependabot 的 PR 一律走托管只读模式，不进入本机门。
 
-## 参考答案的仲裁顺序
+## 排版规范与参考仲裁顺序
 
-参考引擎之间本身就不一致（尤其竖排、ruby、标点挤压）。判定以什么为准：
+替换 WebView 的目的是做出**优于通用浏览器的出版级多语种显示效果**（详见 [docs/typography-specs.md](docs/typography-specs.md)）。排版与渲染行为按以下优先级判定：
 
-1. CSS 规范与 WPT 明确规定的，按规范；
-2. 规范未定的，以 Chromium 为准；
-3. Chromium 与 WebKit 不一致的点记进 `conformance/divergences.toml`（每条：用例、两边表现、规范依据、裁定、裁定人、日期），由 script owner 初审、Maintainer 裁定。裁定一次之后自动沿用，不再逐次讨论。
-
-## 公共契约与 unsafe 边界（D5、D6）
-
-- **D5（`fl_ffi` 的最小 `unsafe` 边界）**：工作区默认保持 `unsafe_code = "deny"`。按 [#145](https://github.com/hajisensai/fushi-layout/issues/145) 批准的所有权与 C 测试约定，仅允许在独立 crate `crates/fl_ffi` 的 C ABI 导出符号、外部回调与指针/切片转换处局部允许 `unsafe`；每处 `unsafe` 须逐条写明指针有效性、长度、生命周期、不跨边界 panic 与并发安全前提。句柄表、消息编解码与业务状态留在安全 Rust，其余 crate 继续 `deny`。
-- **D6（Dart / Flutter 包归属）**：`bindings/flutter/` 放在本仓库，随 `fl-display` 与 C ABI 版本演进。Fushi 主仓库负责动态/静态库加载、权限与设备集成。ABI 版本不兼容须在创建会话前明确失败；离屏原型不计入生产交付。
-- **公共契约变更**：`crates/fl_tree`、`fl_host`（[#144](https://github.com/hajisensai/fushi-layout/issues/144)）、`fl_ffi`（[#145](https://github.com/hajisensai/fushi-layout/issues/145)）及显示帧协议的变更须先开 issue 经 Maintainer 批准。
+1. **各语种 W3C 排版需求规范与 CSS 正式规范优先**：文字排版、断行、标点挤压、悬挂载、注音、对齐、混排及复杂文字整形一律优先遵循对应语种的 W3C Layout Requirements（日文 [JLREQ](https://www.w3.org/TR/jlreq/)、中文 [CLREQ](https://www.w3.org/TR/clreq/)、韩文 [KLREQ](https://www.w3.org/TR/klreq/)、阿拉伯文 [ALREQ](https://www.w3.org/TR/alreq/)、东南亚 SEALREQ、婆罗米系 ILREQ、藏文 TLREQ、传统蒙古文 MLREQ）及 CSS Text 4、CSS Ruby 1、CSS Line Grid 1、CSS Inline 3、CSS Writing Modes 4 规范；
+2. **出版排版质量与高精度量准则**：规范留有实现空间时（如含 `<ruby>` 段落全局最优断行、行调整伸缩优先级、精确浮点字形度量、线性光空间抗锯齿混色与跨脚本字体协调），以更高的排版视觉品质和跨平台逐字节确定性为准；
+3. **浏览器仅作通用 CSS 容器盒模型参考**：Chromium 与 WebKit 仅用于核对容器级布局（Flex、Grid、Table、块流、定位、层叠）的兼容性。浏览器因未实现语言规范或历史包袱导致的文字排版缺陷（定点度量截断、半字号整像素舍入、不支持悬挂载、Ruby 盲目探入相邻汉字、遇 Ruby 退化贪心断行等），其旧版复刻要求与参考答案直接归档，严禁向浏览器降级妥协；
+4. **默认开启原则**：第一方内容（阅读器、查词正文、歌词、漫画气泡）与导入的第三方内容（MDX 词典、Anki 模板等）默认开启多语种规范排版增强；仅在作者 CSS 显式声明关闭（如 `text-spacing: none`、`text-autospace: no-autospace`、`text-spacing-trim: space-all`、`ruby-overhang: none`）时遵从作者声明。
 
 ## 切换门槛
 
-按 2026-12-19 批准的治理规则（D1–D4、D7，见 [docs/roadmap-governance.md](docs/roadmap-governance.md) 与 [docs/roadmap.md](docs/roadmap.md)），Fushi 从 WebView 切到 `fushi-layout` 改为**按内容类型验收**，共六个交付项：查词弹窗（含独立窗口、混排和脚本词典）、歌词与有声书、阅读器、Anki / SRS、漫画叠加层、小工具。
+Fushi 里各类可控内容（查词弹窗 → 歌词 / 有声书 → 阅读器 → Anki 卡面 → 漫画叠加层 → 小工具）从 WebView 切到 fushi-layout 的条件：
 
-### 四层质量判据（D3、D4）
-
-- **Q0 可渲染**：在预定时间与资源预算内完成，无崩溃、超时与正文丢失，按阅读顺序核对可见正文完整性；未知 CSS / DOM API 单列统计。
-- **Q1 结构一致**：同输入、字体、视口与交互状态下，元素、文本节点、字素切分、实际断行/断栏偏移一致，盒与字素矩形各分量差 `≤ 1 CSS px`。原生分页按 [docs/pagination.md](docs/pagination.md) 逐项验证，连续流另测 Q1。
-- **Q2 精确一致**：沿用现有 L1 的 `≤ 1/64 CSS px` 容差与 `conformance/ratchet.json` 逐格只升不降守卫，不要求全量 100% 才切换。
-- **Q3 最终画面正确**：真机 Flutter 最终帧关键场景全部通过；缺字、错误遮挡、正文不可见、图片丢失、错序或截断任一项均阻断切换（CPU 截图不能代替最终帧）。
-- **回归守卫**：全量 Chrome 像素（L2）和 WPT（L3）对照用于诊断，纳入关键清单（G7）的 L2 / L3 用例禁止回退与漏跑。在 G7 清单获批且守卫验证通过前，继续保留全部现行 CI 检查。
-
-### 放行门槛与回退周期（D1、D2、D7）
-
-- **抽样与通过率（D1、D7）**：每类切换前由 Maintainer 确认样本清单、抽样种子、最低样本数、设备、性能预算与必测分组（按语言 × 书写方向 × 格式分组，混排与脚本单列）。每份文档须通过全部预定组合才计入通过；每类及每个必测分组均须满足 **Q0 = 100%**、**Q1 ≥ 95%**（按整数交叉相乘判定，不取显示百分比舍入值）。漏跑、缺组、样本不足、工具错误或证据不足均标为未验证，不得放行。
-- **共同条件**：宿主清单中的核心交互、无障碍、脚本沙箱、旧存档迁移及同设备性能对比均须通过（首次出字、翻页与滚动 P50/P95 不劣于 WebView，峰值内存不超过预算）。私有样本、截图、路径与原文只留本机，交付记录只留脱敏摘要与版本/证据编号。
-- **切换、观察与删除（D2）**：禁止按语言分流。按内容类型逐类切换；查词弹窗以单次查询的整窗为单位，含未验收条目时整窗保留 WebView。达标后默认启用并保留整类回退开关**一个完整发布周期**；期间出现严重缺陷立即回退，修复后重新验收与观察。期满复核无阻断项后再删除旧 WebView 实现与回退开关（不得误删仍被其他入口共用的资源）。最终交付以发布版本中旧实现与开关均已删除为准。
+1. 对应语种梯队的核心规范不变量（V1）、段落排版美学量化指标（V2）、容器盒布局与自绘 Reftest（V3）及八路跨平台确定性（V4）全部通过；
+2. 真机 Flutter 最终画面（明暗/纸色主题、横竖排、高分屏缩放）、核心交互、无障碍及端到端性能（首字、翻页、滚动 P50/P95 与内存预算）全部验收通过，且排版显示效果不低于并显著优于旧 WebView；
+3. 按内容类型整类切换（禁止按语言分流），达标默认启用并保留一个完整发布周期的整类回退开关；观察期满无阻断缺陷后删除对应 WebView 实现。

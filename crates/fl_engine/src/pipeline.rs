@@ -761,17 +761,40 @@ impl<'a> FrameEnv<'a> {
             scripting,
         } = document;
         let injection = opts.matrix_injection;
-        if let Some(css) = injection.head_style_element(opts.font_size_px, &opts.line_height) {
+        if let Some(mut css) = injection.head_style_element(opts.font_size_px, &opts.line_height) {
+            if let Some(extra) = dom.host_matrix_css() {
+                css.push_str("\n@layer fl-matrix {\n");
+                css.push_str(extra);
+                css.push_str("\n}");
+            }
             // #22 之前 main 版提取器：`document.head.prepend(<style>)`，DOM 与层叠都按真实元素处理。
             dom.prepend_style_to_head(&css).ok_or_else(|| {
                 "文档没有 <head>，无法按 style-element 方式注入矩阵样式".to_owned()
             })?;
         }
         // 参考端的矩阵注入脚本在每个框架的每个新文档里执行，子文档同样带注入层。
-        let adopted = (injection == MatrixInjection::Layer).then(|| AdoptedSheet {
-            css: axes.css(opts.font_size_px, &opts.line_height),
-            predeclared_layer: Some(MatrixInjection::LAYER_NAME),
-        });
+        let adopted = match injection {
+            MatrixInjection::Layer => {
+                let mut css = axes.css(opts.font_size_px, &opts.line_height);
+                if let Some(extra) = dom.host_matrix_css() {
+                    // 作为预声明矩阵层的子层注入，保证排在全部作者 `@layer` 与未分层样式之前。
+                    css.push_str("\n@layer ");
+                    css.push_str(MatrixInjection::LAYER_NAME);
+                    css.push_str(".fl-matrix {\n");
+                    css.push_str(extra);
+                    css.push_str("\n}");
+                }
+                Some(AdoptedSheet {
+                    css,
+                    predeclared_layer: Some(MatrixInjection::LAYER_NAME),
+                })
+            }
+            MatrixInjection::StyleElement => None,
+            MatrixInjection::None => dom.host_matrix_css().map(|extra| AdoptedSheet {
+                css: format!("@layer fl-matrix {{\n{extra}\n}}"),
+                predeclared_layer: Some("fl-matrix"),
+            }),
+        };
         font_registry.add_fallback_fonts(self.root.fallback_fonts());
         let mut style_engine = load_document_styles_in(
             &dom,

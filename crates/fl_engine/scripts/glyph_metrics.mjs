@@ -2,8 +2,8 @@
 // 后端表示「对齐哪个平台的 Chromium 生成的参考答案」，与引擎的编译平台无关（见 src/glyph_metrics.rs）。
 // 调用引擎的对照工具都经这里选后端，并显式传给引擎，不依赖引擎默认值。
 
-/** 引擎接受的后端名。 */
-export const GLYPH_METRICS_BACKENDS = Object.freeze(['directwrite', 'freetype']);
+/** 引擎接受的后端名（`exact` 为引擎默认规范后端；`directwrite` / `freetype` 为归档浏览器参考后端）。 */
+export const GLYPH_METRICS_BACKENDS = Object.freeze(['exact', 'directwrite', 'freetype']);
 
 /**
  * 参考端 Chromium 所在平台对应的后端。Linux / Android 经 Skia 的 FreeType 后端取前进宽度，
@@ -20,13 +20,13 @@ export function backendForPlatform(platform) {
 /**
  * @param {string} name
  * @param {string} source 报错时说明取值来源
- * @returns {'directwrite' | 'freetype'}
+ * @returns {'exact' | 'directwrite' | 'freetype'}
  */
 function validate(name, source) {
   if (!GLYPH_METRICS_BACKENDS.includes(name)) {
     throw new Error(`${source} 只接受 ${GLYPH_METRICS_BACKENDS.join(' / ')}：${name}`);
   }
-  return /** @type {'directwrite' | 'freetype'} */ (name);
+  return /** @type {'exact' | 'directwrite' | 'freetype'} */ (name);
 }
 
 /**

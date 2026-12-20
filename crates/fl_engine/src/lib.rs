@@ -18,6 +18,7 @@ mod skia_painter;
 mod styled_stroke;
 mod transform_raster;
 
+pub mod akshara;
 pub mod case_map;
 pub mod counter_style;
 pub mod css_math;
@@ -40,6 +41,7 @@ pub mod images;
 mod incb_data;
 mod inline_svg;
 pub mod layout;
+pub mod line_grid;
 pub mod local_resource;
 mod page_margins;
 pub mod paged;
@@ -144,6 +146,21 @@ pub fn render_html(
     opts: &RenderOptions,
 ) -> Result<LayoutOutput, String> {
     pipeline::render(html, base_dir, opts, &pipeline::Axes::default()).map(|(output, _)| output)
+}
+
+/// 渲染 HTML 字符串并指定文档级默认语种回退（供无 `lang` 属性的词典词条或卡面激活 `locl` 等语种排版规则）。
+///
+/// 以加法方式暴露，不改动 [`RenderOptions`]；文档节点自身显式声明的 `lang` 属性仍优先于 `default_lang`。
+pub fn render_html_with_lang(
+    html: &str,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    default_lang: Option<&str>,
+) -> Result<LayoutOutput, String> {
+    let mut parsed = dom::DomTree::parse_document(html);
+    parsed.dom.set_default_lang(default_lang);
+    pipeline::render_parsed_dom(parsed, base_dir, opts, &pipeline::Axes::default())
+        .map(|(output, _)| output)
 }
 
 /// 原生分页渲染：返回与 [`render_html`] 相同格式的显示列表与布局树，外加各页的页盒与页面区域。

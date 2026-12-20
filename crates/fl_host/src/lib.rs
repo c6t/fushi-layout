@@ -72,6 +72,21 @@ pub struct View {
     pub writing_mode: String,
     pub theme: String,
     pub pointers: Pointers,
+    /// 可选的 BCP 47 文档级默认语种回退（如 `"ja"`、`"zh-Hans"`）。
+    /// 仅在整条祖先链未声明 `lang` 属性时生效，不覆盖内容自身的显式 `lang`。
+    pub default_lang: Option<String>,
+    /// 启用东亚基本版面网格（`line-grid: create kihon-hanmen; line-snap: baseline`）。
+    /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
+    pub kihon_hanmen: bool,
+    /// 启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
+    /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
+    pub hanging_punctuation: bool,
+    /// 启用跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
+    /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
+    pub harmonize_fonts: bool,
+    /// 可选的东亚标点宽度制度（`"normal"`、`"kaiming"` 或 `"fullwidth"`）。
+    /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
+    pub punctuation_style: Option<String>,
 }
 
 impl Default for View {
@@ -86,6 +101,11 @@ impl Default for View {
             writing_mode: "horizontal-tb".into(),
             theme: "light".into(),
             pointers: Default::default(),
+            default_lang: None,
+            kihon_hanmen: false,
+            hanging_punctuation: false,
+            harmonize_fonts: false,
+            punctuation_style: None,
         }
     }
 }
@@ -103,18 +123,42 @@ pub struct Snapshot {
     rasters: fl_engine::RasterCache,
 }
 
+struct ScrollBase {
+    layout: LayoutOutput,
+    frame: Frame,
+    text: text::Model,
+}
+
 impl Snapshot {
-    fn project(&self, version: Version, scroll: [f64; 2]) -> Option<Self> {
-        let (layout, frame) =
-            self.scroll_plan
-                .as_ref()?
-                .project(&self.layout, &self.frame, scroll)?;
-        let [x, y] = self.layout.script_geometry.viewport_scroll;
+    fn scroll_base(&self) -> Option<ScrollBase> {
+        (self.scroll_plan.is_some() && self.layout.script_geometry.viewport_scroll == [0., 0.])
+            .then(|| ScrollBase {
+                layout: self.layout.clone(),
+                frame: self.frame.clone(),
+                text: self.text.clone(),
+            })
+    }
+
+    fn project(
+        &self,
+        base: Option<&ScrollBase>,
+        version: Version,
+        scroll: [f64; 2],
+    ) -> Option<Self> {
+        let (src_layout, src_frame, src_text) = match base {
+            Some(b) => (&b.layout, &b.frame, &b.text),
+            None => (&self.layout, &self.frame, &self.text),
+        };
+        let (layout, frame) = self
+            .scroll_plan
+            .as_ref()?
+            .project(src_layout, src_frame, scroll)?;
+        let [x, y] = src_layout.script_geometry.viewport_scroll;
         Some(Self {
             layout,
             frame,
             version,
-            text: self.text.translated(x - scroll[0], y - scroll[1]),
+            text: src_text.translated(x - scroll[0], y - scroll[1]),
             view: self.view.clone(),
             fonts: self.fonts.clone(),
             scroll_plan: self.scroll_plan.clone(),
@@ -155,10 +199,70 @@ struct Document {
     chapter: Option<std::sync::Arc<endpoint::chapter::Index>>,
     parsed: ParsedDocument,
     root: Resources,
+    base: Option<ScrollBase>,
     snapshot: Snapshot,
 }
 
 impl View {
+    /// 返回去除首尾空白后的默认语种标签；空串或纯空白归一为 `None`。
+    pub(crate) fn normalized_default_lang(&self) -> Option<&str> {
+        self.default_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 返回去除首尾空白并校验白名单后的标点宽度制度关键字（小写）；非法或空白归一为 `None`。
+    pub(crate) fn normalized_punctuation_style(&self) -> Option<&'static str> {
+        let trimmed = self.punctuation_style.as_deref()?.trim();
+        if trimmed.eq_ignore_ascii_case("normal") {
+            Some("normal")
+        } else if trimmed.eq_ignore_ascii_case("kaiming") {
+            Some("kaiming")
+        } else if trimmed.eq_ignore_ascii_case("fullwidth") {
+            Some("fullwidth")
+        } else {
+            None
+        }
+    }
+
+    /// 根据当前视图的多语种排版增强开关生成零特指度 `:where(...)` 宿主矩阵 CSS 规则。
+    pub(crate) fn host_matrix_css(&self) -> Option<String> {
+        let mut rules = Vec::new();
+        if self.kihon_hanmen {
+            rules.push(
+                "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }"
+                    .to_owned(),
+            );
+        }
+        if self.hanging_punctuation {
+            rules.push(
+                "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }"
+                    .to_owned(),
+            );
+        }
+        if self.harmonize_fonts {
+            rules.push("  :where(:root) { -fl-font-harmonize: auto; }".to_owned());
+        }
+        if let Some(mode) = self.normalized_punctuation_style() {
+            rules.push(format!(
+                "  :where(:root) {{ -fl-punctuation-style: {mode}; }}"
+            ));
+        }
+        (!rules.is_empty()).then(|| rules.join("\n"))
+    }
+
+    /// 复制解析文档并注入当前视图的默认语种回退与宿主排版矩阵规则（均不覆盖文档节点自身的显式声明）。
+    pub(crate) fn prepare_document(&self, parsed: &ParsedDocument) -> ParsedDocument {
+        let mut document = parsed.clone();
+        document
+            .dom
+            .set_default_lang(self.normalized_default_lang());
+        let matrix_css = self.host_matrix_css();
+        document.dom.set_host_matrix_css(matrix_css.as_deref());
+        document
+    }
+
     fn layout_options(&self, document: u64) -> (RenderOptions, Axes<'_>) {
         let opts = RenderOptions {
             case_id: format!("host/{document}"),
@@ -191,7 +295,7 @@ fn render(
     reads: Option<&ScriptReads>,
 ) -> Result<Snapshot, Error> {
     let (opts, axes) = view.layout_options(version.document);
-    let mut document = parsed.clone();
+    let mut document = view.prepare_document(parsed);
     if scroll != [0., 0.] {
         document
             .set_viewport_scroll(scroll)
@@ -327,11 +431,13 @@ impl Session {
             reads,
         )?;
         let reply = prepare(&snapshot)?;
+        let base = snapshot.scroll_base();
         self.document = Some(Document {
             pages: None,
             chapter: chapter.map(std::sync::Arc::new),
             parsed,
             root,
+            base,
             snapshot,
         });
         self.inputs.clear();
@@ -414,10 +520,11 @@ impl Session {
             ..version
         };
         let projected = if doc.snapshot.view == view {
-            doc.snapshot.project(next, scroll)
+            doc.snapshot.project(doc.base.as_ref(), next, scroll)
         } else {
             None
         };
+        let used_projection = projected.is_some();
         let snapshot = match projected {
             Some(snapshot) => snapshot,
             None => render(
@@ -434,6 +541,9 @@ impl Session {
         let active = self.document.as_mut().ok_or(Error::Empty)?;
         if active.snapshot.view != snapshot.view {
             active.pages = None;
+        }
+        if !used_projection {
+            active.base = snapshot.scroll_base();
         }
         active.snapshot = snapshot;
         self.inputs.clear();

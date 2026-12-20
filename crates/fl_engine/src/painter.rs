@@ -857,7 +857,13 @@ pub(crate) fn render(
     let opaque_canvas = background.is_some_and(|c| c.is_opaque());
     let faces = target.faces;
     let mut skip_to = 0;
-    let mut text = glyph_mask::Cache::new(glyph_mask::Platform::Linux);
+    // 默认精确度量后端启用出版级 sRGB 线性光灰阶渲染；归档浏览器对照后端保持 Linux LCD 路径。
+    let platform = match crate::glyph_metrics::backend() {
+        crate::glyph_metrics::GlyphMetricsBackend::Exact => glyph_mask::Platform::Publication,
+        crate::glyph_metrics::GlyphMetricsBackend::FreeType
+        | crate::glyph_metrics::GlyphMetricsBackend::DirectWrite => glyph_mask::Platform::Linux,
+    };
+    let mut text = glyph_mask::Cache::new(platform);
     for (index, raw) in commands.iter().enumerate() {
         if index < skip_to {
             continue;
@@ -1916,6 +1922,31 @@ mod tests {
                 assert_eq!(outcome, glyph_mask::Outcome::Drawn);
             }
         }
+    }
+
+    #[test]
+    fn exact_backend_uses_publication_grayscale_while_legacy_uses_linux_lcd() {
+        let (fonts, frame) = ahem_frame(16.);
+        let publication = crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::Exact,
+            || draw(&frame, &fonts).unwrap(),
+        );
+        // Exact 后端启用 Platform::Publication：纯灰阶 A8 抗锯齿，无横向 RGB 彩边。
+        assert!(publication
+            .pixels()
+            .iter()
+            .all(|p| p.red() == p.green() && p.green() == p.blue()));
+        assert!(publication.pixels().iter().any(|p| p.red() == 17));
+
+        let legacy = crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::FreeType,
+            || draw(&frame, &fonts).unwrap(),
+        );
+        // 归档对照后端保持 Platform::Linux：32 设备像素不透明白底启用横向 LCD16，边缘出现 RGB 彩边。
+        assert!(legacy
+            .pixels()
+            .iter()
+            .any(|p| p.red() != p.green() || p.green() != p.blue()));
     }
 
     #[test]

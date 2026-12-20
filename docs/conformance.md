@@ -1,6 +1,8 @@
-# 对照标准
+# 验证与对照标准
 
-「完美实现」在本项目里只有一个含义：**全自动对照全部通过**。本文定义对照的三层标准、参考端、矩阵和流水线。
+> **2026-12-19 规范优先级更新**：本项目的目标是参照各语种 W3C 排版规范（[JLREQ](https://www.w3.org/TR/jlreq/)、CLREQ、KLREQ、ALREQ 等）做出**优于 WebView 的出版级显示效果**（详见 [docs/typography-specs.md](typography-specs.md) 与 [GOVERNANCE.md](../GOVERNANCE.md)）。
+> - **文字排版与字形度量**：引擎默认使用精确度量后端 `GlyphMetricsBackend::Exact`（`exact`），优先通过 **V1 规范不变量、V2 排版美学量化超越指标、V3 自绘 Reftest 与 V4 八路跨平台确定性** 验证；旧版为迁就浏览器未实现规范或定点截断而设的文字级 `1/64 px` 浏览器复刻要求已归档。
+> - **容器盒模型与历史浏览器对照工具**：下文记载的 L1 / L2 / L3 工具链与归档度量后端（`freetype` / `directwrite`）继续保留，用于通用 CSS 容器盒布局（Flex / Grid / Table / Cascade）兼容性回归诊断及与浏览器并排对比分析。
 
 ## 引擎复现
 
@@ -95,7 +97,13 @@ Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量�
 
 Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS 跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，请在 Linux 上使用工作流锁定的同一 Chrome for Testing 版本。
 
-引擎按字体后端模拟这条差异（`crates/fl_engine/src/glyph_metrics.rs`）：FreeType 模型按 Skia 无微调时的线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`；DirectWrite 模型按单精度线性缩放。GPOS 字距与锚点、竖排前进不经字体后端，两种模型相同。后端的语义是「对齐哪个平台生成的参考答案」，与引擎的编译平台无关：默认固定为 `freetype`（CI 权威参考端是 Linux Chrome，Fushi 的主要宿主 Android WebView 同样经 Skia 的 FreeType 后端取前进宽度），对照 Windows Chrome 生成的参考答案时用 `fl-engine --glyph-metrics directwrite` 或环境变量 `FL_GLYPH_METRICS=directwrite` 显式选择；macOS / iOS 的 CoreText 未建模，对照 macOS 参考时按 `directwrite` 近似。对照工具都显式传后端：`crates/fl_engine/scripts/conformance.mjs` 与宿主工具（`conformance/hosts/**`）在本轮用本机 Chrome 提取参考时按本机平台推断，`--skip-extract` 复用参考时必须用 `--glyph-metrics` 指明；`fl-conformance fuzz run` / `local-dict` 用本机 `extract.mjs` 当参考端且未设 `FL_GLYPH_METRICS` 时按本机平台给被测端设置该变量，用 `--ref-cmd` 自定义参考端时必须设置 `FL_GLYPH_METRICS`，否则报错（不按本机平台猜）。
+引擎提供三种跨平台确定性的字形度量后端（`crates/fl_engine/src/glyph_metrics.rs`）：
+
+- **`exact`（默认，`GlyphMetricsBackend::DEFAULT`）**：规范精确度量后端。字形前进宽度、字距及派生字号按字体 `units_per_em` 在 IEEE 754 双精度下精确线性缩放，不经 Blink `1/100 px` 字号缓存截断或平台字体库定点截断，用于所有宿主生产环境与多语种规范排版测试；
+- **`freetype`（归档对照后端）**：按 Skia 无微调时的 FreeType 线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`，仅供与 Linux / Android Chrome 历史参考转储做盒模型对比；
+- **`directwrite`（归档对照后端）**：按单精度线性缩放并截断至 16.16 定点，仅供与 Windows / macOS 历史参考转储做盒模型对比。
+
+后端与引擎的编译平台完全解耦：默认固定为 `exact`，跨八路平台产出逐字节相同的结果。运行历史浏览器参考对照工具时，可通过 `fl-engine --glyph-metrics directwrite|freetype` 或环境变量 `FL_GLYPH_METRICS` 显式切换：对照工具（`crates/fl_engine/scripts/conformance.mjs`、`conformance/hosts/**`、`fl-conformance fuzz run` / `local-dict`）在对比本机 Chrome 提取的参考答案时仍按参考端平台显式传入 `freetype` 或 `directwrite`，`--ref-cmd` 自定义参考端时必须显式设置 `FL_GLYPH_METRICS`。
 
 ### 输入设备环境
 

@@ -68,6 +68,169 @@ void main() {
           throwsFormatException);
     }
   });
+
+  test('FlSettings 排版增强参数默认省略，开启后按协议 1 字段序列化', () {
+    const FlSettings defaults = FlSettings();
+    final Map<String, dynamic> defaultJson = defaults.toJson();
+    expect(defaultJson, <String, dynamic>{
+      'width': 360.0,
+      'height': 640.0,
+      'dpr': 1.0,
+      'font_size': 16.0,
+      'writing_mode': 'horizontal-tb',
+      'theme': 'light',
+    });
+    expect(defaultJson.containsKey('default_lang'), isFalse);
+    expect(defaultJson.containsKey('kihon_hanmen'), isFalse);
+    expect(defaultJson.containsKey('hanging_punctuation'), isFalse);
+    expect(defaultJson.containsKey('harmonize_fonts'), isFalse);
+    expect(defaultJson.containsKey('punctuation_style'), isFalse);
+
+    const FlSettings enhanced = FlSettings(
+      size: Size(210, 640),
+      dpr: 2,
+      fontSize: 20,
+      mode: 'vertical-rl',
+      theme: 'sepia',
+      pointers: <FlPointer>[FlPointer.coarse],
+      defaultLang: 'zh-Hans',
+      kihonHanmen: true,
+      hangingPunctuation: true,
+      harmonizeFonts: true,
+      punctuationStyle: 'kaiming',
+    );
+    expect(enhanced.toJson(), <String, dynamic>{
+      'width': 210.0,
+      'height': 640.0,
+      'dpr': 2.0,
+      'font_size': 20.0,
+      'writing_mode': 'vertical-rl',
+      'theme': 'sepia',
+      'pointers': <String>['coarse'],
+      'default_lang': 'zh-Hans',
+      'kihon_hanmen': true,
+      'hanging_punctuation': true,
+      'harmonize_fonts': true,
+      'punctuation_style': 'kaiming',
+    });
+
+    const FlSettings partial = FlSettings(
+      kihonHanmen: true,
+      punctuationStyle: 'fullwidth',
+    );
+    final Map<String, dynamic> partialJson = partial.toJson();
+    expect(partialJson['kihon_hanmen'], isTrue);
+    expect(partialJson['punctuation_style'], 'fullwidth');
+    expect(partialJson.containsKey('default_lang'), isFalse);
+    expect(partialJson.containsKey('hanging_punctuation'), isFalse);
+    expect(partialJson.containsKey('harmonize_fonts'), isFalse);
+  });
+
+  test('FlSettings 支持值相等、hashCode 与可空字段清空语义的 copyWith', () {
+    final FlSettings a = FlSettings(
+      size: const Size(210, 640),
+      dpr: 2,
+      fontSize: 20,
+      mode: 'vertical-rl',
+      theme: 'sepia',
+      pointers: <FlPointer>[FlPointer.coarse, FlPointer.fineHover],
+      defaultLang: 'zh-Hans',
+      kihonHanmen: true,
+      hangingPunctuation: true,
+      harmonizeFonts: true,
+      punctuationStyle: 'kaiming',
+    );
+    final FlSettings b = FlSettings(
+      size: const Size(210, 640),
+      dpr: 2,
+      fontSize: 20,
+      mode: 'vertical-rl',
+      theme: 'sepia',
+      pointers: <FlPointer>[FlPointer.coarse, FlPointer.fineHover],
+      defaultLang: 'zh-Hans',
+      kihonHanmen: true,
+      hangingPunctuation: true,
+      harmonizeFonts: true,
+      punctuationStyle: 'kaiming',
+    );
+    expect(identical(a, b), isFalse);
+    expect(a, equals(b));
+    expect(a.hashCode, equals(b.hashCode));
+
+    // 任意字段（含 pointers 顺序或长度）发生变化时均不再相等。
+    final List<FlSettings> differing = <FlSettings>[
+      a.copyWith(size: const Size(240, 640)),
+      a.copyWith(dpr: 1.5),
+      a.copyWith(fontSize: 18),
+      a.copyWith(mode: 'horizontal-tb'),
+      a.copyWith(theme: 'dark'),
+      a.copyWith(pointers: <FlPointer>[FlPointer.fineHover, FlPointer.coarse]),
+      a.copyWith(pointers: <FlPointer>[FlPointer.coarse]),
+      a.copyWith(defaultLang: 'ja'),
+      a.copyWith(kihonHanmen: false),
+      a.copyWith(hangingPunctuation: false),
+      a.copyWith(harmonizeFonts: false),
+      a.copyWith(punctuationStyle: 'fullwidth'),
+    ];
+    for (final FlSettings other in differing) {
+      expect(a, isNot(equals(other)));
+    }
+
+    // 省略参数时 copyWith 完整保留原值与可空字段。
+    final FlSettings same = a.copyWith();
+    expect(same, equals(a));
+    expect(same.hashCode, equals(a.hashCode));
+
+    final FlSettings toggled = a.copyWith(kihonHanmen: false);
+    expect(toggled.kihonHanmen, isFalse);
+    expect(toggled.defaultLang, 'zh-Hans');
+    expect(toggled.punctuationStyle, 'kaiming');
+    expect(toggled.hangingPunctuation, isTrue);
+    expect(toggled.harmonizeFonts, isTrue);
+
+    // 显式传入 null 时应精确清空可空字段而不影响另一可空字段。
+    final FlSettings clearedLang = a.copyWith(defaultLang: null);
+    expect(clearedLang.defaultLang, isNull);
+    expect(clearedLang.punctuationStyle, 'kaiming');
+    expect(clearedLang.toJson().containsKey('default_lang'), isFalse);
+    expect(clearedLang.toJson()['punctuation_style'], 'kaiming');
+
+    final FlSettings clearedPunct = a.copyWith(punctuationStyle: null);
+    expect(clearedPunct.punctuationStyle, isNull);
+    expect(clearedPunct.defaultLang, 'zh-Hans');
+    expect(clearedPunct.toJson().containsKey('punctuation_style'), isFalse);
+    expect(clearedPunct.toJson()['default_lang'], 'zh-Hans');
+
+    // 全部 11 个字段均可通过 copyWith 更新。
+    final FlSettings replaced = a.copyWith(
+      size: const Size(320, 480),
+      dpr: 1,
+      fontSize: 14,
+      mode: 'vertical-lr',
+      theme: 'dark',
+      pointers: const <FlPointer>[FlPointer.fine],
+      defaultLang: 'ja',
+      kihonHanmen: false,
+      hangingPunctuation: false,
+      harmonizeFonts: false,
+      punctuationStyle: 'normal',
+    );
+    const FlSettings expected = FlSettings(
+      size: Size(320, 480),
+      dpr: 1,
+      fontSize: 14,
+      mode: 'vertical-lr',
+      theme: 'dark',
+      pointers: <FlPointer>[FlPointer.fine],
+      defaultLang: 'ja',
+      kihonHanmen: false,
+      hangingPunctuation: false,
+      harmonizeFonts: false,
+      punctuationStyle: 'normal',
+    );
+    expect(replaced, equals(expected));
+    expect(replaced.hashCode, equals(expected.hashCode));
+  });
   for (final String name in ['horizontal', 'vertical']) {
     testWidgets('$name 的高亮与原帧', (WidgetTester tester) async {
       await tester.binding.setSurfaceSize(const Size(400, 700));

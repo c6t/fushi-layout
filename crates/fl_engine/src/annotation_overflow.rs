@@ -6,8 +6,7 @@
 //! - 内容高度不足段落字号时视作空行，上下界取半行距处；没有注解或着重号的一侧不越出行盒。
 
 use super::{
-    floor_layout_unit, visible_ruby_text, InlineItem, InlinePayload, LayoutContext, NodeId,
-    RubyPosition, VExtent,
+    floor_layout_unit, visible_ruby_text, InlineItem, InlinePayload, LayoutContext, NodeId, VExtent,
 };
 
 /// 一行的注解溢出与留白。
@@ -40,15 +39,17 @@ struct SideAccum {
     present: bool,
     /// 该侧全部 ruby 柱基文 em 盒的并集（相对行基线）。
     base: Option<VExtent>,
-    /// 该侧全部注音 em 盒的并集。
+    /// 该侧全部首层注音 em 盒的并集。
     rt: Option<VExtent>,
+    /// 同侧显式叠放第二层注音（`<rtc>` 与 `<rt>` 同侧）的外推高度。
+    outer_rt: f64,
     /// 该侧 ruby 柱基文上同侧着重号的最大高度。
     base_emphasis: f64,
 }
 
 impl SideAccum {
     fn rt_height(&self) -> f64 {
-        self.rt.map_or(0.0, |rt| rt.ascent + rt.descent)
+        self.rt.map_or(0.0, |rt| rt.ascent + rt.descent) + self.outer_rt
     }
 }
 
@@ -123,21 +124,39 @@ impl LayoutContext<'_> {
                 InlinePayload::RubyColumn {
                     ruby_elem,
                     base_items,
-                    rt_elem: Some(rt),
+                    rt_elem,
                     rt_items,
+                    rtc_elem,
+                    rtc_items,
                     ..
                 } => {
-                    let is_under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
-                    let side = if is_under { &mut under } else { &mut over };
-                    side.present = true;
+                    let (rt_under, rtc_side) =
+                        self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+                    let has_over_ann = (rt_elem.is_some() && !rt_under)
+                        || rtc_side.is_some_and(|(under_side, _)| !under_side);
+                    let has_under_ann = (rt_elem.is_some() && rt_under)
+                        || rtc_side.is_some_and(|(under_side, _)| under_side);
+                    if has_over_ann {
+                        over.present = true;
+                    }
+                    if has_under_ann {
+                        under.present = true;
+                    }
                     for base in base_items {
                         if let Some((extent, emphasis)) = self.text_em_extent(base, container) {
                             if extent.ascent + extent.descent > 0.0 {
-                                unite_opt(&mut side.base, extent);
+                                if has_over_ann {
+                                    unite_opt(&mut over.base, extent);
+                                }
+                                if has_under_ann {
+                                    unite_opt(&mut under.base, extent);
+                                }
                             }
                             if let Some((height, emphasis_under)) = emphasis {
-                                if emphasis_under == is_under {
-                                    side.base_emphasis = side.base_emphasis.max(height);
+                                if emphasis_under && has_under_ann {
+                                    under.base_emphasis = under.base_emphasis.max(height);
+                                } else if !emphasis_under && has_over_ann {
+                                    over.base_emphasis = over.base_emphasis.max(height);
                                 }
                             }
                             note_emphasis(
@@ -147,27 +166,34 @@ impl LayoutContext<'_> {
                             );
                         }
                     }
-                    let visible = visible_ruby_text(rt_items);
-                    if visible.iter().any(InlineItem::is_plain_text) {
-                        unite_opt(&mut side.rt, self.ruby_run_extent(visible, *rt));
+                    if let Some(rt) = rt_elem {
+                        let visible = visible_ruby_text(rt_items);
+                        if visible.iter().any(InlineItem::is_plain_text) {
+                            let side = if rt_under { &mut under } else { &mut over };
+                            unite_opt(&mut side.rt, self.ruby_run_extent(visible, *rt));
+                        }
                     }
-                }
-                InlinePayload::RubyColumn { base_items, .. } => {
-                    for base in base_items {
-                        if let Some((_, emphasis)) = self.text_em_extent(base, container) {
-                            note_emphasis(
-                                emphasis,
-                                &mut line_emphasis_over,
-                                &mut line_emphasis_under,
-                            );
+                    if let (Some(rtc), Some((rtc_under, stacked_same_side))) = (rtc_elem, rtc_side)
+                    {
+                        let visible = visible_ruby_text(rtc_items);
+                        if visible.iter().any(InlineItem::is_plain_text) {
+                            let ext = self.ruby_run_extent(visible, *rtc);
+                            let side = if rtc_under { &mut under } else { &mut over };
+                            if stacked_same_side {
+                                side.outer_rt = side.outer_rt.max(ext.ascent + ext.descent);
+                            } else {
+                                unite_opt(&mut side.rt, ext);
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
-        // 基层 em 盒：有上置注音时取上置柱的基文，否则取下置柱的基文；高度为零时用行盒度量。
-        let node = (if over.present { over.base } else { under.base })
+        // 基层 em 盒：有上置注音时优先取上置柱基文，否则取下置柱基文；高度为零时用行盒度量。
+        let node = over
+            .base
+            .or(under.base)
             .filter(|n| n.ascent + n.descent > 0.0)
             .unwrap_or(line);
 
@@ -188,9 +214,9 @@ impl LayoutContext<'_> {
                 .max(node.descent + line_emphasis_under)
         });
 
-        // 第二遍：文本项与原子行内盒的 em 盒；着重号在 em 盒外侧，位于带注音的基文上时在注音外侧。
-        // 返回（上界, 下界, 上侧着重号, 下侧着重号）。
-        let text_bounds = |it: &InlineItem, column_side: Option<bool>| {
+        // 第二遍：文本项与原子行内盒的 em 盒；着重号在 em 盒外侧，位于带注音的基文上时在同侧注音外侧。
+        // `column_sides` 为 `(has_over_ann, has_under_ann)`；返回（上界, 下界, 上侧着重号, 下侧着重号）。
+        let text_bounds = |it: &InlineItem, column_sides: (bool, bool)| {
             let (extent, emphasis) = self.text_em_extent(it, container)?;
             let mut item_over = baseline - extent.ascent;
             let mut item_under = baseline + extent.descent;
@@ -198,16 +224,18 @@ impl LayoutContext<'_> {
             let mut emphasis_under = false;
             if let Some((height, is_under)) = emphasis {
                 if is_under {
-                    let edge = match (column_side, under_annotation) {
-                        (Some(true), Some(_)) => baseline + node.descent + under.rt_height(),
-                        _ => item_under,
+                    let edge = if column_sides.1 && under_annotation.is_some() {
+                        baseline + node.descent + under.rt_height()
+                    } else {
+                        item_under
                     };
                     item_under = edge + height;
                     emphasis_under = true;
                 } else {
-                    let edge = match (column_side, over_annotation) {
-                        (Some(false), Some(_)) => baseline - node.ascent - over.rt_height(),
-                        _ => item_over,
+                    let edge = if column_sides.0 && over_annotation.is_some() {
+                        baseline - node.ascent - over.rt_height()
+                    } else {
+                        item_over
                     };
                     item_over = edge - height;
                     emphasis_over = true;
@@ -218,16 +246,25 @@ impl LayoutContext<'_> {
         for it in line_items {
             let mut bounds: Vec<(f64, f64, bool, bool)> = Vec::new();
             match &it.payload {
-                InlinePayload::Text { .. } => bounds.extend(text_bounds(it, None)),
+                InlinePayload::Text { .. } => bounds.extend(text_bounds(it, (false, false))),
                 InlinePayload::RubyColumn {
                     ruby_elem,
                     base_items,
                     rt_elem,
+                    rtc_elem,
                     ..
                 } => {
-                    let side = rt_elem
-                        .map(|_| self.style(*ruby_elem).ruby_position == RubyPosition::Under);
-                    bounds.extend(base_items.iter().filter_map(|base| text_bounds(base, side)));
+                    let (rt_under, rtc_side) =
+                        self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+                    let has_over_ann = (rt_elem.is_some() && !rt_under)
+                        || rtc_side.is_some_and(|(under_side, _)| !under_side);
+                    let has_under_ann = (rt_elem.is_some() && rt_under)
+                        || rtc_side.is_some_and(|(under_side, _)| under_side);
+                    bounds.extend(
+                        base_items
+                            .iter()
+                            .filter_map(|base| text_bounds(base, (has_over_ann, has_under_ann))),
+                    );
                 }
                 InlinePayload::Atomic { elem_id } => {
                     let style = self.style(*elem_id);

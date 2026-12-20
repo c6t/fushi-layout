@@ -25,9 +25,11 @@ use crate::fragments::Rect;
 use crate::glyph_metrics::{self, GlyphMetricsBackend};
 use crate::pipeline::{layout_for_script, Axes};
 use crate::style::{
-    BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens, LengthOrAuto,
-    LengthPercentage, LineBreak, LineHeight, ListStylePosition, ListStyleType, MaxSize, MinSize,
-    Overflow, OverflowWrap, Position, TextAlign, TextTransform, WhiteSpace, WordBreak, WritingMode,
+    BoxSizing, ComputedStyle, Direction, Display, FlexDirection, HangingPunctuation, Hyphens,
+    LengthOrAuto, LengthPercentage, LineBreak, LineGrid, LineHeight, LineSnap, ListStylePosition,
+    ListStyleType, MaxSize, MinSize, Overflow, OverflowWrap, Position, PunctuationStyle,
+    RubyOverhang, TextAlign, TextAutospace, TextCombineUpright, TextSpacingTrim, TextTransform,
+    WhiteSpace, WordBreak, WritingMode,
 };
 use crate::RenderOptions;
 
@@ -53,6 +55,8 @@ pub struct EngineLayout {
     glyph_metrics: GlyphMetricsBackend,
     package: Option<crate::local_resource::ResourceRoot>,
     pointers: crate::style::Pointers,
+    default_lang: Option<String>,
+    host_matrix_css: Option<String>,
     memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
 }
 
@@ -73,6 +77,8 @@ impl EngineLayout {
             glyph_metrics: glyph_metrics::backend(),
             package: None,
             pointers: crate::style::Pointers::file_input(),
+            default_lang: None,
+            host_matrix_css: None,
             memo: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -97,8 +103,26 @@ impl EngineLayout {
         self
     }
 
+    /// 保持同步读取与最终绘制使用相同的文档级默认语种回退。改变默认语种后不得复用旧样式。
+    pub fn with_default_lang(mut self, default_lang: Option<String>) -> Self {
+        self.default_lang = default_lang;
+        self.memo = Default::default();
+        self
+    }
+
+    /// 保持同步读取与最终绘制使用相同的宿主排版矩阵 CSS 规则。改变矩阵规则后不得复用旧样式。
+    pub fn with_host_matrix_css(mut self, host_matrix_css: Option<String>) -> Self {
+        self.host_matrix_css = host_matrix_css;
+        self.memo = Default::default();
+        self
+    }
+
     fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
-        let document = DomTree::parse_document(html);
+        let mut document = DomTree::parse_document(html);
+        document.dom.set_default_lang(self.default_lang.as_deref());
+        document
+            .dom
+            .set_host_matrix_css(self.host_matrix_css.as_deref());
         let axes = Axes {
             writing_mode: &self.writing_mode,
             theme: &self.theme,
@@ -434,6 +458,9 @@ fn length_or_auto(v: LengthOrAuto) -> String {
         LengthOrAuto::Px(p) => px(p),
         LengthOrAuto::Percent(p) => format!("{}%", css_number(p)),
         LengthOrAuto::Cqw(p) => format!("{}cqw", css_number(p)),
+        LengthOrAuto::Calc { percent, px: p } => {
+            format!("calc({}% + {})", css_number(percent), px(p))
+        }
     }
 }
 
@@ -585,6 +612,26 @@ fn resolved_transform(s: &ComputedStyle, border_box: Option<&LayoutRect>) -> Str
     }
 }
 
+fn hanging_punctuation(hp: HangingPunctuation) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if hp.first {
+        parts.push("first");
+    }
+    if hp.force_end {
+        parts.push("force-end");
+    } else if hp.allow_end {
+        parts.push("allow-end");
+    }
+    if hp.last {
+        parts.push("last");
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// `getComputedStyle` 的已解析值，全部取自引擎的真实级联（含继承、`var()` 代入、`!important`
 /// 与层叠层）。只列本引擎能精确给出计算值的属性；引擎不保存、或保存的是使用值而不能还原计算值的
 /// 属性（见 docs/script-engine.md「计算样式来源」）由 `fl_script` 的简化级联补。
@@ -647,6 +694,8 @@ fn resolved_style(
             TextTransform::Uppercase => "uppercase",
             TextTransform::Lowercase => "lowercase",
             TextTransform::Capitalize => "capitalize",
+            TextTransform::FullWidth => "full-width",
+            TextTransform::FullSizeKana => "full-size-kana",
         }
         .to_owned(),
     );
@@ -825,6 +874,77 @@ fn resolved_style(
         .to_owned(),
     );
     put(
+        "text-combine-upright",
+        match s.text_combine_upright {
+            TextCombineUpright::None => "none".to_owned(),
+            TextCombineUpright::All => "all".to_owned(),
+            TextCombineUpright::Digits(2) => "digits".to_owned(),
+            TextCombineUpright::Digits(n) => format!("digits {n}"),
+        },
+    );
+    put(
+        "text-autospace",
+        match s.text_autospace {
+            TextAutospace::Normal => "normal",
+            TextAutospace::NoAutospace => "no-autospace",
+        }
+        .to_owned(),
+    );
+    put(
+        "text-spacing-trim",
+        match s.text_spacing_trim {
+            TextSpacingTrim::Normal => "normal",
+            TextSpacingTrim::SpaceAll => "space-all",
+            TextSpacingTrim::SpaceFirst => "space-first",
+            TextSpacingTrim::TrimStart => "trim-start",
+        }
+        .to_owned(),
+    );
+    put(
+        "ruby-overhang",
+        match s.ruby_overhang {
+            RubyOverhang::Auto => "auto",
+            RubyOverhang::Spaces => "spaces",
+            RubyOverhang::None => "none",
+        }
+        .to_owned(),
+    );
+    put(
+        "line-snap",
+        match s.line_snap {
+            LineSnap::None => "none",
+            LineSnap::Baseline => "baseline",
+            LineSnap::Contain => "contain",
+        }
+        .to_owned(),
+    );
+    put(
+        "line-grid",
+        match s.line_grid {
+            LineGrid::MatchParent => "match-parent",
+            LineGrid::Create => "create",
+            LineGrid::CreateKihonHanmen => "create kihon-hanmen",
+        }
+        .to_owned(),
+    );
+    put(
+        "hanging-punctuation",
+        hanging_punctuation(s.hanging_punctuation),
+    );
+    put(
+        "-fl-font-harmonize",
+        if s.font_harmonize { "auto" } else { "none" }.to_owned(),
+    );
+    put(
+        "-fl-punctuation-style",
+        match s.punctuation_style {
+            PunctuationStyle::Normal => "normal",
+            PunctuationStyle::Kaiming => "kaiming",
+            PunctuationStyle::Fullwidth => "fullwidth",
+        }
+        .to_owned(),
+    );
+    put(
         "z-index",
         s.z_index
             .map_or_else(|| "auto".to_owned(), |z| z.to_string()),
@@ -882,5 +1002,76 @@ mod tests {
         let paths = element_paths(&dom);
         assert_eq!(dom.tag_name(paths["1/1/0"]), Some("i"));
         assert_eq!(dom.tag_name(paths[""]), Some("html"));
+    }
+
+    #[test]
+    fn hanging_punctuation_and_host_matrix_serialize_for_script_layout() {
+        assert_eq!(hanging_punctuation(HangingPunctuation::NONE), "none");
+        assert_eq!(
+            hanging_punctuation(HangingPunctuation {
+                first: true,
+                allow_end: true,
+                ..HangingPunctuation::NONE
+            }),
+            "first allow-end"
+        );
+        assert_eq!(
+            hanging_punctuation(HangingPunctuation {
+                first: true,
+                force_end: true,
+                last: true,
+                allow_end: false,
+            }),
+            "first force-end last"
+        );
+
+        let opts = RenderOptions {
+            case_id: "script-layout-typography".to_owned(),
+            viewport_width: 210.0,
+            viewport_height: 320.0,
+            device_pixel_ratio: 1.0,
+            font_size_px: 20.0,
+            line_height: "normal".to_owned(),
+            matrix_injection: crate::style::MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: None,
+        };
+        let host_css = [
+            "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }",
+            "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }",
+            "  :where(:root) { -fl-font-harmonize: auto; }",
+            "  :where(:root) { -fl-punctuation-style: kaiming; }",
+        ]
+        .join("\n");
+        let layout = EngineLayout::new(PathBuf::from("."), opts)
+            .with_default_lang(Some("zh-Hans".to_owned()))
+            .with_host_matrix_css(Some(host_css));
+        let html = concat!(
+            "<!doctype html><style>p:lang(zh-hans){color:rgb(1,2,3)}</style><body>",
+            "<p>A</p>",
+            "<p style='hanging-punctuation:none;ruby-overhang:spaces;text-autospace:no-autospace;text-spacing-trim:trim-start;-fl-punctuation-style:fullwidth'>B</p>",
+            "</body>"
+        );
+        let snap = layout.layout(html).unwrap();
+        let root_style = &snap.elements[""].style;
+        let body_style = &snap.elements["1"].style;
+        let p_host = &snap.elements["1/0"].style;
+        let p_author = &snap.elements["1/1"].style;
+
+        assert_eq!(root_style["-fl-font-harmonize"], "auto");
+        assert_eq!(root_style["-fl-punctuation-style"], "kaiming");
+        assert_eq!(body_style["line-grid"], "create kihon-hanmen");
+        assert_eq!(body_style["line-snap"], "baseline");
+        assert_eq!(p_host["hanging-punctuation"], "first allow-end");
+        assert_eq!(p_host["text-autospace"], "normal");
+        assert_eq!(p_host["text-spacing-trim"], "normal");
+        assert_eq!(p_host["ruby-overhang"], "auto");
+        assert_eq!(p_host["color"], "rgb(1, 2, 3)");
+
+        assert_eq!(p_author["hanging-punctuation"], "none");
+        assert_eq!(p_author["ruby-overhang"], "spaces");
+        assert_eq!(p_author["text-autospace"], "no-autospace");
+        assert_eq!(p_author["text-spacing-trim"], "trim-start");
+        assert_eq!(p_author["-fl-punctuation-style"], "fullwidth");
     }
 }

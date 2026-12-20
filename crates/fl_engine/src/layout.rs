@@ -181,8 +181,8 @@ enum InlinePayload {
         is_space: bool,
         is_soft_hyphen: bool,
     },
-    /// 单个 `<ruby>` 内部的一对（基文 + 可选 `<rt>`）。先作为整体参与断行，放不下时可在基文与注音
-    /// 内同步拆成前后两列（见 `break_ruby_lines`）。
+    /// 单个 `<ruby>` 内部的一组（基文 + 可选主 `<rt>` + 可选第二侧 `<rtc>`）。先作为整体参与断行，
+    /// 放不下时可在基文与注音内同步拆成前后两列（见 `break_ruby_lines`）。
     RubyColumn {
         ruby_elem: NodeId,
         is_first_in_ruby: bool,
@@ -190,6 +190,9 @@ enum InlinePayload {
         base_items: Vec<InlineItem>,
         rt_elem: Option<NodeId>,
         rt_items: Vec<InlineItem>,
+        /// 可选的第二侧/双层注音轨道（`<rtc>` 或同一基文后的第二个 `<rt>`，CSS Ruby 1）。
+        rtc_elem: Option<NodeId>,
+        rtc_items: Vec<InlineItem>,
         /// 该列是在 ruby 柱内断开后的前半列：Blink 在柱内断行后结束当前行（`LineBreakState::kDone`）。
         ends_line: bool,
     },
@@ -238,10 +241,12 @@ fn collect_item_text_nodes(items: &[InlineItem], out: &mut BTreeSet<NodeId>) {
             InlinePayload::RubyColumn {
                 base_items,
                 rt_items,
+                rtc_items,
                 ..
             } => {
                 collect_item_text_nodes(base_items, out);
                 collect_item_text_nodes(rt_items, out);
+                collect_item_text_nodes(rtc_items, out);
             }
             InlinePayload::TextCombine { children, .. } => collect_item_text_nodes(children, out),
             _ => {}
@@ -362,7 +367,7 @@ struct LayoutContext<'a> {
     vector_images: BTreeMap<NodeId, String>,
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
     subframes: BTreeMap<NodeId, crate::subframe::Subframe>,
-    /// `img` 按 srcset / picture 选中的来源与 `video` 的 poster（按矩阵 DPR 选图）。
+    /// `img` 按 srcset / picture 选中的来源、`video` 的 poster 与内联 SVG `<image>` 的位图来源。
     image_sources: BTreeMap<NodeId, crate::images::srcset::Selected>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
     /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
@@ -1067,7 +1072,8 @@ fn layout_run(
     // 与 Blink 的 ScrollTranslation 位于容器 transform 之内、后代 paint offset 之上一致。
     let scroll = ctx.apply_scroll_offsets(root_id, root_wm, viewport);
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
-    ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
+    ctx.vector_images =
+        crate::inline_svg::layout(dom, styles, &ctx.image_sources, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed)?;
@@ -1292,6 +1298,26 @@ fn visible_ruby_text(mut items: &[InlineItem]) -> &[InlineItem] {
     &items[..trim_trailing_spaces(items, 0, items.len())]
 }
 
+/// 在 `Exact` 模式下，判断竖排单字基文与注音轨道是否构成 CLREQ §3.4 台湾注音符号（Bopomofo）单音节。
+fn parse_vertical_bopomofo(
+    base_items: &[InlineItem],
+    ann_items: &[InlineItem],
+) -> Option<crate::ruby::BopomofoSyllable> {
+    if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact {
+        return None;
+    }
+    let mut visible_base = base_items.iter().filter(|it| !it.is_space());
+    let single_base = visible_base.next()?;
+    if !single_base.is_plain_text() || visible_base.next().is_some() {
+        return None;
+    }
+    if ann_items.is_empty() || !ann_items.iter().all(InlineItem::is_plain_text) {
+        return None;
+    }
+    let clusters: Vec<&str> = ann_items.iter().map(|it| it.shaped_text.as_str()).collect();
+    crate::ruby::parse_bopomofo_clusters(&clusters)
+}
+
 #[derive(Default)]
 struct RubyRun {
     advances: Vec<f64>,
@@ -1408,6 +1434,7 @@ struct MeasuredRuby {
     advance: f64,
     base: RubyRun,
     rt: RubyRun,
+    rtc: RubyRun,
 }
 
 impl MeasuredRuby {
@@ -1419,6 +1446,7 @@ impl MeasuredRuby {
             advance: 0.0,
             base: RubyRun::default(),
             rt: RubyRun::default(),
+            rtc: RubyRun::default(),
         }
     }
 }

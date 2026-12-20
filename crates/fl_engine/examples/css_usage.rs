@@ -221,6 +221,7 @@ fn sheet(counts: &mut Counts, text: &str, decls: bool, depth: usize) -> Result<(
                 let parent = [Complex::scope()];
                 let opts = ParseOptions {
                     nest_parent: decls.then_some(&parent),
+                    namespaces: &[],
                 };
                 match fl_selectors::parse_selector_list(prelude, &opts) {
                     Ok(list) => selectors(counts, &list),

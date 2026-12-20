@@ -84,6 +84,6 @@ test('复核程序快照哈希与物理像素尺寸，拒绝伪造版本或帧',
 test('字形度量后端只解析一次：参数 > 环境变量 > 引擎默认，并记下来源', () => {
   assert.deepEqual(isolateGlyphMetrics('directwrite', 'freetype'), { glyphMetrics: 'directwrite', glyphMetricsSource: '--glyph-metrics' });
   assert.deepEqual(isolateGlyphMetrics(undefined, 'directwrite'), { glyphMetrics: 'directwrite', glyphMetricsSource: 'FL_GLYPH_METRICS' });
-  assert.deepEqual(isolateGlyphMetrics(undefined, ''), { glyphMetrics: 'freetype', glyphMetricsSource: 'engine-default' });
+  assert.deepEqual(isolateGlyphMetrics(undefined, ''), { glyphMetrics: 'exact', glyphMetricsSource: 'engine-default' });
   assert.throws(() => isolateGlyphMetrics('coretext', undefined));
 });

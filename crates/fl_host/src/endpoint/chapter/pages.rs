@@ -76,7 +76,7 @@ impl Deck {
         let s = &doc.snapshot;
         let (opts, axes) = s.view.layout_options(s.version.document);
         let book = render_host_pages(
-            doc.parsed.clone(),
+            s.view.prepare_document(&doc.parsed),
             &doc.root.dir,
             &opts,
             &axes,

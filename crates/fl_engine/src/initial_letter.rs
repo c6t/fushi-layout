@@ -104,30 +104,36 @@ fn hinted_glyph_bounds(
     let outlines = face.outline_glyphs();
     let outline = outlines.get(GlyphId::new(u32::from(glyph_id)))?;
     let size = Size::new(size);
-    let instance = if outlines.require_interpreter() {
-        HintingInstance::new(&outlines, size, coords, HintingMode::Strong).ok()
-    } else {
-        let (engine, mode) = match crate::glyph_metrics::backend() {
-            GlyphMetricsBackend::FreeType => (
-                match outlines.format() {
-                    Some(skrifa::outline::OutlineGlyphFormat::Glyf) => {
-                        Engine::Auto(Some(GlyphStyles::new(&outlines)))
-                    }
-                    _ => Engine::AutoFallback,
+    let instance = match crate::glyph_metrics::backend() {
+        GlyphMetricsBackend::Exact => None,
+        _ if outlines.require_interpreter() => {
+            HintingInstance::new(&outlines, size, coords, HintingMode::Strong).ok()
+        }
+        backend => {
+            let (engine, mode) = match backend {
+                GlyphMetricsBackend::FreeType => (
+                    match outlines.format() {
+                        Some(skrifa::outline::OutlineGlyphFormat::Glyf) => {
+                            Engine::Auto(Some(GlyphStyles::new(&outlines)))
+                        }
+                        _ => Engine::AutoFallback,
+                    },
+                    SmoothMode::Light,
+                ),
+                GlyphMetricsBackend::DirectWrite | GlyphMetricsBackend::Exact => {
+                    (Engine::AutoFallback, SmoothMode::Normal)
+                }
+            };
+            let options = HintingOptions {
+                engine,
+                target: Target::Smooth {
+                    mode,
+                    symmetric_rendering: true,
+                    preserve_linear_metrics: false,
                 },
-                SmoothMode::Light,
-            ),
-            GlyphMetricsBackend::DirectWrite => (Engine::AutoFallback, SmoothMode::Normal),
-        };
-        let options = HintingOptions {
-            engine,
-            target: Target::Smooth {
-                mode,
-                symmetric_rendering: true,
-                preserve_linear_metrics: false,
-            },
-        };
-        HintingInstance::new(&outlines, size, coords, options).ok()
+            };
+            HintingInstance::new(&outlines, size, coords, options).ok()
+        }
     };
     let settings = match &instance {
         Some(instance) => DrawSettings::hinted(instance, false),
