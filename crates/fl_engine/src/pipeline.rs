@@ -572,11 +572,15 @@ pub fn render_host_pages(
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), Some(page))?;
     let (layout, scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
     let origin = scene.canvas_prefix;
-    let mut frame = scene.frame(
-        [opts.viewport_width, opts.viewport_height],
-        opts.device_pixel_ratio,
-        &styled.fonts,
-    )?;
+    // 物化渐变与投影时以覆盖全部页盒的外包尺寸为边界，避免第 2 页起的渐变/阴影被第 0 页视口裁空。
+    let (mat_w, mat_h) =
+        pages
+            .iter()
+            .fold((opts.viewport_width, opts.viewport_height), |(w, h), p| {
+                let b = p.page_box;
+                (w.max(b.x + b.width), h.max(b.y + b.height))
+            });
+    let mut frame = scene.frame([mat_w, mat_h], opts.device_pixel_ratio, &styled.fonts)?;
     frame.commands.insert(
         origin,
         crate::frame::Command::PushTransform {

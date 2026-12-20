@@ -69,11 +69,43 @@ const SHAPE_CACHE_MAX_ENTRIES: usize = 10_000;
 /// 整形缓存按字节的上限（键与结果的堆内存估计之和）。条目数有界还不够：单条可以是整段
 /// 长文本，进程级共享的缓存要另按字节封顶，超过同样整表清空。
 const SHAPE_CACHE_MAX_BYTES: usize = 64 << 20;
+/// 预 gamma 字形覆盖率蒙版缓存上限（单字体）；超过即整表清空，避免长生命周期进程内存无限增长。
+const GLYPH_MASK_CACHE_MAX_ENTRIES: usize = 16_384;
+const GLYPH_MASK_CACHE_MAX_BYTES: usize = 16 << 20;
+const VERTICAL_INK_CACHE_MAX_ENTRIES: usize = 16_384;
+const CLUSTER_DRAWABLE_CACHE_MAX_ENTRIES: usize = 16_384;
 
-/// 一张字体的整形缓存与其占用字节数的估计。
+/// 从字体表读取的字号无关原始垂直度量，缓存后避免每次 `metrics()` 重复解析 SFNT 表。
+#[derive(Debug, Clone, Copy)]
+struct RawFontMetrics {
+    upem: f64,
+    raw_asc: f64,
+    raw_desc: f64,
+    raw_gap: f64,
+    typo_a: f64,
+    typo_d: f64,
+}
+
+/// 一张字体的整形缓存与其占用字节数的估计（按 64 位哈希分桶，命中时零堆分配校验精确相等）。
 #[derive(Debug, Default)]
 struct ShapeCache {
-    map: HashMap<crate::text::ShapeKey, crate::text::ShapedRun>,
+    buckets: HashMap<u64, Vec<(crate::text::ShapeKey, crate::text::ShapedRun)>>,
+    entries: usize,
+    bytes: usize,
+}
+
+/// 多脚本整段整形缓存（缓存 `shape_context_run_within` 含多脚本切分后的合并结果）。
+#[derive(Debug, Default)]
+struct WholeShapeCache {
+    buckets: HashMap<u64, Vec<(crate::text::WholeShapeKey, crate::text::ShapedRun)>>,
+    entries: usize,
+    bytes: usize,
+}
+
+/// 一张字体的预 gamma 字形覆盖率蒙版缓存与其占用字节数的估计。
+#[derive(Debug, Default)]
+struct GlyphMaskCache {
+    map: HashMap<crate::glyph_mask::GlyphMaskKey, Arc<crate::glyph_mask::CachedGlyphMask>>,
     bytes: usize,
 }
 
@@ -86,19 +118,34 @@ struct ShapeCache {
 struct FaceCaches {
     // 跨字号、字重和滚动帧共享。弱引用校验字节对象，防止公开字段 data 被替换后复用旧摘要。
     digest: OnceLock<(std::sync::Weak<Vec<u8>>, String)>,
-    han_kerning: Mutex<BTreeMap<(bool, String), HanKerningFontData>>,
+    han_kerning: Mutex<Vec<((bool, String), HanKerningFontData)>>,
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
     /// 同一字节的字体在进程内共用一个 [`AdvanceProbe`]（见 [`AdvanceProbe::shared`]），
     /// 这里只记住取到的那一个，免得每次都按内容哈希查找。
     advance_probe: OnceLock<Option<Arc<AdvanceProbe>>>,
     windows_color_metrics: OnceLock<bool>,
-    /// cmap 是否含某字符。
+    /// 字体表原始垂直度量（字号无关）。
+    raw_metrics: OnceLock<Option<RawFontMetrics>>,
+    x_height_ratio: OnceLock<Option<f64>>,
+    ideographic_em_ratio: OnceLock<Option<f64>>,
+    has_color_table: OnceLock<bool>,
+    /// BMP 码位（U+0000..=U+FFFF）cmap 覆盖位图（8 KB），无锁 O(1) 查询 `has_glyph`。
+    cmap_bmp: OnceLock<Box<[u64; 1024]>>,
+    /// 非 BMP 字符的 cmap 缓存。
     glyphs: Mutex<HashMap<char, bool>>,
+    /// 整簇整形可绘制性缓存（`pick_font_for_cluster` 回退探测，避免对同一字素簇反复整形）。
+    cluster_drawable: Mutex<HashMap<String, bool>>,
     /// 预组字符能否由同一字体的基字与附加符号整形得到（见 [`can_shape_decomposition`]）。
     decompositions: Mutex<BTreeMap<char, bool>>,
     /// 整形结果（`ShapedRun::font_family` 取用时按注册名改写）。键含实例的轴坐标，
     /// 同一文件的不同匹配实例共用这张表而互不串用（见 [`crate::text::ShapeKey`]）。
     shapes: Mutex<ShapeCache>,
+    /// 多脚本整段整形结果缓存。
+    whole_shapes: Mutex<WholeShapeCache>,
+    /// 预 gamma 字形覆盖率蒙版（颜色无关，跨帧共享）。
+    glyph_masks: Mutex<GlyphMaskCache>,
+    /// 直立竖排字形的顶边修正（CSS px，跨帧共享）。
+    vertical_ink_shifts: Mutex<HashMap<crate::glyph_mask::VerticalInkKey, f64>>,
 }
 
 /// 进程内已读入的字体文件：同一路径、同一长度与修改时间只读取、解码一次。
@@ -113,16 +160,6 @@ type FileKey = (PathBuf, u64, Option<SystemTime>);
 type SharedFile = (Arc<Vec<u8>>, Arc<FaceCaches>);
 
 fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
-    static FILES: OnceLock<Mutex<HashMap<FileKey, SharedFile>>> = OnceLock::new();
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    // `FL_FONT_CACHE=0` 关闭进程内共享（只供确定性比对：开与关的输出必须逐字节一致）。
-    if !*ENABLED.get_or_init(|| std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0")) {
-        let bytes =
-            fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
-        let bytes = decode_checked(bytes)
-            .map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?;
-        return Ok((Arc::new(bytes), Arc::default()));
-    }
     let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
     // 键用规范化后的绝对路径：`@font-face` 的相对 URL 按各文档所在目录拼接，
     // 不同目录的文档引用同一字体会得到 `a/../../fonts/x.ttf`、`b/c/../../../fonts/x.ttf` 这样
@@ -130,7 +167,37 @@ fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     // 否则每个新目录都会再解码并常驻一份数十 MB 的字体，批处理内存随目录数线性增长。
     // canonicalize 失败（个别网络盘、虚拟文件系统）时退回按字面规范化，同一文件的两种写法仍得同一个键。
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| lexical_absolute(path));
-    let key: FileKey = (canonical, meta.len(), meta.modified().ok());
+    shared_font_file_canonical(canonical, meta.len(), meta.modified().ok())
+}
+
+fn normalize_file_key_path(canonical: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = canonical.to_str() {
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                return PathBuf::from(s.to_ascii_lowercase());
+            }
+        }
+    }
+    canonical.to_path_buf()
+}
+
+fn shared_font_file_canonical(
+    canonical: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+) -> Result<SharedFile, String> {
+    static FILES: OnceLock<Mutex<HashMap<FileKey, SharedFile>>> = OnceLock::new();
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    // `FL_FONT_CACHE=0` 关闭进程内共享（只供确定性比对：开与关的输出必须逐字节一致）。
+    if !*ENABLED.get_or_init(|| std::env::var_os("FL_FONT_CACHE").is_none_or(|v| v != "0")) {
+        let bytes = fs::read(&canonical)
+            .map_err(|e| format!("读不到字体文件 {}：{e}", canonical.display()))?;
+        let bytes = decode_checked(bytes)
+            .map_err(|e| format!("字体文件 {} 无法加载：{e}", canonical.display()))?;
+        return Ok((Arc::new(bytes), Arc::default()));
+    }
+    let key: FileKey = (normalize_file_key_path(&canonical), len, modified);
     let files = FILES.get_or_init(Mutex::default);
     if let Some(hit) = files
         .lock()
@@ -139,9 +206,10 @@ fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     {
         return Ok(hit.clone());
     }
-    let bytes = fs::read(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
     let bytes =
-        decode_checked(bytes).map_err(|e| format!("字体文件 {} 无法加载：{e}", path.display()))?;
+        fs::read(&canonical).map_err(|e| format!("读不到字体文件 {}：{e}", canonical.display()))?;
+    let bytes = decode_checked(bytes)
+        .map_err(|e| format!("字体文件 {} 无法加载：{e}", canonical.display()))?;
     let entry = (Arc::new(bytes), Arc::new(FaceCaches::default()));
     let mut files = files
         .lock()
@@ -329,6 +397,9 @@ impl EmojiPresentation {
     /// `unicode::IsEmojiVariationSequence`）。非 emoji 字符后的 VS15 / VS16 不约束字体选择。
     /// 多个序列（如 ZWJ 组合里的 `❤️`）逐个返回，HarfBuzz 对每个基字分别取字形。
     pub fn sequences_of_cluster(cluster: &str) -> Vec<(char, Self)> {
+        if !cluster.contains(['\u{FE0E}', '\u{FE0F}']) {
+            return Vec::new();
+        }
         let emoji = icu_properties::sets::emoji();
         let mut sequences = Vec::new();
         let mut previous: Option<char> = None;
@@ -497,6 +568,22 @@ impl FontRegistry {
         Ok(())
     }
 
+    /// 同 [`Self::load_file_with_capabilities`]，直接复用调用方（`ResourceRoot::resolve_with_meta`）
+    /// 已校验的规范路径与元数据，避免重复执行 `canonicalize`/`metadata` 系统调用。
+    pub(crate) fn load_canonical_file_with_capabilities(
+        &mut self,
+        family: &str,
+        canonical: PathBuf,
+        len: u64,
+        modified: Option<SystemTime>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
+        let (data, caches) = shared_font_file_canonical(canonical, len, modified)?;
+        self.push_face(family, data, caches, ranges, caps);
+        Ok(())
+    }
+
     /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
     pub fn load_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
         self.load_bytes_with_ranges(family, bytes, &[])
@@ -557,14 +644,46 @@ impl FontRegistry {
         });
     }
 
+    /// 零堆分配按字族名查找已注册分片（短 ASCII 名称用栈缓冲规范化，避免反复分配 `String`）。
+    #[inline]
+    fn lookup_faces(&self, family: &str) -> Option<&[RegisteredFace]> {
+        let trimmed = family.trim().trim_matches(|c| c == '"' || c == '\'');
+        if trimmed.len() <= 128 && trimmed.is_ascii() {
+            let mut buf = [0_u8; 128];
+            for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(key) = std::str::from_utf8(&buf[..trimmed.len()]) {
+                return self.faces.get(key).map(Vec::as_slice);
+            }
+        }
+        self.faces.get(&normalize_family(family)).map(Vec::as_slice)
+    }
+
+    /// 当回退栈中首个已加载族仅含单张无 `unicode-range` 限制的字体面时返回该字体，
+    /// 供行内单标量快路径直接走无锁 BMP cmap 检查。
+    #[inline]
+    pub(crate) fn single_unconditional_first(&self, stack: &[String]) -> Option<&LoadedFont> {
+        for family in stack {
+            if let Some(faces) = self.lookup_faces(family) {
+                if let [only] = faces {
+                    if only.ranges.is_empty() {
+                        return Some(&only.font);
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     /// 按字体族或分片键查找已加载字体。
     pub fn get(&self, family: &str) -> Option<&LoadedFont> {
         let face = if let Some((family, index)) = family.rsplit_once('\0') {
-            self.faces
-                .get(&normalize_family(family))?
+            self.lookup_faces(family)?
                 .get(index.parse::<usize>().ok()?)?
         } else {
-            self.faces.get(&normalize_family(family))?.last()?
+            self.lookup_faces(family)?.last()?
         };
         Some(&face.font)
     }
@@ -579,8 +698,7 @@ impl FontRegistry {
         'a: 'b,
     {
         stack.iter().flat_map(move |family| {
-            self.faces
-                .get(&normalize_family(family))
+            self.lookup_faces(family)
                 .into_iter()
                 .flatten()
                 .rev()
@@ -705,6 +823,25 @@ impl LoadedFont {
         Some(face)
     }
 
+    /// 构建轻量 `ttf_parser::Face` 并设置与 [`Self::rustybuzz_face`] 一致的变体轴坐标，
+    /// 用于查询字形包围盒等表信息，避免解析 GSUB/GPOS。
+    pub(crate) fn ttf_face(&self, weight: u16) -> Option<ttf_parser::Face<'_>> {
+        let mut face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+        if face.is_variable() {
+            match &self.instance {
+                Some(instance) => instance.apply_ttf(&mut face),
+                None => {
+                    font_match::set_rounded_variation_ttf(
+                        &mut face,
+                        ttf_parser::Tag::from_bytes(b"wght"),
+                        f32::from(weight),
+                    );
+                }
+            }
+        }
+        Some(face)
+    }
+
     fn apply_variations(&self, face: &mut Face<'_>, weight: u16) {
         if !face.is_variable() {
             return;
@@ -739,6 +876,11 @@ impl LoadedFont {
     /// 再整形一次，前进量没有随之加 1 的字形就是被改写的字形。
     pub fn advance_probe_face(&self, weight: u16) -> Option<Face<'_>> {
         self.advance_probe()?.face(weight, self.instance.as_deref())
+    }
+
+    /// 字体是否含 GPOS 连笔附着（O(1) 缓存判断，避免为检查存在性而解析探测字体）。
+    pub(crate) fn has_advance_probe(&self) -> bool {
+        self.advance_probe().is_some()
     }
 
     fn advance_probe(&self) -> Option<&AdvanceProbe> {
@@ -785,7 +927,43 @@ impl LoadedFont {
 
     /// 计算对齐 Blink `SimpleFontData::PlatformInit` 的垂直度量。
     pub fn metrics(&self, font_size: f64) -> FontMetrics {
-        let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) else {
+        let Some(raw) = *self.caches.raw_metrics.get_or_init(|| {
+            let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+            let upem = f64::from(face.units_per_em()).max(1.0);
+            // Blink / Skia 规则：若 OS/2 表设置 USE_TYPO_METRICS（fsSelection bit 7）优先用 typo 度量，
+            // 否则用 hhea 度量（Google Noto 家族与 Blink 一致）。
+            let (raw_asc, raw_desc, raw_gap) = match face.tables().os2 {
+                Some(os2) if os2.use_typographic_metrics() => (
+                    f64::from(os2.typographic_ascender()),
+                    f64::from(-os2.typographic_descender()),
+                    f64::from(os2.typographic_line_gap()),
+                ),
+                _ => (
+                    f64::from(face.ascender()),
+                    f64::from(-face.descender()),
+                    f64::from(face.line_gap()),
+                ),
+            };
+            let (typo_a, typo_d) = face
+                .tables()
+                .os2
+                .map(|os2| {
+                    (
+                        f64::from(os2.typographic_ascender()),
+                        -f64::from(os2.typographic_descender()),
+                    )
+                })
+                .filter(|&(a, d)| a > 0.0 && d >= 0.0)
+                .unwrap_or((raw_asc, raw_desc));
+            Some(RawFontMetrics {
+                upem,
+                raw_asc,
+                raw_desc,
+                raw_gap,
+                typo_a,
+                typo_d,
+            })
+        }) else {
             let asc = (font_size * 0.8).round();
             let desc = (font_size * 0.2).round();
             return FontMetrics {
@@ -798,49 +976,22 @@ impl LoadedFont {
             };
         };
 
-        let upem = f64::from(face.units_per_em()).max(1.0);
-        let scale = cached_font_size(font_size) / upem;
-
-        // Blink / Skia 规则：若 OS/2 表设置 USE_TYPO_METRICS（fsSelection bit 7）优先用 typo 度量，
-        // 否则用 hhea 度量（Google Noto 家族与 Blink 一致）。
-        let (raw_asc, raw_desc, raw_gap) = match face.tables().os2 {
-            Some(os2) if os2.use_typographic_metrics() => (
-                f64::from(os2.typographic_ascender()),
-                f64::from(-os2.typographic_descender()),
-                f64::from(os2.typographic_line_gap()),
-            ),
-            _ => (
-                f64::from(face.ascender()),
-                f64::from(-face.descender()),
-                f64::from(face.line_gap()),
-            ),
-        };
+        let size = cached_font_size(font_size);
+        let scale = size / raw.upem;
 
         // Blink `FontMetrics::Ascent/Descent/LineSpacing` 对 ascent、descent、line_gap 分别取整；
         // 字号为 0 时三者都是 0，`line-height: normal` 与文本片段高度也是 0。
-        let ascent = (raw_asc * scale).round();
-        let descent = (raw_desc * scale).round();
-        let line_gap = (raw_gap * scale).round();
+        let ascent = (raw.raw_asc * scale).round();
+        let descent = (raw.raw_desc * scale).round();
+        let line_gap = (raw.raw_gap * scale).round();
         let line_height_normal = ascent + descent + line_gap;
 
         // 字体缓存先按 1/100 px 截断字号。Blink 的 SimpleFontData 把两段 typo
         // 度量按比例归一化到 1 em，再对总高和升部分别取最近的 LayoutUnit。
         // 两段的和不一定是 units_per_em（例如 Noto Serif），降部不能独立取整。
-        let (a, d) = face
-            .tables()
-            .os2
-            .map(|os2| {
-                (
-                    f64::from(os2.typographic_ascender()),
-                    -f64::from(os2.typographic_descender()),
-                )
-            })
-            .filter(|&(a, d)| a > 0.0 && d >= 0.0)
-            .unwrap_or((raw_asc, raw_desc));
-        let size = cached_font_size(font_size);
         let em = crate::text::snap_layout_unit(size);
-        let em_ascent = if a + d > 0.0 {
-            crate::text::snap_layout_unit(a * size / (a + d))
+        let em_ascent = if raw.typo_a + raw.typo_d > 0.0 {
+            crate::text::snap_layout_unit(raw.typo_a * size / (raw.typo_a + raw.typo_d))
         } else {
             ascent
         };
@@ -861,37 +1012,41 @@ impl LoadedFont {
     /// 读取字体 `OS/2` 表的 `sxHeight`（若缺失或非正则回退测 `'x'` 字形包围盒 `y_max`）
     /// 除以 `units_per_em`，供中西文混排计算从属西文字体的视觉字高比。
     pub fn x_height_ratio(&self) -> Option<f64> {
-        let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
-        let upem = f64::from(face.units_per_em());
-        if upem <= 0.0 {
-            return None;
-        }
-        let height = face.x_height().filter(|&h| h > 0).or_else(|| {
-            face.glyph_bounding_box(face.glyph_index('x')?)
-                .map(|rect| rect.y_max)
-        })?;
-        (height > 0).then(|| f64::from(height) / upem)
+        *self.caches.x_height_ratio.get_or_init(|| {
+            let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+            let upem = f64::from(face.units_per_em());
+            if upem <= 0.0 {
+                return None;
+            }
+            let height = face.x_height().filter(|&h| h > 0).or_else(|| {
+                face.glyph_bounding_box(face.glyph_index('x')?)
+                    .map(|rect| rect.y_max)
+            })?;
+            (height > 0).then(|| f64::from(height) / upem)
+        })
     }
 
     /// 读取表意参考字形 `'水'`（U+6C34）或 `'〇'`（U+3007）的水平前进除以 `units_per_em`。
     /// 字体不含上述表意字形或前进非正时返回 `None`。
     pub fn ideographic_em_ratio(&self) -> Option<f64> {
-        let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
-        let upem = f64::from(face.units_per_em());
-        if upem <= 0.0 {
-            return None;
-        }
-        for ch in ['\u{6C34}', '\u{3007}'] {
-            if let Some(advance) = face
-                .glyph_index(ch)
-                .filter(|g| g.0 != 0)
-                .and_then(|gid| face.glyph_hor_advance(gid))
-                .filter(|&a| a > 0)
-            {
-                return Some(f64::from(advance) / upem);
+        *self.caches.ideographic_em_ratio.get_or_init(|| {
+            let face = ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+            let upem = f64::from(face.units_per_em());
+            if upem <= 0.0 {
+                return None;
             }
-        }
-        None
+            for ch in ['\u{6C34}', '\u{3007}'] {
+                if let Some(advance) = face
+                    .glyph_index(ch)
+                    .filter(|g| g.0 != 0)
+                    .and_then(|gid| face.glyph_hor_advance(gid))
+                    .filter(|&a| a > 0)
+                {
+                    return Some(f64::from(advance) / upem);
+                }
+            }
+            None
+        })
     }
 
     /// 跨脚本字体视觉字高协调比例。
@@ -917,8 +1072,33 @@ impl LoadedFont {
         (primary_x / self_x).clamp(0.85, 1.15)
     }
 
-    /// 字体 cmap 是否含字符 `ch`。
+    /// 字体 cmap 是否含字符 `ch`（BMP 码位走无锁 8 KB 位图，非 BMP 走互斥缓存）。
+    #[inline]
     pub fn has_glyph(&self, ch: char) -> bool {
+        let cp = ch as u32;
+        if cp < 0x1_0000 {
+            let bits = self.caches.cmap_bmp.get_or_init(|| {
+                let mut table = Box::new([0_u64; 1024]);
+                if let Ok(face) = ttf_parser::Face::parse(&self.data, self.face_index) {
+                    if let Some(cmap) = face.tables().cmap {
+                        for subtable in cmap.subtables {
+                            if !subtable.is_unicode() {
+                                continue;
+                            }
+                            subtable.codepoints(|code| {
+                                if code < 0x1_0000
+                                    && subtable.glyph_index(code).is_some_and(|id| id.0 != 0)
+                                {
+                                    table[(code >> 6) as usize] |= 1_u64 << (code & 63);
+                                }
+                            });
+                        }
+                    }
+                }
+                table
+            });
+            return (bits[(cp >> 6) as usize] & (1_u64 << (cp & 63))) != 0;
+        }
         let mut glyphs = self
             .caches
             .glyphs
@@ -926,60 +1106,225 @@ impl LoadedFont {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *glyphs.entry(ch).or_insert_with(|| {
             ttf_parser::Face::parse(&self.data, self.face_index)
-                .is_ok_and(|face| face.glyph_index(ch).is_some())
+                .is_ok_and(|face| face.glyph_index(ch).is_some_and(|id| id.0 != 0))
         })
     }
 
-    /// 取缓存的整形结果（字体族名改写为本次注册的名字）。
-    pub(crate) fn cached_shape(
+    /// 缓存字体按默认参数（weight=400）整簇整形是否无 `.notdef`，避免对多标量与回退字符重复整形。
+    pub(crate) fn can_shape_cluster(&self, cluster: &str, probe: impl FnOnce() -> bool) -> bool {
+        if let Some(&hit) = self
+            .caches
+            .cluster_drawable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cluster)
+        {
+            return hit;
+        }
+        let ok = probe();
+        let mut cache = self
+            .caches
+            .cluster_drawable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= CLUSTER_DRAWABLE_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(cluster.to_owned(), ok);
+        ok
+    }
+
+    /// 零堆分配查询整形结果（字体族名改写为本次注册的名字）。
+    pub(crate) fn cached_shape_ref(
         &self,
-        key: &crate::text::ShapeKey,
+        hash: u64,
+        key: &crate::text::ShapeKeyRef<'_>,
     ) -> Option<crate::text::ShapedRun> {
         let shapes = self
             .caches
             .shapes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut run = shapes.map.get(key)?.clone();
+        let bucket = shapes.buckets.get(&hash)?;
+        let (_, run) = bucket.iter().find(|(k, _)| k.matches(key))?;
+        let mut run = run.clone();
         run.font_family.clone_from(&self.family);
         Some(run)
     }
 
     /// 记下整形结果；条目数或字节数到上限时先整表清空。单条超过字节上限的不缓存。
-    pub(crate) fn store_shape(&self, key: crate::text::ShapeKey, run: &crate::text::ShapedRun) {
+    pub(crate) fn store_shape(
+        &self,
+        hash: u64,
+        key: crate::text::ShapeKey,
+        run: &crate::text::ShapedRun,
+    ) {
         let bytes = key.heap_bytes() + run.heap_bytes();
         if bytes > SHAPE_CACHE_MAX_BYTES {
             return;
         }
-        let mut shapes = self
+        let mut guard = self
             .caches
             .shapes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shapes.map.len() >= SHAPE_CACHE_MAX_ENTRIES
-            || shapes.bytes + bytes > SHAPE_CACHE_MAX_BYTES
+        let shapes = &mut *guard;
+        if shapes.entries >= SHAPE_CACHE_MAX_ENTRIES || shapes.bytes + bytes > SHAPE_CACHE_MAX_BYTES
         {
-            shapes.map.clear();
+            shapes.buckets.clear();
+            shapes.entries = 0;
             shapes.bytes = 0;
         }
-        if let Some(old) = shapes.map.insert(key, run.clone()) {
-            shapes.bytes = shapes.bytes.saturating_sub(old.heap_bytes());
+        let bucket = shapes.buckets.entry(hash).or_default();
+        if let Some((_, old)) = bucket.iter_mut().find(|(k, _)| *k == key) {
+            let old_bytes = old.heap_bytes();
+            *old = run.clone();
+            shapes.bytes = shapes.bytes.saturating_sub(old_bytes) + run.heap_bytes();
+        } else {
+            bucket.push((key, run.clone()));
+            shapes.entries += 1;
+            shapes.bytes += bytes;
         }
-        shapes.bytes += bytes;
+    }
+
+    /// 零堆分配查询多脚本整段整形结果。
+    pub(crate) fn cached_whole_shape_ref(
+        &self,
+        hash: u64,
+        key: &crate::text::WholeShapeKeyRef<'_>,
+    ) -> Option<crate::text::ShapedRun> {
+        let shapes = self
+            .caches
+            .whole_shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = shapes.buckets.get(&hash)?;
+        let (_, run) = bucket.iter().find(|(k, _)| k.matches(key))?;
+        let mut run = run.clone();
+        run.font_family.clone_from(&self.family);
+        Some(run)
+    }
+
+    /// 记下多脚本整段整形结果；条目数或字节数达上限时先整表清空。
+    pub(crate) fn store_whole_shape(
+        &self,
+        hash: u64,
+        key: crate::text::WholeShapeKey,
+        run: &crate::text::ShapedRun,
+    ) {
+        let bytes = key.heap_bytes() + run.heap_bytes();
+        if bytes > SHAPE_CACHE_MAX_BYTES {
+            return;
+        }
+        let mut guard = self
+            .caches
+            .whole_shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shapes = &mut *guard;
+        if shapes.entries >= SHAPE_CACHE_MAX_ENTRIES || shapes.bytes + bytes > SHAPE_CACHE_MAX_BYTES
+        {
+            shapes.buckets.clear();
+            shapes.entries = 0;
+            shapes.bytes = 0;
+        }
+        let bucket = shapes.buckets.entry(hash).or_default();
+        if let Some((_, old)) = bucket.iter_mut().find(|(k, _)| *k == key) {
+            let old_bytes = old.heap_bytes();
+            *old = run.clone();
+            shapes.bytes = shapes.bytes.saturating_sub(old_bytes) + run.heap_bytes();
+        } else {
+            bucket.push((key, run.clone()));
+            shapes.entries += 1;
+            shapes.bytes += bytes;
+        }
+    }
+
+    /// 取缓存的预 gamma 字形覆盖率蒙版。
+    pub(crate) fn cached_glyph_mask(
+        &self,
+        key: &crate::glyph_mask::GlyphMaskKey,
+    ) -> Option<Arc<crate::glyph_mask::CachedGlyphMask>> {
+        self.caches
+            .glyph_masks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
+            .get(key)
+            .cloned()
+    }
+
+    /// 记下预 gamma 字形覆盖率蒙版；条目数或字节数达上限时整表清空。
+    pub(crate) fn store_glyph_mask(
+        &self,
+        key: crate::glyph_mask::GlyphMaskKey,
+        mask: Arc<crate::glyph_mask::CachedGlyphMask>,
+    ) {
+        let bytes = key.heap_bytes() + mask.heap_bytes();
+        if bytes > GLYPH_MASK_CACHE_MAX_BYTES {
+            return;
+        }
+        let mut cache = self
+            .caches
+            .glyph_masks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.map.len() >= GLYPH_MASK_CACHE_MAX_ENTRIES
+            || cache.bytes + bytes > GLYPH_MASK_CACHE_MAX_BYTES
+        {
+            cache.map.clear();
+            cache.bytes = 0;
+        }
+        if let Some(old) = cache.map.insert(key, mask) {
+            cache.bytes = cache.bytes.saturating_sub(old.heap_bytes());
+        }
+        cache.bytes += bytes;
+    }
+
+    /// 取缓存的直立竖排字形顶边修正（CSS px）。
+    pub(crate) fn cached_vertical_ink_shift(
+        &self,
+        key: &crate::glyph_mask::VerticalInkKey,
+    ) -> Option<f64> {
+        self.caches
+            .vertical_ink_shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .copied()
+    }
+
+    /// 记下直立竖排字形顶边修正（CSS px）。
+    pub(crate) fn store_vertical_ink_shift(
+        &self,
+        key: crate::glyph_mask::VerticalInkKey,
+        shift: f64,
+    ) {
+        let mut map = self
+            .caches
+            .vertical_ink_shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= VERTICAL_INK_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, shift);
     }
 
     /// 字体是否带 Skia 支持的彩色表，对齐 Blink
     /// `ColorTableLookup::TypefaceHasAnySupportedColorTable`：含 `sbix`，或成对含
     /// `COLR`+`CPAL`、`CBDT`+`CBLC`。只看整字体的表，不看单个字形，也不把 `SVG ` 算作彩色。
     pub fn has_color_table(&self) -> bool {
-        let Ok(raw) = ttf_parser::RawFace::parse(&self.data, self.face_index) else {
-            return false;
-        };
-        let has = |tag: &[u8; 4]| {
-            let tag = ttf_parser::Tag::from_bytes(tag);
-            raw.table_records.into_iter().any(|r| r.tag == tag)
-        };
-        has(b"sbix") || (has(b"COLR") && has(b"CPAL")) || (has(b"CBDT") && has(b"CBLC"))
+        *self.caches.has_color_table.get_or_init(|| {
+            let Ok(raw) = ttf_parser::RawFace::parse(&self.data, self.face_index) else {
+                return false;
+            };
+            let has = |tag: &[u8; 4]| {
+                let tag = ttf_parser::Tag::from_bytes(tag);
+                raw.table_records.into_iter().any(|r| r.tag == tag)
+            };
+            has(b"sbix") || (has(b"COLR") && has(b"CPAL")) || (has(b"CBDT") && has(b"CBLC"))
+        })
     }
 
     /// 字体能否为 emoji 变体序列 `base` + VS15 / VS16 给出字形，对齐 Blink
@@ -996,33 +1341,43 @@ impl LoadedFont {
         {
             return true;
         }
-        face.glyph_index(base).is_some()
+        face.glyph_index(base).is_some_and(|id| id.0 != 0)
             && self.has_color_table() == (presentation == EmojiPresentation::Emoji)
     }
 
     /// 按 Blink `HanKerning::FontData` 探测当前字体在指定方向与语言下的 `halt`/`vhal` 支持及
-    /// 句读、冒号、分号、弯引号的字形边界盒类别，并缓存结果。
+    /// 句读、冒号、分号、弯引号的字形边界盒类别，并缓存结果（查询零堆分配）。
     pub(crate) fn han_kerning_data(
         &self,
         vertical: bool,
         lang: Option<&str>,
     ) -> HanKerningFontData {
-        let key = (vertical, lang.unwrap_or("").to_ascii_lowercase());
-        if let Some(&cached) = self
+        let lang_str = lang.unwrap_or("");
+        {
+            let guard = self
+                .caches
+                .han_kerning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&(_, cached)) = guard
+                .iter()
+                .find(|((v, l), _)| *v == vertical && l.eq_ignore_ascii_case(lang_str))
+            {
+                return cached;
+            }
+        }
+        let computed = compute_han_kerning_font_data(&self.data, self.face_index, vertical, lang);
+        let mut guard = self
             .caches
             .han_kerning
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard
+            .iter()
+            .any(|((v, l), _)| *v == vertical && l.eq_ignore_ascii_case(lang_str))
         {
-            return cached;
+            guard.push(((vertical, lang_str.to_ascii_lowercase()), computed));
         }
-        let computed = compute_han_kerning_font_data(&self.data, self.face_index, vertical, lang);
-        self.caches
-            .han_kerning
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, computed);
         computed
     }
 }

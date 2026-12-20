@@ -431,9 +431,17 @@ pub(crate) fn shade_image(
         // `Sprite_D32_S32`：旧式行混合，与着色器档位无关。
         return Blit::Legacy;
     }
-    // `Draw::drawRect`：矩形保持矩形（缩放平移或 90° 旋转）才按矩形填充；字形矩阵只有这两类。
+    // 非轴对齐/含斜切或任意旋转（如合成斜体、CSS rotate/skew）的位图字形：
+    // 通过逆矩阵把目标像素中心映射回源图并做双线性采样，避免整枚位图字形被静默跳过。
     if m.type_mask() & RECT_STAYS_RECT_MASK == 0 {
-        return Blit::Legacy;
+        let Some(fill) = intersect(outer, clip) else {
+            return Blit::Legacy;
+        };
+        let Some(inv) = m.invert() else {
+            return Blit::Legacy;
+        };
+        shade_affine_bilinear(src, &inv, fill, out, width);
+        return Blit::Pipeline;
     }
     // 只映射两个角再排序（`mapPoints(rect_points)`），非抗锯齿填充按 `SkRect::round` 取整。
     let (x0, y0) = m.map_point(image[0], image[1]);
@@ -467,6 +475,55 @@ pub(crate) fn shade_image(
     } else {
         highp_alpha(level, &Mat::concat(&upper_inv, &inv), fill, out, width);
         Blit::Pipeline
+    }
+}
+
+/// 通用 2D 仿射（含斜切、任意角度旋转）的双线性位图采样，仅覆盖逆映射到源图边界内的像素。
+fn shade_affine_bilinear(src: &Raster, inv: &Mat, fill: IRect, out: &mut [u8], width: usize) {
+    let sw = src.width as i32;
+    let sh = src.height as i32;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let bpp = src.bpp;
+    for py in fill[1]..fill[3] {
+        let dy = py as f32 + 0.5;
+        for px in fill[0]..fill[2] {
+            let dx = px as f32 + 0.5;
+            let (sx, sy) = inv.map_point(dx, dy);
+            if !sx.is_finite()
+                || !sy.is_finite()
+                || sx < 0.
+                || sy < 0.
+                || sx >= src.width as f32
+                || sy >= src.height as f32
+            {
+                continue;
+            }
+            let fx = sx - 0.5;
+            let fy = sy - 0.5;
+            let x0 = floor2int(fx);
+            let y0 = floor2int(fy);
+            let tx = (fx - x0 as f32).clamp(0., 1.);
+            let ty = (fy - y0 as f32).clamp(0., 1.);
+            let ix0 = x0.clamp(0, sw - 1) as usize;
+            let ix1 = (x0 + 1).clamp(0, sw - 1) as usize;
+            let iy0 = y0.clamp(0, sh - 1) as usize;
+            let iy1 = (y0 + 1).clamp(0, sh - 1) as usize;
+            let w00 = (1. - tx) * (1. - ty);
+            let w10 = tx * (1. - ty);
+            let w01 = (1. - tx) * ty;
+            let w11 = tx * ty;
+            let dst = (py as usize * width + px as usize) * bpp;
+            for ch in 0..bpp {
+                let s00 = f32::from(src.pixels[(iy0 * src.width + ix0) * bpp + ch]);
+                let s10 = f32::from(src.pixels[(iy0 * src.width + ix1) * bpp + ch]);
+                let s01 = f32::from(src.pixels[(iy1 * src.width + ix0) * bpp + ch]);
+                let s11 = f32::from(src.pixels[(iy1 * src.width + ix1) * bpp + ch]);
+                let v = s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11;
+                out[dst + ch] = v.round().clamp(0., 255.) as u8;
+            }
+        }
     }
 }
 

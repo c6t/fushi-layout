@@ -49,6 +49,33 @@ fn is_complex_vertical_mark(ch: char) -> bool {
             | '\u{0F86}'..='\u{0F87}'
             | '\u{0F8D}'..='\u{0FBC}'
             | '\u{0FC6}'
+            // 拉丁 / 越南文组合叠音符与双变音预组字符
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            // 南亚婆罗米系（天城 / 孟加拉 / 古木基 / 古吉拉特 / 奥里亚 / 泰米尔 / 泰卢固 / 卡纳达 / 马拉雅拉姆 / 僧伽罗）上下附标与连字
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0981}'..='\u{0983}'
+            | '\u{09BC}'..='\u{09CD}'
+            | '\u{09E2}'..='\u{09E3}'
+            | '\u{0A01}'..='\u{0A03}'
+            | '\u{0A3C}'..='\u{0A4D}'
+            | '\u{0A81}'..='\u{0A83}'
+            | '\u{0ABC}'..='\u{0ACD}'
+            | '\u{0B01}'..='\u{0B03}'
+            | '\u{0B3C}'..='\u{0B4D}'
+            | '\u{0B82}'
+            | '\u{0BBE}'..='\u{0BCD}'
+            | '\u{0C00}'..='\u{0C04}'
+            | '\u{0C3E}'..='\u{0C4D}'
+            | '\u{0C81}'..='\u{0C83}'
+            | '\u{0CBC}'..='\u{0CCD}'
+            | '\u{0D00}'..='\u{0D03}'
+            | '\u{0D3B}'..='\u{0D4D}'
+            | '\u{0D81}'..='\u{0D83}'
+            | '\u{0DCA}'..='\u{0DDF}'
     )
 }
 
@@ -96,7 +123,7 @@ impl<'a> LayoutContext<'a> {
     pub(super) fn x_height(&self, parent: &ComputedStyle) -> f64 {
         self.fonts
             .primary_font(&parent.font_family)
-            .and_then(|font| font.rustybuzz_face(parent.font_weight))
+            .and_then(|font| font.ttf_face(parent.font_weight))
             .and_then(|face| {
                 Some(
                     f64::from(face.x_height()?) * parent.font_size / f64::from(face.units_per_em()),
@@ -275,12 +302,16 @@ impl<'a> LayoutContext<'a> {
                         continue;
                     }
                     let primary = self.fonts.primary_font(&style.font_family);
-                    if let Some(f) =
-                        pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
-                    {
+                    if let Some(f) = crate::text::pick_font_for_cluster_with_pool(
+                        self.fonts,
+                        &style.font_family,
+                        &it.shaped_text,
+                        Some(&self.face_pool),
+                    ) {
                         let is_primary = primary.is_some_and(|p| p.family == f.family);
                         if !is_primary && used.insert((it.owner_elem, f.family.clone())) {
-                            ext.unite(Self::used_font_extent(f, style.font_size));
+                            let eff_size = self.subrun_effective_font_size(style, &f.family);
+                            ext.unite(Self::used_font_extent(f, eff_size));
                         }
                     }
                 }
@@ -352,8 +383,12 @@ impl<'a> LayoutContext<'a> {
                 idx += 1;
                 continue;
             }
-            let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
-            else {
+            let Some(font) = crate::text::pick_font_for_cluster_with_pool(
+                self.fonts,
+                &style.font_family,
+                &it.shaped_text,
+                Some(&self.face_pool),
+            ) else {
                 idx += 1;
                 continue;
             };
@@ -374,9 +409,12 @@ impl<'a> LayoutContext<'a> {
                 {
                     break;
                 }
-                let Some(cur_font) =
-                    pick_font_for_cluster(self.fonts, &style.font_family, &cur.shaped_text)
-                else {
+                let Some(cur_font) = crate::text::pick_font_for_cluster_with_pool(
+                    self.fonts,
+                    &style.font_family,
+                    &cur.shaped_text,
+                    Some(&self.face_pool),
+                ) else {
                     break;
                 };
                 if cur_font.family != font.family {
@@ -392,8 +430,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 idx += 1;
             }
-            let needs_check =
-                has_mark || (has_arabic && font.advance_probe_face(style.font_weight).is_some());
+            let needs_check = has_mark || (has_arabic && font.has_advance_probe());
             if !needs_check {
                 continue;
             }
@@ -403,11 +440,12 @@ impl<'a> LayoutContext<'a> {
             }
             let lang = self.dom.effective_lang(owner);
             let rtl = style.direction == Direction::Rtl || is_rtl_complex_word(&word);
-            let shaped = shape_run(
+            let eff_size = self.subrun_effective_font_size(style, &font.family);
+            let shaped = crate::text::shape_run_with_pool(
                 &word,
                 font,
                 ShapeOptions {
-                    font_size: style.font_size,
+                    font_size: eff_size,
                     font_weight: style.font_weight,
                     rtl,
                     vertical: false,
@@ -420,14 +458,15 @@ impl<'a> LayoutContext<'a> {
                     extra_features: &[],
                     font: crate::font_features::FontContext::new(style, self.fonts),
                 },
+                &self.face_pool,
             );
-            let Some(face) = font.rustybuzz_face(style.font_weight) else {
+            let Some(face) = font.ttf_face(style.font_weight) else {
                 continue;
             };
             let upem = f64::from(face.units_per_em()).max(1.0);
-            let scale = crate::fonts::cached_font_size(style.font_size) / upem;
+            let scale = crate::fonts::cached_font_size(eff_size) / upem;
             let shift = self.inline_shift(owner, container_id, None);
-            let breathing = 0.05 * style.font_size;
+            let breathing = 0.05 * eff_size;
             let mut max_above = f64::NEG_INFINITY;
             let mut max_below = f64::NEG_INFINITY;
             for g in &shaped.glyphs {
@@ -869,13 +908,20 @@ impl<'a> LayoutContext<'a> {
         if items.is_empty() {
             return (0.0, 0.0);
         }
-        let atomics: Vec<NodeId> = items
-            .iter()
-            .filter_map(|it| match it.payload {
-                InlinePayload::Atomic { elem_id } => Some(elem_id),
-                _ => None,
-            })
-            .collect();
+        let mut atomics: Vec<NodeId> = Vec::new();
+        for it in &items {
+            match &it.payload {
+                InlinePayload::Atomic { elem_id } => atomics.push(*elem_id),
+                InlinePayload::RubyColumn { base_items, .. } => {
+                    for b in base_items {
+                        if let InlinePayload::Atomic { elem_id } = b.payload {
+                            atomics.push(elem_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let contributions: Vec<(NodeId, (f64, f64))> = atomics
             .iter()
             .map(|&a| (a, self.outer_intrinsic_contribution(a)))
@@ -906,10 +952,20 @@ impl<'a> LayoutContext<'a> {
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
                 let indent = line_indent(&container_style, limit, line.range.start == 0);
+                // `min-content` 每行独立折断，行尾 `<ruby>` 不得向下一行文本探出而低估最小宽度。
+                let para = if use_min {
+                    ParagraphContext {
+                        before: &[],
+                        after: &[],
+                        tab_origin: indent,
+                    }
+                } else {
+                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(indent)
+                };
                 let mut lw = ctx.measure_line_inline_size_at(
                     &items[line.range.start..end],
                     false,
-                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(indent),
+                    para,
                     line.trim_start,
                 );
                 lw += indent;

@@ -234,18 +234,6 @@ impl Flow {
         }
     }
 
-    /// 盒在块轴起始侧的边框与内边距之和。
-    fn start_inset(self, style: &ComputedStyle) -> f64 {
-        let side = self.start_side();
-        style.border_width[side] + style.padding[side]
-    }
-
-    /// 盒在块轴结束侧的边框与内边距之和。
-    fn end_inset(self, style: &ComputedStyle) -> f64 {
-        let side = self.end_side();
-        style.border_width[side] + style.padding[side]
-    }
-
     /// 盒的块向尺寸属性是否为 `auto`。
     fn block_size_auto(self, style: &ComputedStyle) -> bool {
         let size = match self {
@@ -835,7 +823,8 @@ impl LayoutContext<'_> {
                 continue;
             };
             let flow = Flow::of(style.writing_mode);
-            let edge = |i: usize| style.padding[i] + style.border_width[i];
+            let pad = self.resolved_padding(id);
+            let edge = |i: usize| pad[i] + style.border_width[i];
             let (inline_size, block_auto) = match flow {
                 Flow::Down => (
                     r.width - edge(1) - edge(3),
@@ -1039,10 +1028,14 @@ impl LayoutContext<'_> {
             .iter()
             .map(|(&column, &at)| (chain.real(column), at))
             .collect();
-        // 先取出各页框：`borrow()` 的临时 `Ref` 若留在尾表达式里，会活得比 `chain` 更久。
+        // 取出各页框：`borrow()` 的临时 `Ref` 若留在尾表达式里，会活得比 `chain` 更久。
         let frames = chain.frames.borrow().clone();
+        let last_col = pass
+            .end
+            .column
+            .max(pass.probe.extents.len().saturating_sub(1));
         Some(PagedFragments {
-            pages: chain.pages(pass.end.column),
+            pages: chain.pages(last_col),
             origin: chain.translate(chain.reference()),
             frames,
             starts,
@@ -1379,9 +1372,53 @@ impl LayoutContext<'_> {
         // 没有行盒也没有块级子盒的盒（如只有高度的空块）可在块向尺寸内任意处断开（Blink 拆开它），
         // 只要块起始侧的边框与内边距放得下就从这里开始。
         let Some(lines) = self.tracks.lines.get(&id) else {
-            return y + flow.start_inset(style) > end;
+            return y + self.box_start_inset(flow, id) > end;
         };
-        y + flow.start_inset(style) + lines[1].0 > end
+        y + self.box_start_inset(flow, id) + lines[1].0 > end
+    }
+
+    /// 盒在块轴起始侧的边框与已解析内边距之和（兼容 `%` padding）。
+    fn box_start_inset(&self, flow: Flow, id: NodeId) -> f64 {
+        let side = flow.start_side();
+        self.style(id).border_width[side] + self.resolved_padding(id)[side]
+    }
+
+    /// 盒在块轴结束侧的边框与已解析内边距之和（兼容 `%` padding）。
+    fn box_end_inset(&self, flow: Flow, id: NodeId) -> f64 {
+        let side = flow.end_side();
+        self.style(id).border_width[side] + self.resolved_padding(id)[side]
+    }
+
+    /// 块轴是否裁剪溢出内容。
+    fn block_axis_clips(style: &ComputedStyle, flow: Flow) -> bool {
+        match flow {
+            Flow::Down => style.overflow_y.clips(),
+            Flow::Left | Flow::Right => style.overflow_x.clips(),
+        }
+    }
+
+    /// 盒及其流内未裁剪后代在块轴上的最远末端坐标（用于判断固定高度盒的溢出内容是否需要分页拆开）。
+    fn block_content_end(&self, id: NodeId, flow: Flow, wm: WritingMode) -> f64 {
+        let Some(&r) = self.box_rects.get(&id) else {
+            return f64::NEG_INFINITY;
+        };
+        let start = flow.start(r);
+        let mut end = start + flow.size(r);
+        let style = self.style(id);
+        if self.is_monolithic(id, wm) || Self::block_axis_clips(style, flow) {
+            return end;
+        }
+        if let Some(lines) = self.tracks.lines.get(&id) {
+            if let Some(&(last_offset, _)) = lines.last() {
+                end = end.max(start + self.box_start_inset(flow, id) + last_offset);
+            }
+        }
+        if let Some(children) = self.column_blocks(id) {
+            for child in children {
+                end = end.max(self.block_content_end(child, flow, wm));
+            }
+        }
+        end
     }
 
     /// 盒在逻辑块位置 `y` 起排时，第一个越过碎片容器末端的不可分片段超出多少，
@@ -1415,7 +1452,7 @@ impl LayoutContext<'_> {
                 Some(_) => {
                     // 空块按块向尺寸断开，没有不可分片段。
                     let lines = self.tracks.lines.get(&id)?;
-                    let text_top = y + flow.start_inset(self.style(id));
+                    let text_top = y + self.box_start_inset(flow, id);
                     if let Some(w) = lines.windows(2).find(|w| text_top + w[1].0 > end) {
                         return Some(text_top + w[1].0 - end);
                     }
@@ -1495,7 +1532,7 @@ impl LayoutContext<'_> {
         if children.is_empty() {
             if let Some(lines) = self.tracks.lines.get(&id) {
                 let count = lines.len() - 1;
-                let text_top = flow.start(r) + flow.start_inset(style) + dy;
+                let text_top = flow.start(r) + self.box_start_inset(flow, id) + dy;
                 let (orphans, widows) = (style.orphans as usize, style.widows as usize);
                 for (k, &(offset, _)) in lines.iter().enumerate().take(count).skip(1) {
                     if text_top + offset > cols.top {
@@ -1585,7 +1622,7 @@ impl LayoutContext<'_> {
             return self.tracks.missing_lead(
                 id,
                 0,
-                y + cols.flow.start_inset(self.style(id)) + lines[0].0,
+                y + self.box_start_inset(cols.flow, id) + lines[0].0,
                 cols,
                 column,
             ) > 0.;
@@ -1625,6 +1662,7 @@ impl LayoutContext<'_> {
         let style = &styles[&id];
         let flow = cols.flow;
         let (start, size) = (flow.start(r), flow.size(r));
+        let overflow_size = (self.block_content_end(id, flow, cols.wm) - start).max(size);
         let atom = self.is_monolithic(id, cols.wm);
         let avoid = style.columns.inside.avoids(cols.kind);
         let name = self.start_page(id);
@@ -1632,13 +1670,14 @@ impl LayoutContext<'_> {
         let mut y = start + pos.dy;
         if forced {
             // §5.2：强制断点之前的外边距截断，之后的外边距保留。
-            Self::step(pos, start - style.margin[flow.start_side()], cols, pass);
+            let start_margin = self.resolved_margin(id)[flow.start_side()];
+            Self::step(pos, start - start_margin, cols, pass);
             pass.mark_start(pos.column, Some(ResumeAt::Before(id)));
             cols.claim(pos.column, name.as_deref());
             y = start + pos.dy;
         } else if y > cols.top {
             let early = pass.early.contains(&BreakAt::Before(id));
-            let fits = y + size <= cols.end_at(pos.column);
+            let fits = y + overflow_size <= cols.end_at(pos.column);
             if early || (!fits && (avoid || atom || self.starts_in_next(id, y, cols, pos.column))) {
                 if !early {
                     // 首段放不下：这是在本盒之前的自然断点。
@@ -1665,7 +1704,7 @@ impl LayoutContext<'_> {
                 self.tracks.annotation_leads.get(&id),
                 self.tracks.lines.get(&id),
             ) {
-                let extra = (leads[0] - flow.start_inset(style) - lines[0].0).max(0.);
+                let extra = (leads[0] - self.box_start_inset(flow, id) - lines[0].0).max(0.);
                 pos.dy += extra;
                 y += extra;
             }
@@ -1674,7 +1713,7 @@ impl LayoutContext<'_> {
         let adjust_lead = self.needs_annotation_space(id, y, cols, pos.column);
         let split = !atom
             && (adjust_lead
-                || y + size > cols.end_at(pos.column)
+                || y + overflow_size > cols.end_at(pos.column)
                 || pass.early.iter().any(|&at| self.early_within(id, at))
                 || self.has_forced_break(id, cols));
         let children = if split { self.column_blocks(id) } else { None };
@@ -1689,9 +1728,11 @@ impl LayoutContext<'_> {
             return;
         };
         let has_lines = self.tracks.lines.contains_key(&id);
+        let start_inset = self.box_start_inset(flow, id);
+        let end_inset = self.box_end_inset(flow, id);
         // clone 的盒在每段重复块轴两端的边框与内边距，内容可用范围缩小（§5.4）。
         let inner = if style.columns.decoration == BoxDecorationBreak::Clone {
-            cols.inset(flow.start_inset(style), flow.end_inset(style))
+            cols.inset(start_inset, end_inset)
         } else {
             cols
         };
@@ -1700,7 +1741,7 @@ impl LayoutContext<'_> {
         if !children.is_empty() {
             self.fragment_siblings(&children, inner, pos, entry, pass);
         } else if has_lines {
-            let text_top = start + flow.start_inset(style);
+            let text_top = start + start_inset;
             first = self.fragment_lines(id, text_top, inner, pos, entry, pass);
         }
         // 固定块尺寸不会被内容撑大。未跨段时新增间隙仅移动内容。
@@ -1711,11 +1752,38 @@ impl LayoutContext<'_> {
         if pass.aborted() {
             return;
         }
+        // 固定块尺寸盒（如 EPUB 常见的 `html, body { height: 100%; }`）的子孙超出自身高度而跨入后续
+        // 页时，子孙已在后续页排布并登记了页数；本盒自身边框盒只消耗 `size`，不得生成负高度段或把
+        // 后续兄弟拖到负坐标。
+        let mut overflowed_fixed = false;
+        let mut box_end_pos = *pos;
+        let mut bottom = start + size + pos.dy;
+        if !flow.block_size_auto(style) && pos.column > first.column && bottom < cols.top - EPSILON
+        {
+            let mut cur = first;
+            let mut cur_bottom = start + size + cur.dy;
+            while cur.column < pos.column
+                && cur_bottom > cols.end_at(cur.column) + EPSILON
+                && inner.end_at(cur.column) - inner.top > EPSILON
+            {
+                let cut = inner.end_at(cur.column);
+                cur.column += 1;
+                cur.dy += inner.top - cut;
+                cur_bottom = start + size + cur.dy;
+            }
+            box_end_pos = cur;
+            bottom = cur_bottom.max(if cur.column == first.column {
+                start + first.dy
+            } else {
+                cols.top
+            });
+            overflowed_fixed = true;
+        }
         // 盒自身的块向尺寸超出内容时（只有高度的空块、显式块向尺寸），剩余的块向尺寸继续占用
         // 后面的碎片容器（Blink 的 consumed block size）。内容排完后越出碎片容器的部分是溢出，
         // 不再拆开。
-        let sized = (children.is_empty() && !has_lines) || !flow.block_size_auto(style);
-        let mut bottom = start + size + pos.dy;
+        let sized = !overflowed_fixed
+            && ((children.is_empty() && !has_lines) || !flow.block_size_auto(style));
         if sized {
             let used = self.used_page(id);
             loop {
@@ -1742,21 +1810,25 @@ impl LayoutContext<'_> {
                 cols.claim(pos.column, used.as_deref());
                 bottom = start + size + pos.dy;
             }
+            box_end_pos = *pos;
         }
-        pass.note_extent(pos.column, bottom);
+        pass.note_extent(box_end_pos.column, bottom);
         self.place_floats(id, cols, pass);
+        if overflowed_fixed {
+            *pos = box_end_pos;
+        }
         if pass.dry {
             return;
         }
         // 断开的盒在中间各段延伸到碎片容器末端（slice 与 clone 相同；clone 的边框画在段的两端）。
         let mut fragments = Vec::new();
-        for index in first.column..=pos.column {
+        for index in first.column..=box_end_pos.column {
             let top = if index == first.column {
                 start + first.dy
             } else {
                 cols.top
             };
-            let bottom = if index == pos.column {
+            let bottom = if index == box_end_pos.column {
                 bottom
             } else {
                 cols.end_at(index)
@@ -1864,7 +1936,7 @@ impl LayoutContext<'_> {
         let mut first_lead = 0.;
         let cloned_inset =
             if style.columns.decoration == BoxDecorationBreak::Clone && !style.columns.active() {
-                cols.flow.start_inset(style)
+                self.box_start_inset(cols.flow, id)
             } else {
                 0.
             };
@@ -1984,7 +2056,7 @@ impl LayoutContext<'_> {
         &mut self,
         id: NodeId,
         cols: Columns<'_>,
-        shift: &impl Fn(f64) -> Offset,
+        shift: &dyn Fn(f64) -> Offset,
     ) {
         let flow = cols.flow;
         let middle = move |r: Rect| flow.start(r) + flow.size(r) / 2.;
@@ -2042,6 +2114,14 @@ impl LayoutContext<'_> {
                             }
                         };
                         self.box_rects.insert(child, bounds);
+                        // 未跨行的 `<ruby>` 内部 `<rt>`/`<rtc>` 可能探出基文行盒之外；
+                        // 统一沿用 `<ruby>` 自身所在行的位移，避免注音字素矩形被误判到上一页。
+                        if self.dom.tag_name(child) == Some("ruby")
+                            && !self.tracks.fragments.contains_key(&child)
+                        {
+                            self.move_inline_fragments(child, cols, &|_| pos);
+                            continue;
+                        }
                     }
                     self.move_inline_fragments(child, cols, shift);
                 }

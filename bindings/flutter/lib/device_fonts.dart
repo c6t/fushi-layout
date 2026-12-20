@@ -35,6 +35,13 @@ final class FlDeviceFont {
         if (home != null) Directory('$home/Library/Fonts')
       ];
     }
+    if (Platform.isIOS) {
+      return [
+        Directory('/System/Library/Fonts'),
+        Directory('/System/Library/Fonts/Core'),
+        Directory('/System/Library/Fonts/CoreAddition'),
+      ];
+    }
     if (Platform.isLinux) {
       final home = Platform.environment['HOME'];
       return [
@@ -105,7 +112,7 @@ final class FlDeviceFont {
     return List.unmodifiable(result);
   }
 
-  /// 用户选中的字面优先；其余按阅读语言补齐常用的东亚与阿拉伯文字体。
+  /// 用户选中的字面优先；其余按阅读语言与常用文字系统补齐回退字体，避免多语种/符号/表情缺字。
   static List<FlDeviceFont> fallback(
     List<FlDeviceFont> catalog, {
     FlDeviceFont? selected,
@@ -118,6 +125,7 @@ final class FlDeviceFont {
           '${face.name.toLowerCase()}#${face.index}', () => face);
     }
     void choose(List<String> names) {
+      if (result.length >= maxCount) return;
       for (final name in names) {
         final candidate = byName[name];
         if (candidate == null) continue;
@@ -138,7 +146,7 @@ final class FlDeviceFont {
       'ヒラギノ角ゴシック w3.ttc#0',
       'notosanscjk-regular.ttc#0',
       'notosansjp-regular.ttf#0',
-      'ipag.ttf#0'
+      'ipag.ttf#0',
     ];
     const zh = [
       'msyh.ttc#0',
@@ -146,18 +154,85 @@ final class FlDeviceFont {
       'notosanscjk-regular.ttc#2',
       'notosanssc-regular.ttf#0',
       'simsun.ttc#0',
-      'wqy-zenhei.ttc#0'
+      'wqy-zenhei.ttc#0',
     ];
-    choose(japaneseFirst ? jp : zh);
-    choose(japaneseFirst ? zh : jp);
-    choose([
+    const ko = [
+      'malgun.ttf#0',
+      'applesdgothicneo.ttc#0',
+      'notosanskr-regular.ttf#0',
+      'notosanscjk-regular.ttc#1',
+      'unbatang.ttf#0',
+    ];
+    const latin = [
+      'segoeui.ttf#0',
+      'arial.ttf#0',
+      'roboto-regular.ttf#0',
+      'sfns.ttf#0',
+      'helvetica.ttc#0',
+      'dejavusans.ttf#0',
+      'notosans-regular.ttf#0',
+    ];
+    const arabic = [
       'notonaskharabic-regular.ttf#0',
       'notosansarabic-regular.ttf#0',
       'notonaskharabic-variablefont_wght.ttf#0',
-      'arial.ttf#0',
-      'dejavusans.ttf#0',
-      'geeza pro.ttc#0'
-    ]);
+      'geeza pro.ttc#0',
+      'tahoma.ttf#0',
+    ];
+    const hebrew = [
+      'notosanshebrew-regular.ttf#0',
+      'arialhb.ttc#0',
+    ];
+    const indic = [
+      'nirmala.ttc#0',
+      'nirmala.ttf#0',
+      'notosansdevanagari-regular.ttf#0',
+      'kohinoor.ttc#0',
+      'lohit-devanagari.ttf#0',
+    ];
+    const seAsian = [
+      'leelawui.ttf#0',
+      'thonburi.ttc#0',
+      'notosansthai-regular.ttf#0',
+      'notosansmyanmar-regular.ttf#0',
+    ];
+    const tibetanMongolian = [
+      'himalaya.ttf#0',
+      'monbaiti.ttf#0',
+      'notosanstibetan-regular.ttf#0',
+      'kailasa.ttc#0',
+    ];
+    const symbols = [
+      'seguisym.ttf#0',
+      'cambria.ttc#0',
+      'notosanssymbols2-regular.ttf#0',
+      'notosanssymbols-regular-subsetted.ttf#0',
+      'notosansmath-regular.ttf#0',
+      'apple symbols.ttf#0',
+    ];
+    const emoji = [
+      'seguiemj.ttf#0',
+      'notocoloremoji.ttf#0',
+      'apple color emoji.ttc#0',
+    ];
+    const cjkExtB = [
+      'simsunb.ttf#0',
+      'simsung.ttf#0',
+      'hanaminb.ttf#0',
+    ];
+
+    choose(japaneseFirst ? jp : zh);
+    choose(japaneseFirst ? zh : jp);
+    choose(ko);
+    choose(latin);
+    choose(arabic);
+    choose(hebrew);
+    choose(indic);
+    choose(seAsian);
+    choose(tibetanMongolian);
+    choose(symbols);
+    choose(emoji);
+    choose(cjkExtB);
     return List.unmodifiable(result);
   }
 

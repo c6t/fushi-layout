@@ -608,12 +608,20 @@ impl LayoutContext<'_> {
             return None;
         }
         // Blink `LineBreakCandidateContext::AppendLine`：负外边距使断点位置不单调，不支持。
-        if items[s..e]
-            .iter()
-            .any(|item| item.edges.iter().any(|edge| edge.advance < 0.0))
-        {
+        // 含 `box-decoration-break: clone` 非零行内盒边时续行宽依赖具体行边界，退回贪心断行防止溢出。
+        if items[s..e].iter().any(|item| {
+            item.edges.iter().any(|edge| edge.advance < 0.0)
+                || item.edges.iter().any(|edge| {
+                    edge.advance > 0.0
+                        && self.style(edge.elem).columns.decoration
+                            == crate::style::BoxDecorationBreak::Clone
+                })
+        }) {
             return None;
         }
+        let has_ruby = items[s..e]
+            .iter()
+            .any(|item| matches!(item.payload, InlinePayload::RubyColumn { .. }));
 
         // `SetupParameters`：与 Minikin `computePenalties()` 相同的启发式参数。缩放为 1。
         // `Exact` 模式下两端对齐允许在必要时增减行数，给予行罚分以避免无谓拉长行数，
@@ -785,7 +793,34 @@ impl LayoutContext<'_> {
                     continue;
                 }
                 let start_candidate = &candidates[start];
-                let delta = start_candidate.pos_no_break - start_edge;
+                let delta = if has_ruby && start > 0 {
+                    let mut line_s = start_candidate.offset;
+                    while line_s < end_candidate.offset && items[line_s].is_space() {
+                        line_s += 1;
+                    }
+                    let line_e = trim_trailing_spaces(items, line_s, end_candidate.offset);
+                    if line_s < line_e
+                        && (matches!(items[line_s].payload, InlinePayload::RubyColumn { .. })
+                            || matches!(
+                                items[line_s.saturating_sub(1)].payload,
+                                InlinePayload::RubyColumn { .. }
+                            ))
+                    {
+                        let mut exact_w = self.measure_line_inline_size(
+                            &items[line_s..line_e],
+                            vertical,
+                            ParagraphContext::around(items, line_s, line_e),
+                        ) as f32;
+                        if let Some(owner) = end_candidate.hyphen {
+                            exact_w += self.hyphen_advance(owner) as f32;
+                        }
+                        lu_to_f32(available_width) - exact_w
+                    } else {
+                        start_candidate.pos_no_break - start_edge
+                    }
+                } else {
+                    start_candidate.pos_no_break - start_edge
+                };
                 let mut width_score = 0.0_f32;
                 let mut additional_penalty = 0.0_f32;
                 if (is_end_last_candidate || !justified) && delta < 0.0 {
@@ -879,7 +914,7 @@ impl LayoutContext<'_> {
             if !accept_changed {
                 return None;
             }
-        } else if exact && !balanced && scores[n - 1].overfull {
+        } else if exact && scores[n - 1].overfull && probe.overflow_starts.is_empty() {
             return None;
         }
         let mut out = Vec::with_capacity(breaks.len());

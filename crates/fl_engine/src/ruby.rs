@@ -514,6 +514,95 @@ fn select_combine_width(
     (natural, scale)
 }
 
+/// 多字体纵中横输入段：绑定字体、分段文本与各簇 `(子项下标, 起始字节, 结束字节)`。
+pub(crate) struct CombinedFontInput<'a> {
+    pub font: &'a LoadedFont,
+    pub text: &'a str,
+    pub ranges: &'a [(usize, usize, usize)],
+}
+
+/// 多字体纵中横段（如 `"12月"` 分别命中拉丁字体与中文字体）。
+pub(crate) struct CombinedFontSegment {
+    pub font_family: String,
+    pub glyphs: Vec<ShapedGlyph>,
+}
+
+/// 跨多字体整形纵中横内容：以所有分段合并后的总宽统一判定 `hwid`/`twid`/`qwid` 或横向缩放，
+/// 避免单字体查找把混排字符渲染为缺字框。
+pub(crate) fn shape_combined_multi_font(
+    segments: &[CombinedFontInput<'_>],
+    total_clusters: usize,
+    font_size: f64,
+    font_weight: u16,
+    lang: Option<&str>,
+    limit: f64,
+) -> (Vec<CombinedFontSegment>, Vec<f64>, f64, f64) {
+    let shape_all = |features: &[Feature]| -> (Vec<ShapedRun>, f64) {
+        let mut runs = Vec::with_capacity(segments.len());
+        let mut total = 0.0;
+        for seg in segments {
+            let run = shape_run(
+                seg.text,
+                seg.font,
+                ShapeOptions {
+                    font_size,
+                    font_weight,
+                    rtl: false,
+                    vertical: false,
+                    lang,
+                    letter_spacing: 0.0,
+                    word_spacing: 0.0,
+                    han_kerning: false,
+                    prev_char: None,
+                    next_char: None,
+                    extra_features: features,
+                    font: crate::font_features::FontContext::normal(),
+                },
+            );
+            total += run.total_advance;
+            runs.push(run);
+        }
+        (runs, total)
+    };
+
+    let (natural_runs, natural_total) = shape_all(&[]);
+    let (mut chosen_runs, chosen_total, scale) = if limit <= 0.0 || natural_total <= limit {
+        (natural_runs, natural_total, 1.0)
+    } else {
+        let mut picked = None;
+        for tag in [b"hwid", b"twid", b"qwid"] {
+            let (cand_runs, cand_total) = shape_all(&[Feature::new(Tag::from_bytes(tag), 1, ..)]);
+            if cand_total <= limit {
+                picked = Some((cand_runs, cand_total, 1.0));
+                break;
+            }
+        }
+        picked.unwrap_or((natural_runs, natural_total, limit / natural_total))
+    };
+
+    let total_width = if scale < 1.0 { limit } else { chosen_total };
+    let mut cluster_widths = vec![0.0_f64; total_clusters];
+    let mut out_segments = Vec::with_capacity(chosen_runs.len());
+    for (run, seg) in chosen_runs.iter_mut().zip(segments.iter()) {
+        for g in &mut run.glyphs {
+            if let Some(&(child_idx, _, _)) = seg
+                .ranges
+                .iter()
+                .find(|&&(_, s, e)| s < e && g.cluster_byte >= s && g.cluster_byte < e)
+            {
+                cluster_widths[child_idx] += g.x_advance * scale;
+            }
+            g.x_advance *= scale;
+            g.x_offset *= scale;
+        }
+        out_segments.push(CombinedFontSegment {
+            font_family: seg.font.family.clone(),
+            glyphs: std::mem::take(&mut run.glyphs),
+        });
+    }
+    (out_segments, cluster_widths, total_width, scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

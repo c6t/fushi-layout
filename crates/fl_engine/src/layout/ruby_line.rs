@@ -2,7 +2,7 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
-    /// 排布包含 `<ruby>` 列的水平行（依次处理普通文本片段与 Ruby 列并支持 overhang）。
+    /// 排布包含 `<ruby>` 列的水平行（依次处理普通文本片段、原子盒、盒边与 Ruby 列，支持 overhang 与连字符）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn place_single_line_with_ruby(
         &mut self,
@@ -13,10 +13,16 @@ impl<'a> LayoutContext<'a> {
         origin_x: f64,
         geom: LineGeom,
         max_width: f64,
+        trim_start: bool,
+        hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
-        let line_width = self.measure_line_inline_size(line_items, false, para);
-        let tab_distances = self.line_tab_distances(line_items, para, false);
+        let mut line_width = self.measure_line_inline_size_at(line_items, false, para, trim_start);
+        let tab_distances = self.line_tab_distances(line_items, para, trim_start);
+        let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner)));
+        if let Some((_, runs)) = &hyphen {
+            line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
+        }
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
@@ -29,6 +35,7 @@ impl<'a> LayoutContext<'a> {
         let mut i: usize = 0;
         while i < line_items.len() {
             if tab_stops::is_preserved_tab(&line_items[i]) {
+                cursor_x += line_items[i].edge_width(3);
                 // 制表符独立成项，按制表位前进，不绘制字形。
                 let run = RubyRun {
                     advances: vec![ceil_layout_unit(tab_distances[i])],
@@ -42,7 +49,7 @@ impl<'a> LayoutContext<'a> {
                     false,
                     inline_elem_bounds,
                 );
-                cursor_x = ceil_layout_unit(end);
+                cursor_x = ceil_layout_unit(end) + line_items[i].edge_width(1);
                 i += 1;
                 continue;
             }
@@ -56,7 +63,22 @@ impl<'a> LayoutContext<'a> {
                         i += 1;
                     }
                     let slice = &line_items[start..i];
-                    let run = self.shape_ruby_run(slice, false);
+                    let lead_edge: f64 = slice.first().map_or(0.0, |it| it.edge_width(3));
+                    let tail_edge: f64 = slice.last().map_or(0.0, |it| it.edge_width(1));
+                    let inner_edges: f64 = slice
+                        .iter()
+                        .enumerate()
+                        .map(|(k, it)| {
+                            (if k > 0 { it.edge_width(3) } else { 0.0 })
+                                + (if k + 1 < slice.len() {
+                                    it.edge_width(1)
+                                } else {
+                                    0.0
+                                })
+                        })
+                        .sum();
+                    cursor_x += lead_edge;
+                    let run = self.shape_ruby_run_with_trim(slice, false, trim_start && start == 0);
                     let (end, origins) = self.place_ruby_run_on_line(
                         slice,
                         &run,
@@ -67,9 +89,10 @@ impl<'a> LayoutContext<'a> {
                         inline_elem_bounds,
                     );
                     self.paint_ruby_emphasis(slice, &run, &origins, geom.baseline, false, 0.0, 0.0);
-                    cursor_x = ceil_layout_unit(end);
+                    cursor_x = ceil_layout_unit(end + inner_edges) + tail_edge;
                 }
                 InlinePayload::RubyColumn { .. } => {
+                    cursor_x += line_items[i].edge_width(3);
                     let m = self.measure_ruby_column(line_items, i, false, para.after);
                     let metrics = self.resolve_font_metrics(self.style(line_items[i].owner_elem));
                     self.place_ruby_column_horizontal(
@@ -80,7 +103,7 @@ impl<'a> LayoutContext<'a> {
                         metrics,
                         inline_elem_bounds,
                     );
-                    cursor_x = snap_layout_unit(cursor_x + m.advance);
+                    cursor_x = snap_layout_unit(cursor_x + m.advance + line_items[i].edge_width(1));
                     i += 1;
                 }
                 InlinePayload::ListMarker { width } => {
@@ -98,9 +121,78 @@ impl<'a> LayoutContext<'a> {
                     );
                     i += 1;
                 }
-                InlinePayload::TextCombine { .. } | InlinePayload::Atomic { .. } => {
+                InlinePayload::Atomic { elem_id } => {
+                    cursor_x += line_items[i].edge_width(3);
+                    if let Some(atom) = self.atomic_boxes.get(elem_id).copied() {
+                        let s = self.style(*elem_id);
+                        let m = self.resolved_margin(*elem_id);
+                        let item_x = cursor_x + m[3];
+                        let item_y = if s.align_top {
+                            geom.top + m[0]
+                        } else if s.align_bottom {
+                            geom.bottom - atom.margin_height + m[0]
+                        } else {
+                            let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                            let shift = self.inline_shift(owner, container_id, None);
+                            geom.baseline - atom.baseline - shift + m[0]
+                        };
+                        if let Some(&r) = self.box_rects.get(elem_id) {
+                            let dx = item_x - r.x;
+                            let dy = item_y - r.y;
+                            if dx.abs() > 1e-9 {
+                                self.shift_subtree_x(*elem_id, dx);
+                            }
+                            if dy.abs() > 1e-9 {
+                                self.shift_subtree_y(*elem_id, dy);
+                            }
+                        }
+                        cursor_x = snap_layout_unit(
+                            cursor_x + atom.margin_width + line_items[i].edge_width(1),
+                        );
+                    }
                     i += 1;
                 }
+                InlinePayload::TextCombine { .. } => {
+                    i += 1;
+                }
+            }
+        }
+        if let Some((owner, runs)) = hyphen {
+            let style = self.style(owner).clone();
+            for run in runs {
+                let mut pen = cursor_x;
+                let mut glyphs = Vec::with_capacity(run.glyphs.len());
+                for g in &run.glyphs {
+                    glyphs.push(PositionedGlyph {
+                        glyph_id: g.glyph_id,
+                        x: pen + g.x_offset,
+                        y: geom.baseline - g.y_offset,
+                        x_advance: g.x_advance,
+                        y_advance: g.y_advance,
+                    });
+                    pen += g.inline_advance(false);
+                }
+                if !glyphs.is_empty() {
+                    let paint_start = self.display_items.len();
+                    let eff_size = self.subrun_effective_font_size(&style, &run.font_family);
+                    let linear = self.glyph_transform(&style, &run.font_family, IDENTITY);
+                    self.display_items.push_linear(
+                        owner,
+                        linear,
+                        DisplayItem::GlyphRun {
+                            font_family: run.font_family,
+                            font_size: eff_size,
+                            font_weight: style.font_weight,
+                            color: style.glyph_color(),
+                            baseline_y: geom.baseline,
+                            glyphs,
+                            source: style.glyph_paint().source,
+                        },
+                    );
+                    self.display_items
+                        .record_horizontal(paint_start, geom.baseline - geom.top);
+                }
+                cursor_x = ceil_layout_unit(cursor_x + run.total_advance);
             }
         }
         (start_x, cursor_x)
@@ -332,6 +424,8 @@ impl<'a> LayoutContext<'a> {
             let mut glyphs = Vec::with_capacity(shaped.glyphs.len());
             let mut previous = None;
             let mut fragment = &items[sub.item_indices[0]];
+            let mut active_font_size = self
+                .subrun_effective_font_size(self.style(fragment.owner_elem), &shaped.font_family);
             let mut origin = start;
             for g in &shaped.glyphs {
                 if previous != Some(g.cluster_byte) {
@@ -339,19 +433,41 @@ impl<'a> LayoutContext<'a> {
                         .local_ranges
                         .partition_point(|&(_, end)| end <= g.cluster_byte);
                     if let Some(&idx) = sub.item_indices.get(i) {
-                        if fragment.paint_owner() != items[idx].paint_owner() {
+                        let next_item = &items[idx];
+                        let next_base = self.subrun_effective_font_size(
+                            self.style(next_item.owner_elem),
+                            &shaped.font_family,
+                        );
+                        let next_size = g.synthetic_size.unwrap_or(next_base);
+                        if fragment.paint_owner() != next_item.paint_owner()
+                            || (next_size - active_font_size).abs() > 1e-6
+                        {
                             self.emit_ruby_glyphs(
                                 fragment,
                                 &shaped.font_family,
+                                active_font_size,
                                 baseline,
                                 line_top,
                                 std::mem::take(&mut glyphs),
                             );
-                            fragment = &items[idx];
+                            fragment = next_item;
+                            active_font_size = next_size;
                         }
                         origin = origins[idx];
                     }
                     previous = Some(g.cluster_byte);
+                } else if let Some(sz) = g.synthetic_size {
+                    if (sz - active_font_size).abs() > 1e-6 {
+                        self.emit_ruby_glyphs(
+                            fragment,
+                            &shaped.font_family,
+                            active_font_size,
+                            baseline,
+                            line_top,
+                            std::mem::take(&mut glyphs),
+                        );
+                        active_font_size = sz;
+                    }
                 }
                 // 字素簇矩形按 LayoutUnit 量化，字形原点仍须保留整形器的分数精度。
                 // 在乘设备像素比之前取整会让字形落到错误的子像素相位。
@@ -364,7 +480,14 @@ impl<'a> LayoutContext<'a> {
                 });
                 origin += g.inline_advance(false);
             }
-            self.emit_ruby_glyphs(fragment, &shaped.font_family, baseline, line_top, glyphs);
+            self.emit_ruby_glyphs(
+                fragment,
+                &shaped.font_family,
+                active_font_size,
+                baseline,
+                line_top,
+                glyphs,
+            );
         }
         (pen, origins)
     }
@@ -494,11 +617,12 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 以实际文本节点归属绘制命令，避免共享整形结果时丢失内嵌 span 的颜色和变换。
+    /// 以实际文本节点归属与实际整形字号绘制命令，避免共享整形结果或跨字体协调时字号与步进错配。
     pub(super) fn emit_ruby_glyphs(
         &mut self,
         item: &InlineItem,
         family: &str,
+        font_size: f64,
         baseline: f64,
         line_top: Option<f64>,
         glyphs: Vec<PositionedGlyph>,
@@ -513,7 +637,7 @@ impl<'a> LayoutContext<'a> {
             self.glyph_transform(style, family, IDENTITY),
             DisplayItem::GlyphRun {
                 font_family: family.to_owned(),
-                font_size: style.font_size,
+                font_size,
                 font_weight: style.font_weight,
                 color: style.glyph_color(),
                 baseline_y: baseline,

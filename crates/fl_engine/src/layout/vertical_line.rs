@@ -300,14 +300,14 @@ impl<'a> LayoutContext<'a> {
         };
 
         for sub in subruns {
-            let style = self.style(sub.owner_elem).clone();
+            let style = self.style(sub.owner_elem);
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
             };
             // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
-            let (text_x, box_w) = self.vertical_text_box(&style, root_style, col_text_x, col_box_w);
+            let (text_x, box_w) = self.vertical_text_box(style, root_style, col_text_x, col_box_w);
             let lang = self.dom.effective_lang(sub.owner_elem);
-            let effective_font_size = self.subrun_effective_font_size(&style, &sub.font_family);
+            let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             // 视觉上先摆的项：跨元素取整与 `prev_owner` 按摆放顺序判断。
@@ -331,14 +331,14 @@ impl<'a> LayoutContext<'a> {
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(
-                &style,
+                style,
                 &sub.text,
                 shape_vert,
                 &mut start_feature,
             );
             // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
             let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
-            let mut shaped = crate::text::shape_context_run_within(
+            let mut shaped = crate::text::shape_context_run_within_with_pool(
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -352,18 +352,19 @@ impl<'a> LayoutContext<'a> {
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
                     han_kerning: sub.upright
-                        && cjk_spacing_layout::should_trim_adjacent_for_style(&style),
+                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
                     prev_char: prev_line_char(col_items, first_li),
                     next_char: next_line_char(col_items, last_li + 1),
                     extra_features: start_feature.as_slice(),
-                    font: self.font_context_for_style(&style),
+                    font: self.font_context_for_style(style),
                 },
                 None,
                 &before,
                 &after,
+                Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
-                &style,
+                style,
                 &sub.text,
                 font,
                 effective_font_size,
@@ -697,7 +698,6 @@ impl<'a> LayoutContext<'a> {
         origins: Option<&[f64]>,
         neighbors: Option<&VerticalDecorNeighbors<'_>>,
     ) {
-        let style = self.style(sub.owner_elem).clone();
         let Some(font) = self.fonts.get(&sub.font_family) else {
             return;
         };
@@ -706,30 +706,34 @@ impl<'a> LayoutContext<'a> {
         let mut abs_sizes: Vec<Option<f64>> = Vec::with_capacity(shaped.glyphs.len());
         let mut gy = start;
         let mut previous = None;
-        // 侧转字形上方朝右（顺时针）或朝左（sideways-lr 逆时针）。
-        let over_is_right = crate::writing_modes::sideways_over_is_right(&style);
-        let baseline_x = if shape_vert {
-            snap_layout_unit(center_x)
-        } else if let Some(x) = self.vertical_alphabetic_baseline {
-            // 列的主基线为 alphabetic：所有侧转文字坐落在 strut 的 alphabetic 基线上。
-            snap_layout_unit(x)
-        } else {
-            // central 主基线：侧转文字按自身字体的升降部居中。
-            let m = self.resolve_font_metrics(&style);
-            let half = (m.descent - m.ascent) / 2.0;
-            snap_layout_unit(if over_is_right {
-                center_x + half
+        let (over_is_right, baseline_x, size, font_weight) = {
+            let style = self.style(sub.owner_elem);
+            // 侧转字形上方朝右（顺时针）或朝左（sideways-lr 逆时针）。
+            let over_is_right = crate::writing_modes::sideways_over_is_right(style);
+            let baseline_x = if shape_vert {
+                snap_layout_unit(center_x)
+            } else if let Some(x) = self.vertical_alphabetic_baseline {
+                // 列的主基线为 alphabetic：所有侧转文字坐落在 strut 的 alphabetic 基线上。
+                snap_layout_unit(x)
             } else {
-                center_x - half
-            })
+                // central 主基线：侧转文字按自身字体的升降部居中。
+                let m = self.resolve_font_metrics(style);
+                let half = (m.descent - m.ascent) / 2.0;
+                snap_layout_unit(if over_is_right {
+                    center_x + half
+                } else {
+                    center_x - half
+                })
+            };
+            // TrueType 无 VORG 时，竖排原点由墨迹顶端和 vmtx 顶边距合成。
+            // rustybuzz 使用默认字重的 glyf 边界，绘制时换成实例化字形的像素上界。
+            // 仅替换这段边界，保留整形产生的边距、标点定位和前进量。
+            let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
+            let size = crate::fonts::cached_font_size(effective_font_size);
+            (over_is_right, baseline_x, size, style.font_weight)
         };
-        // TrueType 无 VORG 时，竖排原点由墨迹顶端和 vmtx 顶边距合成。
-        // rustybuzz 使用默认字重的 glyf 边界，绘制时换成实例化字形的像素上界。
-        // 仅替换这段边界，保留整形产生的边距、标点定位和前进量。
-        let effective_font_size = self.subrun_effective_font_size(&style, &sub.font_family);
-        let size = crate::fonts::cached_font_size(effective_font_size);
         let vertical_face = (shape_vert && size > 0.0)
-            .then(|| font.rustybuzz_face(style.font_weight))
+            .then(|| font.ttf_face(font_weight))
             .flatten()
             .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
         // 生成的省略号（`overflow_layout`）没有行内项：归属容器本身，不画装饰线。
@@ -942,64 +946,67 @@ impl<'a> LayoutContext<'a> {
         if glyphs.is_empty() {
             return;
         }
-        let style = self.style(owner.owner_elem).clone();
-        let effective_font_size = self.subrun_effective_font_size(&style, family);
-        let ink: Vec<(PositionedGlyph, char)> = glyphs.iter().cloned().zip(chars).collect();
-        let (top_inset, bottom_inset) = decor_insets;
-        let decor_top = top + top_inset;
-        let decor_bottom = (bottom - bottom_inset).max(decor_top);
-        let decorations = if !owner.decorated {
-            vertical_decoration::VerticalLines {
-                below: Vec::new(),
-                above: Vec::new(),
-            }
-        } else {
-            self.vertical_decorations(&vertical_decoration::VerticalSpan {
-                owner: owner.owner_elem,
-                center_x,
-                top: decor_top,
-                bottom: decor_bottom,
-                glyphs: &ink,
-                sideways: !upright,
-                font_family: family,
-                size: effective_font_size,
-                weight: style.font_weight,
-            })
-        };
-        let linear = self.glyph_transform(
-            &style,
-            family,
-            if upright {
-                IDENTITY
+        let (decorations, runs, run_lens) = {
+            let style = self.style(owner.owner_elem);
+            let effective_font_size = self.subrun_effective_font_size(style, family);
+            let ink: Vec<(PositionedGlyph, char)> = glyphs.iter().cloned().zip(chars).collect();
+            let (top_inset, bottom_inset) = decor_insets;
+            let decor_top = top + top_inset;
+            let decor_bottom = (bottom - bottom_inset).max(decor_top);
+            let decorations = if !owner.decorated {
+                vertical_decoration::VerticalLines {
+                    below: Vec::new(),
+                    above: Vec::new(),
+                }
             } else {
-                crate::writing_modes::sideways_linear(&style)
-            },
-        );
-        let runs: Vec<(crate::frame::Linear, DisplayItem)> =
-            crate::font_features::group_by_size(glyphs, &sizes, effective_font_size)
-                .into_iter()
-                .map(|(run_size, run_glyphs)| {
-                    (
-                        linear,
-                        DisplayItem::GlyphRun {
-                            font_family: family.to_owned(),
-                            font_size: run_size,
-                            font_weight: style.font_weight,
-                            color: style.glyph_color(),
-                            baseline_y: baseline_x,
-                            glyphs: run_glyphs,
-                            source: style.glyph_paint().source,
-                        },
-                    )
+                self.vertical_decorations(&vertical_decoration::VerticalSpan {
+                    owner: owner.owner_elem,
+                    center_x,
+                    top: decor_top,
+                    bottom: decor_bottom,
+                    glyphs: &ink,
+                    sideways: !upright,
+                    font_family: family,
+                    size: effective_font_size,
+                    weight: style.font_weight,
+                })
+            };
+            let linear = self.glyph_transform(
+                style,
+                family,
+                if upright {
+                    IDENTITY
+                } else {
+                    crate::writing_modes::sideways_linear(style)
+                },
+            );
+            let runs: Vec<(crate::frame::Linear, DisplayItem)> =
+                crate::font_features::group_by_size(glyphs, &sizes, effective_font_size)
+                    .into_iter()
+                    .map(|(run_size, run_glyphs)| {
+                        (
+                            linear,
+                            DisplayItem::GlyphRun {
+                                font_family: family.to_owned(),
+                                font_size: run_size,
+                                font_weight: style.font_weight,
+                                color: style.glyph_color(),
+                                baseline_y: baseline_x,
+                                glyphs: run_glyphs,
+                                source: style.glyph_paint().source,
+                            },
+                        )
+                    })
+                    .collect();
+            let run_lens: Vec<usize> = runs
+                .iter()
+                .map(|(_, run)| match run {
+                    DisplayItem::GlyphRun { glyphs, .. } => glyphs.len(),
+                    _ => 0,
                 })
                 .collect();
-        let run_lens: Vec<usize> = runs
-            .iter()
-            .map(|(_, run)| match run {
-                DisplayItem::GlyphRun { glyphs, .. } => glyphs.len(),
-                _ => 0,
-            })
-            .collect();
+            (decorations, runs, run_lens)
+        };
         if let Some(first) = self.push_vertical_decorated(owner.paint_owner, decorations, runs) {
             // 截断单元与字形 run 一一对应：按字号拆开的每个 run 各记自己那段。
             let mut start = 0;
@@ -1066,59 +1073,152 @@ impl<'a> LayoutContext<'a> {
         if children.is_empty() {
             return em;
         }
-        let mut combined_text = String::new();
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(children.len());
-        for ch in children {
-            let s = combined_text.len();
-            combined_text.push_str(&ch.shaped_text);
-            let e = combined_text.len();
-            ranges.push((s, e));
-        }
-
-        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &combined_text)
-        else {
-            return em;
-        };
         let lang = self.dom.effective_lang(*elem_id);
         // 没有生效的上、下划线时 Blink 允许两侧各多用 0.05em。
         let decorated = crate::style::has_text_combine_decoration(self.dom, self.styles, *elem_id);
         let limit = if decorated { em } else { em * 1.1 };
-        let (comb, scale_x) = shape_combined_glyphs(
-            &combined_text,
-            &ranges,
-            font,
-            em,
-            style.font_weight,
-            lang.as_deref(),
-            limit,
-        );
+
+        // 按字素簇解析字体，若所有簇命中同一字体则走原有单字体整形，否则跨多字体联合压缩，
+        // 避免数字/汉字等混排纵中横因单字体查找而出现缺字框。
+        let mut child_fonts: Vec<Option<&crate::fonts::LoadedFont>> =
+            Vec::with_capacity(children.len());
+        for ch in children {
+            let f = (!ch.shaped_text.is_empty())
+                .then(|| pick_font_for_cluster(self.fonts, &style.font_family, &ch.shaped_text))
+                .flatten();
+            child_fonts.push(f);
+        }
+        let Some(first_font) = child_fonts.iter().copied().flatten().next() else {
+            return em;
+        };
+        let single_font = child_fonts
+            .iter()
+            .copied()
+            .flatten()
+            .all(|f| f.family == first_font.family);
+
+        let (segments, cluster_widths, total_width, scale_x, primary_font) = if single_font {
+            let mut combined_text = String::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(children.len());
+            for ch in children {
+                let s = combined_text.len();
+                combined_text.push_str(&ch.shaped_text);
+                let e = combined_text.len();
+                ranges.push((s, e));
+            }
+            let font = pick_font_for_cluster(self.fonts, &style.font_family, &combined_text)
+                .unwrap_or(first_font);
+            let (comb, scale_x) = shape_combined_glyphs(
+                &combined_text,
+                &ranges,
+                font,
+                em,
+                style.font_weight,
+                lang.as_deref(),
+                limit,
+            );
+            (
+                vec![crate::ruby::CombinedFontSegment {
+                    font_family: font.family.clone(),
+                    glyphs: comb.glyphs,
+                }],
+                comb.cluster_widths,
+                comb.total_width,
+                scale_x,
+                font,
+            )
+        } else {
+            struct GroupedRun<'b> {
+                font: &'b crate::fonts::LoadedFont,
+                text: String,
+                ranges: Vec<(usize, usize, usize)>,
+            }
+            let mut grouped: Vec<GroupedRun<'_>> = Vec::new();
+            for (idx, (ch, font_opt)) in children.iter().zip(child_fonts.iter()).enumerate() {
+                if ch.shaped_text.is_empty() {
+                    continue;
+                }
+                let font = font_opt.unwrap_or(first_font);
+                let merge = grouped
+                    .last()
+                    .is_some_and(|last| last.font.family == font.family);
+                if merge {
+                    let last = grouped.last_mut().expect("非空分段");
+                    let s = last.text.len();
+                    last.text.push_str(&ch.shaped_text);
+                    last.ranges.push((idx, s, last.text.len()));
+                } else {
+                    let text = ch.shaped_text.clone();
+                    let len = text.len();
+                    grouped.push(GroupedRun {
+                        font,
+                        text,
+                        ranges: vec![(idx, 0, len)],
+                    });
+                }
+            }
+            let borrowed: Vec<crate::ruby::CombinedFontInput<'_>> = grouped
+                .iter()
+                .map(|g| crate::ruby::CombinedFontInput {
+                    font: g.font,
+                    text: g.text.as_str(),
+                    ranges: &g.ranges,
+                })
+                .collect();
+            let (segs, widths, total, scale_x) = crate::ruby::shape_combined_multi_font(
+                &borrowed,
+                children.len(),
+                em,
+                style.font_weight,
+                lang.as_deref(),
+                limit,
+            );
+            (segs, widths, total, scale_x, first_font)
+        };
 
         // 被压缩后以组合盒左缘和缩放后的偏移求字素起点，向下落在 LayoutUnit 网格上；
         // 宽度单独量化，避免左右边缘同时向外取整造成的重复误差。
-        let compressed = comb.total_width > em;
-        let mut gx = text_x + (box_w - comb.total_width) / 2.0;
+        let compressed = total_width > em;
+        let mut gx = text_x + (box_w - total_width) / 2.0;
         // 纵中横在 1em 组合盒中居中横排字体盒，再取字体自身的字母基线。
-        let metrics = font.metrics(em);
+        let metrics = primary_font.metrics(em);
         // 行盒定位完成后，对横排文字原点吸附到 CSS 像素，再扣除组合盒内部半行距。
         let baseline_y = y0.round() + (em + metrics.ascent - metrics.descent) / 2.0;
-        let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(comb.glyphs.len());
         // 绘制时围绕组合盒起点缩放，内缩量先在未压缩的坐标系中落到布局网格，
         // 再随笔位置一起缩放。避免对每个缩放后的字形再单独取整。
         let inset = if scale_x < 1.0 {
-            floor_layout_unit((box_w - comb.total_width) / (2.0 * scale_x)) * scale_x
+            floor_layout_unit((box_w - total_width) / (2.0 * scale_x)) * scale_x
         } else {
-            floor_layout_unit((box_w - ceil_layout_unit(comb.total_width)) / 2.0)
+            floor_layout_unit((box_w - ceil_layout_unit(total_width)) / 2.0)
         };
         let mut ggx = text_x + inset;
-        for g in &comb.glyphs {
-            abs_glyphs.push(PositionedGlyph {
-                glyph_id: g.glyph_id,
-                x: ggx + g.x_offset,
-                y: snap_layout_unit(baseline_y - g.y_offset),
-                x_advance: g.x_advance,
-                y_advance: g.y_advance,
-            });
-            ggx += g.x_advance;
+        let mut runs = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(seg.glyphs.len());
+            for g in &seg.glyphs {
+                abs_glyphs.push(PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: ggx + g.x_offset,
+                    y: snap_layout_unit(baseline_y - g.y_offset),
+                    x_advance: g.x_advance,
+                    y_advance: g.y_advance,
+                });
+                ggx += g.x_advance;
+            }
+            if !abs_glyphs.is_empty() {
+                runs.push((
+                    self.glyph_transform(&style, &seg.font_family, [scale_x, 0., 0., 1.]),
+                    DisplayItem::GlyphRun {
+                        font_family: seg.font_family,
+                        font_size: em,
+                        font_weight: style.font_weight,
+                        color: style.glyph_color(),
+                        baseline_y,
+                        glyphs: abs_glyphs,
+                        source: style.glyph_paint().source,
+                    },
+                ));
+            }
         }
         // 纵中横的装饰与着重号按竖排处理：线沿 1em 的组合盒延伸，
         // 着重号只画一个，居中于组合盒（Blink `TextCombinePainter`）。
@@ -1129,32 +1229,18 @@ impl<'a> LayoutContext<'a> {
             bottom: y0 + em,
             glyphs: &[],
             sideways: false,
-            font_family: &font.family,
+            font_family: &primary_font.family,
             size: em,
             weight: style.font_weight,
         });
-        let run = (!abs_glyphs.is_empty()).then(|| {
-            (
-                self.glyph_transform(&style, &font.family, [scale_x, 0., 0., 1.]),
-                DisplayItem::GlyphRun {
-                    font_family: font.family.clone(),
-                    font_size: em,
-                    font_weight: style.font_weight,
-                    color: style.glyph_color(),
-                    baseline_y,
-                    glyphs: abs_glyphs,
-                    source: style.glyph_paint().source,
-                },
-            )
-        });
-        self.push_vertical_decorated(*elem_id, decorations, run.into_iter().collect());
+        self.push_vertical_decorated(*elem_id, decorations, runs);
         if let Some(first) = children
             .iter()
             .find(|c| matches!(c.payload, InlinePayload::Text { .. }))
         {
             self.paint_emphasis(first, tcy_rect, true);
         }
-        for (ch, w) in children.iter().zip(comb.cluster_widths) {
+        for (ch, w) in children.iter().zip(cluster_widths) {
             if let InlinePayload::Text {
                 text_node_id,
                 cluster_idx,
@@ -1209,12 +1295,16 @@ impl<'a> LayoutContext<'a> {
             inline_elem_bounds,
         );
         let style = self.style(item.owner_elem).clone();
-        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &item.shaped_text)
-        else {
+        let Some(font) = crate::text::pick_font_for_cluster_with_pool(
+            self.fonts,
+            &style.font_family,
+            &item.shaped_text,
+            Some(&self.face_pool),
+        ) else {
             return;
         };
         let lang = self.dom.effective_lang(item.owner_elem);
-        let shaped = shape_run(
+        let shaped = crate::text::shape_run_with_pool(
             &item.shaped_text,
             font,
             ShapeOptions {
@@ -1231,6 +1321,7 @@ impl<'a> LayoutContext<'a> {
                 extra_features: &[],
                 font: crate::font_features::FontContext::new(&style, self.fonts),
             },
+            &self.face_pool,
         );
         if shaped.glyphs.is_empty() {
             return;
@@ -1243,7 +1334,7 @@ impl<'a> LayoutContext<'a> {
             // 声调符号（ˊ/ˇ/ˋ/˙）在多数 CJK 字体中墨迹偏于字身顶部，按字形真实墨迹包围盒居中到槽位中心，
             // 并保持直立不旋转（避免 `ˊ` 旋转 90° 误成 `ˋ`）。
             let g = &shaped.glyphs[0];
-            let placed = font.rustybuzz_face(style.font_weight).and_then(|face| {
+            let placed = font.ttf_face(style.font_weight).and_then(|face| {
                 let ink = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(g.glyph_id))?;
                 let upem = f64::from(face.units_per_em());
                 if upem <= 0.0 {

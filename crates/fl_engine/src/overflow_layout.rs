@@ -185,6 +185,8 @@ pub(super) struct LineOverflow<'x> {
     pub(super) line_width: f64,
     /// 本行内容在行内轴上的两端。
     pub(super) edges: (f64, f64),
+    /// 合法悬挂于版心外缘的标点总行进宽度（不计入 `text-overflow: ellipsis` 溢出判定）。
+    pub(super) hung_inline: f64,
     pub(super) line_items: &'x [InlineItem],
     /// 同一行内格式化上下文中本行之后还有行。
     pub(super) more_lines: bool,
@@ -925,7 +927,8 @@ impl LayoutContext<'_> {
         let text = if clamp_here {
             None
         } else {
-            let overflows = line.edges.1 - line.edges.0 > line.line_width + ellipsis_eps();
+            let effective_span = (line.edges.1 - line.edges.0 - line.hung_inline).max(0.0);
+            let overflows = effective_span > line.line_width + ellipsis_eps();
             if !overflows || !style.has_non_visible_overflow() {
                 return;
             }

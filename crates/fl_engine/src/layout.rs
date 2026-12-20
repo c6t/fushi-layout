@@ -347,6 +347,7 @@ struct LayoutContext<'a> {
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
     fonts: &'a FontRegistry,
+    face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
     viewport_width: f64,
     viewport_height: f64,
@@ -359,7 +360,13 @@ struct LayoutContext<'a> {
     inline_block_baseline: bool,
     /// 当前最近的 `container-type: inline-size` 容器内联宽度（供 `cqw` 单位解析）。
     container_inline_width: f64,
+    /// 正在进行的块排版的行内轴悬挂标点安全留白 `(start_clear, end_clear)`（防止标点挂出裁剪或视口边缘）。
+    active_hang_clearance: Option<(f64, f64)>,
+    /// 最近一行放置时合法悬挂于版心外侧的标点总宽，避免 `finish_line_overflow` 将悬挂标点误判为溢出。
+    last_line_hung_inline: f64,
     box_rects: BTreeMap<NodeId, Rect>,
+    /// 盒排版时按包含块行内尺寸解析出的物理 `(padding, margin)`（避免 `%` 在分页 / 滚动阶段读回 0）。
+    resolved_insets: BTreeMap<NodeId, ([f64; 4], [f64; 4])>,
     /// 变换子树独立保留绘制盒。L1 使用未对齐像素的布局矩形。
     paint_boxes: BTreeMap<NodeId, Rect>,
     // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
@@ -1143,6 +1150,7 @@ fn layout_run(
         layout_rects,
         viewport_scroll: scroll.viewport_offset,
         viewport_scroll_range: scroll.viewport_range,
+        principal_writing_mode: root_wm,
     };
     // 首字母拆出的片段并回源文本节点，导出仍按原文逐簇对应。
     crate::style::first_letter::merge_clusters(

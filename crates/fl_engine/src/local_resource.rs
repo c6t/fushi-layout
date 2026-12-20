@@ -338,8 +338,42 @@ impl ResourceRoot {
         self.check(&crate::style::resolve_local_path(base_dir, href), max_bytes)
     }
 
+    /// 同 [`Self::resolve`]，同时返回文件长度与修改时间，并复用调用方在同一次加载内已校验的
+    /// 非符号链接中间目录，避免字体共享缓存再次做 `metadata`/`canonicalize` 或重复校验 `fonts/files`。
+    pub(crate) fn resolve_with_meta_cached(
+        &self,
+        base_dir: &Path,
+        href: &str,
+        max_bytes: u64,
+        verified_dirs: &mut std::collections::HashSet<PathBuf>,
+    ) -> Option<(PathBuf, u64, Option<std::time::SystemTime>)> {
+        self.check_with_meta_inner(
+            &crate::style::resolve_local_path(base_dir, href),
+            max_bytes,
+            Some(verified_dirs),
+        )
+    }
+
     /// 检查已解析的本地路径 `path`：返回其规范路径（见模块文档的约束）。
     pub fn check(&self, path: &Path, max_bytes: u64) -> Option<PathBuf> {
+        self.check_with_meta(path, max_bytes).map(|(p, _, _)| p)
+    }
+
+    /// 检查已解析的本地路径 `path`：返回规范路径、字节长度与修改时间。
+    pub(crate) fn check_with_meta(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Option<(PathBuf, u64, Option<std::time::SystemTime>)> {
+        self.check_with_meta_inner(path, max_bytes, None)
+    }
+
+    fn check_with_meta_inner(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+        verified_dirs: Option<&mut std::collections::HashSet<PathBuf>>,
+    ) -> Option<(PathBuf, u64, Option<std::time::SystemTime>)> {
         let root = self.canonical.as_ref().or_else(|| {
             denied();
             None
@@ -347,6 +381,9 @@ impl ResourceRoot {
         if !is_plain_local(path) {
             denied();
             return None;
+        }
+        if let Some(fast) = fast_check_under_root(root, path, max_bytes, verified_dirs) {
+            return fast;
         }
         let canonical = path.canonicalize().map_err(record_io).ok()?;
         if !canonical.starts_with(root) {
@@ -358,10 +395,12 @@ impl ResourceRoot {
             denied();
             return None;
         }
-        (meta.len() <= max_bytes).then_some(canonical).or_else(|| {
+        if meta.len() <= max_bytes {
+            Some((canonical, meta.len(), meta.modified().ok()))
+        } else {
             resource_error();
             None
-        })
+        }
     }
 
     /// 读取已解析的本地路径 `path`（约束同 [`Self::check`]），返回字节与规范路径。
@@ -390,6 +429,99 @@ fn record_io(err: std::io::Error) {
     } else {
         resource_error();
     }
+}
+
+/// 路径分量是否为符号链接或 Windows 重解析点（含目录联接点 / 挂载点）。
+#[inline]
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// 快路径：当 `path` 字面落在已规范化的 `root` 下且相对段全为普通分量、沿途无任何符号链接或
+/// 重解析点时，直接经 `symlink_metadata` 校验（Windows 上避免 `canonicalize` 的 `CreateFileW`
+/// 句柄开销）。任何不确定情况返回 `None`，交由 `canonicalize()` 兜底。
+fn fast_check_under_root(
+    root: &Path,
+    path: &Path,
+    max_bytes: u64,
+    mut verified_dirs: Option<&mut std::collections::HashSet<PathBuf>>,
+) -> Option<Option<(PathBuf, u64, Option<std::time::SystemTime>)>> {
+    let rel = path.strip_prefix(root).ok();
+    #[cfg(windows)]
+    let rel = rel.or_else(|| {
+        let root_str = root.to_str()?;
+        let plain = root_str.strip_prefix(r"\\?\")?;
+        if plain.starts_with("UNC\\") {
+            return None;
+        }
+        path.strip_prefix(Path::new(plain)).ok()
+    });
+    let rel = rel?;
+    let mut segments = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => segments.push(seg),
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let last = segments.len() - 1;
+    let mut cur = root.to_path_buf();
+    let skip_parent_checks = if last > 0 {
+        if let Some(dirs) = verified_dirs.as_deref() {
+            let mut parent = root.to_path_buf();
+            for &seg in &segments[..last] {
+                parent.push(seg);
+            }
+            if dirs.contains(&parent) {
+                cur = parent;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !skip_parent_checks {
+        for &seg in &segments[..last] {
+            cur.push(seg);
+            if verified_dirs.as_deref().is_some_and(|d| d.contains(&cur)) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&cur).ok()?;
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return None;
+            }
+            if let Some(dirs) = verified_dirs.as_deref_mut() {
+                dirs.insert(cur.clone());
+            }
+        }
+    }
+    cur.push(segments[last]);
+    let meta = std::fs::symlink_metadata(&cur).ok()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    if meta.len() > max_bytes {
+        resource_error();
+        return Some(None);
+    }
+    Some(Some((cur, meta.len(), meta.modified().ok())))
 }
 
 /// 普通本地路径：没有前缀，或前缀是盘符（`D:`、`\\?\D:`）。UNC、设备命名空间与其它逐字前缀都不是。

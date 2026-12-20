@@ -331,7 +331,7 @@ pub(super) fn apply(
     ctx: LengthContext,
 ) -> bool {
     let cols = &mut style.columns;
-    let initial = matches!(value.to_ascii_lowercase().as_str(), "initial" | "unset");
+    let initial = value.eq_ignore_ascii_case("initial") || value.eq_ignore_ascii_case("unset");
     let inherit = value.eq_ignore_ascii_case("inherit");
     let auto = initial || value.eq_ignore_ascii_case("auto");
     match key.strip_prefix("-webkit-").unwrap_or(key) {

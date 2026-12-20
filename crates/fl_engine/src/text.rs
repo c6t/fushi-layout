@@ -1537,6 +1537,46 @@ mod shape_context_tests {
         // 不相交。
         assert!(map_case_feature(&Feature::new(tag, 1, 0..2), 4..8, &table, 4).is_none());
     }
+
+    #[test]
+    fn strong_script_at_run_start_is_not_overridden_by_previous_latin_char() {
+        let arabic_font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fonts/files/NotoNaskhArabic-Regular.ttf");
+        let mut fonts = crate::fonts::FontRegistry::new();
+        if arabic_font.exists() {
+            fonts.load_file("TestFont", &arabic_font).unwrap();
+        } else {
+            fonts
+                .load_bytes(
+                    "TestFont",
+                    include_bytes!("../tests/corpus/assets/ahem.woff").to_vec(),
+                )
+                .unwrap();
+        }
+        let font = fonts.get("TestFont").unwrap();
+        let opts = ShapeOptions {
+            font_size: 16.,
+            font_weight: 400,
+            rtl: true,
+            vertical: false,
+            lang: None,
+            letter_spacing: 0.,
+            word_spacing: 0.,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+            font: crate::font_features::FontContext::normal(),
+        };
+        let clean = shape_context_run("مرحبا", font, opts, None);
+        let after_latin = shape_context_run("مرحبا", font, opts, Some('o'));
+        let clean_ids: Vec<u16> = clean.glyphs.iter().map(|g| g.glyph_id).collect();
+        let after_ids: Vec<u16> = after_latin.glyphs.iter().map(|g| g.glyph_id).collect();
+        assert_eq!(
+            clean_ids, after_ids,
+            "段首强阿拉伯脚本不得被前段拉丁字符污染而失去连写"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2795,6 +2835,55 @@ pub(crate) fn can_trim_han_kerning_close(
     space_all || !should_kern_close(classify_han_punct(next, data), classify_han_punct(ch, data))
 }
 
+type FacePoolKey = (usize, u32, u16, usize);
+type FacePoolMap<'a> = std::collections::HashMap<FacePoolKey, Option<rustybuzz::Face<'a>>>;
+
+/// 布局期间复用的已解析 `rustybuzz::Face` 池（全安全代码、零 `unsafe`）。
+///
+/// 解析大字体（如 9.6 MB NotoSansJP）的 GSUB/GPOS 表约需 450 µs；在整次布局期间按
+/// `(字体字节指针, face_index, 字重, 实例指针)` 复用已解析的 `Face`，冷启动整形速度提升一个数量级。
+#[derive(Default)]
+pub(crate) struct FacePool<'a> {
+    faces: std::cell::RefCell<FacePoolMap<'a>>,
+}
+
+impl<'a> FacePool<'a> {
+    pub(crate) fn with_face<R>(
+        &self,
+        font: &'a LoadedFont,
+        weight: u16,
+        f: impl FnOnce(&rustybuzz::Face<'a>) -> R,
+    ) -> Option<R> {
+        let key = (
+            std::sync::Arc::as_ptr(&font.data) as usize,
+            font.face_index,
+            weight,
+            font.instance
+                .as_deref()
+                .map_or(0, |i| i as *const _ as usize),
+        );
+        if !self.faces.borrow().contains_key(&key) {
+            let parsed = font.rustybuzz_face(weight);
+            self.faces.borrow_mut().insert(key, parsed);
+        }
+        let map = self.faces.borrow();
+        map.get(&key)?.as_ref().map(f)
+    }
+}
+
+/// 粗筛可能触发 HanKerning（`Open`/`Close`/`Dot`/`Colon`/`Semicolon`/`OpenQuote`/`CloseQuote`）的码位：
+/// 覆盖 U+2018..=201D 弯引号、U+3000..=303F CJK 标点与全部 EastAsianWidth=Fullwidth 区间。
+#[inline]
+fn may_emit_han_kern(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{FF01}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+    )
+}
+
 /// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
 /// OpenType `halt` / `vhal` 特性范围列表，同时返回因前后文依赖而不宜直接断开的字节边界。
 fn compute_han_kerning_features(
@@ -2802,18 +2891,13 @@ fn compute_han_kerning_features(
     font: &LoadedFont,
     opts: ShapeOptions<'_>,
 ) -> (Vec<Feature>, Vec<usize>) {
+    if !text.chars().any(may_emit_han_kern) {
+        return (Vec::new(), Vec::new());
+    }
     let font_data = font.han_kerning_data(opts.vertical, opts.lang);
     if !font_data.has_alternate_spacing {
         return (Vec::new(), Vec::new());
     }
-    let chars: Vec<(usize, usize, HanPunctClass)> = text
-        .char_indices()
-        .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, &font_data)))
-        .collect();
-    if chars.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
     let tag = if opts.vertical {
         Tag::from_bytes(b"vhal")
     } else {
@@ -2829,14 +2913,20 @@ fn compute_han_kerning_features(
     // 字体有 `chws` / `vchw`（Blink `has_contextual_spacing`）时段内交给字体特性，
     // 这里只补字体特性管不到的段首（与前文）与段尾（与后文）两处边界。
     let contextual = font_data.has_contextual_spacing;
-    let last = chars.len() - 1;
     let mut features: Vec<Feature> = Vec::new();
     let mut unsafe_boundaries: Vec<usize> = Vec::new();
-    for (i, &(bs, be, cur)) in chars.iter().enumerate() {
-        let prev_t = if i > 0 { chars[i - 1].2 } else { prev_outer };
-        let next_t = if i < last { chars[i + 1].2 } else { next_outer };
-        let kern_open = (!contextual || i == 0) && should_kern_open(cur, prev_t);
-        let kern_close = (!contextual || i == last) && should_kern_close(next_t, cur);
+    let mut iter = text.char_indices().peekable();
+    let mut prev_t = prev_outer;
+    let mut is_first = true;
+    while let Some((bs, ch)) = iter.next() {
+        let be = bs + ch.len_utf8();
+        let cur = classify_han_punct(ch, &font_data);
+        let (is_last, next_t) = match iter.peek() {
+            Some(&(_, next_ch)) => (false, classify_han_punct(next_ch, &font_data)),
+            None => (true, next_outer),
+        };
+        let kern_open = (!contextual || is_first) && should_kern_open(cur, prev_t);
+        let kern_close = (!contextual || is_last) && should_kern_close(next_t, cur);
         if kern_open || kern_close {
             features.push(Feature::new(tag, 1, bs..be));
         }
@@ -2846,6 +2936,8 @@ fn compute_han_kerning_features(
         if kern_close {
             unsafe_boundaries.push(be);
         }
+        prev_t = cur;
+        is_first = false;
     }
     (features, unsafe_boundaries)
 }
@@ -2920,15 +3012,44 @@ pub(crate) fn shape_context_run_within(
     before: &str,
     after: &str,
 ) -> ShapedRun {
+    shape_context_run_within_with_pool(text, font, opts, previous, before, after, None)
+}
+
+pub(crate) fn shape_run_with_pool<'a>(
+    text: &str,
+    font: &'a LoadedFont,
+    opts: ShapeOptions<'_>,
+    pool: &FacePool<'a>,
+) -> ShapedRun {
+    shape_context_run_within_with_pool(text, font, opts, None, "", "", Some(pool))
+}
+
+pub(crate) fn shape_context_run_within_with_pool<'a>(
+    text: &str,
+    font: &'a LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
+    pool: Option<&FacePool<'a>>,
+) -> ShapedRun {
     use icu_properties::Script as UnicodeScript;
 
     // 同一字体可能同时覆盖几种文字。HarfBuzz 每个缓冲区只能应用一种脚本的
     // GSUB/GPOS；整段按首字符跑会使混排中后续文字丢失字偶距、组合定位等。
     // Common/Inherited 跟随当前文字，开头的弱字符并入首个有明确脚本的片段。
     let script = maps::script();
-    let mut current = previous.map(|c| script.get(c));
+    let prev_script = previous.map(|c| script.get(c)).filter(|&sc| {
+        !matches!(
+            sc,
+            UnicodeScript::Common | UnicodeScript::Inherited | UnicodeScript::Unknown
+        )
+    });
+    let mut current = prev_script;
     let mut start = 0;
     let mut ranges = Vec::new();
+    let mut saw_strong = false;
+    let mut first_strong_matches_prev = true;
     for (index, ch) in text.char_indices() {
         let sc = script.get(ch);
         if matches!(
@@ -2937,19 +3058,71 @@ pub(crate) fn shape_context_run_within(
         ) {
             continue;
         }
+        if !saw_strong {
+            saw_strong = true;
+            if index == 0 && prev_script.is_some_and(|prev| prev != sc) {
+                first_strong_matches_prev = false;
+            }
+        }
         if index > 0 && current.is_some_and(|prev| prev != sc) {
             ranges.push(start..index);
             start = index;
         }
         current = Some(sc);
     }
+    let effective_previous =
+        previous.filter(|_| prev_script.is_some() && first_strong_matches_prev);
     if ranges.is_empty() {
-        return shape_with_caps(text, font, opts, previous, before, after);
+        return shape_with_caps(text, font, opts, effective_previous, before, after, pool);
     }
     ranges.push(start..text.len());
+
+    let whole_cache = shape_cache_enabled()
+        && *opts.font.variant == crate::font_features::FontVariantStyle::NORMAL;
+    let whole_ctx = if whole_cache {
+        let b = context_tail(before);
+        let a = context_head(after);
+        let key_ref = WholeShapeKeyRef {
+            text,
+            before: b,
+            after: a,
+            previous,
+            font_size: opts.font_size.to_bits(),
+            font_weight: opts.font_weight,
+            instance: font.instance.as_deref(),
+            rtl: opts.rtl,
+            vertical: opts.vertical,
+            lang: opts.lang,
+            letter_spacing: opts.letter_spacing.to_bits(),
+            word_spacing: opts.word_spacing.to_bits(),
+            han_kerning: opts.han_kerning,
+            prev_char: opts.prev_char,
+            next_char: opts.next_char,
+            vertical_writing: opts.font.vertical_writing,
+            trim_adjacent: opts.font.trim_adjacent,
+            extra_features: opts.extra_features,
+            metrics_backend: crate::glyph_metrics::backend(),
+        };
+        let hash = key_ref.hash_key();
+        if let Some(hit) = font.cached_whole_shape_ref(hash, &key_ref) {
+            return hit;
+        }
+        Some((hash, key_ref))
+    } else {
+        None
+    };
+
     if opts.rtl && !opts.vertical {
         ranges.reverse();
     }
+    let local_pool;
+    let active_pool = match pool {
+        Some(p) => Some(p),
+        None => {
+            local_pool = FacePool::default();
+            Some(&local_pool)
+        }
+    };
     let mut result = ShapedRun {
         font_family: font.family.clone(),
         total_advance: 0.,
@@ -2980,15 +3153,19 @@ pub(crate) fn shape_context_run_within(
             &text[range.clone()],
             font,
             local,
-            previous.filter(|_| range.start == 0),
+            effective_previous.filter(|_| range.start == 0),
             &pre_context,
             &post_context,
+            active_pool,
         );
         result.total_advance += run.total_advance;
         result.glyphs.extend(run.glyphs.into_iter().map(|mut g| {
             g.cluster_byte += range.start;
             g
         }));
+    }
+    if let Some((hash, key_ref)) = whole_ctx {
+        font.store_whole_shape(hash, key_ref.to_owned_key(), &result);
     }
     result
 }
@@ -3152,13 +3329,14 @@ fn context_after(near: &str, outer: &str) -> String {
     [near, &outer[..outer_end]].concat()
 }
 
-fn shape_with_caps(
+fn shape_with_caps<'a>(
     text: &str,
-    font: &LoadedFont,
+    font: &'a LoadedFont,
     opts: ShapeOptions<'_>,
     previous: Option<char>,
     before: &str,
     after: &str,
+    pool: Option<&FacePool<'a>>,
 ) -> ShapedRun {
     use crate::font_features::{
         case_map_with_clusters, small_caps_runs, synthetic_small_caps_size, to_original, Caps,
@@ -3166,7 +3344,16 @@ fn shape_with_caps(
     };
     let variant = opts.font.variant;
     if variant.caps == Caps::Normal || text.is_empty() {
-        return shape_script(text, font, opts, previous, before, after, Caps::Normal);
+        return shape_script(
+            text,
+            font,
+            opts,
+            previous,
+            before,
+            after,
+            Caps::Normal,
+            pool,
+        );
     }
     let script = {
         let mut probe = UnicodeBuffer::new();
@@ -3177,7 +3364,7 @@ fn shape_with_caps(
     let support = CapsSupport::new(font, variant.caps, variant.synthesis_small_caps, script);
     if !support.needs_run_case_splitting() {
         let caps = support.feature_to_use(crate::font_features::CaseRun::SameCase);
-        return shape_script(text, font, opts, previous, before, after, caps);
+        return shape_script(text, font, opts, previous, before, after, caps, pool);
     }
     let mut pieces = small_caps_runs(text);
     if opts.rtl && !opts.vertical {
@@ -3219,6 +3406,7 @@ fn shape_with_caps(
             &pre,
             &post,
             support.feature_to_use(run_case),
+            pool,
         );
         result.total_advance += run.total_advance;
         result.glyphs.extend(run.glyphs.into_iter().map(|mut g| {
@@ -3266,7 +3454,154 @@ pub(crate) struct ShapeKey {
     metrics_backend: crate::glyph_metrics::GlyphMetricsBackend,
 }
 
+fn instance_matches(
+    stored: Option<&InstanceKey>,
+    live: Option<&crate::fonts::font_match::FontInstance>,
+) -> bool {
+    match (stored, live) {
+        (None, None) => true,
+        (Some((vars, sb, si)), Some(inst)) => {
+            *sb == inst.synthetic_bold
+                && *si == inst.synthetic_italic
+                && vars.len() == inst.variations.len()
+                && vars
+                    .iter()
+                    .zip(&inst.variations)
+                    .all(|(&(t1, v1), &(t2, v2))| t1 == t2 && v1 == v2.to_bits())
+        }
+        _ => false,
+    }
+}
+
+fn hash_instance<H: std::hash::Hasher>(
+    inst: Option<&crate::fonts::font_match::FontInstance>,
+    h: &mut H,
+) {
+    use std::hash::Hash;
+    match inst {
+        None => 0_u8.hash(h),
+        Some(i) => {
+            1_u8.hash(h);
+            i.variations.len().hash(h);
+            for &(tag, val) in &i.variations {
+                tag.hash(h);
+                val.to_bits().hash(h);
+            }
+            i.synthetic_bold.hash(h);
+            i.synthetic_italic.hash(h);
+        }
+    }
+}
+
+fn own_instance(inst: Option<&crate::fonts::font_match::FontInstance>) -> Option<InstanceKey> {
+    inst.map(|i| {
+        (
+            i.variations
+                .iter()
+                .map(|&(t, v)| (t, v.to_bits()))
+                .collect(),
+            i.synthetic_bold,
+            i.synthetic_italic,
+        )
+    })
+}
+
+fn features_match(stored: &[(u32, u32, u32, u32)], live: &[Feature]) -> bool {
+    stored.len() == live.len()
+        && stored
+            .iter()
+            .zip(live)
+            .all(|(&(t, v, s, e), f)| t == f.tag.0 && v == f.value && s == f.start && e == f.end)
+}
+
+/// [`ShapeKey`] 的借用查询视图，命中缓存时零堆分配。
+pub(crate) struct ShapeKeyRef<'a> {
+    text: &'a str,
+    before: &'a str,
+    after: &'a str,
+    previous: Option<char>,
+    font_size: u64,
+    font_weight: u16,
+    instance: Option<&'a crate::fonts::font_match::FontInstance>,
+    rtl: bool,
+    vertical: bool,
+    lang: Option<&'a str>,
+    language_override: Option<&'a str>,
+    letter_spacing: u64,
+    word_spacing: u64,
+    features: &'a [Feature],
+    metrics_backend: crate::glyph_metrics::GlyphMetricsBackend,
+}
+
+impl ShapeKeyRef<'_> {
+    fn hash_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.text.hash(&mut h);
+        self.before.hash(&mut h);
+        self.after.hash(&mut h);
+        self.previous.hash(&mut h);
+        self.font_size.hash(&mut h);
+        self.font_weight.hash(&mut h);
+        hash_instance(self.instance, &mut h);
+        self.rtl.hash(&mut h);
+        self.vertical.hash(&mut h);
+        self.lang.hash(&mut h);
+        self.language_override.hash(&mut h);
+        self.letter_spacing.hash(&mut h);
+        self.word_spacing.hash(&mut h);
+        self.features.len().hash(&mut h);
+        for f in self.features {
+            (f.tag.0, f.value, f.start, f.end).hash(&mut h);
+        }
+        self.metrics_backend.hash(&mut h);
+        h.finish()
+    }
+
+    fn to_owned_key(&self) -> ShapeKey {
+        ShapeKey {
+            text: self.text.to_owned(),
+            before: self.before.to_owned(),
+            after: self.after.to_owned(),
+            previous: self.previous,
+            font_size: self.font_size,
+            font_weight: self.font_weight,
+            instance: own_instance(self.instance),
+            rtl: self.rtl,
+            vertical: self.vertical,
+            lang: self.lang.map(str::to_owned),
+            language_override: self.language_override.map(str::to_owned),
+            letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+            features: self
+                .features
+                .iter()
+                .map(|f| (f.tag.0, f.value, f.start, f.end))
+                .collect(),
+            metrics_backend: self.metrics_backend,
+        }
+    }
+}
+
 impl ShapeKey {
+    pub(crate) fn matches(&self, other: &ShapeKeyRef<'_>) -> bool {
+        self.font_size == other.font_size
+            && self.font_weight == other.font_weight
+            && self.rtl == other.rtl
+            && self.vertical == other.vertical
+            && self.previous == other.previous
+            && self.letter_spacing == other.letter_spacing
+            && self.word_spacing == other.word_spacing
+            && self.metrics_backend == other.metrics_backend
+            && self.text == other.text
+            && self.before == other.before
+            && self.after == other.after
+            && self.lang.as_deref() == other.lang
+            && self.language_override.as_deref() == other.language_override
+            && instance_matches(self.instance.as_ref(), other.instance)
+            && features_match(&self.features, other.features)
+    }
+
     /// 键本身加各字符串与特性数组的字节数估计（整形缓存按字节封顶用）。
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -3280,72 +3615,235 @@ impl ShapeKey {
     }
 }
 
-fn shape_script(
+/// 多脚本整段整形缓存键（仅用于 `FontVariantStyle::NORMAL` 且存在多脚本切分的段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WholeShapeKey {
+    text: String,
+    before: String,
+    after: String,
+    previous: Option<char>,
+    font_size: u64,
+    font_weight: u16,
+    instance: Option<InstanceKey>,
+    rtl: bool,
+    vertical: bool,
+    lang: Option<String>,
+    letter_spacing: u64,
+    word_spacing: u64,
+    han_kerning: bool,
+    prev_char: Option<char>,
+    next_char: Option<char>,
+    vertical_writing: Option<bool>,
+    trim_adjacent: bool,
+    extra_features: Vec<(u32, u32, u32, u32)>,
+    metrics_backend: crate::glyph_metrics::GlyphMetricsBackend,
+}
+
+pub(crate) struct WholeShapeKeyRef<'a> {
+    text: &'a str,
+    before: &'a str,
+    after: &'a str,
+    previous: Option<char>,
+    font_size: u64,
+    font_weight: u16,
+    instance: Option<&'a crate::fonts::font_match::FontInstance>,
+    rtl: bool,
+    vertical: bool,
+    lang: Option<&'a str>,
+    letter_spacing: u64,
+    word_spacing: u64,
+    han_kerning: bool,
+    prev_char: Option<char>,
+    next_char: Option<char>,
+    vertical_writing: Option<bool>,
+    trim_adjacent: bool,
+    extra_features: &'a [Feature],
+    metrics_backend: crate::glyph_metrics::GlyphMetricsBackend,
+}
+
+impl WholeShapeKeyRef<'_> {
+    fn hash_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.text.hash(&mut h);
+        self.before.hash(&mut h);
+        self.after.hash(&mut h);
+        self.previous.hash(&mut h);
+        self.font_size.hash(&mut h);
+        self.font_weight.hash(&mut h);
+        hash_instance(self.instance, &mut h);
+        self.rtl.hash(&mut h);
+        self.vertical.hash(&mut h);
+        self.lang.hash(&mut h);
+        self.letter_spacing.hash(&mut h);
+        self.word_spacing.hash(&mut h);
+        self.han_kerning.hash(&mut h);
+        self.prev_char.hash(&mut h);
+        self.next_char.hash(&mut h);
+        self.vertical_writing.hash(&mut h);
+        self.trim_adjacent.hash(&mut h);
+        self.extra_features.len().hash(&mut h);
+        for f in self.extra_features {
+            (f.tag.0, f.value, f.start, f.end).hash(&mut h);
+        }
+        self.metrics_backend.hash(&mut h);
+        h.finish()
+    }
+
+    fn to_owned_key(&self) -> WholeShapeKey {
+        WholeShapeKey {
+            text: self.text.to_owned(),
+            before: self.before.to_owned(),
+            after: self.after.to_owned(),
+            previous: self.previous,
+            font_size: self.font_size,
+            font_weight: self.font_weight,
+            instance: own_instance(self.instance),
+            rtl: self.rtl,
+            vertical: self.vertical,
+            lang: self.lang.map(str::to_owned),
+            letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+            han_kerning: self.han_kerning,
+            prev_char: self.prev_char,
+            next_char: self.next_char,
+            vertical_writing: self.vertical_writing,
+            trim_adjacent: self.trim_adjacent,
+            extra_features: self
+                .extra_features
+                .iter()
+                .map(|f| (f.tag.0, f.value, f.start, f.end))
+                .collect(),
+            metrics_backend: self.metrics_backend,
+        }
+    }
+}
+
+impl WholeShapeKey {
+    pub(crate) fn matches(&self, other: &WholeShapeKeyRef<'_>) -> bool {
+        self.font_size == other.font_size
+            && self.font_weight == other.font_weight
+            && self.rtl == other.rtl
+            && self.vertical == other.vertical
+            && self.han_kerning == other.han_kerning
+            && self.trim_adjacent == other.trim_adjacent
+            && self.vertical_writing == other.vertical_writing
+            && self.previous == other.previous
+            && self.prev_char == other.prev_char
+            && self.next_char == other.next_char
+            && self.letter_spacing == other.letter_spacing
+            && self.word_spacing == other.word_spacing
+            && self.metrics_backend == other.metrics_backend
+            && self.text == other.text
+            && self.before == other.before
+            && self.after == other.after
+            && self.lang.as_deref() == other.lang
+            && instance_matches(self.instance.as_ref(), other.instance)
+            && features_match(&self.extra_features, other.extra_features)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.text.len()
+            + self.before.len()
+            + self.after.len()
+            + self.lang.as_ref().map_or(0, String::len)
+            + self.instance.as_ref().map_or(0, |i| i.0.len() * 8)
+            + self.extra_features.len() * std::mem::size_of::<(u32, u32, u32, u32)>()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_script<'a>(
     text: &str,
-    font: &LoadedFont,
+    font: &'a LoadedFont,
     opts: ShapeOptions<'_>,
     previous: Option<char>,
     before: &str,
     after: &str,
     caps: crate::font_features::Caps,
+    pool: Option<&FacePool<'a>>,
 ) -> ShapedRun {
     // 顺序对齐 Blink：`ShapeRange` 前插的 alternates、`CapsFeatureSettingsScopedOverlay`
     // 前插的大小写特性、`FromFontDescription`（含 letter-spacing 关闭可选连字、chws 默认值），
     // 最后是 HanKerning 的 halt / vhal 区间。同标签的全局特性后者生效。
-    let (mut features, han_allowed) =
-        opts.font
-            .features(font, caps, opts.letter_spacing, opts.vertical);
-    let han_unsafe = if opts.han_kerning && han_allowed {
-        let (han_features, unsafe_boundaries) = compute_han_kerning_features(text, font, opts);
-        features.extend(han_features);
-        unsafe_boundaries
+    let mut owned_features: Vec<Feature>;
+    let features_slice: &[Feature];
+    let han_unsafe: Vec<usize>;
+    if let Some(base) = opts
+        .font
+        .fast_default_features(caps, opts.letter_spacing, opts.vertical)
+    {
+        let (han_features, unsafe_boundaries) = if opts.han_kerning {
+            compute_han_kerning_features(text, font, opts)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        han_unsafe = unsafe_boundaries;
+        if han_features.is_empty() && opts.extra_features.is_empty() {
+            features_slice = base;
+        } else {
+            owned_features =
+                Vec::with_capacity(base.len() + han_features.len() + opts.extra_features.len());
+            owned_features.extend_from_slice(base);
+            owned_features.extend(han_features);
+            owned_features.extend_from_slice(opts.extra_features);
+            features_slice = &owned_features;
+        }
     } else {
-        Vec::new()
-    };
-    features.extend_from_slice(opts.extra_features);
+        let (mut features, han_allowed) =
+            opts.font
+                .features(font, caps, opts.letter_spacing, opts.vertical);
+        han_unsafe = if opts.han_kerning && han_allowed {
+            let (han_features, unsafe_boundaries) = compute_han_kerning_features(text, font, opts);
+            features.extend(han_features);
+            unsafe_boundaries
+        } else {
+            Vec::new()
+        };
+        features.extend_from_slice(opts.extra_features);
+        owned_features = features;
+        features_slice = &owned_features;
+    }
     // HarfBuzz 只看前后各 `SHAPE_CONTEXT_CHARS` 个字符：截到同一上限再建键，缓存键不随整段
     // 前后文增长，前后文不同但可见部分相同的整形也能命中。
     let before = context_tail(before);
     let after = context_head(after);
-    let key = ShapeKey {
-        text: text.to_owned(),
-        before: before.to_owned(),
-        after: after.to_owned(),
+    let override_lang = opts.font.variant.override_language();
+    let key_ref = ShapeKeyRef {
+        text,
+        before,
+        after,
         previous,
         font_size: opts.font_size.to_bits(),
         font_weight: opts.font_weight,
-        instance: font.instance.as_deref().map(|i| {
-            (
-                i.variations
-                    .iter()
-                    .map(|&(t, v)| (t, v.to_bits()))
-                    .collect(),
-                i.synthetic_bold,
-                i.synthetic_italic,
-            )
-        }),
+        instance: font.instance.as_deref(),
         rtl: opts.rtl,
         vertical: opts.vertical,
-        lang: opts.lang.map(str::to_owned),
-        language_override: opts
-            .font
-            .variant
-            .override_language()
-            .map(|l| l.as_str().to_owned()),
+        lang: opts.lang,
+        language_override: override_lang.as_ref().map(|l| l.as_str()),
         letter_spacing: opts.letter_spacing.to_bits(),
         word_spacing: opts.word_spacing.to_bits(),
-        features: features
-            .iter()
-            .map(|f| (f.tag.0, f.value, f.start, f.end))
-            .collect(),
+        features: features_slice,
         metrics_backend: crate::glyph_metrics::backend(),
     };
-    if shape_cache_enabled() {
-        if let Some(hit) = font.cached_shape(&key) {
+    let cache_on = shape_cache_enabled();
+    let hash = if cache_on { key_ref.hash_key() } else { 0 };
+    if cache_on {
+        if let Some(hit) = font.cached_shape_ref(hash, &key_ref) {
             return hit;
         }
     }
-    let mut run = shape_script_uncached(text, font, opts, previous, before, after, &features);
+    let mut run = shape_script_uncached(
+        text,
+        font,
+        opts,
+        previous,
+        before,
+        after,
+        features_slice,
+        pool,
+    );
     if !han_unsafe.is_empty() {
         for g in &mut run.glyphs {
             if han_unsafe.contains(&g.cluster_byte) {
@@ -3353,8 +3851,8 @@ fn shape_script(
             }
         }
     }
-    if shape_cache_enabled() {
-        font.store_shape(key, &run);
+    if cache_on {
+        font.store_shape(hash, key_ref.to_owned_key(), &run);
     }
     run
 }
@@ -3366,23 +3864,43 @@ fn shape_cache_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("FL_SHAPE_CACHE").is_none_or(|v| v != "0"))
 }
 
-fn shape_script_uncached(
+#[allow(clippy::too_many_arguments)]
+fn shape_script_uncached<'a>(
+    text: &str,
+    font: &'a LoadedFont,
+    opts: ShapeOptions<'_>,
+    previous: Option<char>,
+    before: &str,
+    after: &str,
+    features: &[Feature],
+    pool: Option<&FacePool<'a>>,
+) -> ShapedRun {
+    let shaped = match pool {
+        Some(pool) => pool.with_face(font, opts.font_weight, |face| {
+            shape_script_with_face(text, font, face, opts, previous, before, after, features)
+        }),
+        None => font.rustybuzz_face(opts.font_weight).map(|face| {
+            shape_script_with_face(text, font, &face, opts, previous, before, after, features)
+        }),
+    };
+    shaped.unwrap_or_else(|| ShapedRun {
+        font_family: font.family.clone(),
+        total_advance: 0.0,
+        glyphs: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_script_with_face(
     text: &str,
     font: &LoadedFont,
+    face: &rustybuzz::Face<'_>,
     opts: ShapeOptions<'_>,
     previous: Option<char>,
     before: &str,
     after: &str,
     features: &[Feature],
 ) -> ShapedRun {
-    let Some(face) = font.rustybuzz_face(opts.font_weight) else {
-        return ShapedRun {
-            font_family: font.family.clone(),
-            total_advance: 0.0,
-            glyphs: Vec::new(),
-        };
-    };
-
     let upem = f64::from(face.units_per_em()).max(1.0);
     let metrics_backend = crate::glyph_metrics::backend();
     let exact = metrics_backend == crate::glyph_metrics::GlyphMetricsBackend::Exact;
@@ -3463,7 +3981,7 @@ fn shape_script_uncached(
 
     let buffer = make_buffer();
     let shaped_script = buffer.script();
-    let output = rustybuzz::shape(&face, features, buffer);
+    let output = rustybuzz::shape(face, features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
     // FreeType 后端的标称前进与 HarfBuzz 按字号缩放的锚点不在同一尺度。连笔附着
@@ -3512,7 +4030,7 @@ fn shape_script_uncached(
             .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false))
     };
     let var_residuals = variable_font_advance_residuals(
-        &face,
+        face,
         infos,
         shaped_script,
         opts.lang,
@@ -3651,7 +4169,7 @@ fn shape_script_uncached(
                 pos.y_offset - prev.y_offset,
             ];
             if let Some([dx, dy]) = mark_fraction(
-                &face,
+                face,
                 infos[idx - 1].glyph_id as u16,
                 info.glyph_id as u16,
                 relative,
@@ -4262,10 +4780,35 @@ pub struct VisualBidiRun {
     pub rtl: bool,
 }
 
+/// 判定文本是否严格由纯 LTR / 中性字符组成（不含 R/AL/AN、段落分隔符或双向控制字符）：
+/// 满足该条件时在 `Direction::Ltr` 段落中 UAX #9 必然解析为单段 0 级 LTR，可跳过 `BidiInfo` 分配。
+#[inline]
+pub(crate) fn is_pure_ltr_text(s: &str) -> bool {
+    s.chars().all(|c| {
+        matches!(
+            c,
+            '\t'
+                | '\u{0020}'..='\u{0084}'
+                | '\u{0086}'..='\u{058F}'
+                | '\u{2010}'..='\u{2027}'
+                | '\u{3000}'..='\u{A4CF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{FF00}'..='\u{FFEF}'
+        )
+    })
+}
+
 /// 对单行逻辑文本运行 UAX #9 双向算法，返回从左到右排列的视觉段列表。
 pub fn bidi_visual_runs(line_text: &str, base_direction: Direction) -> Vec<VisualBidiRun> {
     if line_text.is_empty() {
         return Vec::new();
+    }
+    if base_direction == Direction::Ltr && is_pure_ltr_text(line_text) {
+        return vec![VisualBidiRun {
+            byte_start: 0,
+            byte_end: line_text.len(),
+            rtl: false,
+        }];
     }
     let base_level = match base_direction {
         Direction::Ltr => Level::ltr(),
@@ -4302,50 +4845,84 @@ pub fn pick_font_for_cluster<'a>(
     stack: &[String],
     cluster_text: &str,
 ) -> Option<&'a LoadedFont> {
+    pick_font_for_cluster_with_pool(fonts, stack, cluster_text, None)
+}
+
+pub(crate) fn pick_font_for_cluster_with_pool<'a>(
+    fonts: &'a FontRegistry,
+    stack: &[String],
+    cluster_text: &str,
+    pool: Option<&FacePool<'a>>,
+) -> Option<&'a LoadedFont> {
     let base_ch = cluster_text
         .chars()
         .find(|&c| !c.is_control())
         .or_else(|| cluster_text.chars().next())?;
-    // Blink 第一轮按栈序逐个字体整形，簇内每个 emoji 变体序列都要被字体接受（cmap 14 收录，
-    // 或有基字且整字体有无彩色表与所求呈现一致），否则视为未解析、继续下一个字体；
-    // 整个栈都不接受时，第二轮忽略变体选择符，取第一个可绘制的字体（下方 `first_drawable`）。
-    let sequences = EmojiPresentation::sequences_of_cluster(cluster_text);
+    let is_single_scalar = base_ch.len_utf8() == cluster_text.len();
+    // 单标量簇不含任何变体选择符（VS15/VS16/IVS 至少 2 个标量），免去 ICU/cmap14 查询。
+    let sequences = if is_single_scalar {
+        Vec::new()
+    } else {
+        EmojiPresentation::sequences_of_cluster(cluster_text)
+    };
     let fits = |font: &LoadedFont| {
         sequences
             .iter()
             .all(|&(ch, presentation)| font.accepts_emoji_sequence(ch, presentation))
     };
     // 其他变体序列（标准化变体、表意文字变体）先找 cmap 14 收录该序列的字体。
-    let variation = if sequences.is_empty() {
-        fonts.variation_face(stack, cluster_text)
-    } else {
-        None
-    };
-    if let Some(font) = variation {
-        return Some(font);
+    if !is_single_scalar && sequences.is_empty() {
+        if let Some(font) = fonts.variation_face(stack, cluster_text) {
+            return Some(font);
+        }
     }
-    let is_single_scalar = base_ch.len_utf8() == cluster_text.len();
     let mut first = None;
     let mut first_drawable = None;
     let mut first_decomposed_fits = None;
     let mut first_decomposed_drawable = None;
+    let mut first_base_fits = None;
+    let mut first_base_drawable = None;
+    let cluster_drawable = |font: &LoadedFont| -> bool {
+        let Some(face) = font.rustybuzz_face(400) else {
+            return false;
+        };
+        let mut input = UnicodeBuffer::new();
+        input.push_str(cluster_text);
+        input.guess_segment_properties();
+        let shaped = rustybuzz::shape(&face, &[], input);
+        !shaped.glyph_infos().is_empty()
+            && shaped.glyph_infos().iter().all(|info| info.glyph_id != 0)
+    };
     for font in fonts.candidates_for_char(stack, base_ch) {
         first.get_or_insert(font);
         let direct_cmap = is_single_scalar && font.has_glyph(base_ch);
+        if !is_single_scalar && font.has_glyph(base_ch) {
+            if fits(font) {
+                first_base_fits.get_or_insert(font);
+            } else {
+                first_base_drawable.get_or_insert(font);
+            }
+        }
         let drawable = if direct_cmap {
             true
         } else {
             // cmap 没有预组字符时，HarfBuzz 仍可能用基字和组合符号绘出整簇。
-            // 同理，仅命中基字不代表组合标记也可绘制，必须整簇检查 .notdef。
-            let Some(face) = font.rustybuzz_face(400) else {
-                continue;
-            };
-            let mut input = UnicodeBuffer::new();
-            input.push_str(cluster_text);
-            input.guess_segment_properties();
-            let shaped = rustybuzz::shape(&face, &[], input);
-            !shaped.glyph_infos().is_empty()
-                && shaped.glyph_infos().iter().all(|info| info.glyph_id != 0)
+            // 同理，仅命中基字不代表组合标记也可绘制，必须整簇检查 .notdef；
+            // 结果是字体字节与字素簇的纯函数，缓存在 FaceCaches 上避免重复整形。
+            font.can_shape_cluster(cluster_text, || {
+                let probe = |face: &rustybuzz::Face<'_>| {
+                    let mut input = UnicodeBuffer::new();
+                    input.push_str(cluster_text);
+                    input.guess_segment_properties();
+                    let shaped = rustybuzz::shape(face, &[], input);
+                    !shaped.glyph_infos().is_empty()
+                        && shaped.glyph_infos().iter().all(|info| info.glyph_id != 0)
+                };
+                match pool {
+                    Some(pool) => pool.with_face(font, 400, probe).unwrap_or(false),
+                    None => font.rustybuzz_face(400).is_some_and(|face| probe(&face)),
+                }
+            })
         };
         if !drawable {
             continue;
@@ -4366,9 +4943,33 @@ pub fn pick_font_for_cluster<'a>(
         }
         first_drawable.get_or_insert(font);
     }
+    // 多标量字素簇（如键帽序列 `1\u{FE0F}\u{20E3}`）中，子集化表情/符号字体的 unicode-range
+    // 可能只覆盖后续组合标量（如 U+20E3）而排除 ASCII 基字符；在基字符候选未完全覆盖时再按
+    // 后续非控制标量扫描一次，仅接受可完整绘制整簇（无 .notdef）的字体。
+    if !is_single_scalar {
+        for sc in cluster_text.chars() {
+            if sc == base_ch
+                || sc.is_control()
+                || matches!(sc, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}')
+            {
+                continue;
+            }
+            for font in fonts.candidates_for_char(stack, sc) {
+                if !cluster_drawable(font) {
+                    continue;
+                }
+                if fits(font) {
+                    return Some(font);
+                }
+                first_drawable.get_or_insert(font);
+            }
+        }
+    }
     first_decomposed_fits
         .or(first_drawable)
         .or(first_decomposed_drawable)
+        .or(first_base_fits)
+        .or(first_base_drawable)
         .or(first)
 }
 

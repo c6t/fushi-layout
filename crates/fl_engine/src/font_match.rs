@@ -270,7 +270,7 @@ fn parse_style_descriptor(value: &str) -> Option<FontSelectionRange> {
 }
 
 /// Blink `FontSelectionRequest`：元素请求的字重、宽度、倾斜角。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontSelectionRequest {
     pub weight: FontSelectionValue,
     pub width: FontSelectionValue,
@@ -479,6 +479,21 @@ fn compensate_fvar_truncation(min: f32, def: f32, max: f32, value: f32) -> f32 {
     }
 }
 
+pub(crate) fn set_rounded_variation_ttf(
+    face: &mut ttf_parser::Face<'_>,
+    tag: ttf_parser::Tag,
+    value: f32,
+) {
+    let adjusted = face
+        .variation_axes()
+        .into_iter()
+        .find(|a| a.tag == tag)
+        .map_or(value, |a| {
+            compensate_fvar_truncation(a.min_value, a.def_value, a.max_value, value)
+        });
+    let _ = face.set_variation(tag, adjusted);
+}
+
 pub(crate) fn set_rounded_variation(
     face: &mut rustybuzz::Face<'_>,
     tag: ttf_parser::Tag,
@@ -506,6 +521,19 @@ impl FontInstance {
                 continue;
             }
             set_rounded_variation(face, ttf_parser::Tag::from_bytes(tag), *value);
+        }
+    }
+
+    /// 把坐标写进轻量 `ttf_parser::Face`（用于查询字形包围盒，避免解析 GSUB/GPOS 表）。
+    pub(crate) fn apply_ttf(&self, face: &mut ttf_parser::Face<'_>) {
+        if !face.is_variable() {
+            return;
+        }
+        for (i, (tag, value)) in self.variations.iter().enumerate() {
+            if self.variations[i + 1..].iter().any(|(t, _)| t == tag) {
+                continue;
+            }
+            set_rounded_variation_ttf(face, ttf_parser::Tag::from_bytes(tag), *value);
         }
     }
 
@@ -649,6 +677,9 @@ pub fn apply_declaration(
     key: &str,
     value: &str,
 ) -> bool {
+    if !key.starts_with("font-") {
+        return false;
+    }
     let lower = value.trim().to_ascii_lowercase();
     let inherit = matches!(lower.as_str(), "inherit" | "unset");
     let initial = lower == "initial";
@@ -900,22 +931,54 @@ fn equivalent_to_legacy(font: &LoadedFont, instance: &FontInstance, legacy_weigh
     if instance.synthetic_bold || instance.synthetic_italic {
         return false;
     }
-    let (Some(mut a), Some(mut b)) = (
-        rustybuzz::Face::from_slice(&font.data, font.face_index),
-        rustybuzz::Face::from_slice(&font.data, font.face_index),
-    ) else {
+    let Ok(mut a) = ttf_parser::Face::parse(&font.data, font.face_index) else {
         return true;
     };
     if !a.is_variable() {
         return true;
     }
-    set_rounded_variation(
+    let Ok(mut b) = ttf_parser::Face::parse(&font.data, font.face_index) else {
+        return true;
+    };
+    set_rounded_variation_ttf(
         &mut a,
         ttf_parser::Tag::from_bytes(b"wght"),
         f32::from(legacy_weight),
     );
-    instance.apply(&mut b);
+    instance.apply_ttf(&mut b);
     a.variation_coordinates() == b.variation_coordinates()
+}
+
+/// [`FontQuery`] 的可哈希整数键（避免每次 `bind_family` 走 `format!("{query:?}")` 堆分配）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FontQueryKey {
+    request: FontSelectionRequest,
+    italic_keyword: bool,
+    synthesize_weight: bool,
+    synthesize_style: bool,
+    optical_sizing: bool,
+    font_size_bits: u32,
+    variations: Vec<([u8; 4], u32)>,
+    legacy_weight: u16,
+}
+
+impl FontQueryKey {
+    fn from_query(q: &FontQuery) -> Self {
+        Self {
+            request: q.request,
+            italic_keyword: q.italic_keyword,
+            synthesize_weight: q.synthesize_weight,
+            synthesize_style: q.synthesize_style,
+            optical_sizing: q.optical_sizing,
+            font_size_bits: q.font_size.to_bits(),
+            variations: q
+                .variations
+                .iter()
+                .map(|&(t, v)| (t, v.to_bits()))
+                .collect(),
+            legacy_weight: q.legacy_weight,
+        }
+    }
 }
 
 /// 字体匹配的结果缓存，挂在 [`FontRegistry`] 上，跨 `bind_styles` 调用保留。
@@ -926,7 +989,7 @@ fn equivalent_to_legacy(font: &LoadedFont, instance: &FontInstance, legacy_weigh
 pub(super) struct FontBindings {
     /// `(规范化族名, 匹配输入)` → 实例族键；`None` 表示与旧行为等价、沿用原族名。
     /// 命中时连分组与实例求值都省掉。
-    by_query: BTreeMap<String, Option<String>>,
+    by_query: std::collections::HashMap<(String, FontQueryKey), Option<String>>,
     /// 实例内容签名 → 实例族键：不同输入得到同样的实例时只登记一次。
     by_instance: BTreeMap<String, String>,
 }
@@ -949,16 +1012,18 @@ impl FontRegistry {
     /// 为一个族名求出匹配后的实例族键；实例与旧行为等价时返回 `None`（沿用原族名）。
     /// 结果缓存在注册表上（[`FontBindings`]），同样的输入与同样的实例都只求、只登记一次。
     pub fn bind_family(&mut self, family: &str, query: &FontQuery) -> Option<String> {
-        let normalized = normalize_family(family);
-        if normalized.contains('\u{1}') {
+        if family.contains('\u{1}') {
             return None;
         }
-        let query_key = format!("{normalized}\u{1}{query:?}");
-        if let Some(hit) = self.bindings.by_query.get(&query_key) {
+        self.lookup_faces(family)?;
+        let normalized = normalize_family(family);
+        let qk = FontQueryKey::from_query(query);
+        let cache_key = (normalized, qk);
+        if let Some(hit) = self.bindings.by_query.get(&cache_key) {
             return hit.clone();
         }
-        let bound = self.bind_family_uncached(family, &normalized, query);
-        self.bindings.by_query.insert(query_key, bound.clone());
+        let bound = self.bind_family_uncached(family, &cache_key.0, query);
+        self.bindings.by_query.insert(cache_key, bound.clone());
         bound
     }
 

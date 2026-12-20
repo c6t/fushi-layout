@@ -634,6 +634,15 @@ fn primitive_device_bounds(
                 || tables.cbdt.is_some()
                 || tables.sbix.is_some()
                 || tables.ebdt.is_some();
+            let is_tricky = skrifa::FontRef::from_index(&loaded.data, loaded.face_index)
+                .ok()
+                .is_some_and(|f| {
+                    use skrifa::MetadataProvider;
+                    f.outline_glyphs().require_interpreter()
+                });
+            let variable = face.is_variable();
+            let upright_vertical_run =
+                glyphs.iter().all(|g| g.x_advance == 0.) && glyphs.iter().any(|g| g.y_advance < 0.);
             let em_fallback = font_size.abs() * 2.;
             let [a, b, c, d] = *linear;
             for glyph in glyphs {
@@ -647,14 +656,22 @@ fn primitive_device_bounds(
                 let mut ly0 = f64::from(bb.y_min) * scale;
                 let mut lx1 = f64::from(bb.x_max) * scale;
                 let mut ly1 = f64::from(bb.y_max) * scale;
-                if glyph_bb.is_none() || color_or_bitmap {
-                    lx0 = lx0.min(-em_fallback);
-                    ly0 = ly0.min(-em_fallback);
-                    lx1 = lx1.max(em_fallback);
-                    ly1 = ly1.max(em_fallback);
+                if glyph_bb.is_none() || color_or_bitmap || variable || is_tricky {
+                    // 可变字体、特殊字节码字体与彩色/位图字形的实际墨迹可能超出默认轮廓 bbox，
+                    // 并入整字体全局包围盒并按字号及实际前进量保守外扩，避免子画布裁边。
+                    let gx0 = f64::from(global.x_min) * scale;
+                    let gy0 = f64::from(global.y_min) * scale;
+                    let gx1 = f64::from(global.x_max) * scale;
+                    let gy1 = f64::from(global.y_max) * scale;
+                    let adv_pad = glyph.x_advance.abs().max(glyph.y_advance.abs());
+                    let fallback = em_fallback.max(adv_pad * 1.5);
+                    lx0 = lx0.min(gx0).min(-fallback);
+                    ly0 = ly0.min(gy0).min(-fallback);
+                    lx1 = lx1.max(gx1).max(fallback);
+                    ly1 = ly1.max(gy1).max(fallback);
                 }
-                if glyph.y_advance < 0. {
-                    // 竖排直立字形的顶边修正（glyph_mask::ink_shift_from_top）。
+                if upright_vertical_run || glyph.y_advance < 0. {
+                    // 竖排直立字形及同段组合标记的顶边修正（glyph_mask::ink_shift_from_top）。
                     ly0 -= em_fallback;
                     ly1 += em_fallback;
                 }
@@ -847,16 +864,64 @@ pub(crate) fn render(
         return Err(format!("不可分配的画布尺寸 {w}×{h}"));
     }
     let blank = || Pixmap::new(w, h).ok_or("创建画布失败");
-    let mut surface = blank()?;
-    if let Some(color) = background {
-        surface.fill(color);
-    }
+    // 首条命令若是覆盖整幅画布的实色无圆角矩形，直接合并为一次画布初始化，省去全屏白底
+    // 再整屏覆写的双倍 8.3 MB 写入。
+    let full_opaque_first = (origin == [0, 0])
+        .then(|| {
+            if let Some(Command::Box {
+                rect: r,
+                radii,
+                widths: None,
+                color,
+                bleed: None,
+                transformed: false,
+                source: None,
+            }) = commands.first()
+            {
+                if color[3] == 255
+                    && *radii == [[0.0; 2]; 4]
+                    && r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.x * dpr <= 0.0
+                    && r.y * dpr <= 0.0
+                    && (r.x + r.width) * dpr >= f64::from(w)
+                    && (r.y + r.height) * dpr >= f64::from(h)
+                {
+                    return Some(*color);
+                }
+            }
+            None
+        })
+        .flatten();
+    let (mut surface, mut skip_to) = if let Some(rgba) = full_opaque_first {
+        let pm = if rgba == [255, 255, 255, 255] {
+            let size = tiny_skia::IntSize::from_wh(w, h).ok_or("创建画布失败")?;
+            Pixmap::from_vec(vec![255u8; (pixels * 4) as usize], size).ok_or("创建画布失败")?
+        } else {
+            let mut pm = blank()?;
+            pm.fill(Color::from_rgba8(rgba[0], rgba[1], rgba[2], 255));
+            pm
+        };
+        (pm, 1)
+    } else if background == Some(Color::WHITE) {
+        let size = tiny_skia::IntSize::from_wh(w, h).ok_or("创建画布失败")?;
+        let pm =
+            Pixmap::from_vec(vec![255u8; (pixels * 4) as usize], size).ok_or("创建画布失败")?;
+        (pm, 0)
+    } else {
+        let mut pm = blank()?;
+        if let Some(color) = background {
+            pm.fill(color);
+        }
+        (pm, 0)
+    };
     let mut stack: Vec<Entry> = Vec::new();
     let mut space = Space::IDENTITY;
     // Skia 只在不透明、未进入透明图层的画布上出 LCD 文字；合成层的透明画布不算。
     let opaque_canvas = background.is_some_and(|c| c.is_opaque());
     let faces = target.faces;
-    let mut skip_to = 0;
     // 默认精确度量后端启用出版级 sRGB 线性光灰阶渲染；归档浏览器对照后端保持 Linux LCD 路径。
     let platform = match crate::glyph_metrics::backend() {
         crate::glyph_metrics::GlyphMetricsBackend::Exact => glyph_mask::Platform::Publication,
@@ -1125,6 +1190,29 @@ pub(crate) fn render(
                 transformed,
                 source: None,
             } => {
+                // 简单轴对齐盒完全落在当前画布之外时直接跳过，避免无用路径构造与光栅裁剪。
+                if xf.is_identity()
+                    && !*transformed
+                    && bleed.is_none()
+                    && r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.width >= 0.0
+                    && r.height >= 0.0
+                {
+                    let ox = f64::from(origin[0]);
+                    let oy = f64::from(origin[1]);
+                    let sw = f64::from(surface.width());
+                    let sh = f64::from(surface.height());
+                    if (r.x + r.width) * dpr <= ox - 2.0
+                        || r.x * dpr >= ox + sw + 2.0
+                        || (r.y + r.height) * dpr <= oy - 2.0
+                        || r.y * dpr >= oy + sh + 2.0
+                    {
+                        continue;
+                    }
+                }
                 // Blink 的背景（BoxPainterBase）与边框（BoxBorderPainter）是两次独立绘制，
                 // 各自经 Skia 扫描器与下层做 source-over，不合并成一次覆盖。
                 // 渗色规避由 frame 端按 ComputeBleedAvoidance 写进 `bleed`（轴对齐映射已缩放内缩
@@ -1314,19 +1402,179 @@ pub(crate) fn render(
                 linear,
                 source: None,
             } => {
-                let face = faces
-                    .get(*font)
-                    .and_then(|f| f.rustybuzz_face(*font_weight))
-                    .ok_or("未注册的字体")?;
+                let loaded = *faces.get(*font).ok_or("未注册的字体")?;
                 if color[3] == 0 {
                     continue;
                 }
+                let embolden = target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
+                let paths_storage: Vec<crate::display_list::PositionedGlyph>;
+                if let Mode::General(xf) = mode {
+                    let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
+                    let upem = f64::from(face.units_per_em());
+                    let scale = (*font_size * dpr / upem) as f32;
+                    let bold_width = embolden.then(|| {
+                        face.units_per_em() as f32
+                            * crate::fonts::font_match::fake_bold_scale(
+                                crate::fonts::cached_font_size(*font_size) as f32,
+                            )
+                    });
+                    let embolden_glyph =
+                        |surface: &mut Pixmap, gid: GlyphId, transform: Transform| {
+                            if let Some(stroke_width) = bold_width {
+                                let mut outline = StrokeOutline::default();
+                                face.outline_glyph(gid, &mut outline);
+                                if let Some(path) = outline.0.finish() {
+                                    stroke_glyph_path(
+                                        surface,
+                                        origin,
+                                        &path,
+                                        *color,
+                                        stroke_width,
+                                        transform,
+                                    );
+                                }
+                            }
+                        };
+                    let [a, b, c, d] = linear.map(|k| k as f32 * scale);
+                    // 带旋转、斜切的矩阵下，字形按 Skia 的规则栅格化：不做 hinting
+                    // （`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting；轮廓本来就未 hinting），
+                    // 设备原点两个轴都量化到四分之一像素相位；字形过大改画路径时不量化。
+                    let full = xf.pre_concat(Transform::from_row(a, b, -c, -d, 0., 0.));
+                    let em = |p: f32, q: f32| {
+                        let (p, q) = (f64::from(p), f64::from(q));
+                        (p * p + q * q).sqrt() * upem
+                    };
+                    let em_matrix_y_down = [
+                        (f64::from(full.sx) * upem) as f32,
+                        (f64::from(full.ky) * upem) as f32,
+                        (-f64::from(full.kx) * upem) as f32,
+                        (-f64::from(full.sy) * upem) as f32,
+                    ];
+                    let tricky_ppem = libm::hypotf(em_matrix_y_down[0], em_matrix_y_down[1])
+                        .max(libm::hypotf(em_matrix_y_down[2], em_matrix_y_down[3]));
+                    let as_path = em(full.sx, full.ky) > transform_raster::GLYPH_PATH_THRESHOLD
+                        || em(full.kx, full.sy) > transform_raster::GLYPH_PATH_THRESHOLD;
+                    for glyph in glyphs {
+                        let gid = GlyphId(glyph.glyph_id);
+                        if gid.0 >= face.number_of_glyphs() {
+                            return Err("字形编号越界".into());
+                        }
+                        let [raw_x, raw_y] = space.device_point(dpr, glyph.x, glyph.y);
+                        let [x, y] = if as_path {
+                            [raw_x, raw_y]
+                        } else {
+                            [
+                                transform_raster::glyph_phase(raw_x),
+                                transform_raster::glyph_phase(raw_y),
+                            ]
+                        };
+                        if glyph_mask::draw_color_or_bitmap_glyph_at(
+                            &mut surface,
+                            origin,
+                            &mut text,
+                            loaded,
+                            *font,
+                            *font_weight,
+                            glyph.glyph_id,
+                            *color,
+                            em_matrix_y_down,
+                            [x, y],
+                        )? {
+                            continue;
+                        }
+                        if let Some(hinted) = glyph_mask::tricky_hinted_outline(
+                            &mut text,
+                            loaded,
+                            *font,
+                            *font_weight,
+                            glyph.glyph_id,
+                            tricky_ppem,
+                        ) {
+                            if let Some(path) = hinted {
+                                let rem = em_matrix_y_down.map(|v| v / tricky_ppem);
+                                let ts = Transform::from_row(
+                                    rem[0], rem[1], rem[2], rem[3], x as f32, y as f32,
+                                );
+                                let (sw, sh) = (surface.width(), surface.height());
+                                fl_aaa::fill_path_rgba_at(
+                                    surface.data_mut(),
+                                    origin,
+                                    sw,
+                                    sh,
+                                    &fl_aaa::Path::from_tiny(&path),
+                                    fl_aaa::FillType::WINDING,
+                                    ts,
+                                    *color,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                if let Some(stroke_width) = bold_width {
+                                    stroke_glyph_path(
+                                        &mut surface,
+                                        origin,
+                                        &path,
+                                        *color,
+                                        stroke_width * (tricky_ppem / upem as f32),
+                                        ts,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        let mut outline = Outline::default();
+                        face.outline_glyph(gid, &mut outline);
+                        let transform = Transform::from_row(
+                            full.sx, full.ky, full.kx, full.sy, x as f32, y as f32,
+                        );
+                        let (sw, sh) = (surface.width(), surface.height());
+                        fl_aaa::fill_path_rgba_at(
+                            surface.data_mut(),
+                            origin,
+                            sw,
+                            sh,
+                            &outline.0,
+                            fl_aaa::FillType::WINDING,
+                            transform,
+                            *color,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        embolden_glyph(&mut surface, gid, transform);
+                    }
+                    continue;
+                }
+                // 参考端 Chrome Linux 经 Skia 的 Fontations 后端出字形蒙版；能覆盖的字体与变换都按同一管线绘制。
+                // 延迟到轮廓回退时再解析 `rustybuzz::Face`，避免每条 GlyphRun 重复解析数 MB 字体表。
+                let run = glyph_mask::Run {
+                    font: loaded,
+                    font_index: *font,
+                    font_weight: *font_weight,
+                    font_size: *font_size,
+                    dpr,
+                    linear: *linear,
+                    glyphs,
+                    color: *color,
+                    opaque_target: opaque_canvas
+                        && !stack.iter().any(|e| matches!(e, Entry::Layer(..))),
+                };
+                // 字形蒙版管线不做合成粗体，加粗的字形改走轮廓（彩色/位图字形在下方仍走彩色/位图管线）。
+                let outcome = if embolden {
+                    glyph_mask::Outcome::Unsupported
+                } else {
+                    glyph_mask::draw_at(&mut surface, origin, &mut text, &run)?
+                };
+                let outlines = match outcome {
+                    glyph_mask::Outcome::Drawn => continue,
+                    glyph_mask::Outcome::Unsupported => glyphs.as_slice(),
+                    glyph_mask::Outcome::Paths(rest) => {
+                        paths_storage = rest;
+                        paths_storage.as_slice()
+                    }
+                };
+                let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
                 let upem = f64::from(face.units_per_em());
                 let scale = (*font_size * dpr / upem) as f32;
                 // 合成粗体：Skia 在只含字号的字形空间里描边并填充（`kStrokeAndFill_Style`），
                 // 描边宽度 = 字号 × fake_bold_scale(字号)；换算到字体单位即 upem × 比例。
                 // 之后再施加切变、压缩与 DPR，所以描边放在轮廓的局部坐标中，与填充同一变换。
-                let embolden = target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
                 let bold_width = embolden.then(|| {
                     face.units_per_em() as f32
                         * crate::fonts::font_match::fake_bold_scale(crate::fonts::cached_font_size(
@@ -1352,86 +1600,74 @@ pub(crate) fn render(
                     }
                 };
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
-                if let Mode::General(xf) = mode {
-                    // 带旋转、斜切的矩阵下，字形按 Skia 的规则栅格化：不做 hinting
-                    // （`SkScalerContext_FreeType` 对非轴对齐矩阵关闭 hinting；轮廓本来就未 hinting），
-                    // 设备原点两个轴都量化到四分之一像素相位；字形过大改画路径时不量化。
-                    let full = xf.pre_concat(Transform::from_row(a, b, -c, -d, 0., 0.));
-                    let em = |p: f32, q: f32| {
-                        let (p, q) = (f64::from(p), f64::from(q));
-                        (p * p + q * q).sqrt() * upem
-                    };
-                    let as_path = em(full.sx, full.ky) > transform_raster::GLYPH_PATH_THRESHOLD
-                        || em(full.kx, full.sy) > transform_raster::GLYPH_PATH_THRESHOLD;
-                    for glyph in glyphs {
-                        let gid = GlyphId(glyph.glyph_id);
-                        if gid.0 >= face.number_of_glyphs() {
-                            return Err("字形编号越界".into());
-                        }
-                        let mut outline = Outline::default();
-                        face.outline_glyph(gid, &mut outline);
-                        let [x, y] = space.device_point(dpr, glyph.x, glyph.y);
-                        let [x, y] = if as_path {
-                            [x, y]
-                        } else {
-                            [
-                                transform_raster::glyph_phase(x),
-                                transform_raster::glyph_phase(y),
-                            ]
-                        };
-                        let transform = Transform::from_row(
-                            full.sx, full.ky, full.kx, full.sy, x as f32, y as f32,
-                        );
-                        let (sw, sh) = (surface.width(), surface.height());
-                        fl_aaa::fill_path_rgba_at(
-                            surface.data_mut(),
-                            origin,
-                            sw,
-                            sh,
-                            &outline.0,
-                            fl_aaa::FillType::WINDING,
-                            transform,
-                            *color,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        embolden_glyph(&mut surface, gid, transform);
-                    }
-                    continue;
-                }
-                // 参考端 Chrome Linux 经 Skia 的 Fontations 后端出字形蒙版；能覆盖的字体与变换都按同一管线绘制。
-                let run = glyph_mask::Run {
-                    font: faces[*font],
-                    font_index: *font,
-                    font_weight: *font_weight,
-                    font_size: *font_size,
-                    dpr,
-                    linear: *linear,
-                    glyphs,
-                    color: *color,
-                    opaque_target: opaque_canvas
-                        && !stack.iter().any(|e| matches!(e, Entry::Layer(..))),
-                };
-                // 字形蒙版管线不做合成粗体，加粗的字形改走轮廓。
-                let outcome = if embolden {
-                    glyph_mask::Outcome::Unsupported
-                } else {
-                    glyph_mask::draw_at(&mut surface, origin, &mut text, &run)?
-                };
-                let outlines = match &outcome {
-                    glyph_mask::Outcome::Drawn => continue,
-                    glyph_mask::Outcome::Unsupported => glyphs.as_slice(),
-                    glyph_mask::Outcome::Paths(rest) => rest.as_slice(),
-                };
                 let rounding = glyph_position_rounding(*linear, *font_size * dpr);
+                let em_matrix_y_down = [
+                    (f64::from(a) * upem) as f32,
+                    (f64::from(b) * upem) as f32,
+                    (f64::from(c) * upem) as f32,
+                    (f64::from(d) * upem) as f32,
+                ];
+                let tricky_ppem = libm::hypotf(em_matrix_y_down[0], em_matrix_y_down[1])
+                    .max(libm::hypotf(em_matrix_y_down[2], em_matrix_y_down[3]));
                 for glyph in outlines {
                     let gid = GlyphId(glyph.glyph_id);
                     if gid.0 >= face.number_of_glyphs() {
                         return Err("字形编号越界".into());
                     }
+                    let (x, y) = rounding.apply(glyph.x * dpr, glyph.y * dpr);
+                    if glyph_mask::draw_color_or_bitmap_glyph_at(
+                        &mut surface,
+                        origin,
+                        &mut text,
+                        loaded,
+                        *font,
+                        *font_weight,
+                        glyph.glyph_id,
+                        *color,
+                        em_matrix_y_down,
+                        [f64::from(x), f64::from(y)],
+                    )? {
+                        continue;
+                    }
+                    if let Some(hinted) = glyph_mask::tricky_hinted_outline(
+                        &mut text,
+                        loaded,
+                        *font,
+                        *font_weight,
+                        glyph.glyph_id,
+                        tricky_ppem,
+                    ) {
+                        if let Some(path) = hinted {
+                            let rem = em_matrix_y_down.map(|v| v / tricky_ppem);
+                            let ts = Transform::from_row(rem[0], rem[1], rem[2], rem[3], x, y);
+                            let (sw, sh) = (surface.width(), surface.height());
+                            fl_aaa::fill_path_rgba_at(
+                                surface.data_mut(),
+                                origin,
+                                sw,
+                                sh,
+                                &fl_aaa::Path::from_tiny(&path),
+                                fl_aaa::FillType::WINDING,
+                                ts,
+                                *color,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if let Some(stroke_width) = bold_width {
+                                stroke_glyph_path(
+                                    &mut surface,
+                                    origin,
+                                    &path,
+                                    *color,
+                                    stroke_width * (tricky_ppem / upem as f32),
+                                    ts,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     let mut outline = Outline::default();
                     face.outline_glyph(gid, &mut outline);
                     let path = outline.0;
-                    let (x, y) = rounding.apply(glyph.x * dpr, glyph.y * dpr);
                     let transform = Transform::from_row(a, b, -c, -d, x, y);
                     let (sw, sh) = (surface.width(), surface.height());
                     fl_aaa::fill_path_rgba_at(
@@ -1466,9 +1702,9 @@ pub(crate) fn render(
                 if color[3] == 0 || *width <= 0. || *font_size <= 0. {
                     continue;
                 }
-                let face = faces
-                    .get(*font)
-                    .and_then(|f| f.rustybuzz_face(*font_weight))
+                let loaded_font = *faces.get(*font).ok_or("未注册的字体")?;
+                let face = loaded_font
+                    .rustybuzz_face(*font_weight)
                     .ok_or("未注册的字体")?;
                 let upem = f64::from(face.units_per_em());
                 let scale = (*font_size * dpr / upem) as f32;
@@ -1476,10 +1712,44 @@ pub(crate) fn render(
                 let stroke_width = (*width * upem / *font_size) as f32;
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 let device = space.device(dpr);
+                let full_linear = device.pre_concat(Transform::from_row(a, b, -c, -d, 0., 0.));
+                let em_matrix_y_down = [
+                    (f64::from(full_linear.sx) * upem) as f32,
+                    (f64::from(full_linear.ky) * upem) as f32,
+                    (-f64::from(full_linear.kx) * upem) as f32,
+                    (-f64::from(full_linear.sy) * upem) as f32,
+                ];
+                let tricky_ppem = libm::hypotf(em_matrix_y_down[0], em_matrix_y_down[1])
+                    .max(libm::hypotf(em_matrix_y_down[2], em_matrix_y_down[3]));
                 for glyph in glyphs {
                     let gid = GlyphId(glyph.glyph_id);
                     if gid.0 >= face.number_of_glyphs() {
                         return Err("字形编号越界".into());
+                    }
+                    if let Some(hinted) = glyph_mask::tricky_hinted_outline(
+                        &mut text,
+                        loaded_font,
+                        *font,
+                        *font_weight,
+                        glyph.glyph_id,
+                        tricky_ppem,
+                    ) {
+                        if let Some(path) = hinted {
+                            let rem = em_matrix_y_down.map(|v| v / tricky_ppem);
+                            let [dx, dy] = space.device_point(dpr, glyph.x, glyph.y);
+                            let ts = Transform::from_row(
+                                rem[0], rem[1], rem[2], rem[3], dx as f32, dy as f32,
+                            );
+                            stroke_glyph_path(
+                                &mut surface,
+                                origin,
+                                &path,
+                                *color,
+                                stroke_width * (tricky_ppem / upem as f32),
+                                ts,
+                            );
+                        }
+                        continue;
                     }
                     let mut outline = StrokeOutline::default();
                     face.outline_glyph(gid, &mut outline);

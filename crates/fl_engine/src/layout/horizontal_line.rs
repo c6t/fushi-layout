@@ -101,14 +101,7 @@ impl<'a> LayoutContext<'a> {
             total_advance: f64,
         }
 
-        let compress_end = self.end_trim(
-            line_items,
-            para,
-            Some(self.measure_line_inline_size_at(line_items, false, para, trim_start)),
-            max_width,
-            false,
-            trim_start,
-        );
+        let compress_end = self.end_trim(line_items, para, None, max_width, false, trim_start);
         // 制表符前进量随行内位置变化，整行一趟求齐。
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);
         let mut pieces: Vec<(bool, bool, PlacedVisualPiece)> = Vec::new();
@@ -120,7 +113,7 @@ impl<'a> LayoutContext<'a> {
             // 文本项按样式/字体分段；原子盒与 `<br>` 各自成段（逻辑顺序）。
             let mut run_pieces: Vec<PlacedVisualPiece> = Vec::new();
             let mut text_group: Vec<usize> = Vec::new();
-            let flush_text = |ctx: &mut Self,
+            let flush_text = |ctx: &Self,
                               group: &mut Vec<usize>,
                               out: &mut Vec<PlacedVisualPiece>| {
                 if group.is_empty() {
@@ -129,13 +122,13 @@ impl<'a> LayoutContext<'a> {
                 let subruns = ctx.split_indexed_style_font_runs(line_items, group, false);
                 group.clear();
                 for sub in subruns {
-                    let style = ctx.style(sub.owner_elem).clone();
+                    let style = ctx.style(sub.owner_elem);
                     let Some(font) = ctx.fonts.get(&sub.font_family) else {
                         continue;
                     };
                     let lang = ctx.dom.effective_lang(sub.owner_elem);
                     let effective_font_size =
-                        ctx.subrun_effective_font_size(&style, &sub.font_family);
+                        ctx.subrun_effective_font_size(style, &sub.font_family);
                     let first_li = sub.item_indices[0];
                     let last_li = *sub.item_indices.last().expect("非空");
                     let mut feature: Vec<rustybuzz::Feature> = Vec::new();
@@ -152,14 +145,14 @@ impl<'a> LayoutContext<'a> {
                         ));
                     }
                     cjk_spacing_layout::push_kaiming_features(
-                        &style,
+                        style,
                         &sub.text,
                         false,
                         &mut feature,
                     );
                     let (before, after) =
                         line_shape_context(line_items, first_li, last_li + 1, para);
-                    let mut shaped = crate::text::shape_context_run_within(
+                    let mut shaped = crate::text::shape_context_run_within_with_pool(
                         &sub.text,
                         font,
                         ShapeOptions {
@@ -170,18 +163,19 @@ impl<'a> LayoutContext<'a> {
                             lang: lang.as_deref(),
                             letter_spacing: style.letter_spacing,
                             word_spacing: style.word_spacing,
-                            han_kerning: cjk_spacing_layout::should_trim_adjacent_for_style(&style),
+                            han_kerning: cjk_spacing_layout::should_trim_adjacent_for_style(style),
                             prev_char: prev_line_char(line_items, first_li),
                             next_char: next_line_char(line_items, last_li + 1),
                             extra_features: feature.as_slice(),
-                            font: ctx.font_context_for_style(&style),
+                            font: ctx.font_context_for_style(style),
                         },
                         ctx.script_context(&line_items[first_li]),
                         &before,
                         &after,
+                        Some(&ctx.face_pool),
                     );
                     cjk_spacing_layout::apply_kaiming_punctuation(
-                        &style,
+                        style,
                         &sub.text,
                         font,
                         effective_font_size,
@@ -425,6 +419,9 @@ impl<'a> LayoutContext<'a> {
                 })
                 .unwrap_or(0.0)
         };
+        let (hang_start_clear, hang_end_clear) = self.active_hang_clearance.unwrap_or_else(|| {
+            self.compute_hang_clearance(container_id, origin_x, max_width, false)
+        });
         let mut hang_first = 0.0_f64;
         let mut hang_first_idx: Option<usize> = None;
         if hang.first && is_para_start {
@@ -437,7 +434,7 @@ impl<'a> LayoutContext<'a> {
                         .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
                 {
                     let adv = item_advance(0);
-                    if adv > 0.0 {
+                    if adv > 0.0 && adv <= hang_start_clear + 0.5 {
                         hang_first = adv;
                         hang_first_idx = Some(0);
                     }
@@ -454,10 +451,12 @@ impl<'a> LayoutContext<'a> {
             {
                 if let Some(ch) = line_items[last_li].shaped_text.chars().next() {
                     let width_without_first = (line_width - hang_first).max(0.0);
-                    let should_hang = if is_para_end {
-                        hang.last
-                            && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
-                                || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                    let should_hang = if is_para_end
+                        && hang.last
+                        && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                            || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                    {
+                        true
                     } else if hang.force_end {
                         crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
                             || crate::text::cjk_spacing::is_hanging_close_punct(ch)
@@ -468,7 +467,7 @@ impl<'a> LayoutContext<'a> {
                     };
                     if should_hang {
                         let adv = item_advance(last_li);
-                        if adv > 0.0 {
+                        if adv > 0.0 && adv <= hang_end_clear + 0.5 {
                             hang_end = adv;
                             hang_end_idx = Some(last_li);
                         }
@@ -476,6 +475,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        self.last_line_hung_inline = hang_first + hang_end;
         let effective_line_width = (line_width - hang_first - hang_end).max(0.0);
         let body_start = if hang_first_idx == Some(0) { 1 } else { 0 };
         let body_end = hang_end_idx.unwrap_or(line_items.len());
@@ -1466,14 +1466,14 @@ impl<'a> LayoutContext<'a> {
             can_tile: bool,
             band: Option<(f64, f64)>,
         }
-        let style = self.style(owner).clone();
         let lang = self.dom.effective_lang(owner);
+        let style = self.style(owner);
         let tatweel = self
             .fonts
             .get(font_family)
             .filter(|font| font.has_glyph('\u{0640}'))
             .and_then(|font| {
-                let shaped = shape_run(
+                let shaped = crate::text::shape_run_with_pool(
                     "\u{0640}",
                     font,
                     ShapeOptions {
@@ -1488,8 +1488,9 @@ impl<'a> LayoutContext<'a> {
                         prev_char: None,
                         next_char: None,
                         extra_features: &[],
-                        font: crate::font_features::FontContext::new(&style, self.fonts),
+                        font: crate::font_features::FontContext::new(style, self.fonts),
                     },
+                    &self.face_pool,
                 );
                 let g = shaped.glyphs.first()?;
                 if g.glyph_id == 0 || g.x_advance <= 0.5 {
@@ -1585,7 +1586,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         if !tiled_glyphs.is_empty() {
-            let linear = self.glyph_transform(&style, font_family, IDENTITY);
+            let linear = self.glyph_transform(self.style(owner), font_family, IDENTITY);
             self.display_items.push_linear(
                 paint_owner,
                 linear,

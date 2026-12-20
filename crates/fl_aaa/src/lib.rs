@@ -1699,6 +1699,106 @@ struct RawPath {
     lines_only: bool,
 }
 
+impl RawPath {
+    fn translated(&self, dx: f32, dy: f32) -> Self {
+        Self {
+            pts: self
+                .pts
+                .iter()
+                .map(|p| Pt {
+                    x: p.x + dx,
+                    y: p.y + dy,
+                })
+                .collect(),
+            verbs: self.verbs.clone(),
+            weights: self.weights.clone(),
+            bounds: [
+                self.bounds[0] + dx,
+                self.bounds[1] + dy,
+                self.bounds[2] + dx,
+                self.bounds[3] + dy,
+            ],
+            fill: self.fill,
+            convex: self.convex,
+            lines_only: self.lines_only,
+        }
+    }
+}
+
+/// 将局部安全坐标瓦片内的光栅输出平移回原始设备坐标，突破 16 位定点数 ±16383 上限。
+pub(crate) struct ShiftSink<'a> {
+    pub(crate) inner: &'a mut dyn Sink,
+    pub(crate) dx: i32,
+    pub(crate) dy: i32,
+}
+
+impl Sink for ShiftSink<'_> {
+    fn blit_h(&mut self, x: i32, y: i32, width: i32) {
+        self.inner
+            .blit_h(x.wrapping_add(self.dx), y.wrapping_add(self.dy), width);
+    }
+
+    fn blit_anti_h(&mut self, x: i32, y: i32, aa: &[u8]) {
+        self.inner
+            .blit_anti_h(x.wrapping_add(self.dx), y.wrapping_add(self.dy), aa);
+    }
+
+    fn blit_v(&mut self, x: i32, y: i32, height: i32, alpha: u8) {
+        self.inner.blit_v(
+            x.wrapping_add(self.dx),
+            y.wrapping_add(self.dy),
+            height,
+            alpha,
+        );
+    }
+
+    fn blit_rect(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.inner.blit_rect(
+            x.wrapping_add(self.dx),
+            y.wrapping_add(self.dy),
+            width,
+            height,
+        );
+    }
+
+    fn blit_mask(&mut self, mask: &blit::MaskRef, clip: &IRect) {
+        let shifted_mask = blit::MaskRef {
+            buf: mask.buf,
+            left: mask.left.wrapping_add(self.dx),
+            top: mask.top.wrapping_add(self.dy),
+            row_bytes: mask.row_bytes,
+        };
+        let shifted_clip = IRect {
+            l: clip.l.wrapping_add(self.dx),
+            t: clip.t.wrapping_add(self.dy),
+            r: clip.r.wrapping_add(self.dx),
+            b: clip.b.wrapping_add(self.dy),
+        };
+        self.inner.blit_mask(&shifted_mask, &shifted_clip);
+    }
+
+    fn blit_anti_rect(&mut self, x: i32, y: i32, width: i32, height: i32, la: u8, ra: u8) {
+        self.inner.blit_anti_rect(
+            x.wrapping_add(self.dx),
+            y.wrapping_add(self.dy),
+            width,
+            height,
+            la,
+            ra,
+        );
+    }
+
+    fn blit_anti_h2(&mut self, x: i32, y: i32, a0: u8, a1: u8) {
+        self.inner
+            .blit_anti_h2(x.wrapping_add(self.dx), y.wrapping_add(self.dy), a0, a1);
+    }
+
+    fn blit_anti_v2(&mut self, x: i32, y: i32, a0: u8, a1: u8) {
+        self.inner
+            .blit_anti_v2(x.wrapping_add(self.dx), y.wrapping_add(self.dy), a0, a1);
+    }
+}
+
 /// `SkMatrix::rectStaysRect`（无透视的仿射矩阵）。
 fn rect_stays_rect(ts: &Transform) -> bool {
     if ts.kx == 0. && ts.ky == 0. {
@@ -4310,6 +4410,40 @@ fn anti_fill_path(raw: &RawPath, orig_clip: IRect, sink: &mut dyn Sink, force_rl
             None => return,
         }
     };
+    const SCAN_LIMIT: i32 = 32767 >> 1;
+    if clipped_ir.l < -SCAN_LIMIT
+        || clipped_ir.r > SCAN_LIMIT
+        || clipped_ir.t < -SCAN_LIMIT
+        || clipped_ir.b > SCAN_LIMIT
+    {
+        // 超出 16 位定点扫描器上限（±16383）时按局部安全瓦片平移后逐块抗锯齿光栅化，
+        // 防止长页面/高 DPR 画布上的轮廓文字与圆角裁剪被静默丢弃。
+        const TILE: i32 = 8000;
+        let mut ty0 = clipped_ir.t;
+        while ty0 < clipped_ir.b {
+            let ty1 = ty0.saturating_add(TILE).min(clipped_ir.b);
+            let mut tx0 = clipped_ir.l;
+            while tx0 < clipped_ir.r {
+                let tx1 = tx0.saturating_add(TILE).min(clipped_ir.r);
+                let shifted = raw.translated(-(tx0 as f32), -(ty0 as f32));
+                let local_clip = IRect {
+                    l: 0,
+                    t: 0,
+                    r: tx1 - tx0,
+                    b: ty1 - ty0,
+                };
+                let mut shift_sink = ShiftSink {
+                    inner: sink,
+                    dx: tx0,
+                    dy: ty0,
+                };
+                anti_fill_path(&shifted, local_clip, &mut shift_sink, force_rle);
+                tx0 = tx1;
+            }
+            ty0 = ty1;
+        }
+        return;
+    }
     if overflows_short_shift(clipped_ir.l)
         || overflows_short_shift(clipped_ir.r)
         || overflows_short_shift(clipped_ir.t)
@@ -4949,5 +5083,54 @@ mod tests {
         ring.add_rrect(&RRect::new([4., 2., 16., 8.], [[1.; 2]; 4]), 6);
         let raw = RawPath::new(&ring, Transform::from_scale(1.5, 1.5), FillType::EVEN_ODD).unwrap();
         assert!(!raw.convex);
+    }
+
+    #[test]
+    fn past_16383_device_px_fill_and_clip_render_accurately() {
+        // y > 16383 设备像素（如 6000 CSS px @ DPR 3 = 18000）：轮廓填充、子画布偏移填充、
+        // 圆角裁剪覆盖率与非 AA 扫描都必须正常出墨，不能被 ±16383 限制静默抹除。
+        let oy = 20_000_i32;
+        let rect = Path::rect([4., (oy + 4) as f32, 24., (oy + 24) as f32]);
+        let mut pm = rgba(32, 32);
+        fill_path_rgba_at(
+            pm.data_mut(),
+            [0, oy],
+            32,
+            32,
+            &rect,
+            FillType::WINDING,
+            Transform::identity(),
+            [200, 10, 20, 255],
+        )
+        .unwrap();
+        // 中心像素 (12, 12) 不透明，外部像素 (0, 0) 透明。
+        assert_eq!(pm.data()[(12 * 32 + 12) * 4 + 3], 255);
+        assert_eq!(pm.data()[3], 0);
+
+        // 圆角裁剪跨越 y = 0..17000：16383 以上的底部区域覆盖率必须非零。
+        let tall_h = 17_000_u32;
+        let rr = RRect::new([2., 2., 30., (tall_h - 2) as f32], [[4., 4.]; 4]);
+        let cov = clip_coverage(
+            &Path::rrect(&rr),
+            Transform::identity(),
+            FillType::WINDING,
+            32,
+            tall_h,
+        );
+        assert_eq!(cov[16_900 * 32 + 16], 255);
+        assert_eq!(cov[16_900 * 32], 0);
+
+        // 非 AA 扫描器同样能画到 y >= 16383 的子裁剪范围。
+        let raw = RawPath::new(&rect, Transform::identity(), FillType::WINDING).unwrap();
+        let clip = IRect {
+            l: 0,
+            t: oy,
+            r: 32,
+            b: oy + 32,
+        };
+        let mut dev = Device::new(clip);
+        scan::fill_path(&raw, clip, &mut dev);
+        assert_eq!(dev.px[12 * 32 + 12], 255);
+        assert_eq!(dev.px[0], 0);
     }
 }

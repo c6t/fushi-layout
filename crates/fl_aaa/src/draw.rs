@@ -159,9 +159,9 @@ pub(super) fn map_rect(ts: &Transform, r: [f32; 4]) -> [f32; 4] {
     b
 }
 
-/// 设备上的光栅裁剪（`SkRasterClip`）。`mask` 为 `[ox..ox+w, oy..oy+h)` 范围内 `w × h` 的
-/// 覆盖率，`None` 表示裁剪恰为 `bounds` 这个矩形（内部全为 0xFF）。`bw` 区分 `fBW`（区域）与
-/// `fAA`（覆盖率）两种表示。
+/// 设备上的光栅裁剪（`SkRasterClip`）。`mask` 仅覆盖当前紧包围盒 `bounds`
+/// （大小为 `bounds.width() × bounds.height()`），`None` 表示 `bounds` 内部全为 0xFF。
+/// `bw` 区分 `fBW`（区域）与 `fAA`（覆盖率）两种表示。
 #[derive(Clone, Debug)]
 pub struct RasterClip {
     ox: i32,
@@ -208,6 +208,17 @@ impl RasterClip {
         self.bw
     }
 
+    /// 当前裁剪的设备整数紧包围盒。
+    pub fn bounds(&self) -> IRect {
+        self.bounds
+    }
+
+    /// 紧包围盒 `bounds()` 内的逐像素覆盖率切片（行优先，行宽 `bounds.width()`）；
+    /// `None` 表示 `bounds()` 内处处为 `0xFF`。
+    pub fn mask_slice(&self) -> Option<&[u8]> {
+        self.mask.as_deref()
+    }
+
     /// 整幅覆盖率；裁剪恰为整个设备时为 `None`，裁剪为空时为全零。
     pub fn coverage(&self) -> Option<Vec<u8>> {
         if self.mask.is_none() && self.bounds == self.device_rect() {
@@ -219,11 +230,24 @@ impl RasterClip {
         Some(self.expanded())
     }
 
+    fn clear(&mut self) {
+        self.bounds = IRect {
+            l: self.ox,
+            t: self.oy,
+            r: self.ox,
+            b: self.oy,
+        };
+        self.mask = None;
+    }
+
     /// `SkRasterClip::quickContains(SkIRect)`：矩形非空、在裁剪包围盒内且处处 0xFF。
     fn quick_contains(&self, r: IRect) -> bool {
         let c = &self.bounds;
         if !(r.l < r.r && r.t < r.b) || r.l < c.l || r.t < c.t || r.r > c.r || r.b > c.b {
             return false;
+        }
+        if self.mask.is_none() {
+            return true;
         }
         (r.t..r.b).all(|y| (r.l..r.r).all(|x| self.at(x, y) == 0xFF))
     }
@@ -260,84 +284,109 @@ impl RasterClip {
     }
 
     /// 像素 (x, y) 的裁剪覆盖率。
+    #[inline]
     fn at(&self, x: i32, y: i32) -> u8 {
         if x < self.bounds.l || x >= self.bounds.r || y < self.bounds.t || y >= self.bounds.b {
             return 0;
         }
         match &self.mask {
             None => 0xFF,
-            Some(m) => m[(y - self.oy) as usize * self.w as usize + (x - self.ox) as usize],
+            Some(m) => {
+                let bw = self.bounds.width() as usize;
+                m[(y - self.bounds.t) as usize * bw + (x - self.bounds.l) as usize]
+            }
         }
     }
 
-    /// 当前裁剪展开成缓冲范围的掩码。
-    fn expanded(&self) -> Vec<u8> {
+    /// 仅覆盖 `self.bounds` 的掩码副本。
+    fn bounded_mask(&self) -> Vec<u8> {
         if let Some(m) = &self.mask {
             return m.clone();
         }
-        let mut m = vec![0_u8; self.w.max(0) as usize * self.h.max(0) as usize];
-        for y in self.bounds.t..self.bounds.b {
-            let row = (y - self.oy) as usize * self.w as usize;
-            for x in self.bounds.l..self.bounds.r {
-                m[row + (x - self.ox) as usize] = 0xFF;
-            }
-        }
-        m
+        let bw = self.bounds.width().max(0) as usize;
+        let bh = self.bounds.height().max(0) as usize;
+        vec![0xFF; bw * bh]
     }
 
-    /// 以新掩码更新：重算紧包围盒（`trimBounds` / 区域包围盒），整块 0xFF 的矩形退回
-    /// 无掩码表示；AA 表示下这正是 `updateCacheAndReturnNonEmpty` 的退回 BW。
-    fn set_mask(&mut self, m: Vec<u8>, detect_aa_rect: bool) {
-        let (ox, oy, w, h) = (self.ox, self.oy, self.w, self.h);
+    /// 当前裁剪展开成整个设备缓冲范围的掩码。
+    fn expanded(&self) -> Vec<u8> {
+        let mut out = vec![0_u8; self.w.max(0) as usize * self.h.max(0) as usize];
+        let b = self.bounds;
+        if b.is_empty() {
+            return out;
+        }
+        let dw = self.w as usize;
+        let bw = b.width() as usize;
+        match &self.mask {
+            None => {
+                for y in b.t..b.b {
+                    let dst = (y - self.oy) as usize * dw + (b.l - self.ox) as usize;
+                    out[dst..dst + bw].fill(0xFF);
+                }
+            }
+            Some(m) => {
+                for y in b.t..b.b {
+                    let dst = (y - self.oy) as usize * dw + (b.l - self.ox) as usize;
+                    let src = (y - b.t) as usize * bw;
+                    out[dst..dst + bw].copy_from_slice(&m[src..src + bw]);
+                }
+            }
+        }
+        out
+    }
+
+    /// 以仅覆盖 `domain` 的新掩码更新：重算紧包围盒（`trimBounds` / 区域包围盒），
+    /// 整块 0xFF 的矩形退回无掩码表示；AA 表示下这正是 `updateCacheAndReturnNonEmpty` 的退回 BW。
+    fn set_mask_bounded(&mut self, domain: IRect, m: Vec<u8>, detect_aa_rect: bool) {
+        if domain.is_empty() || m.is_empty() {
+            self.clear();
+            return;
+        }
+        let dw = domain.width() as usize;
+        let dh = domain.height() as usize;
         let mut b = IRect {
             l: i32::MAX,
             t: i32::MAX,
             r: i32::MIN,
             b: i32::MIN,
         };
-        let max_lx = ox.saturating_add(w).saturating_sub(ox).max(0) as usize;
-        let max_ly = oy.saturating_add(h).saturating_sub(oy).max(0);
-        for ly in 0..max_ly {
-            let row_start = ly as usize * w as usize;
-            let row = &m[row_start..row_start + max_lx];
-            for (lx, &v) in row.iter().enumerate() {
-                if v != 0 {
-                    let x = ox + lx as i32;
-                    let y = oy + ly;
-                    b.l = b.l.min(x);
-                    b.r = b.r.max(x + 1);
-                    b.t = b.t.min(y);
-                    b.b = b.b.max(y + 1);
-                }
-            }
+        for ly in 0..dh {
+            let row = &m[ly * dw..(ly + 1) * dw];
+            let Some(first) = row.iter().position(|&v| v != 0) else {
+                continue;
+            };
+            let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
+            let y = domain.t + ly as i32;
+            b.l = b.l.min(domain.l + first as i32);
+            b.r = b.r.max(domain.l + last as i32 + 1);
+            b.t = b.t.min(y);
+            b.b = b.b.max(y + 1);
         }
         if b.l > b.r {
-            self.bounds = IRect {
-                l: ox,
-                t: oy,
-                r: ox,
-                b: oy,
-            };
-            self.mask = None;
-            // 空裁剪：`computeIsEmpty`，表示无关紧要。
+            self.clear();
             return;
         }
-        let mut full = true;
-        'outer: for y in b.t..b.b {
-            let row = (y - oy) as usize * w as usize;
-            for x in b.l..b.r {
-                if m[row + (x - ox) as usize] != 0xFF {
-                    full = false;
-                    break 'outer;
-                }
-            }
-        }
+        let bw = b.width() as usize;
+        let bh = b.height() as usize;
+        let x_off = (b.l - domain.l) as usize;
+        let y_off = (b.t - domain.t) as usize;
+        let full = (0..bh).all(|ly| {
+            let start = (y_off + ly) * dw + x_off;
+            m[start..start + bw].iter().all(|&v| v == 0xFF)
+        });
         self.bounds = b;
         if full && (self.bw || detect_aa_rect) {
             self.mask = None;
             self.bw = true;
-        } else {
+        } else if b == domain {
             self.mask = Some(m);
+        } else {
+            let mut compact = Vec::with_capacity(bw * bh);
+            for ly in 0..bh {
+                let start = (y_off + ly) * dw + x_off;
+                compact.extend_from_slice(&m[start..start + bw]);
+            }
+            self.mask = Some(compact);
         }
     }
 
@@ -346,37 +395,76 @@ impl RasterClip {
         self.bw = false;
     }
 
-    /// 两个裁剪逐像素合并（`SkRegion::op` / `SkAAClip::op`）。
-    fn op_mask(&mut self, other: &[u8], other_bw: bool, op: ClipOp) {
+    /// 两个紧包围掩码逐像素合并（`SkRegion::op` / `SkAAClip::op`）。
+    fn op_mask_bounded(&mut self, other_bounds: IRect, other: &[u8], other_bw: bool, op: ClipOp) {
         if self.bw && !other_bw {
             self.convert_to_aa();
         }
-        let mut m = self.expanded();
-        for (a, &b) in m.iter_mut().zip(other) {
-            *a = match op {
-                ClipOp::Intersect => mul_div255_round(u32::from(*a), u32::from(b)),
-                ClipOp::Difference => mul_div255_round(u32::from(*a), 255 - u32::from(b)),
-            };
-        }
-        self.set_mask(m, true);
-    }
-
-    /// 设备整数矩形的 0 / 0xFF 掩码。
-    fn irect_mask(&self, r: IRect) -> Vec<u8> {
-        let mut m = vec![0_u8; self.w.max(0) as usize * self.h.max(0) as usize];
-        if let Some(c) = r.intersect(&self.device_rect()) {
-            for y in c.t..c.b {
-                let row = (y - self.oy) as usize * self.w as usize;
-                for x in c.l..c.r {
-                    m[row + (x - self.ox) as usize] = 0xFF;
+        let ow = other_bounds.width().max(0) as usize;
+        match op {
+            ClipOp::Intersect => {
+                let Some(inter) = self.bounds.intersect(&other_bounds) else {
+                    self.clear();
+                    return;
+                };
+                let iw = inter.width() as usize;
+                let ih = inter.height() as usize;
+                let mut out = vec![0_u8; iw * ih];
+                match &self.mask {
+                    None => {
+                        for ly in 0..ih {
+                            let y = inter.t + ly as i32;
+                            let o_row = (y - other_bounds.t) as usize * ow
+                                + (inter.l - other_bounds.l) as usize;
+                            out[ly * iw..(ly + 1) * iw].copy_from_slice(&other[o_row..o_row + iw]);
+                        }
+                    }
+                    Some(m) => {
+                        let sw = self.bounds.width() as usize;
+                        for ly in 0..ih {
+                            let y = inter.t + ly as i32;
+                            let s_row = (y - self.bounds.t) as usize * sw
+                                + (inter.l - self.bounds.l) as usize;
+                            let o_row = (y - other_bounds.t) as usize * ow
+                                + (inter.l - other_bounds.l) as usize;
+                            let dst = &mut out[ly * iw..(ly + 1) * iw];
+                            for lx in 0..iw {
+                                dst[lx] = mul_div255_round(
+                                    u32::from(m[s_row + lx]),
+                                    u32::from(other[o_row + lx]),
+                                );
+                            }
+                        }
+                    }
                 }
+                self.set_mask_bounded(inter, out, true);
+            }
+            ClipOp::Difference => {
+                let Some(overlap) = self.bounds.intersect(&other_bounds) else {
+                    return;
+                };
+                let dom = self.bounds;
+                let sw = dom.width() as usize;
+                let mut m = self.bounded_mask();
+                let vw = overlap.width() as usize;
+                for y in overlap.t..overlap.b {
+                    let s_row = (y - dom.t) as usize * sw + (overlap.l - dom.l) as usize;
+                    let o_row =
+                        (y - other_bounds.t) as usize * ow + (overlap.l - other_bounds.l) as usize;
+                    for lx in 0..vw {
+                        m[s_row + lx] = mul_div255_round(
+                            u32::from(m[s_row + lx]),
+                            255 - u32::from(other[o_row + lx]),
+                        );
+                    }
+                }
+                self.set_mask_bounded(dom, m, true);
             }
         }
-        m
     }
 
-    /// 设备路径的裁剪掩码：AA 时 `SkAAClip::setPath`（`forceRLE`），否则 `SkRegion::setPath`
-    /// （非 AA 扫描）。`limit` 为当前裁剪包围盒。
+    /// 设备路径的紧包围裁剪掩码：AA 时 `SkAAClip::setPath`（`forceRLE`），否则 `SkRegion::setPath`
+    /// （非 AA 扫描）。只为 `ibounds` 分配掩码缓冲，避免全视口分配。
     fn path_mask(
         &self,
         path: &Path,
@@ -384,26 +472,32 @@ impl RasterClip {
         ts: Transform,
         aa: bool,
         limit: IRect,
-    ) -> Vec<u8> {
-        let device = self.device_rect();
-        let mut cov = blit::Coverage::new(device);
-        if let Some(raw) = RawPath::new(path, ts, fill) {
-            // 反向填充时 `ibounds` 取整个裁剪（`SkAAClip::setPath` / `SkRegion::setPath`）。
-            let ibounds = if fill.inverse {
-                Some(limit).filter(|c| !c.is_empty())
-            } else {
-                round_out(raw.bounds).intersect(&limit)
-            };
-            if let Some(ibounds) = ibounds {
-                cov.bounds = ibounds;
-                if aa {
-                    anti_fill_path(&raw, ibounds, &mut cov, true);
-                } else {
-                    scan::fill_path(&raw, ibounds, &mut cov);
-                }
-            }
+    ) -> (IRect, Vec<u8>) {
+        let empty = IRect {
+            l: self.ox,
+            t: self.oy,
+            r: self.ox,
+            b: self.oy,
+        };
+        let Some(raw) = RawPath::new(path, ts, fill) else {
+            return (empty, Vec::new());
+        };
+        // 反向填充时 `ibounds` 取整个裁剪（`SkAAClip::setPath` / `SkRegion::setPath`）。
+        let ibounds = if fill.inverse {
+            Some(limit).filter(|c| !c.is_empty())
+        } else {
+            round_out(raw.bounds).intersect(&limit)
+        };
+        let Some(ibounds) = ibounds else {
+            return (empty, Vec::new());
+        };
+        let mut cov = blit::Coverage::new(ibounds);
+        if aa {
+            anti_fill_path(&raw, ibounds, &mut cov, true);
+        } else {
+            scan::fill_path(&raw, ibounds, &mut cov);
         }
-        cov.px
+        (ibounds, cov.px)
     }
 
     /// `SkCanvas::clipRect` → `SkRasterClip::op(rect, ctm, op, doAA)`。`rect` 为本地坐标。
@@ -421,6 +515,9 @@ impl RasterClip {
     }
 
     fn op_rect(&mut self, rect: [f32; 4], ts: Transform, op: ClipOp, mut aa: bool) {
+        if self.is_empty() {
+            return;
+        }
         if !is_scale_translate(&ts) {
             self.op_path(&Path::rect(rect), FillType::WINDING, ts, op, aa);
             return;
@@ -437,22 +534,61 @@ impl RasterClip {
                 r: round2int(dev[2]),
                 b: round2int(dev[3]),
             };
-            let m = self.irect_mask(r);
-            let other_bw = self.bw;
-            self.op_mask(&m, other_bw, op);
+            match op {
+                ClipOp::Intersect => {
+                    let Some(inter) = self.bounds.intersect(&r) else {
+                        self.clear();
+                        return;
+                    };
+                    if self.mask.is_none() {
+                        self.bounds = inter;
+                        return;
+                    }
+                    let dom = self.bounds;
+                    let sw = dom.width() as usize;
+                    let iw = inter.width() as usize;
+                    let ih = inter.height() as usize;
+                    let mut sub = Vec::with_capacity(iw * ih);
+                    if let Some(m) = &self.mask {
+                        for y in inter.t..inter.b {
+                            let s_row = (y - dom.t) as usize * sw + (inter.l - dom.l) as usize;
+                            sub.extend_from_slice(&m[s_row..s_row + iw]);
+                        }
+                    }
+                    self.set_mask_bounded(inter, sub, true);
+                }
+                ClipOp::Difference => {
+                    let Some(overlap) = self.bounds.intersect(&r) else {
+                        return;
+                    };
+                    if overlap == self.bounds {
+                        self.clear();
+                        return;
+                    }
+                    let dom = self.bounds;
+                    let sw = dom.width() as usize;
+                    let mut m = self.bounded_mask();
+                    let vw = overlap.width() as usize;
+                    for y in overlap.t..overlap.b {
+                        let s_row = (y - dom.t) as usize * sw + (overlap.l - dom.l) as usize;
+                        m[s_row..s_row + vw].fill(0);
+                    }
+                    self.set_mask_bounded(dom, m, true);
+                }
+            }
             return;
         }
         // `SkAAClip::op(rect, op, true)`：`setPath(SkPath::Rect(rect), …, true)` 后合并。
         self.convert_to_aa();
         let limit = self.bounds;
-        let m = self.path_mask(
+        let (mb, m) = self.path_mask(
             &Path::rect(dev),
             FillType::WINDING,
             Transform::identity(),
             true,
             limit,
         );
-        self.op_mask(&m, false, op);
+        self.op_mask_bounded(mb, &m, false, op);
     }
 
     /// `SkCanvas::clipRRect`：矩形改走 `clipRect`，否则 `SkRasterClip::op(SkPath::RRect(rr))`。
@@ -506,12 +642,12 @@ impl RasterClip {
                 self.convert_to_aa();
             }
             // BW 时 `SkRegion::setPath`（非 AA），否则 `SkAAClip::setPath(devPath, bounds, doAA)`。
-            let m = self.path_mask(path, fill, ts, aa && !self.bw, limit);
-            self.set_mask(m, true);
+            let (mb, m) = self.path_mask(path, fill, ts, aa && !self.bw, limit);
+            self.set_mask_bounded(mb, m, true);
             return;
         }
-        let m = self.path_mask(path, fill, ts, aa, limit);
-        self.op_mask(&m, !aa, op);
+        let (mb, m) = self.path_mask(path, fill, ts, aa, limit);
+        self.op_mask_bounded(mb, &m, !aa, op);
     }
 }
 
@@ -548,24 +684,44 @@ impl Sink for ClipSink<'_> {
                 return;
             }
         }
-        let aa: Vec<u8> = (0..width)
-            .map(|i| self.clip.at(x.wrapping_add(i), y))
-            .collect();
-        self.inner.blit_anti_h(x, y, &aa);
+        let w = width as usize;
+        if w <= 256 {
+            let mut buf = [0_u8; 256];
+            for (i, slot) in buf[..w].iter_mut().enumerate() {
+                *slot = self.clip.at(x.wrapping_add(i as i32), y);
+            }
+            self.inner.blit_anti_h(x, y, &buf[..w]);
+        } else {
+            let aa: Vec<u8> = (0..width)
+                .map(|i| self.clip.at(x.wrapping_add(i), y))
+                .collect();
+            self.inner.blit_anti_h(x, y, &aa);
+        }
     }
 
     fn blit_anti_h(&mut self, x: i32, y: i32, aa: &[u8]) {
-        let merged: Vec<u8> = aa
-            .iter()
-            .enumerate()
-            .map(|(i, &a)| {
-                mul_div255_round(
+        if aa.len() <= 256 {
+            let mut buf = [0_u8; 256];
+            for (i, (&a, slot)) in aa.iter().zip(buf[..aa.len()].iter_mut()).enumerate() {
+                *slot = mul_div255_round(
                     u32::from(a),
                     u32::from(self.clip.at(x.wrapping_add(i as i32), y)),
-                )
-            })
-            .collect();
-        self.inner.blit_anti_h(x, y, &merged);
+                );
+            }
+            self.inner.blit_anti_h(x, y, &buf[..aa.len()]);
+        } else {
+            let merged: Vec<u8> = aa
+                .iter()
+                .enumerate()
+                .map(|(i, &a)| {
+                    mul_div255_round(
+                        u32::from(a),
+                        u32::from(self.clip.at(x.wrapping_add(i as i32), y)),
+                    )
+                })
+                .collect();
+            self.inner.blit_anti_h(x, y, &merged);
+        }
     }
 
     fn blit_v(&mut self, x: i32, y: i32, height: i32, alpha: u8) {

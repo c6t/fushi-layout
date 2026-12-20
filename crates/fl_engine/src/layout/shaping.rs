@@ -313,8 +313,12 @@ impl<'a> LayoutContext<'a> {
         {
             return false;
         }
-        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &last.shaped_text)
-        else {
+        let Some(font) = crate::text::pick_font_for_cluster_with_pool(
+            self.fonts,
+            &style.font_family,
+            &last.shaped_text,
+            Some(&self.face_pool),
+        ) else {
             return false;
         };
         let lang = self.dom.effective_lang(last.owner_elem);
@@ -347,13 +351,14 @@ impl<'a> LayoutContext<'a> {
             1,
             ..,
         )];
-        let compressed = shape_run(
+        let compressed = crate::text::shape_run_with_pool(
             &last.shaped_text,
             font,
             ShapeOptions {
                 extra_features: &features,
                 ..opts
             },
+            &self.face_pool,
         )
         .total_advance as f32;
         let last_edges: f64 = last.edges.iter().map(|e| e.advance).sum();
@@ -466,7 +471,7 @@ impl<'a> LayoutContext<'a> {
             } else {
                 base_features
             };
-            let mut shaped = crate::text::shape_context_run_within(
+            let mut shaped = crate::text::shape_context_run_within_with_pool(
                 text,
                 font,
                 ShapeOptions {
@@ -487,6 +492,7 @@ impl<'a> LayoutContext<'a> {
                 script,
                 before,
                 after,
+                Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
                 style,
@@ -502,6 +508,18 @@ impl<'a> LayoutContext<'a> {
         // 直立文字恒自上而下整形，与双向层级无关；侧转文字与横排一样按层级方向整形
         // （竖排列排布时按视觉段整形，见 `place_vertical_text_slice`）。
         if shape_vert {
+            return shape(
+                &sub.text,
+                false,
+                prev_char,
+                next_char,
+                context.0,
+                context.1,
+                start_feature.as_slice(),
+            );
+        }
+        // 横排纯 LTR 文本免去 `bidi_visual_runs` 分配与 UAX #9 扫描。
+        if !base_rtl && crate::text::is_pure_ltr_text(&sub.text) {
             return shape(
                 &sub.text,
                 false,
@@ -590,6 +608,45 @@ impl<'a> LayoutContext<'a> {
             }
         }
         let subruns = self.split_indexed_style_font_runs(items, &indices, vertical);
+        self.shape_ruby_subruns(items, subruns, vertical, false, out)
+    }
+
+    pub(super) fn shape_ruby_run_with_trim(
+        &self,
+        items: &[InlineItem],
+        vertical: bool,
+        trim_start: bool,
+    ) -> RubyRun {
+        let mut out = RubyRun {
+            advances: vec![0.0; items.len()],
+            ..Default::default()
+        };
+        if items.is_empty() {
+            return out;
+        }
+        let mut indices: Vec<usize> = Vec::with_capacity(items.len());
+        for (i, it) in items.iter().enumerate() {
+            if let InlinePayload::Atomic { elem_id } = it.payload {
+                out.advances[i] = self
+                    .atomic_boxes
+                    .get(&elem_id)
+                    .map_or(0.0, |a| a.margin_width);
+            } else {
+                indices.push(i);
+            }
+        }
+        let subruns = self.split_indexed_style_font_runs(items, &indices, vertical);
+        self.shape_ruby_subruns(items, subruns, vertical, trim_start, out)
+    }
+
+    fn shape_ruby_subruns(
+        &self,
+        items: &[InlineItem],
+        subruns: Vec<StyledFontSubrun>,
+        vertical: bool,
+        trim_start: bool,
+        mut out: RubyRun,
+    ) -> RubyRun {
         for sub in subruns {
             let style = self.style(sub.owner_elem);
             let Some(font) = self.fonts.get(&sub.font_family) else {
@@ -598,26 +655,44 @@ impl<'a> LayoutContext<'a> {
             let lang = self.dom.effective_lang(sub.owner_elem);
             let shape_vert = vertical && sub.upright;
             let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
+            let first_li = sub.item_indices[0];
+            let last_li = *sub.item_indices.last().unwrap_or(&first_li);
             let mut features: Vec<rustybuzz::Feature> = Vec::new();
+            if trim_start && first_li == 0 {
+                features.extend(cjk_spacing_layout::line_start_trim_feature(
+                    &sub.text, shape_vert,
+                ));
+            }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
-            let mut shaped = shape_run(
+            let has_rtl_script = !shape_vert
+                && (style.direction == Direction::Rtl
+                    || sub.text.chars().any(|ch| {
+                        matches!(
+                            ch,
+                            '\u{0590}'..='\u{08FF}'
+                                | '\u{FB1D}'..='\u{FDFF}'
+                                | '\u{FE70}'..='\u{FEFF}'
+                        )
+                    }));
+            let mut shaped = crate::text::shape_run_with_pool(
                 &sub.text,
                 font,
                 ShapeOptions {
                     font_size: effective_font_size,
                     font_weight: style.font_weight,
-                    rtl: false,
+                    rtl: has_rtl_script,
                     vertical: shape_vert,
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
                     han_kerning: (!vertical || sub.upright)
                         && cjk_spacing_layout::should_trim_adjacent_for_style(style),
-                    prev_char: None,
-                    next_char: None,
+                    prev_char: super::prev_line_char(items, first_li),
+                    next_char: super::next_line_char(items, last_li + 1),
                     extra_features: features.as_slice(),
                     font: self.font_context_for_style(style),
                 },
+                &self.face_pool,
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
                 style,
@@ -627,11 +702,12 @@ impl<'a> LayoutContext<'a> {
                 shape_vert,
                 &mut shaped,
             );
+            self.apply_text_autospace(&mut shaped, &sub, items, last_li + 1, shape_vert, false);
             let advs = distribute_glyph_advances(
                 |pos| items[sub.item_indices[pos]].paint_owner(),
                 &shaped.glyphs,
                 &sub.local_ranges,
-                false,
+                has_rtl_script,
                 shape_vert,
             );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {

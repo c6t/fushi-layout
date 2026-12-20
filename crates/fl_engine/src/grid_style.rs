@@ -1052,6 +1052,23 @@ pub(super) fn apply(
     value: &str,
     ctx: LengthContext,
 ) -> bool {
+    if !key.starts_with("grid")
+        && !matches!(
+            key,
+            "justify-items"
+                | "justify-self"
+                | "justify-content"
+                | "align-content"
+                | "place-items"
+                | "place-self"
+                | "place-content"
+                | "row-gap"
+                | "gap"
+                | "column-gap"
+        )
+    {
+        return false;
+    }
     let lower = value.trim().to_ascii_lowercase();
     let inherit = lower == "inherit";
     let initial = matches!(lower.as_str(), "initial" | "unset" | "revert");

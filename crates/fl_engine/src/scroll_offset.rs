@@ -305,7 +305,7 @@ impl LayoutContext<'_> {
             client.x + client.width,
             client.y + client.height,
         ];
-        if let Some(content) = self.content_extent(vec![(root, true, true)], origin) {
+        if let Some(content) = self.content_extent(vec![(root, true, true)], origin, Some(root)) {
             extent = union(extent, content);
         }
         // 视口自身不预留滚动条与稳定槽（传播来的 scrollbar-gutter 未建模），可见尺寸即视口尺寸。
@@ -453,17 +453,18 @@ impl LayoutContext<'_> {
             .iter()
             .map(|&c| (c, positioned, true))
             .collect();
-        if let Some(mut content) = self.content_extent(seeds, origin) {
-            // 末端（与原点相对的一侧）补上容器自身的内边距。
+        if let Some(mut content) = self.content_extent(seeds, origin, None) {
+            // 末端（与原点相对的一侧）补上容器自身已解析的内边距（兼容 `%` padding）。
+            let pad = self.resolved_padding(id);
             if origin.x_end {
-                content[0] -= style.padding[3];
+                content[0] -= pad[3];
             } else {
-                content[2] += style.padding[1];
+                content[2] += pad[1];
             }
             if origin.y_end {
-                content[1] -= style.padding[0];
+                content[1] -= pad[0];
             } else {
-                content[3] += style.padding[2];
+                content[3] += pad[2];
             }
             extent = union(extent, content);
         }
@@ -471,24 +472,54 @@ impl LayoutContext<'_> {
     }
 
     /// 被滚动内容（未平移时的坐标）的边界 `[左, 上, 右, 下]`；没有内容时为 `None`。
-    /// 流内直接子盒带上末端外边距；嵌套的裁剪容器只贡献自身边框盒。
-    fn content_extent(&self, seeds: Vec<ExtentSeed>, origin: ScrollOrigin) -> Option<[f64; 4]> {
+    /// 流内直接子盒带上末端外边距；向视口传播 `overflow` 的 `<html>`/`<body>` 不截断遍历；
+    /// 嵌套单轴裁剪容器只夹紧被裁剪轴，未裁剪轴上的后代溢出仍计入滚动范围。
+    fn content_extent(
+        &self,
+        seeds: Vec<ExtentSeed>,
+        origin: ScrollOrigin,
+        viewport_root: Option<NodeId>,
+    ) -> Option<[f64; 4]> {
         let dom = self.dom;
         let styles = self.styles;
         let mut acc: Option<[f64; 4]> = None;
-        let mut add = |r: [f64; 4]| {
+        let mut add = |r: [f64; 4], clip: [Option<[f64; 2]>; 2]| {
+            let mut b = r;
+            if let Some([cx0, cx1]) = clip[0] {
+                b[0] = b[0].clamp(cx0, cx1);
+                b[2] = b[2].clamp(cx0, cx1);
+            }
+            if let Some([cy0, cy1]) = clip[1] {
+                b[1] = b[1].clamp(cy0, cy1);
+                b[3] = b[3].clamp(cy0, cy1);
+            }
             acc = Some(match acc {
-                Some(a) => union(a, r),
-                None => r,
+                Some(a) => union(a, b),
+                None => b,
             });
         };
-        let mut stack: Vec<ExtentSeed> = seeds.into_iter().rev().collect();
-        while let Some((n, positioned, direct)) = stack.pop() {
+        let intersect_axis = |cur: Option<[f64; 2]>, lo: f64, hi: f64| -> [f64; 2] {
+            match cur {
+                Some([a, b]) => {
+                    let l = a.max(lo);
+                    let r = b.min(hi).max(l);
+                    [l, r]
+                }
+                None => [lo, hi.max(lo)],
+            }
+        };
+        type ClipWindow = [Option<[f64; 2]>; 2];
+        let mut stack: Vec<(NodeId, bool, bool, ClipWindow)> = seeds
+            .into_iter()
+            .rev()
+            .map(|(n, p, d)| (n, p, d, [None, None]))
+            .collect();
+        while let Some((n, positioned, direct, clip)) = stack.pop() {
             match &dom.node(n).kind {
                 NodeKind::Text(_) => {
                     if let Some(tc) = self.text_clusters.get(&n) {
                         for r in tc.rects.iter().flatten() {
-                            add([r.x, r.y, r.x + r.width, r.y + r.height]);
+                            add([r.x, r.y, r.x + r.width, r.y + r.height], clip);
                         }
                     }
                 }
@@ -499,32 +530,57 @@ impl LayoutContext<'_> {
                     if s.display == Display::None || !scrolls_with(s, positioned) {
                         continue;
                     }
+                    let mut next_clip = clip;
+                    let is_vp_propagated =
+                        viewport_root.is_some_and(|vr| self.propagates_to_viewport(n, vr));
                     if s.display != Display::Contents {
                         if let Some(r) = self.box_rects.get(&n) {
                             let mut b = [r.x, r.y, r.x + r.width, r.y + r.height];
                             if direct && !s.position.out_of_flow() {
+                                let margin = self.resolved_margin(n);
                                 // [上, 右, 下, 左]：只在末端加外边距（负外边距不收缩溢出）。
                                 if origin.x_end {
-                                    b[0] -= s.margin[3].max(0.0);
+                                    b[0] -= margin[3].max(0.0);
                                 } else {
-                                    b[2] += s.margin[1].max(0.0);
+                                    b[2] += margin[1].max(0.0);
                                 }
                                 if origin.y_end {
-                                    b[1] -= s.margin[0].max(0.0);
+                                    b[1] -= margin[0].max(0.0);
                                 } else {
-                                    b[3] += s.margin[2].max(0.0);
+                                    b[3] += margin[2].max(0.0);
                                 }
                             }
-                            add(b);
-                        }
-                        // 嵌套的裁剪容器只贡献自身边框盒。
-                        if s.overflow_x.clips() || s.overflow_y.clips() {
+                            add(b, clip);
+                            // 非视口传播容器的裁剪按轴生效：双轴均裁剪时不再下探，
+                            // 单轴裁剪（如 `overflow-x: hidden; overflow-y: visible`）允许未裁剪轴继续贡献。
+                            if !is_vp_propagated {
+                                if s.overflow_x.clips() {
+                                    next_clip[0] =
+                                        Some(intersect_axis(next_clip[0], r.x, r.x + r.width));
+                                }
+                                if s.overflow_y.clips() {
+                                    next_clip[1] =
+                                        Some(intersect_axis(next_clip[1], r.y, r.y + r.height));
+                                }
+                                if next_clip[0].is_some() && next_clip[1].is_some() {
+                                    continue;
+                                }
+                            }
+                        } else if !is_vp_propagated && s.overflow_x.clips() && s.overflow_y.clips()
+                        {
                             continue;
                         }
                     }
                     let p = positioned || establishes_containing_block(s);
-                    let direct = direct && s.display == Display::Contents;
-                    stack.extend(dom.node(n).children.iter().rev().map(|&c| (c, p, direct)));
+                    let next_direct =
+                        (direct && s.display == Display::Contents) || viewport_root == Some(n);
+                    stack.extend(
+                        dom.node(n)
+                            .children
+                            .iter()
+                            .rev()
+                            .map(|&c| (c, p, next_direct, next_clip)),
+                    );
                 }
                 _ => {}
             }

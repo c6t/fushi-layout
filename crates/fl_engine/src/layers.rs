@@ -39,13 +39,6 @@ fn sk_rrect(bounds: Bounds, radii: Radii) -> RRect {
     RRect::new(sk_rect(bounds), radii.map(|[u, v]| [u as f32, v as f32]))
 }
 
-/// `SkMatrix::mapRect`（缩放平移）后排序。
-fn map_rect(r: [f32; 4], ts: Transform) -> [f32; 4] {
-    let (l, rr) = (r[0] * ts.sx + ts.tx, r[2] * ts.sx + ts.tx);
-    let (t, b) = (r[1] * ts.sy + ts.ty, r[3] * ts.sy + ts.ty);
-    [l.min(rr), t.min(b), l.max(rr), t.max(b)]
-}
-
 /// `SkCanvas::drawRect`（填充）：`fCTM->mapPoints` 后交给 `SkScan::AntiFillRect`（经裁剪）。
 fn draw_rect(
     surface: &mut Pixmap,
@@ -670,96 +663,6 @@ fn border(
     );
 }
 
-/// `nearly_integral`：在 1/4 像素的定义域内接近整数。
-fn nearly_integral(x: f32) -> bool {
-    let domain = 1.0_f32 / 4.;
-    let half = domain / 2.;
-    let x = x + half;
-    x - x.floor() < domain
-}
-
-/// `sk_float_round2int`：`floor(x + 0.5)` 后饱和转换。
-fn round2int(x: f32) -> i32 {
-    let v = (f64::from(x) + 0.5).floor();
-    if v.is_nan() {
-        i32::MAX
-    } else {
-        v.clamp(-2_147_483_520.0, 2_147_483_520.0) as i32
-    }
-}
-
-/// 溢出裁剪的覆盖率（`None` 表示裁剪不改变整幅设备裁剪；空 `Vec` 表示全部裁掉）。`ts` 为
-/// 圆角矩形本地坐标到设备像素的矩阵。圆角为零时 `SkCanvas::clipRRect` 改调 `clipRect` →
-/// `SkRasterClip::op(rect)`：矩阵为缩放平移且映射后四边都接近整数时退化为硬边的
-/// `devRect.round()`，否则 `SkAAClip::op(rect)` → `setPath(SkPath::Rect(devRect))`；矩阵不保持
-/// 矩形时按路径；其余 `SkRasterClip::op(SkPath::RRect(rrect), CTM)` → `SkAAClip::setPath`（forceRLE）。
-fn clip_mask(
-    width: u32,
-    height: u32,
-    ts: Transform,
-    bounds: Bounds,
-    radii: Radii,
-) -> Option<Vec<u8>> {
-    let rr = sk_rrect(bounds, radii);
-    let n = width as usize * height as usize;
-    let scale_translate = ts.kx == 0. && ts.ky == 0.;
-    match rr.kind {
-        RRectType::Empty => Some(Vec::new()),
-        RRectType::Rect if scale_translate => {
-            let dev = map_rect(rr.rect, ts);
-            if dev.iter().all(|&v| nearly_integral(v)) {
-                // BW：SkRegion 与 devRect.round() 求交。
-                let [l, t, r, b] = dev.map(round2int);
-                let (l, t) = (l.max(0) as usize, t.max(0) as usize);
-                let r = (r.max(0) as usize).min(width as usize);
-                let b = (b.max(0) as usize).min(height as usize);
-                if l >= r || t >= b {
-                    return Some(Vec::new());
-                }
-                if l == 0 && t == 0 && r == width as usize && b == height as usize {
-                    return None;
-                }
-                let mut mask = vec![0; n];
-                for row in t..b {
-                    mask[row * width as usize + l..row * width as usize + r].fill(255);
-                }
-                return Some(mask);
-            }
-            // rect.contains(fBounds)：整幅设备都在裁剪矩形内，裁剪不变。
-            let device = [0., 0., width as f32, height as f32];
-            if dev[0] <= device[0]
-                && dev[1] <= device[1]
-                && dev[2] >= device[2]
-                && dev[3] >= device[3]
-            {
-                return None;
-            }
-            let cov = fl_aaa::clip_coverage(
-                &fl_aaa::Path::rect(dev),
-                Transform::identity(),
-                fl_aaa::FillType::WINDING,
-                width,
-                height,
-            );
-            Some(cov)
-        }
-        RRectType::Rect => Some(fl_aaa::clip_coverage(
-            &fl_aaa::Path::rect(rr.rect),
-            ts,
-            fl_aaa::FillType::WINDING,
-            width,
-            height,
-        )),
-        _ => Some(fl_aaa::clip_coverage(
-            &fl_aaa::Path::rrect(&rr),
-            ts,
-            fl_aaa::FillType::WINDING,
-            width,
-            height,
-        )),
-    }
-}
-
 /// 裁剪轮廓的构造尺度与映射到设备坐标的矩阵：轴对齐裁剪直接按 `dpr` 构造轮廓；
 /// 带仿射 `[a, b, c, d, e, f]`（CSS px）的裁剪在局部 CSS 坐标构造，整体经仿射再乘 `dpr` 映射。
 fn clip_space(dpr: f64, transform: Option<[f64; 6]>) -> (f64, Transform) {
@@ -861,6 +764,7 @@ fn layer_over(dst: &mut [u8], src: [u8; 4], a: u32) {
 /// `clipHandlesSprite`：`clip.isBW() || clip.quickContains(图层矩形)`。Blink 的
 /// `SaveLayerAlphaOp` 不带边界，图层边界取保存时的设备裁剪边界，也就是蒙版非零像素的外接矩形；
 /// 外接矩形内全为 0xFF 时（BW 矩形裁剪或 AA 裁剪完全包含图层）走精灵路径。
+#[cfg(test)]
 fn clip_handles_sprite(mask: &[u8], width: usize) -> bool {
     let (mut l, mut t, mut r, mut b) = (usize::MAX, usize::MAX, 0, 0);
     for (i, &m) in mask.iter().enumerate() {
@@ -897,6 +801,7 @@ fn clip_handles_sprite(mask: &[u8], width: usize) -> bool {
 ///   2. 覆盖率：`SkAAClipBlitter::blitH` / `blitRect` 把裁剪行展开成游程交给
 ///      `blitH` / `blitAntiH`：0 跳过；0xFF 用 `fProc32` = `blit_row_s32a_opaque`（srcover）；
 ///      其余用 `fProc32Blend` = `blit_row_s32a_blend(dst, s', 覆盖率)`。
+#[cfg(test)]
 fn blend_layer(surface: &mut Pixmap, child: &Pixmap, alpha: u32, mask: Option<&[u8]>) {
     let width = surface.width() as usize;
     let sprite = match mask {
@@ -938,8 +843,9 @@ fn blend_layer(surface: &mut Pixmap, child: &Pixmap, alpha: u32, mask: Option<&[
 }
 
 /// `GraphicsContext::BeginLayer(opacity)` / `EndLayer` 在任意光栅裁剪下的回写（边框的透明度组）。
-/// `clipHandlesSprite` 为 `clip.isBW() || quickContains`：BW 区域（无论形状）一律走精灵路径，
-/// 区域外不画；AA 裁剪交给 `blend_layer` 判断。`saveLayerAlphaf` 的 alpha 取整同 `composite`。
+/// 仅扫描 `clip.bounds()` 紧包围盒内的像素，避免全视口掩码展开与无效像素遍历。
+/// `clipHandlesSprite` 为 `clip.isBW() || quickContains`：BW 区域（无论形状）或无局部覆盖率
+/// 掩码的矩形裁剪走精灵路径；AA 局部掩码走逐像素 `blend_argb32` 调制。
 pub(crate) fn restore_layer(
     surface: &mut Pixmap,
     child: &Pixmap,
@@ -953,25 +859,78 @@ pub(crate) fn restore_layer(
     if alpha == 0 || surface.width() != child.width() || surface.height() != child.height() {
         return;
     }
-    let mask = clip.coverage();
-    if !clip.is_bw() {
-        blend_layer(surface, child, alpha, mask.as_deref());
+    let b = clip.bounds();
+    let sw = surface.width() as usize;
+    let sh = surface.height() as usize;
+    let x0 = b.l.max(0) as usize;
+    let y0 = b.t.max(0) as usize;
+    let x1 = (b.r.max(0) as usize).min(sw);
+    let y1 = (b.b.max(0) as usize).min(sh);
+    if x0 >= x1 || y0 >= y1 {
         return;
     }
-    for (i, (dst, src)) in surface
-        .data_mut()
-        .chunks_exact_mut(4)
-        .zip(child.data().chunks_exact(4))
-        .enumerate()
-    {
-        if mask.as_ref().is_some_and(|m| m[i] == 0) {
-            continue;
+    let bw = (b.r - b.l) as usize;
+    let mask = clip.mask_slice();
+    let dst_data = surface.data_mut();
+    let src_data = child.data();
+    let scale = alpha + 1;
+
+    if clip.is_bw() || mask.is_none() {
+        for y in y0..y1 {
+            let row_px = y * sw;
+            let m_row = (y as i32 - b.t) as usize * bw;
+            for x in x0..x1 {
+                if let Some(m) = mask {
+                    if m[m_row + (x as i32 - b.l) as usize] == 0 {
+                        continue;
+                    }
+                }
+                let off = (row_px + x) * 4;
+                let src = [
+                    src_data[off],
+                    src_data[off + 1],
+                    src_data[off + 2],
+                    src_data[off + 3],
+                ];
+                if src == [0; 4] {
+                    continue;
+                }
+                layer_over(&mut dst_data[off..off + 4], src, alpha);
+            }
         }
-        let src = [src[0], src[1], src[2], src[3]];
-        if src == [0; 4] {
-            continue;
+        return;
+    }
+
+    let m = mask.expect("已处理 None 分支");
+    for y in y0..y1 {
+        let row_px = y * sw;
+        let m_row = (y as i32 - b.t) as usize * bw;
+        for x in x0..x1 {
+            let off = (row_px + x) * 4;
+            let src = [
+                src_data[off],
+                src_data[off + 1],
+                src_data[off + 2],
+                src_data[off + 3],
+            ];
+            if src == [0; 4] {
+                continue;
+            }
+            let coverage = m[m_row + (x as i32 - b.l) as usize];
+            if coverage == 0 {
+                continue;
+            }
+            let shaded = if alpha == 255 {
+                src
+            } else {
+                src.map(|c| ((u32::from(c) * scale) >> 8) as u8)
+            };
+            if coverage == 255 {
+                src_over_s32a(&mut dst_data[off..off + 4], shaded);
+            } else {
+                blend_argb32(&mut dst_data[off..off + 4], shaded, u32::from(coverage));
+            }
         }
-        layer_over(dst, src, alpha);
     }
 }
 
@@ -1002,27 +961,37 @@ pub(crate) fn composite(
     if !opacity.is_finite() || (opacity as f32) < 0.0004_f32 {
         return;
     }
-    let mask = match clip {
-        Some((bounds, radii)) => {
-            let (ts, b, r) = clip_geometry(dpr, bounds, radii, transform, xf, transformed);
-            clip_mask(surface.width(), surface.height(), ts, b, r)
-        }
-        None => None,
-    };
-    if mask.as_ref().is_some_and(|m| m.is_empty()) {
-        // 裁剪为空：什么也不画。
-        return;
-    }
     let alpha = opacity_to_alpha(opacity);
     if alpha == 0 {
         return;
     }
     let same = surface.width() == child.width() && surface.height() == child.height();
-    if same && (alpha < 255 || mask.is_some()) {
-        blend_layer(surface, child, alpha, mask.as_deref());
-        return;
-    }
-    if mask.is_some() {
+    if let Some((bounds, radii)) = clip {
+        if !same {
+            return;
+        }
+        let (ts, b, r) = clip_geometry(dpr, bounds, radii, transform, xf, transformed);
+        let rr = sk_rrect(b, r);
+        if rr.kind == RRectType::Empty {
+            return;
+        }
+        let mut rc = RasterClip::device(surface.width(), surface.height());
+        rc.clip_rrect(&rr, ts, fl_aaa::draw::ClipOp::Intersect, true);
+        if rc.is_empty() {
+            return;
+        }
+        let full_device = rc.mask_slice().is_none()
+            && rc.bounds().l == 0
+            && rc.bounds().t == 0
+            && rc.bounds().r == surface.width() as i32
+            && rc.bounds().b == surface.height() as i32;
+        if !(full_device && alpha == 255) {
+            restore_layer(surface, child, opacity, &rc);
+            return;
+        }
+    } else if same && alpha < 255 {
+        let rc = RasterClip::device(surface.width(), surface.height());
+        restore_layer(surface, child, opacity, &rc);
         return;
     }
     let paint = PixmapPaint {

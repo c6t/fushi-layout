@@ -162,6 +162,10 @@ impl<'a> LayoutContext<'a> {
         });
         let lines_y = origin_y + letter.unwrap_or(0.);
 
+        let saved_hang_clearance = self
+            .active_hang_clearance
+            .replace(self.compute_hang_clearance(container_id, origin_x, max_width, false));
+
         self.measure_atomics(&items, max_width);
         // 段内带浮动时首行样式不另行断行（段内浮动要随行重放，见 floats.rs）。
         let mut first_line = first_line.filter(|_| float_anchors.is_empty());
@@ -324,6 +328,7 @@ impl<'a> LayoutContext<'a> {
                 .iter()
                 .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }));
             let edges = if has_ruby {
+                self.last_line_hung_inline = 0.0;
                 let before = self.cluster_rect_counts(line_items);
                 let edges = self.place_single_line_with_ruby(
                     line_items,
@@ -334,11 +339,14 @@ impl<'a> LayoutContext<'a> {
                     origin_x,
                     geoms[line_idx],
                     max_width,
+                    line.trim_start,
+                    line.hyphen_owner,
                     &mut inline_elem_bounds,
                 );
                 self.record_texts_since(line_items, &before);
                 edges
             } else {
+                self.last_line_hung_inline = 0.0;
                 self.place_single_line(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
@@ -403,6 +411,7 @@ impl<'a> LayoutContext<'a> {
                 line_left: origin_x,
                 line_width: max_width,
                 edges,
+                hung_inline: self.last_line_hung_inline,
                 line_items,
                 more_lines: !is_last_line,
                 last_child: children.last().copied(),
@@ -481,6 +490,7 @@ impl<'a> LayoutContext<'a> {
         }
         self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
         self.place_inline_oof_marks(&items, &collapsed, &lines, &geoms, &container_style);
+        self.active_hang_clearance = saved_hang_clearance;
         if let Some(saved) = letter_overlay {
             self.lines.overlay = saved;
         }
@@ -553,7 +563,7 @@ impl<'a> LayoutContext<'a> {
             .primary_font(&style.font_family)
             .filter(|font| font.has_glyph('\u{6C34}'))
             .map(|font| {
-                shape_run(
+                crate::text::shape_run_with_pool(
                     "\u{6C34}",
                     font,
                     ShapeOptions {
@@ -570,6 +580,7 @@ impl<'a> LayoutContext<'a> {
                         extra_features: &[],
                         font: crate::font_features::FontContext::normal(),
                     },
+                    &self.face_pool,
                 )
                 .total_advance
             })
@@ -672,10 +683,14 @@ impl<'a> LayoutContext<'a> {
                     unite_owner(it.owner_elem, &mut ext);
                     let style = self.style(it.owner_elem);
                     if style.line_height == LineHeight::Normal {
-                        if let Some(f) =
-                            pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
-                        {
-                            let (a, d) = typo_extent(f.metrics(style.font_size));
+                        if let Some(f) = crate::text::pick_font_for_cluster_with_pool(
+                            self.fonts,
+                            &style.font_family,
+                            &it.shaped_text,
+                            Some(&self.face_pool),
+                        ) {
+                            let eff_size = self.subrun_effective_font_size(style, &f.family);
+                            let (a, d) = typo_extent(f.metrics(eff_size));
                             let shift = self.inline_shift(it.owner_elem, container_id, None);
                             ext.unite(VExtent {
                                 ascent: (a + shift).max(0.0),
@@ -754,20 +769,22 @@ impl<'a> LayoutContext<'a> {
         };
         let snap_enabled = snap_mode != crate::style::LineSnap::None && grid_step > 0.0;
         let mut y = origin_y;
+        let mut prev_snap_under_overflow: f64 = 0.0;
+        let mut prev_snap_under_leading: f64 = 0.0;
+        let mut last_snap_under_excess: f64 = 0.0;
         for (idx, line) in lines.iter().enumerate() {
             // 被浮动挤到下方的行整体下移（见 floats.rs）。
             y += slots.get(idx).map_or(0., |s| s.skip);
-            let gap_before = if snap_enabled {
+            let mut gap_before = if snap_enabled {
                 0.0
             } else {
                 annotations[idx].gap_before
             };
-            let fragment_lead = if snap_enabled {
+            let mut fragment_lead = if snap_enabled {
                 0.0
             } else {
                 annotations[idx].fragment_lead
             };
-            y += gap_before;
             let trim_end = trim_trailing_spaces(items, line.range.start, line.range.end);
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             let line_items = merged.as_ref();
@@ -803,12 +820,14 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             // CSS Line Grid 1 / JLREQ §3.3.3：行盒吸附至行网格，标准 50% `<ruby>` 落入行间留白，
-            // 保持与普通正文行完全相等的基线步进 `grid_step`，彻底消除「行間ムラ」。
+            // 保持与普通正文行完全相等的基线步进 `grid_step`，彻底消除「行間ムラ」；同时在首行、
+            // 换页首行（`fragment_lead`）、相邻行上下注音碰撞及末行保留防裁切余量，杜绝注音或
+            // 高字形脚本在容器/页边被切平。
             if snap_enabled {
                 let compute_snapped = |ctx: &Self,
                                        strut: &ComputedStyle,
                                        cur_ext: VExtent|
-                 -> VExtent {
+                 -> (VExtent, f64, f64, f64, f64) {
                     let mut nat =
                         ctx.natural_line_extent(line_items, container, strut, line.hyphen_owner);
                     if strut.line_height == LineHeight::Normal {
@@ -879,25 +898,53 @@ impl<'a> LayoutContext<'a> {
                         grid_step,
                         snap_mode,
                     );
-                    VExtent {
-                        ascent: snapped_asc,
-                        descent: snapped_desc,
-                    }
+                    let req_over = nat.ascent + ann_over;
+                    let req_under = nat.descent + ann_under;
+                    let over_excess = (req_over - snapped_asc).max(0.0);
+                    let under_excess = (req_under - snapped_desc).max(0.0);
+                    let over_leading = (snapped_asc - nat.ascent).max(0.0);
+                    let under_leading = (snapped_desc - nat.descent).max(0.0);
+                    (
+                        VExtent {
+                            ascent: snapped_asc,
+                            descent: snapped_desc,
+                        },
+                        over_excess,
+                        under_excess,
+                        over_leading,
+                        under_leading,
+                    )
                 };
-                ext = match first_line.filter(|_| idx == 0) {
-                    Some(line_style) => {
-                        let strut = line_style
-                            .overlay
-                            .get(&container)
-                            .cloned()
-                            .unwrap_or_else(|| container_style.clone());
-                        self.with_overlay(line_style.overlay.clone(), |ctx| {
-                            compute_snapped(ctx, &strut, ext)
-                        })
+                let (snapped_ext, over_excess, under_excess, _over_leading, under_leading) =
+                    match first_line.filter(|_| idx == 0) {
+                        Some(line_style) => {
+                            let strut = line_style
+                                .overlay
+                                .get(&container)
+                                .cloned()
+                                .unwrap_or_else(|| container_style.clone());
+                            self.with_overlay(line_style.overlay.clone(), |ctx| {
+                                compute_snapped(ctx, &strut, ext)
+                            })
+                        }
+                        None => compute_snapped(self, container_style, ext),
+                    };
+                ext = snapped_ext;
+                fragment_lead = over_excess;
+                if idx == 0 {
+                    gap_before = over_excess;
+                } else {
+                    let collision =
+                        (prev_snap_under_overflow + over_excess - prev_snap_under_leading).max(0.0);
+                    if collision > 1e-6 {
+                        gap_before = (collision / grid_step).ceil() * grid_step;
                     }
-                    None => compute_snapped(self, container_style, ext),
-                };
+                }
+                prev_snap_under_overflow = under_excess;
+                prev_snap_under_leading = under_leading;
+                last_snap_under_excess = under_excess;
             }
+            y += gap_before;
             let baseline = y + ext.ascent;
             geoms.push(LineGeom {
                 fragment_lead,
@@ -912,7 +959,9 @@ impl<'a> LayoutContext<'a> {
             });
             y += ext.ascent + ext.descent;
         }
-        if !snap_enabled {
+        if snap_enabled {
+            y += last_snap_under_excess;
+        } else {
             y += annotations[lines.len()].gap_before;
         }
         // 栏坐标排版：越过栏底的行移到下一栏的栏顶（见 floats.rs）。

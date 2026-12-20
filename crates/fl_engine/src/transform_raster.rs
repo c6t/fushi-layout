@@ -253,22 +253,49 @@ fn content_bounds(commands: &[Command]) -> Option<[f64; 4]> {
             | Command::ImageRect { rect, .. }
             | Command::ImagePattern { area: rect, .. } => union(&mut acc, rect_box(rect)),
             Command::GlyphRun {
-                font_size, glyphs, ..
+                font_size,
+                glyphs,
+                linear,
+                ..
             } => {
-                let pad = font_size.abs() * 2.;
+                let [a, b, c, d] = *linear;
+                let sx = (a.abs() + c.abs()).max(1.);
+                let sy = (b.abs() + d.abs()).max(1.);
+                let base_x = font_size.abs() * 2. * sx;
+                let base_y = font_size.abs() * 2. * sy;
                 for g in glyphs {
-                    union(&mut acc, [g.x - pad, g.y - pad, g.x + pad, g.y + pad]);
+                    let adv_x = g.x_advance.abs();
+                    let adv_y = g.y_advance.abs();
+                    let px = base_x.max(adv_x * 1.5);
+                    let py = base_y.max(adv_y * 1.5);
+                    union(
+                        &mut acc,
+                        [g.x - px, g.y - py, g.x + px + adv_x, g.y + py + adv_y],
+                    );
                 }
             }
             Command::GlyphStroke {
                 font_size,
                 width,
                 glyphs,
+                linear,
                 ..
             } => {
-                let pad = font_size.abs() * 2. + width.abs() * 2.;
+                let [a, b, c, d] = *linear;
+                let sx = (a.abs() + c.abs()).max(1.);
+                let sy = (b.abs() + d.abs()).max(1.);
+                let stroke_pad = width.abs() * 2. * sx.max(sy);
+                let base_x = font_size.abs() * 2. * sx + stroke_pad;
+                let base_y = font_size.abs() * 2. * sy + stroke_pad;
                 for g in glyphs {
-                    union(&mut acc, [g.x - pad, g.y - pad, g.x + pad, g.y + pad]);
+                    let adv_x = g.x_advance.abs();
+                    let adv_y = g.y_advance.abs();
+                    let px = base_x.max(adv_x * 1.5 + stroke_pad);
+                    let py = base_y.max(adv_y * 1.5 + stroke_pad);
+                    union(
+                        &mut acc,
+                        [g.x - px, g.y - py, g.x + px + adv_x, g.y + py + adv_y],
+                    );
                 }
             }
             Command::PushTransform { matrix, .. } => {

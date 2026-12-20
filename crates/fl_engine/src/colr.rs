@@ -102,7 +102,8 @@ pub(crate) fn render(run: &ColorGlyphRun<'_>) -> Option<Option<ColorImage>> {
         return Some(None);
     };
     let Some((left, top, width, height)) = image_bounds(bounds) else {
-        return Some(None);
+        // 超出单字形位图像素上限时返回 `None`，交由调用方回退到矢量轮廓绘制而非直接丢字。
+        return None;
     };
     let palette: Vec<[u8; 4]> = run
         .font

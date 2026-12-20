@@ -260,16 +260,29 @@ impl<'a> LayoutContext<'a> {
         if items.is_empty() {
             return (0.0, 0.0);
         }
-        // 竖排原子行内盒的行内贡献为外边距盒的物理高度，不把其文本并入父列断行。
-        let contributions: Vec<_> = items
-            .iter()
-            .filter_map(|item| match item.payload {
+        // 竖排原子行内盒（含 `<ruby>` 基文内原子盒）的行内贡献为外边距盒物理高度。
+        let mut contributions: Vec<(NodeId, (f64, f64))> = Vec::new();
+        for item in &items {
+            match &item.payload {
                 InlinePayload::Atomic { elem_id } => {
-                    Some((elem_id, self.vertical_outer_intrinsic_contribution(elem_id)))
+                    contributions.push((
+                        *elem_id,
+                        self.vertical_outer_intrinsic_contribution(*elem_id),
+                    ));
                 }
-                _ => None,
-            })
-            .collect();
+                InlinePayload::RubyColumn { base_items, .. } => {
+                    for b in base_items {
+                        if let InlinePayload::Atomic { elem_id } = b.payload {
+                            contributions.push((
+                                elem_id,
+                                self.vertical_outer_intrinsic_contribution(elem_id),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut tallest = |use_min: bool| -> f64 {
             for &(id, (mn, mx)) in &contributions {
                 self.atomic_boxes.insert(
@@ -294,13 +307,27 @@ impl<'a> LayoutContext<'a> {
             let mut h: f64 = 0.0;
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let lh = self.measure_line_inline_size_at(
+                let indent = line_indent(&container_style, limit, line.range.start == 0);
+                let para = if use_min {
+                    ParagraphContext {
+                        before: &[],
+                        after: &[],
+                        tab_origin: 0.0,
+                    }
+                } else {
+                    ParagraphContext::around(&items, line.range.start, end)
+                };
+                let mut lh = self.measure_line_inline_size_at(
                     &items[line.range.start..end],
                     true,
-                    ParagraphContext::around(&items, line.range.start, end),
+                    para,
                     line.trim_start,
                 );
-                h = h.max(lh);
+                lh += indent;
+                if let Some(o) = line.hyphen_owner {
+                    lh += self.hyphen_advance(o);
+                }
+                h = h.max(ceil_layout_unit(lh));
             }
             h
         };
@@ -431,6 +458,7 @@ impl<'a> LayoutContext<'a> {
     ) -> VerticalBlockResult {
         let mut style = self.style(id).clone();
         style.resolve_box_percentages(containing_height);
+        self.record_resolved_insets(id, &style);
         let saved = fixed_inline.map(|h| self.height_override.insert(id, h));
         let (content_w, content_h) = self.replaced_content_size(id, &style, containing_height);
         match saved {
@@ -486,6 +514,7 @@ impl<'a> LayoutContext<'a> {
     ) -> VerticalBlockResult {
         let mut style = self.style(id).clone();
         style.resolve_box_percentages(containing_height);
+        self.record_resolved_insets(id, &style);
         if style.display == Display::None {
             self.box_rects.insert(
                 id,
@@ -876,18 +905,90 @@ impl<'a> LayoutContext<'a> {
         let mut prev_end: f64 = 0.0;
         let mut cursor_b: f64 = 0.0;
         let mut placed: Vec<(NodeId, f64, f64)> = Vec::new();
+        let mut placed_anon: Vec<(Vec<NodeId>, f64, f64)> = Vec::new();
         // 本容器内容区块起始边在竖排 BFC 中的偏移，以及这里放下的浮动（平行流，不推进 cursor）。
         let base = self.vertical_flow_base;
         let mut floats_placed: Vec<(NodeId, f64, f64)> = Vec::new();
 
-        for &child in children {
+        // 与横排 `layout_block_children` 及 `vertical_intrinsic_content_heights` 一致：
+        // 将混合块级容器内的连续直接文本 / 行内子节点编组为匿名竖排行内流，绝不静默丢弃裸文本。
+        for entry in self.flow_entries(children) {
+            let child = match entry {
+                FlowEntry::Block(c) => c,
+                FlowEntry::Anonymous(nodes) => {
+                    let has_visible = nodes.iter().any(|&n| match &self.dom.node(n).kind {
+                        NodeKind::Text(t) => !t.trim().is_empty(),
+                        NodeKind::Element { .. } => {
+                            let s = self.style(n);
+                            s.display != Display::None
+                                && !s.position.out_of_flow()
+                                && !self.is_float_box(n)
+                        }
+                        _ => false,
+                    });
+                    if !has_visible {
+                        for &n in &nodes {
+                            if matches!(self.dom.node(n).kind, NodeKind::Element { .. })
+                                && self.is_float_box(n)
+                            {
+                                let rel = if placed.is_empty() && placed_anon.is_empty() {
+                                    0.
+                                } else {
+                                    cursor_b + prev_end
+                                };
+                                let (start, size) = self.place_vertical_float(
+                                    n,
+                                    base + rel,
+                                    content_y,
+                                    content_height,
+                                    writing_mode,
+                                );
+                                floats_placed.push((n, start - base, size));
+                            }
+                        }
+                        continue;
+                    }
+                    let offset = if placed.is_empty() && placed_anon.is_empty() {
+                        first_child_start = Some(0.0);
+                        0.0
+                    } else {
+                        cursor_b + prev_end.max(0.0)
+                    };
+                    self.vertical_annotation_space = if balance {
+                        AnnotationSpace::default()
+                    } else if placed.is_empty() && placed_anon.is_empty() {
+                        inherited_space
+                    } else {
+                        AnnotationSpace {
+                            trailing: self.vertical_annotation_end,
+                            margin: prev_end.max(0.0),
+                        }
+                    };
+                    self.vertical_annotation_end = 0.0;
+                    self.vertical_flow_base = base + offset;
+                    let anon_w = self.layout_inline_vertical_nodes(
+                        parent,
+                        &nodes,
+                        0.0,
+                        content_y,
+                        content_height,
+                        None,
+                        writing_mode,
+                    );
+                    self.vertical_flow_base = base;
+                    cursor_b = offset + anon_w;
+                    prev_end = 0.0;
+                    placed_anon.push((nodes, offset, anon_w));
+                    continue;
+                }
+            };
             if !matches!(self.dom.node(child).kind, NodeKind::Element { .. }) {
                 continue;
             }
             if self.is_float_box(child) {
                 // 浮动的外边距盒从下一条边框边（已有内容之后加上待折叠的外边距）开始
                 // （Blink `HandleFloat` 的 `NextBorderEdge`）。
-                let rel = if placed.is_empty() {
+                let rel = if placed.is_empty() && placed_anon.is_empty() {
                     0.
                 } else {
                     cursor_b + prev_end
@@ -918,7 +1019,7 @@ impl<'a> LayoutContext<'a> {
                 } else {
                     cs.border_width[1] + cs.resolved_padding(1, content_height)
                 };
-                let offset = if placed.is_empty() {
+                let offset = if placed.is_empty() && placed_anon.is_empty() {
                     if has_start_barrier {
                         child_start
                     } else {
@@ -950,7 +1051,7 @@ impl<'a> LayoutContext<'a> {
                 self.vertical_annotation_space =
                     if balance || self.establishes_independent_fc(child) {
                         AnnotationSpace::default()
-                    } else if placed.is_empty() {
+                    } else if placed.is_empty() && placed_anon.is_empty() {
                         inherited_space
                     } else {
                         AnnotationSpace {
@@ -980,7 +1081,7 @@ impl<'a> LayoutContext<'a> {
             self.vertical_flow_base = base;
             let (child_start, child_end) =
                 order_vertical_sides(is_lr, res.margin_right, res.margin_left);
-            let offset = if placed.is_empty() {
+            let offset = if placed.is_empty() && placed_anon.is_empty() {
                 first_child_start = Some(child_start);
                 if has_start_barrier {
                     child_start
@@ -1001,8 +1102,9 @@ impl<'a> LayoutContext<'a> {
             placed.push((child, offset, res.border_width));
         }
 
+        let has_any_placed = !placed.is_empty() || !placed_anon.is_empty();
         // 末子的结束侧外边距被本盒结束侧内边距挡在盒内时，同样是后继可借用的空白。
-        if has_end_barrier && !placed.is_empty() {
+        if has_end_barrier && has_any_placed {
             self.vertical_annotation_end += prev_end.max(0.0);
         }
         self.vertical_annotation_space = Default::default();
@@ -1012,7 +1114,7 @@ impl<'a> LayoutContext<'a> {
             first_child_start.map_or(self_start, |cs| collapse_margins(self_start, cs))
         };
         let (natural_w, eff_end) = resolve_vertical_end_margin(
-            !placed.is_empty(),
+            has_any_placed,
             has_end_barrier,
             cursor_b,
             prev_end,
@@ -1034,6 +1136,30 @@ impl<'a> LayoutContext<'a> {
         }
         self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);
         self.align_vertical_block_children(&floats_placed, content_x, resolved_w, is_lr);
+        let content_right_x = content_x + resolved_w;
+        for (nodes, offset, anon_w) in placed_anon {
+            let desired_x = if is_lr {
+                content_x + offset
+            } else {
+                content_right_x - offset - anon_w
+            };
+            if desired_x.abs() > 1e-6 {
+                for n in nodes {
+                    match self.dom.node(n).kind {
+                        NodeKind::Element { .. } => self.shift_subtree_x(n, desired_x),
+                        NodeKind::Text(_) => {
+                            self.display_items.transform(n, 1., 1., desired_x, 0.);
+                            if let Some(tc) = self.text_clusters.get_mut(&n) {
+                                for r in tc.rects.iter_mut().flatten() {
+                                    r.x = snap_layout_unit(r.x + desired_x);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         let (eff_mr, eff_ml) = order_vertical_sides(is_lr, eff_start, eff_end);
         (resolved_w, natural_w, eff_mr, eff_ml)
