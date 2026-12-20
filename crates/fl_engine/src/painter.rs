@@ -213,6 +213,8 @@ fn composite_in_space(
                     keys: target.keys,
                     viewport,
                     dpr: scale,
+                    origin: [0, 0],
+                    size: None,
                 },
                 None,
             )
@@ -482,11 +484,216 @@ fn clip_layer_borders(
     (!draws.is_empty()).then_some(draws)
 }
 
+/// 用 `fl_aaa` 描边字形轮廓（与内置 tiny-skia 补丁 P4 对纯色 SrcOver 抗锯齿描边的走法一致），
+/// 并在整数设备像素原点 `origin` 上裁剪与落盘。
+fn stroke_glyph_path(
+    surface: &mut Pixmap,
+    origin: [i32; 2],
+    path: &tiny_skia::Path,
+    color: [u8; 4],
+    width: f32,
+    transform: Transform,
+) {
+    if width < 0. {
+        return;
+    }
+    let mut style = fl_aaa::stroke::StrokeStyle::new(width);
+    style.miter = 4.;
+    style.cap = fl_aaa::stroke::Cap::Butt;
+    style.join = fl_aaa::stroke::Join::Miter;
+    let paint = fl_aaa::draw::Paint::solid(color, Some(style));
+    let clip = fl_aaa::draw::RasterClip::device_at(
+        origin[0],
+        origin[1],
+        surface.width(),
+        surface.height(),
+    );
+    let _ = fl_aaa::draw::draw_path(
+        surface.data_mut(),
+        &clip,
+        &fl_aaa::Path::from_tiny(path),
+        fl_aaa::FillType::WINDING,
+        &paint,
+        transform,
+    );
+}
+
+/// 将单条图元的局部几何映射到整帧设备像素并求保守整数外包矩形，再裁到目标画布范围 `clip`。
+/// 返回 `Ok(None)` 表示图元为空或完全在目标画布之外；遇到非有限坐标时退回 `clip` 保证语义不变。
+fn primitive_device_bounds(
+    raw: &Command,
+    target: &transform_raster::Target<'_>,
+    space: &Space,
+    clip: [i32; 4],
+) -> Result<Option<[i32; 4]>, String> {
+    let dpr = target.dpr;
+    if !dpr.is_finite() || dpr <= 0. || !space.0.iter().all(|v| v.is_finite()) {
+        return Ok(Some(clip));
+    }
+    let mut acc: Option<[f64; 4]> = None;
+    let mut push_point = |x: f64, y: f64| -> bool {
+        let [dx, dy] = space.device_point(dpr, x, y);
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        acc = Some(match acc {
+            None => [dx, dy, dx, dy],
+            Some([x0, y0, x1, y1]) => [x0.min(dx), y0.min(dy), x1.max(dx), y1.max(dy)],
+        });
+        true
+    };
+    let dev_pad = match raw {
+        Command::Box { rect: r, .. } => {
+            if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
+                return Ok(Some(clip));
+            }
+            // 预留 CSS px 像素吸附（±1 CSS px）与一般变换前后的余量。
+            let pad = 2.;
+            let (x0, x1) = (r.x.min(r.x + r.width) - pad, r.x.max(r.x + r.width) + pad);
+            let (y0, y1) = (r.y.min(r.y + r.height) - pad, r.y.max(r.y + r.height) + pad);
+            for (cx, cy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                if !push_point(cx, cy) {
+                    return Ok(Some(clip));
+                }
+            }
+            (2. * dpr).ceil() + 4.
+        }
+        Command::Stroke { rect: r, width, .. } => {
+            if !width.is_finite() || *width <= 0. {
+                return Ok(None);
+            }
+            if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
+                return Ok(Some(clip));
+            }
+            // 斜接上限 4 → 半笔宽最多外扩 2×width，再留圆头端点与余量。
+            let pad = *width * 2.5 + 2.;
+            let (x0, x1) = (r.x.min(r.x + r.width) - pad, r.x.max(r.x + r.width) + pad);
+            let (y0, y1) = (r.y.min(r.y + r.height) - pad, r.y.max(r.y + r.height) + pad);
+            for (cx, cy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                if !push_point(cx, cy) {
+                    return Ok(Some(clip));
+                }
+            }
+            4.
+        }
+        Command::GlyphRun {
+            font,
+            font_size,
+            font_weight,
+            glyphs,
+            linear,
+            ..
+        }
+        | Command::GlyphStroke {
+            font,
+            font_size,
+            font_weight,
+            glyphs,
+            linear,
+            ..
+        } => {
+            let stroke_width = match raw {
+                Command::GlyphStroke { width, .. } => {
+                    if !width.is_finite()
+                        || *width <= 0.
+                        || !font_size.is_finite()
+                        || *font_size <= 0.
+                    {
+                        return Ok(None);
+                    }
+                    Some(*width)
+                }
+                _ => None,
+            };
+            let loaded = target.faces.get(*font).ok_or("未注册的字体")?;
+            let face = loaded.rustybuzz_face(*font_weight).ok_or("未注册的字体")?;
+            let glyph_count = face.number_of_glyphs();
+            for glyph in glyphs {
+                if glyph.glyph_id >= glyph_count {
+                    return Err("字形编号越界".into());
+                }
+            }
+            if glyphs.is_empty() {
+                return Ok(None);
+            }
+            let upem = f64::from(face.units_per_em());
+            if !font_size.is_finite() || upem <= 0. || !linear.iter().all(|v| v.is_finite()) {
+                return Ok(Some(clip));
+            }
+            let scale = *font_size / upem;
+            let global = face.global_bounding_box();
+            let embolden = stroke_width.is_none()
+                && target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
+            let extra_local = match stroke_width {
+                Some(w) => w.max(0.) * 2.5 + 1.,
+                None if embolden => font_size.abs() * 0.5 + 1.,
+                None => 0.,
+            };
+            let tables = face.tables();
+            let color_or_bitmap = tables.colr.is_some()
+                || tables.cbdt.is_some()
+                || tables.sbix.is_some()
+                || tables.ebdt.is_some();
+            let em_fallback = font_size.abs() * 2.;
+            let [a, b, c, d] = *linear;
+            for glyph in glyphs {
+                if !glyph.x.is_finite() || !glyph.y.is_finite() {
+                    return Ok(Some(clip));
+                }
+                let gid = GlyphId(glyph.glyph_id);
+                let glyph_bb = face.glyph_bounding_box(gid);
+                let bb = glyph_bb.unwrap_or(global);
+                let mut lx0 = f64::from(bb.x_min) * scale;
+                let mut ly0 = f64::from(bb.y_min) * scale;
+                let mut lx1 = f64::from(bb.x_max) * scale;
+                let mut ly1 = f64::from(bb.y_max) * scale;
+                if glyph_bb.is_none() || color_or_bitmap {
+                    lx0 = lx0.min(-em_fallback);
+                    ly0 = ly0.min(-em_fallback);
+                    lx1 = lx1.max(em_fallback);
+                    ly1 = ly1.max(em_fallback);
+                }
+                if glyph.y_advance < 0. {
+                    // 竖排直立字形的顶边修正（glyph_mask::ink_shift_from_top）。
+                    ly0 -= em_fallback;
+                    ly1 += em_fallback;
+                }
+                lx0 -= extra_local;
+                ly0 -= extra_local;
+                lx1 += extra_local;
+                ly1 += extra_local;
+                for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)] {
+                    let vx = glyph.x + a * lx - c * ly;
+                    let vy = glyph.y + b * lx - d * ly;
+                    if !push_point(vx, vy) {
+                        return Ok(Some(clip));
+                    }
+                }
+            }
+            8.
+        }
+        _ => return Ok(None),
+    };
+    let Some([min_x, min_y, max_x, max_y]) = acc else {
+        return Ok(None);
+    };
+    let [cl, ct, cr, cb] = clip;
+    let clamp = |v: f64, lo: i32, hi: i32| v.clamp(f64::from(lo), f64::from(hi)) as i32;
+    let l = clamp((min_x - dev_pad).floor(), cl, cr);
+    let t = clamp((min_y - dev_pad).floor(), ct, cb);
+    let r = clamp((max_x + dev_pad).ceil(), cl, cr);
+    let b = clamp((max_y + dev_pad).ceil(), ct, cb);
+    if l >= r || t >= b {
+        return Ok(None);
+    }
+    Ok(Some([l, t, r, b]))
+}
+
 /// fl-display/2 `source`：Chrome 走 Skia 光栅流水线的颜色。tiny-skia 只接受 [0, 1] 的颜色，
 /// 低精度混合又用近似的 `div255`，都与 Chrome 不同，所以先把同一图元用不透明白色画到透明
-/// 画布上取得覆盖率（alpha 即覆盖率，与颜色无关），再按 `paint_color::Source::blend`
-/// 逐像素做 Chrome 的预乘、量化与混合。覆盖率在当前绘制空间里取：非单位空间时把原始命令
-/// 包进同一矩阵的就地变换分组，几何与正常绘制走同一条路径。
+/// 子画布上取得覆盖率（alpha 即覆盖率，与颜色无关），再按 `paint_color::Source::blend`
+/// 逐像素做 Chrome 的预乘、量化与混合。子画布只分配图元在设备像素中的保守外包矩形，以
+/// 整数设备像素原点平移（#139），几何与正常绘制逐像素一致。
 fn draw_raster_pipeline(
     surface: &mut Pixmap,
     target: &transform_raster::Target<'_>,
@@ -505,6 +712,18 @@ fn draw_raster_pipeline(
         }
         _ => return Ok(()),
     }
+    let [base_x, base_y] = target.origin;
+    let clip = [
+        base_x,
+        base_y,
+        base_x.saturating_add(i32::try_from(surface.width()).unwrap_or(i32::MAX)),
+        base_y.saturating_add(i32::try_from(surface.height()).unwrap_or(i32::MAX)),
+    ];
+    let Some([l, t, r, b]) = primitive_device_bounds(&white, target, space, clip)? else {
+        return Ok(());
+    };
+    let bw = (r - l) as u32;
+    let bh = (b - t) as u32;
     let commands = if *space == Space::IDENTITY {
         vec![white]
     } else {
@@ -517,16 +736,29 @@ fn draw_raster_pipeline(
             Command::Pop,
         ]
     };
-    let coverage = render(&commands, target, None)?;
+    let sub_target = transform_raster::Target {
+        origin: [l, t],
+        size: Some([bw, bh]),
+        ..*target
+    };
+    let coverage = render(&commands, &sub_target, None)?;
     let source = Source::from_skia_input(source);
-    for (dst, cov) in surface
-        .data_mut()
-        .chunks_exact_mut(4)
-        .zip(coverage.data().chunks_exact(4))
-    {
-        if cov[3] != 0 {
-            let out = source.blend([dst[0], dst[1], dst[2], dst[3]], cov[3]);
-            dst.copy_from_slice(&out);
+    let dx = (l - base_x) as usize;
+    let dy = (t - base_y) as usize;
+    let dst_w = surface.width() as usize;
+    let cov_w = bw as usize;
+    let cov_data = coverage.data();
+    let dst_data = surface.data_mut();
+    for row in 0..bh as usize {
+        let dst_start = ((dy + row) * dst_w + dx) * 4;
+        let dst_row = &mut dst_data[dst_start..dst_start + cov_w * 4];
+        let cov_start = row * cov_w * 4;
+        let cov_row = &cov_data[cov_start..cov_start + cov_w * 4];
+        for (dst, cov) in dst_row.chunks_exact_mut(4).zip(cov_row.chunks_exact(4)) {
+            if cov[3] != 0 {
+                let out = source.blend([dst[0], dst[1], dst[2], dst[3]], cov[3]);
+                dst.copy_from_slice(&out);
+            }
         }
     }
     Ok(())
@@ -589,6 +821,8 @@ fn draw_on(
         keys: &frame.fonts,
         viewport: frame.viewport,
         dpr: frame.dpr,
+        origin: [0, 0],
+        size: None,
     };
     render(&frame.commands, &target, background)
 }
@@ -600,8 +834,14 @@ pub(crate) fn render(
     background: Option<Color>,
 ) -> Result<Pixmap, String> {
     let dpr = target.dpr;
-    let w = (target.viewport[0] * dpr).round() as u32;
-    let h = (target.viewport[1] * dpr).round() as u32;
+    let origin = target.origin;
+    let (w, h) = match target.size {
+        Some([w, h]) => (w, h),
+        None => (
+            (target.viewport[0] * dpr).round() as u32,
+            (target.viewport[1] * dpr).round() as u32,
+        ),
+    };
     let pixels = u64::from(w) * u64::from(h);
     if w == 0 || h == 0 || pixels > 64 * 1024 * 1024 {
         return Err(format!("不可分配的画布尺寸 {w}×{h}"));
@@ -652,6 +892,7 @@ pub(crate) fn render(
                     bleed: Bleed::None,
                     xf,
                     transformed,
+                    origin,
                 };
                 layers::round_rect_with(&mut surface, dpr, bounds(&r), radii, widths, color, opts);
             }
@@ -804,6 +1045,7 @@ pub(crate) fn render(
                 };
                 layers::stroke_round_rect(
                     &mut surface,
+                    origin,
                     dpr,
                     bounds(r),
                     *radii,
@@ -884,6 +1126,7 @@ pub(crate) fn render(
                 let opts = layers::BoxPaint {
                     xf,
                     transformed: *transformed,
+                    origin,
                     ..layers::BoxPaint::default()
                 };
                 match bleed {
@@ -1078,26 +1321,27 @@ pub(crate) fn render(
                 // 描边宽度 = 字号 × fake_bold_scale(字号)；换算到字体单位即 upem × 比例。
                 // 之后再施加切变、压缩与 DPR，所以描边放在轮廓的局部坐标中，与填充同一变换。
                 let embolden = target.keys.get(*font).is_some_and(|key| key.synthetic_bold);
-                let bold = embolden.then(|| {
-                    let mut brush = Paint::default();
-                    brush.set_color_rgba8(color[0], color[1], color[2], color[3]);
-                    brush.anti_alias = true;
-                    let stroke = tiny_skia::Stroke {
-                        width: face.units_per_em() as f32
-                            * crate::fonts::font_match::fake_bold_scale(
-                                crate::fonts::cached_font_size(*font_size) as f32,
-                            ),
-                        ..tiny_skia::Stroke::default()
-                    };
-                    (brush, stroke)
+                let bold_width = embolden.then(|| {
+                    face.units_per_em() as f32
+                        * crate::fonts::font_match::fake_bold_scale(crate::fonts::cached_font_size(
+                            *font_size,
+                        )
+                            as f32)
                 });
                 // 加粗描边画在填充之上（同一颜色、同一变换）。
                 let embolden_glyph = |surface: &mut Pixmap, gid: GlyphId, transform: Transform| {
-                    if let Some((brush, stroke)) = &bold {
+                    if let Some(stroke_width) = bold_width {
                         let mut outline = StrokeOutline::default();
                         face.outline_glyph(gid, &mut outline);
                         if let Some(path) = outline.0.finish() {
-                            surface.stroke_path(&path, brush, stroke, transform, None);
+                            stroke_glyph_path(
+                                surface,
+                                origin,
+                                &path,
+                                *color,
+                                stroke_width,
+                                transform,
+                            );
                         }
                     }
                 };
@@ -1133,8 +1377,9 @@ pub(crate) fn render(
                             full.sx, full.ky, full.kx, full.sy, x as f32, y as f32,
                         );
                         let (sw, sh) = (surface.width(), surface.height());
-                        fl_aaa::fill_path_rgba(
+                        fl_aaa::fill_path_rgba_at(
                             surface.data_mut(),
+                            origin,
                             sw,
                             sh,
                             &outline.0,
@@ -1164,7 +1409,7 @@ pub(crate) fn render(
                 let outcome = if embolden {
                     glyph_mask::Outcome::Unsupported
                 } else {
-                    glyph_mask::draw(&mut surface, &mut text, &run)?
+                    glyph_mask::draw_at(&mut surface, origin, &mut text, &run)?
                 };
                 let outlines = match &outcome {
                     glyph_mask::Outcome::Drawn => continue,
@@ -1183,8 +1428,9 @@ pub(crate) fn render(
                     let (x, y) = rounding.apply(glyph.x * dpr, glyph.y * dpr);
                     let transform = Transform::from_row(a, b, -c, -d, x, y);
                     let (sw, sh) = (surface.width(), surface.height());
-                    fl_aaa::fill_path_rgba(
+                    fl_aaa::fill_path_rgba_at(
                         surface.data_mut(),
+                        origin,
                         sw,
                         sh,
                         &path,
@@ -1220,17 +1466,8 @@ pub(crate) fn render(
                     .ok_or("未注册的字体")?;
                 let upem = f64::from(face.units_per_em());
                 let scale = (*font_size * dpr / upem) as f32;
-                let mut brush = Paint::default();
-                brush.set_color_rgba8(color[0], color[1], color[2], color[3]);
-                brush.anti_alias = true;
                 // 笔宽在字体设计单位中给出，随字形变换一起映射到设备像素。
-                let stroke = tiny_skia::Stroke {
-                    width: (*width * upem / *font_size) as f32,
-                    miter_limit: 4.,
-                    line_cap: tiny_skia::LineCap::Butt,
-                    line_join: tiny_skia::LineJoin::Miter,
-                    dash: None,
-                };
+                let stroke_width = (*width * upem / *font_size) as f32;
                 let [a, b, c, d] = linear.map(|k| k as f32 * scale);
                 let device = space.device(dpr);
                 for glyph in glyphs {
@@ -1249,7 +1486,14 @@ pub(crate) fn render(
                             (glyph.x * dpr) as f32,
                             (glyph.y * dpr) as f32,
                         ));
-                        surface.stroke_path(&path, &brush, &stroke, transform, None);
+                        stroke_glyph_path(
+                            &mut surface,
+                            origin,
+                            &path,
+                            *color,
+                            stroke_width,
+                            transform,
+                        );
                     }
                 }
             }
@@ -1745,5 +1989,262 @@ mod tests {
         assert_eq!(target.data(), &[17, 17, 18, 255, 18, 18, 18, 255]);
         image_at(&mut target, &source, i32::MIN, i32::MAX);
         assert_eq!(target.data(), &[17, 17, 18, 255, 18, 18, 18, 255]);
+    }
+
+    /// 整画布参考实现（#139 改动前的逻辑）：用于核对按外包矩形分配的子画布逐像素全等。
+    fn full_canvas_raster_pipeline(
+        surface: &mut Pixmap,
+        target: &transform_raster::Target<'_>,
+        space: &Space,
+        raw: &Command,
+        source: [f32; 4],
+    ) {
+        let mut white = raw.clone();
+        match &mut white {
+            Command::Box { color, source, .. }
+            | Command::GlyphRun { color, source, .. }
+            | Command::Stroke { color, source, .. }
+            | Command::GlyphStroke { color, source, .. } => {
+                *color = [255; 4];
+                *source = None;
+            }
+            _ => return,
+        }
+        let commands = if *space == Space::IDENTITY {
+            vec![white]
+        } else {
+            vec![
+                Command::PushTransform {
+                    matrix: space.0,
+                    layer: false,
+                },
+                white,
+                Command::Pop,
+            ]
+        };
+        let coverage = render(&commands, target, None).unwrap();
+        let source = Source::from_skia_input(source);
+        for (dst, cov) in surface
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(coverage.data().chunks_exact(4))
+        {
+            if cov[3] != 0 {
+                let out = source.blend([dst[0], dst[1], dst[2], dst[3]], cov[3]);
+                dst.copy_from_slice(&out);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_raster_pipeline_matches_full_canvas_pixel_for_pixel() {
+        let (fonts, base_frame) = ahem_frame(20.);
+        let mut keys = base_frame.fonts.clone();
+        let mut bold_key = keys[0].clone();
+        bold_key.synthetic_bold = true;
+        keys.push(bold_key);
+        let faces: Vec<_> = keys.iter().map(|k| fonts.get(&k.family).unwrap()).collect();
+        let glyph_id = base_frame
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                Command::GlyphRun { glyphs, .. } => glyphs.first().map(|g| g.glyph_id),
+                _ => None,
+            })
+            .unwrap();
+        let target = transform_raster::Target {
+            cache: None,
+            images: &[],
+            faces: &faces,
+            keys: &keys,
+            viewport: [240., 180.],
+            dpr: 1.5,
+            origin: [0, 0],
+            size: None,
+        };
+        let source = [1.15_f32, -0.05, 0.2, 0.55];
+        let glyph = crate::display_list::PositionedGlyph {
+            glyph_id,
+            x: 82.3,
+            y: 64.7,
+            x_advance: 20.,
+            y_advance: 0.,
+        };
+        let primitives = vec![
+            // 1. 圆角填充盒
+            Command::Box {
+                rect: Bounds {
+                    x: 40.25,
+                    y: 28.75,
+                    width: 44.5,
+                    height: 31.25,
+                },
+                radii: [[6., 4.], [3., 5.], [7., 3.], [2., 6.]],
+                widths: None,
+                color: [255, 0, 0, 140],
+                bleed: None,
+                transformed: false,
+                source: Some(source),
+            },
+            // 2. 圆角边框 + 渗色内缩背景
+            Command::Box {
+                rect: Bounds {
+                    x: 110.1,
+                    y: 42.6,
+                    width: 52.,
+                    height: 34.,
+                },
+                radii: [[8., 8.]; 4],
+                widths: Some([3., 4., 2., 5.]),
+                color: [255, 0, 0, 140],
+                bleed: None,
+                transformed: false,
+                source: Some(source),
+            },
+            Command::Box {
+                rect: Bounds {
+                    x: 110.1,
+                    y: 42.6,
+                    width: 52.,
+                    height: 34.,
+                },
+                radii: [[8., 8.]; 4],
+                widths: None,
+                color: [255, 0, 0, 140],
+                bleed: Some(BoxBleed::ShrinkBackground {
+                    widths: [3., 4., 2., 5.],
+                    fraction: 0.5,
+                }),
+                transformed: false,
+                source: Some(source),
+            },
+            // 3. 虚线与圆点描边
+            Command::Stroke {
+                rect: Bounds {
+                    x: 55.4,
+                    y: 96.2,
+                    width: 68.,
+                    height: 28.,
+                },
+                radii: [[5., 5.]; 4],
+                width: 3.5,
+                color: [255, 0, 0, 140],
+                dash: Some([6., 3.]),
+                round_cap: true,
+                source: Some(source),
+            },
+            // 4. 常规字形蒙版与合成粗体字形
+            Command::GlyphRun {
+                font: 0,
+                font_size: 20.,
+                font_weight: 400,
+                color: [255, 0, 0, 140],
+                glyphs: vec![glyph.clone()],
+                linear: [1., 0., 0., 1.],
+                source: Some(source),
+            },
+            Command::GlyphRun {
+                font: 1,
+                font_size: 20.,
+                font_weight: 400,
+                color: [255, 0, 0, 140],
+                glyphs: vec![glyph.clone()],
+                linear: [1., 0., 0., 1.],
+                source: Some(source),
+            },
+            // 5. 字形描边
+            Command::GlyphStroke {
+                font: 0,
+                font_size: 24.,
+                font_weight: 400,
+                color: [255, 0, 0, 140],
+                width: 2.25,
+                glyphs: vec![glyph.clone()],
+                linear: [1., 0., 0., 1.],
+                source: Some(source),
+            },
+            // 6. 完全在视口外的图元（应跳过且像素不变）
+            Command::Box {
+                rect: Bounds {
+                    x: -100.,
+                    y: -100.,
+                    width: 20.,
+                    height: 20.,
+                },
+                radii: [[0.; 2]; 4],
+                widths: None,
+                color: [255, 0, 0, 140],
+                bleed: None,
+                transformed: false,
+                source: Some(source),
+            },
+            // 7. 部分裁出视口右边界的图元
+            Command::Box {
+                rect: Bounds {
+                    x: 225.3,
+                    y: 162.7,
+                    width: 40.,
+                    height: 30.,
+                },
+                radii: [[4., 4.]; 4],
+                widths: None,
+                color: [255, 0, 0, 140],
+                bleed: None,
+                transformed: false,
+                source: Some(source),
+            },
+        ];
+        let (c, s) = (
+            libm::cos(22_f64.to_radians()),
+            libm::sin(22_f64.to_radians()),
+        );
+        let spaces = [
+            Space::IDENTITY,
+            Space([1.25, 0., 12.5, 0., 0.9, 7.25, 0., 0., 1.]),
+            Space([c, -s, 30.2, s, c, -10.4, 0., 0., 1.]),
+        ];
+        let (w, h) = (
+            (target.viewport[0] * target.dpr).round() as u32,
+            (target.viewport[1] * target.dpr).round() as u32,
+        );
+        for (si, space) in spaces.iter().enumerate() {
+            for (pi, cmd) in primitives.iter().enumerate() {
+                let mut bounded = Pixmap::new(w, h).unwrap();
+                bounded.fill(Color::from_rgba8(217, 199, 163, 255));
+                let mut full = bounded.clone();
+                draw_raster_pipeline(&mut bounded, &target, space, cmd, source).unwrap();
+                full_canvas_raster_pipeline(&mut full, &target, space, cmd, source);
+                assert_eq!(
+                    bounded.data(),
+                    full.data(),
+                    "space #{si}, primitive #{pi} 像素不一致"
+                );
+            }
+        }
+        // 验证子画布确实小于整帧，且越界字形编号仍报错。
+        let clip = [0, 0, w as i32, h as i32];
+        let [l, t, r, b] = primitive_device_bounds(&primitives[0], &target, &Space::IDENTITY, clip)
+            .unwrap()
+            .unwrap();
+        assert!(((r - l) as u32) < w / 2 && ((b - t) as u32) < h / 2);
+        let invalid = Command::GlyphRun {
+            font: 0,
+            font_size: 20.,
+            font_weight: 400,
+            color: [255, 0, 0, 140],
+            glyphs: vec![crate::display_list::PositionedGlyph {
+                glyph_id: u16::MAX,
+                x: -500.,
+                y: -500.,
+                x_advance: 0.,
+                y_advance: 0.,
+            }],
+            linear: [1., 0., 0., 1.],
+            source: Some(source),
+        };
+        let mut dst = Pixmap::new(w, h).unwrap();
+        assert!(
+            draw_raster_pipeline(&mut dst, &target, &Space::IDENTITY, &invalid, source).is_err()
+        );
     }
 }

@@ -4448,16 +4448,6 @@ pub fn fill_path(
     dev.px
 }
 
-/// 设备整幅的裁剪矩形。
-fn device_clip(width: u32, height: u32) -> IRect {
-    IRect {
-        l: 0,
-        t: 0,
-        r: i32::try_from(width).unwrap_or(i32::MAX),
-        b: i32::try_from(height).unwrap_or(i32::MAX),
-    }
-}
-
 /// 以纯色 SrcOver 抗锯齿填充路径到 N32 位图：`SkCanvas::drawPath` → `skcpu::Draw::drawPath`，
 /// 真实 blitter 为 `SkARGB32_*_Blitter`。`color` 为非预乘 RGBA；alpha 为 0 时按
 /// `SkPaint::nothingToDraw` 不画。`pixmap` 放不下 `pixmap_width × pixmap_height` 时返回
@@ -4471,13 +4461,45 @@ pub fn fill_path_rgba(
     transform: Transform,
     color: [u8; 4],
 ) -> Result<(), PixmapTooSmall> {
-    let clip = device_clip(pixmap_width, pixmap_height);
-    let (w, h) = (clip.r, clip.b);
+    fill_path_rgba_at(
+        pixmap,
+        [0, 0],
+        pixmap_width,
+        pixmap_height,
+        path,
+        fill,
+        transform,
+        color,
+    )
+}
+
+/// 同 [`fill_path_rgba`]，但位图左上角对应整帧设备像素 `origin`（仅在 blitter 整数像素索引上
+/// 平移，不改动路径矩阵或定点数运算）。
+#[allow(clippy::too_many_arguments)]
+pub fn fill_path_rgba_at(
+    pixmap: &mut [u8],
+    origin: [i32; 2],
+    pixmap_width: u32,
+    pixmap_height: u32,
+    path: &Path,
+    fill: FillType,
+    transform: Transform,
+    color: [u8; 4],
+) -> Result<(), PixmapTooSmall> {
+    let [ox, oy] = origin;
+    let w = i32::try_from(pixmap_width).unwrap_or(i32::MAX);
+    let h = i32::try_from(pixmap_height).unwrap_or(i32::MAX);
     check_pixmap(pixmap, w, h)?;
     if color[3] == 0 {
         return Ok(());
     }
-    let mut sink = blit::Argb::new(pixmap, w, h, color);
+    let clip = IRect {
+        l: ox,
+        t: oy,
+        r: ox.saturating_add(w),
+        b: oy.saturating_add(h),
+    };
+    let mut sink = blit::Argb::new_at(pixmap, ox, oy, w, h, color);
     draw_path(path, transform, fill, clip, &mut sink, false);
     Ok(())
 }

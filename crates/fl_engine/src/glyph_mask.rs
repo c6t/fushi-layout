@@ -410,15 +410,15 @@ struct DevicePath {
 }
 
 /// 使用实际变换和次像素相位处理后的轮廓界限，LCD 滤波会在水平方向多覆盖两侧各一列。
-fn mask_visible(bounds: [i32; 4], origin: [i64; 2], extent: [u32; 2], lcd: bool) -> bool {
+fn mask_visible(bounds: [i32; 4], origin: [i64; 2], target: [i64; 4], lcd: bool) -> bool {
     let [l, t, r, b] = bounds.map(i64::from);
     let [x, y] = origin;
-    let [w, h] = extent.map(i64::from);
+    let [tl, tt, tr, tb] = target;
     let pad = i64::from(lcd);
-    x.saturating_add(l - pad) < w
-        && x.saturating_add(r + pad) > 0
-        && y.saturating_add(t) < h
-        && y.saturating_add(b) > 0
+    x.saturating_add(l - pad) < tr
+        && x.saturating_add(r + pad) > tl
+        && y.saturating_add(t) < tb
+        && y.saturating_add(b) > tt
 }
 
 fn device_path(path: tiny_skia::Path) -> Option<DevicePath> {
@@ -535,6 +535,12 @@ pub(crate) trait MaskSink {
     /// 只有坐标直接对应目标设备的绘制端提供尺寸，带外部变换的画布仍由其自身裁剪。
     fn pixel_extent(&self) -> Option<[u32; 2]> {
         None
+    }
+
+    /// 目标设备在整帧设备像素中的范围 `[left, top, right, bottom]`；默认原点为 `(0, 0)`。
+    fn pixel_bounds(&self) -> Option<[i64; 4]> {
+        self.pixel_extent()
+            .map(|[w, h]| [0, 0, i64::from(w), i64::from(h)])
     }
 
     /// LCD16：每像素 R、G、B 三个 5 位覆盖率（`blend_lcd16` 的输入），`width` 为每行像素数。
@@ -686,12 +692,94 @@ pub(crate) enum Outcome {
 }
 
 /// 按 Chrome Linux 的管线把一段字形画进 tiny-skia 画布。
+#[cfg(test)]
 pub(crate) fn draw<'a>(
     surface: &mut Pixmap,
     cache: &mut Cache<'a>,
     run: &Run<'a, '_>,
 ) -> Result<Outcome, String> {
     draw_into(surface, cache, run)
+}
+
+/// 带整数设备像素原点偏移的目标画布包装：字形蒙版与彩色字形在整数设备坐标上平移，
+/// 不改动字形次像素相位或轮廓。
+struct OffsetPixmap<'a> {
+    surface: &'a mut Pixmap,
+    origin: [i32; 2],
+}
+
+impl MaskSink for OffsetPixmap<'_> {
+    fn pixel_bounds(&self) -> Option<[i64; 4]> {
+        let [ox, oy] = self.origin.map(i64::from);
+        Some([
+            ox,
+            oy,
+            ox + i64::from(self.surface.width()),
+            oy + i64::from(self.surface.height()),
+        ])
+    }
+
+    fn lcd(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        masks: &[[u32; 3]],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        self.surface.lcd(
+            left - i64::from(self.origin[0]),
+            top - i64::from(self.origin[1]),
+            width,
+            masks,
+            color,
+        )
+    }
+
+    fn a8(
+        &mut self,
+        left: i64,
+        top: i64,
+        width: usize,
+        coverage: &[u8],
+        color: [u8; 4],
+    ) -> Result<(), String> {
+        self.surface.a8(
+            left - i64::from(self.origin[0]),
+            top - i64::from(self.origin[1]),
+            width,
+            coverage,
+            color,
+        )
+    }
+
+    fn argb(&mut self, image: &crate::colr::ColorImage, paint_alpha: u8) -> Result<(), String> {
+        crate::colr::blit_argb(
+            self.surface,
+            &image.pixels,
+            image.width,
+            [
+                image.left - i64::from(self.origin[0]),
+                image.top - i64::from(self.origin[1]),
+            ],
+            paint_alpha,
+        );
+        Ok(())
+    }
+}
+
+/// 按 Chrome Linux 的管线把一段字形画进以整帧设备像素 `origin` 为左上角的 tiny-skia 画布。
+pub(crate) fn draw_at<'a>(
+    surface: &mut Pixmap,
+    origin: [i32; 2],
+    cache: &mut Cache<'a>,
+    run: &Run<'a, '_>,
+) -> Result<Outcome, String> {
+    if origin == [0, 0] {
+        return draw_into(surface, cache, run);
+    }
+    let mut sink = OffsetPixmap { surface, origin };
+    draw_into(&mut sink, cache, run)
 }
 
 /// 按 Fontations + Skia 的管线绘制一段字形，蒙版交给 `sink`。平台参数取自 `cache`。
@@ -902,8 +990,8 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
             continue;
         };
         if sink
-            .pixel_extent()
-            .is_some_and(|extent| !mask_visible(path.bounds, placement.origin, extent, lcd))
+            .pixel_bounds()
+            .is_some_and(|bounds| !mask_visible(path.bounds, placement.origin, bounds, lcd))
         {
             continue;
         }
@@ -997,15 +1085,21 @@ mod tests {
     #[test]
     fn mask_clip_preserves_lcd_fringe_and_excludes_offscreen_rows() {
         let bounds = [-2, -4, 6, 8];
-        let size = [40, 30];
+        let target = [0, 0, 40, 30];
         for x in [-6, 42] {
-            assert!(mask_visible(bounds, [x, 0], size, true));
-            assert!(!mask_visible(bounds, [x, 0], size, false));
+            assert!(mask_visible(bounds, [x, 0], target, true));
+            assert!(!mask_visible(bounds, [x, 0], target, false));
         }
         for y in [-8, 34, i64::MIN, i64::MAX] {
-            assert!(!mask_visible(bounds, [1, y], size, true));
+            assert!(!mask_visible(bounds, [1, y], target, true));
         }
-        assert!(mask_visible(bounds, [41, 33], size, false));
+        assert!(mask_visible(bounds, [41, 33], target, false));
+        // 带整数原点偏移的子画布 [10..50, 20..50)
+        let shifted = [10, 20, 50, 50];
+        assert!(mask_visible(bounds, [4, 20], shifted, true));
+        assert!(!mask_visible(bounds, [4, 20], shifted, false));
+        assert!(mask_visible(bounds, [51, 53], shifted, false));
+        assert!(!mask_visible(bounds, [52, 53], shifted, false));
     }
 
     #[test]
