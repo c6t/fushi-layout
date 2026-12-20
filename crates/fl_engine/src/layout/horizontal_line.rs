@@ -425,6 +425,9 @@ impl<'a> LayoutContext<'a> {
                 })
                 .unwrap_or(0.0)
         };
+        let (hang_start_clear, hang_end_clear) = self.active_hang_clearance.unwrap_or_else(|| {
+            self.compute_hang_clearance(container_id, origin_x, max_width, false)
+        });
         let mut hang_first = 0.0_f64;
         let mut hang_first_idx: Option<usize> = None;
         if hang.first && is_para_start {
@@ -437,7 +440,7 @@ impl<'a> LayoutContext<'a> {
                         .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
                 {
                     let adv = item_advance(0);
-                    if adv > 0.0 {
+                    if adv > 0.0 && adv <= hang_start_clear + 0.5 {
                         hang_first = adv;
                         hang_first_idx = Some(0);
                     }
@@ -454,10 +457,12 @@ impl<'a> LayoutContext<'a> {
             {
                 if let Some(ch) = line_items[last_li].shaped_text.chars().next() {
                     let width_without_first = (line_width - hang_first).max(0.0);
-                    let should_hang = if is_para_end {
-                        hang.last
-                            && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
-                                || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                    let should_hang = if is_para_end
+                        && hang.last
+                        && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                            || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                    {
+                        true
                     } else if hang.force_end {
                         crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
                             || crate::text::cjk_spacing::is_hanging_close_punct(ch)
@@ -468,7 +473,7 @@ impl<'a> LayoutContext<'a> {
                     };
                     if should_hang {
                         let adv = item_advance(last_li);
-                        if adv > 0.0 {
+                        if adv > 0.0 && adv <= hang_end_clear + 0.5 {
                             hang_end = adv;
                             hang_end_idx = Some(last_li);
                         }
@@ -476,6 +481,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        self.last_line_hung_inline = hang_first + hang_end;
         let effective_line_width = (line_width - hang_first - hang_end).max(0.0);
         let body_start = if hang_first_idx == Some(0) { 1 } else { 0 };
         let body_end = hang_end_idx.unwrap_or(line_items.len());

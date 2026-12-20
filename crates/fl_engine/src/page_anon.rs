@@ -30,13 +30,18 @@ pub(super) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                     if s.display == Display::None {
                         continue;
                     }
-                    // 脱流对象与 display:contents 要沿用原包含块及展开次序。
-                    if s.display == Display::Contents
-                        || s.position.out_of_flow()
-                        || s.float != FloatSide::None
-                    {
+                    // display:contents 需要保持原展开次序；仍只跳过整父容器。
+                    if s.display == Display::Contents {
                         has_block = false;
                         break;
+                    }
+                    // 浮动与脱流元素不包进匿名块（保留其包含块与流序），但作为行内段边界，
+                    // 不应因此放弃整个容器其余行内段的匿名包裹而导致整章无法分页。
+                    if s.position.out_of_flow() || s.float != FloatSide::None {
+                        if let Some(a) = start.take() {
+                            runs.push(a..last);
+                        }
+                        continue;
                     }
                     !matches!(
                         s.display,

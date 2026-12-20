@@ -821,6 +821,8 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
         (d as f32, [(a / d) as f32, 0., 0., 1.], Axis::X)
     } else if a == 0. && d == 0. && b > 0. && b == -c {
         (b as f32, [0., 1., -1., 0.], Axis::Y)
+    } else if a == 0. && d == 0. && b < 0. && b == -c {
+        ((-b) as f32, [0., -1., 1., 0.], Axis::Y)
     } else {
         return Ok(Outcome::Unsupported);
     };
@@ -887,7 +889,11 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     } else {
         None
     };
-    let css_size = libm::floorf(run.font_size as f32 * 100.) / 100.;
+    let css_size = if platform == Platform::Publication {
+        size
+    } else {
+        libm::floorf(run.font_size as f32 * 100.) / 100.
+    };
     for glyph in run.glyphs {
         let glyph_id = GlyphId::new(u32::from(glyph.glyph_id));
         // 竖排修正（CSS px，字形局部 y 向）换成设备像素中的字形原点。
@@ -963,7 +969,12 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
             }
         }
         let Some(outline) = state.outlines.get(glyph_id) else {
-            return Err("字形编号越界".into());
+            let glyph_count = font.maxp().map(|m| m.num_glyphs()).unwrap_or(0);
+            if u32::from(glyph.glyph_id) >= u32::from(glyph_count) {
+                return Err("字形编号越界".into());
+            }
+            // 纯位图或无轮廓 COLR 字体中的空白/控制字形无轮廓亦无位图，属合法空字形，直接跳过。
+            continue;
         };
         if as_path {
             paths.push(glyph.clone());
@@ -1052,6 +1063,148 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     } else {
         Outcome::Paths(paths)
     })
+}
+
+/// 在合成粗体、合成斜体、旋转/缩放/斜切等回退路径中绘制 COLR 彩色字形或位图字形（CBDT/sbix/EBDT），
+/// 避免这些无矢量轮廓的字形在回退到 `face.outline_glyph` 时静默消失。
+/// `em_matrix_y_down = [m0, m1, m2, m3]` 将 1-em y-down 坐标映射到设备像素：
+/// `x' = m0·x + m2·y`、`y' = m1·x + m3·y`。已绘制返回 `Ok(true)`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_color_or_bitmap_glyph_at<'a>(
+    surface: &mut Pixmap,
+    origin: [i32; 2],
+    cache: &mut Cache<'a>,
+    font: &'a crate::fonts::LoadedFont,
+    font_index: usize,
+    font_weight: u16,
+    glyph_id: u16,
+    color: [u8; 4],
+    em_matrix_y_down: [f32; 4],
+    dev_pos: [f64; 2],
+) -> Result<bool, String> {
+    let Ok(skrifa_font) = FontRef::from_index(&font.data, font.face_index) else {
+        return Ok(false);
+    };
+    let has_colr = skrifa_font
+        .table_data(skrifa::raw::types::Tag::new(b"COLR"))
+        .is_some();
+    let bitmaps = crate::bitmap_glyph::has_bitmap_tables(&skrifa_font);
+    if !has_colr && !bitmaps {
+        return Ok(false);
+    }
+    let [m0, m1, m2, m3] = em_matrix_y_down;
+    let ppem = libm::hypotf(m0, m1).max(libm::hypotf(m2, m3));
+    if !ppem.is_finite() || ppem <= 0. || !dev_pos[0].is_finite() || !dev_pos[1].is_finite() {
+        return Ok(false);
+    }
+    let remaining = [m0 / ppem, m1 / ppem, m2 / ppem, m3 / ppem];
+    let Some(state) = cache
+        .faces
+        .entry((font_index, font_weight))
+        .or_insert_with(|| {
+            FaceState::new(
+                &font.data,
+                font.face_index,
+                font_weight,
+                font.instance.as_deref(),
+            )
+        })
+    else {
+        return Ok(false);
+    };
+    let gid = GlyphId::new(u32::from(glyph_id));
+    let mut sink = OffsetPixmap { surface, origin };
+    if has_colr && crate::colr::has_color_glyph(&skrifa_font, gid) {
+        let pos = [dev_pos[0].round() as i64, dev_pos[1].round() as i64];
+        let color_run = crate::colr::ColorGlyphRun {
+            font: &skrifa_font,
+            outlines: &state.outlines,
+            coords: LocationRef::new(&state.coords),
+            glyph: gid,
+            ppem,
+            remaining,
+            origin: pos,
+            color,
+        };
+        match crate::colr::render(&color_run) {
+            Some(Some(image)) => {
+                sink.argb(&image, color[3])?;
+                return Ok(true);
+            }
+            Some(None) => return Ok(true),
+            None => {}
+        }
+    }
+    if bitmaps {
+        let has_outlines = state.outlines.format().is_some();
+        let upem = skrifa_font.head().map(|h| h.units_per_em()).unwrap_or(0);
+        if let Some(bitmap) =
+            crate::bitmap_glyph::select(&skrifa_font, gid, ppem, has_outlines, true)
+        {
+            let ix = dev_pos[0].floor() as i64;
+            let iy = dev_pos[1].floor() as i64;
+            let offset = [
+                (dev_pos[0] - ix as f64) as f32,
+                (dev_pos[1] - iy as f64) as f32,
+            ];
+            sink.bitmap(
+                &bitmap,
+                &BitmapPlace {
+                    ppem,
+                    upem,
+                    remaining,
+                    origin: [ix, iy],
+                    offset,
+                    color,
+                },
+            )?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 需要 TrueType 字节码解释器拼合笔画的特殊中文字体（细明体 MingLiU、标楷体 DFKai-SB 等），
+/// 在轮廓回退路径（粗体、斜体、描边、变换）中返回经 `HintingMode::Strong` 拼合后的 y-down
+/// 缩放像素路径；非特殊字体返回 `None`，走原有轮廓提取零开销。
+pub(crate) fn tricky_hinted_outline<'a>(
+    cache: &mut Cache<'a>,
+    font: &'a crate::fonts::LoadedFont,
+    font_index: usize,
+    font_weight: u16,
+    glyph_id: u16,
+    ppem: f32,
+) -> Option<Option<tiny_skia::Path>> {
+    if !ppem.is_finite() || ppem <= 0. {
+        return None;
+    }
+    let state = cache
+        .faces
+        .entry((font_index, font_weight))
+        .or_insert_with(|| {
+            FaceState::new(
+                &font.data,
+                font.face_index,
+                font_weight,
+                font.instance.as_deref(),
+            )
+        })
+        .as_mut()?;
+    if !state.outlines.require_interpreter() {
+        return None;
+    }
+    let gid = GlyphId::new(u32::from(glyph_id));
+    let outline = state.outlines.get(gid)?;
+    let coords = state.coords.clone();
+    let settings = match state.instance(ppem, Platform::Publication) {
+        Some(instance) => DrawSettings::hinted(instance, false),
+        None => DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&coords)),
+    };
+    let mut pen = Pen::new();
+    if outline.draw(settings, &mut pen).is_err() {
+        return Some(None);
+    }
+    Some(pen.finish())
 }
 
 /// `blend_lcd16_opaque` / `blend_lcd16`：目标为预乘 RGBA8。

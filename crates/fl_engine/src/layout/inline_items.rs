@@ -574,17 +574,18 @@ impl<'a> LayoutContext<'a> {
             base_items,
             rt_elem: Some(rt_elem),
             rt_items,
+            rtc_elem,
             rtc_items,
             ..
         } = &item.payload
         else {
             return None;
         };
-        if !rtc_items.is_empty()
-            || !base_items
-                .iter()
-                .chain(rt_items)
-                .all(InlineItem::is_plain_text)
+        if !base_items
+            .iter()
+            .chain(rt_items)
+            .chain(rtc_items)
+            .all(InlineItem::is_plain_text)
         {
             return None;
         }
@@ -597,11 +598,16 @@ impl<'a> LayoutContext<'a> {
         // 注音子行以 `WhitespaceState::kLeading` 开始：行首空格折叠，不占宽度、不作断点。
         let lead = rt_items.iter().take_while(|it| it.is_space()).count();
         let ann = self.ruby_sub_line(rt_items, *rt_elem, lead, vertical);
-        if base.is_monolithic(&ann) {
+        let rtc_lead = rtc_items.iter().take_while(|it| it.is_space()).count();
+        let rtc_sub = rtc_elem
+            .filter(|_| !rtc_items.is_empty())
+            .map(|id| self.ruby_sub_line(rtc_items, id, rtc_lead, vertical));
+        if base.is_monolithic(&ann) && rtc_sub.as_ref().is_none_or(|r| base.is_monolithic(r)) {
             return None;
         }
         let (base_size, ann_size) = (base.width(base.len()), ann.width(ann.len()));
-        let ruby_size = base_size.max(ann_size);
+        let rtc_size = rtc_sub.as_ref().map_or(0.0, |r| r.width(r.len()));
+        let ruby_size = base_size.max(ann_size).max(rtc_size);
         // 以 LayoutUnit 定点整数复现 Blink 的 `a * b / c`（乘、除各自向零截断）。
         let lu = |v: f64| (v * 64.0).round() as i64;
         let scale = |a: f64, b: f64, c: f64| -> f64 {
@@ -610,9 +616,11 @@ impl<'a> LayoutContext<'a> {
             }
             (64 * (lu(a) * lu(b) / 64) / lu(c)) as f64 / 64.0
         };
-        // 一次截断：基文按 `base_target` 断行；基文被截断时注音按 `annotation_limit` 断行，
-        // 基文完整放下时注音也完整放下。返回（基文项数, 注音项数, 基文宽, 列宽）。
-        let attempt = |base_target: f64, annotation_limit: &dyn Fn(f64) -> f64| {
+        // 一次截断：基文按 `base_target` 断行；基文被截断时主/副注音按比例断行，
+        // 基文完整放下时注音也完整放下。返回（基文项数, 主注音项数, 副注音项数, 基文宽, 列宽）。
+        let attempt = |base_target: f64,
+                       annotation_limit: &dyn Fn(f64) -> f64,
+                       rtc_limit: &dyn Fn(f64) -> f64| {
             let kb = base.break_at(base_target);
             let base_width = base.width(kb);
             let ka = if kb < base.len() {
@@ -620,16 +628,38 @@ impl<'a> LayoutContext<'a> {
             } else {
                 ann.len()
             };
-            (kb, ka, base_width, base_width.max(ann.width(ka)))
+            let (kc, rtc_w) = match &rtc_sub {
+                Some(r) => {
+                    let k = if kb < base.len() {
+                        r.break_at(rtc_limit(base_width))
+                    } else {
+                        r.len()
+                    };
+                    (k, r.width(k))
+                }
+                None => (0, 0.0),
+            };
+            (
+                kb,
+                ka,
+                kc,
+                base_width,
+                base_width.max(ann.width(ka)).max(rtc_w),
+            )
         };
         // `HandleOverflow` 回退到该列时以已排基文宽 `retry_size` 重试：基文目标比它少 1px，
         // 注音按新基文宽占原基文宽的比例截断。
-        let retry =
-            |retry_size: f64| attempt(retry_size - 1.0, &|width| scale(ann_size, width, base_size));
+        let retry = |retry_size: f64| {
+            attempt(
+                retry_size - 1.0,
+                &|width| scale(ann_size, width, base_size),
+                &|width| scale(rtc_size, width, base_size),
+            )
+        };
         // 重试缩短了基文即结束本行；缩不短时只有行内首项接受拆分（无法再向前回退）。
         let accept_retry = |retry_size: f64| {
             let r = retry(retry_size);
-            ((r.2 > 0.0 && r.2 != retry_size) || (first_on_line && r.0 < base.len())).then_some(r)
+            ((r.3 > 0.0 && r.3 != retry_size) || (first_on_line && r.0 < base.len())).then_some(r)
         };
         let chosen = if ruby_size <= available + start_overhang {
             if !pushed {
@@ -637,17 +667,19 @@ impl<'a> LayoutContext<'a> {
             }
             accept_retry(base_size)
         } else {
-            let first = attempt(scale(available, base_size, ruby_size), &|_| {
-                scale(available, ann_size, ruby_size)
-            });
-            if first.0 < base.len() && first.3 <= available {
+            let first = attempt(
+                scale(available, base_size, ruby_size),
+                &|_| scale(available, ann_size, ruby_size),
+                &|_| scale(available, rtc_size, ruby_size),
+            );
+            if first.0 < base.len() && first.4 <= available {
                 Some(first)
             } else {
                 // 整列（基文未被截断）或前半列仍超出可用宽度：`HandleOverflowIfNeeded` 回退重试。
-                accept_retry(first.2)
+                accept_retry(first.3)
             }
         }?;
-        let (kb, ka, _, _) = chosen;
+        let (kb, ka, kc, _, _) = chosen;
         if kb == 0 || kb >= base.len() {
             return None;
         }
@@ -657,6 +689,15 @@ impl<'a> LayoutContext<'a> {
             .take_while(|&j| rt_items[j].is_space())
             .last()
             .unwrap_or(ka);
+        let rtc_space_start = if rtc_sub.is_some() {
+            (rtc_lead..kc)
+                .rev()
+                .take_while(|&j| rtc_items[j].is_space())
+                .last()
+                .unwrap_or(kc)
+        } else {
+            0
+        };
         let byte = base_items[kb].buf_start - base_items[0].buf_start;
         if !item.shaped_text.is_char_boundary(byte) {
             return None;
@@ -666,6 +707,17 @@ impl<'a> LayoutContext<'a> {
         right.shaped_text = left.shaped_text.split_off(byte);
         left.buf_end = left.buf_start + byte;
         right.buf_start = left.buf_end;
+        let (left_rtc_elem, left_rtc_items, right_rtc_elem, right_rtc_items) =
+            if let Some(id) = rtc_elem.filter(|_| !rtc_items.is_empty()) {
+                (
+                    (kc > 0).then_some(id),
+                    rtc_items[..kc].to_vec(),
+                    (rtc_space_start < rtc_items.len()).then_some(id),
+                    rtc_items[rtc_space_start..].to_vec(),
+                )
+            } else {
+                (None, Vec::new(), None, Vec::new())
+            };
         left.payload = InlinePayload::RubyColumn {
             ruby_elem: *ruby_elem,
             is_first_in_ruby: *is_first_in_ruby,
@@ -673,8 +725,8 @@ impl<'a> LayoutContext<'a> {
             base_items: base_items[..kb].to_vec(),
             rt_elem: Some(*rt_elem),
             rt_items: rt_items[..ka].to_vec(),
-            rtc_elem: None,
-            rtc_items: Vec::new(),
+            rtc_elem: left_rtc_elem,
+            rtc_items: left_rtc_items,
             ends_line: true,
         };
         right.payload = InlinePayload::RubyColumn {
@@ -684,8 +736,8 @@ impl<'a> LayoutContext<'a> {
             base_items: base_items[kb..].to_vec(),
             rt_elem: Some(*rt_elem),
             rt_items: rt_items[space_start..].to_vec(),
-            rtc_elem: None,
-            rtc_items: Vec::new(),
+            rtc_elem: right_rtc_elem,
+            rtc_items: right_rtc_items,
             ends_line: false,
         };
         Some((left, right))

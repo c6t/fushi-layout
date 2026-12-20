@@ -100,10 +100,14 @@ impl<'a> LayoutContext<'a> {
         }
 
         // 实际布局前以确定的可用高度排版原子子树。断行和最终定位共享这次排版结果。
+        let saved_hang_clearance = self
+            .active_hang_clearance
+            .replace(self.compute_hang_clearance(container_id, content_y, max_height, true));
         for item in &items {
             if let InlinePayload::Atomic { elem_id } = item.payload {
                 let mut style = self.style(elem_id).clone();
                 style.resolve_box_percentages(max_height);
+                self.record_resolved_insets(elem_id, &style);
                 let [mt, mr, mb, ml] = style.margin;
                 if style.writing_mode == WritingMode::HorizontalTb {
                     self.layout_orthogonal_horizontal_block(elem_id, 0., 0., &style);
@@ -225,6 +229,9 @@ impl<'a> LayoutContext<'a> {
                         self.vertical_text_height(st, ifc_baseline)
                     }
                 };
+                let mut prev_start_leading: f64 = 0.0;
+                let mut prev_end_excess: f64 = 0.0;
+                let mut last_end_excess: f64 = 0.0;
                 for (col_idx, line) in lines.iter().enumerate() {
                     let (mut nat_over, mut nat_under) = text_em_extent(&container_style);
                     let mut ann_over = 0.0_f64;
@@ -264,19 +271,85 @@ impl<'a> LayoutContext<'a> {
                             }
                             InlinePayload::RubyColumn {
                                 ruby_elem,
-                                rt_elem: Some(rt),
+                                base_items,
+                                rt_elem,
                                 rt_items,
+                                rtc_elem,
+                                rtc_items,
                                 ..
                             } => {
-                                if rt_items.is_empty() {
-                                    continue;
+                                let (ro, ru) = text_em_extent(self.style(*ruby_elem));
+                                nat_over = nat_over.max(ro);
+                                nat_under = nat_under.max(ru);
+                                let mut base_em_over = 0.0_f64;
+                                let mut base_em_under = 0.0_f64;
+                                for b in base_items {
+                                    if b.is_plain_text()
+                                        && !b.is_space()
+                                        && !b.shaped_text.is_empty()
+                                    {
+                                        let bs = self.style(b.owner_elem);
+                                        let (bo, bu) = text_em_extent(bs);
+                                        nat_over = nat_over.max(bo);
+                                        nat_under = nat_under.max(bu);
+                                        if bs.emphasis_mark().is_some()
+                                            && b.shaped_text.chars().next().is_some_and(
+                                                crate::style::emphasis_style::can_receive_emphasis,
+                                            )
+                                        {
+                                            let em_span = bs.font_size * 0.5;
+                                            if bs.emphasis_left {
+                                                base_em_under = base_em_under.max(em_span);
+                                            } else {
+                                                base_em_over = base_em_over.max(em_span);
+                                            }
+                                        }
+                                    }
                                 }
-                                let rt_span = self.style(*rt).font_size;
-                                if self.style(*ruby_elem).ruby_position == RubyPosition::Under {
-                                    ann_under = ann_under.max(rt_span);
-                                } else {
-                                    ann_over = ann_over.max(rt_span);
+                                let mut col_ann_over = 0.0_f64;
+                                let mut col_ann_under = 0.0_f64;
+                                let ruby_pos = self.style(*ruby_elem).ruby_position;
+                                if let Some(rt) = rt_elem.filter(|_| !rt_items.is_empty()) {
+                                    let rt_style = self.style(rt);
+                                    let has_bopomofo = rt_items.iter().any(|r| {
+                                        r.shaped_text.chars().any(crate::ruby::is_bopomofo_letter)
+                                    });
+                                    let rt_span = if has_bopomofo {
+                                        rt_style.font_size * 1.45
+                                    } else {
+                                        rt_style.font_size
+                                    };
+                                    let pos = if rt_style.ruby_position != RubyPosition::Over {
+                                        rt_style.ruby_position
+                                    } else {
+                                        ruby_pos
+                                    };
+                                    if pos == RubyPosition::Under {
+                                        col_ann_under += rt_span;
+                                    } else {
+                                        col_ann_over += rt_span;
+                                    }
                                 }
+                                if let Some(rtc) = rtc_elem.filter(|_| !rtc_items.is_empty()) {
+                                    let rtc_style = self.style(rtc);
+                                    let rtc_span = rtc_style.font_size;
+                                    let rtc_under = match rtc_style.ruby_position {
+                                        RubyPosition::Under => true,
+                                        RubyPosition::Over => ruby_pos != RubyPosition::Under,
+                                    };
+                                    if rtc_under {
+                                        col_ann_under += rtc_span;
+                                    } else {
+                                        col_ann_over += rtc_span;
+                                    }
+                                }
+                                ann_over = ann_over.max(col_ann_over + base_em_over);
+                                ann_under = ann_under.max(col_ann_under + base_em_under);
+                            }
+                            InlinePayload::TextCombine { elem_id, .. } => {
+                                let (o, u) = text_em_extent(self.style(*elem_id));
+                                nat_over = nat_over.max(o);
+                                nat_under = nat_under.max(u);
                             }
                             InlinePayload::Atomic { elem_id } => {
                                 if let Some(atom) = self.atomic_boxes.get(elem_id) {
@@ -299,11 +372,6 @@ impl<'a> LayoutContext<'a> {
                             _ => {}
                         }
                     }
-                    if is_lr {
-                        ann_under = ann_under.max(annotations[col_idx].fragment_lead);
-                    } else {
-                        ann_over = ann_over.max(annotations[col_idx].fragment_lead);
-                    }
                     let (snapped_over, snapped_under) = crate::line_grid::snap_line_box_to_grid(
                         nat_over,
                         nat_under,
@@ -312,15 +380,38 @@ impl<'a> LayoutContext<'a> {
                         grid_step,
                         container_style.line_snap,
                     );
+                    let over_excess = (nat_over + ann_over - snapped_over).max(0.0);
+                    let under_excess = (nat_under + ann_under - snapped_under).max(0.0);
+                    let over_leading = (snapped_over - nat_over).max(0.0);
+                    let under_leading = (snapped_under - nat_under).max(0.0);
+                    // 竖排 rl 块起点在右（over 侧），块终点在左（under 侧）；lr 则互换。
+                    let (start_excess, end_excess, end_leading) = if is_lr {
+                        (under_excess, over_excess, over_leading)
+                    } else {
+                        (over_excess, under_excess, under_leading)
+                    };
                     column_extents[col_idx] = vertical_line_box::ColumnExtent {
                         over: snapped_over,
                         under: snapped_under,
                     };
-                    annotations[col_idx].gap_before = 0.0;
-                    annotations[col_idx].fragment_lead = 0.0;
+                    annotations[col_idx].fragment_lead = start_excess;
+                    annotations[col_idx].gap_before = if col_idx == 0 {
+                        start_excess
+                    } else {
+                        let collision =
+                            (prev_end_excess + start_excess - prev_start_leading).max(0.0);
+                        if collision > 1e-6 {
+                            (collision / grid_step).ceil() * grid_step
+                        } else {
+                            0.0
+                        }
+                    };
+                    prev_end_excess = end_excess;
+                    prev_start_leading = end_leading;
+                    last_end_excess = end_excess;
                 }
                 if let Some(last) = annotations.get_mut(col_count) {
-                    last.gap_before = 0.0;
+                    last.gap_before = last_end_excess;
                     last.fragment_lead = 0.0;
                 }
                 self.vertical_annotation_end = 0.0;
@@ -525,6 +616,10 @@ impl<'a> LayoutContext<'a> {
                 );
                 shaped.total_advance
             };
+            let (hang_start_clear, hang_end_clear) =
+                self.active_hang_clearance.unwrap_or_else(|| {
+                    self.compute_hang_clearance(container_id, content_y, max_height, true)
+                });
             let mut hang_first = 0.0_f64;
             let mut hang_first_idx: Option<usize> = None;
             if hang.first && is_para_start {
@@ -537,7 +632,7 @@ impl<'a> LayoutContext<'a> {
                             .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
                     {
                         let adv = measure_vertical_item_advance(0, false);
-                        if adv > 0.0 {
+                        if adv > 0.0 && adv <= hang_start_clear + 0.5 {
                             hang_first = adv;
                             hang_first_idx = Some(0);
                         }
@@ -554,10 +649,12 @@ impl<'a> LayoutContext<'a> {
                 {
                     if let Some(ch) = col_items[last_li].shaped_text.chars().next() {
                         let height_without_first = (col_height - hang_first).max(0.0);
-                        let should_hang = if is_last {
-                            hang.last
-                                && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
-                                    || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                        let should_hang = if is_last
+                            && hang.last
+                            && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                                || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                        {
+                            true
                         } else if hang.force_end {
                             crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
                                 || crate::text::cjk_spacing::is_hanging_close_punct(ch)
@@ -568,7 +665,7 @@ impl<'a> LayoutContext<'a> {
                         };
                         if should_hang {
                             let adv = measure_vertical_item_advance(last_li, compress_end);
-                            if adv > 0.0 {
+                            if adv > 0.0 && adv <= hang_end_clear + 0.5 {
                                 hang_end = adv;
                                 hang_end_idx = Some(last_li);
                             }
@@ -661,6 +758,7 @@ impl<'a> LayoutContext<'a> {
                 line_left: content_y,
                 line_width: max_height,
                 edges: (col_y, col_end),
+                hung_inline: hang_first + hang_end,
                 line_items: col_items,
                 more_lines: col_idx + 1 < col_count,
                 last_child: self.dom.node(container_id).children.last().copied(),
@@ -757,6 +855,7 @@ impl<'a> LayoutContext<'a> {
                 self.vertical_baselines.remove(&container_id);
             }
         }
+        self.active_hang_clearance = saved_hang_clearance;
         natural_w
     }
 

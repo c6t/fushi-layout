@@ -62,6 +62,9 @@ impl<'a> LayoutContext<'a> {
             && a.word_spacing == b.word_spacing
             && a.text_spacing_trim == b.text_spacing_trim
             && a.text_autospace == b.text_autospace
+            && a.punctuation_style == b.punctuation_style
+            && a.font_harmonize == b.font_harmonize
+            && a.font_family == b.font_family
             && a.writing_mode == b.writing_mode
             // 字体特性不同（FontDescription 不同）的行内边界必须分开整形。
             && a.font_variant == b.font_variant

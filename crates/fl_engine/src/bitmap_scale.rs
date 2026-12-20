@@ -269,8 +269,8 @@ fn canvas_matrix(
 ) -> Mat {
     let mut ctm = Ctm::IDENTITY;
     ctm.translate(-(left as f32), -(top as f32));
-    ctm.concat(&Mat::remaining(remaining));
     ctm.translate(offset[0], offset[1]);
+    ctm.concat(&Mat::remaining(remaining));
     let image_to_size = ppem / m.ppem_y;
     let units_to_size = ppem / f32::from(upem);
     ctm.translate(m.bearing_x * units_to_size, -m.bearing_y * units_to_size);
@@ -318,5 +318,35 @@ mod tests {
         );
         assert!(!image.argb);
         assert!(image.pixels.iter().all(|&a| a == 255));
+    }
+
+    #[test]
+    fn subpixel_offset_aligns_with_bounds_under_rotation_and_non_uniform_scale() {
+        let glyph = BitmapGlyph {
+            pixels: Pixels::Alpha {
+                data: vec![255; 16 * 16],
+                width: 16,
+                height: 16,
+            },
+            metrics: Metrics {
+                ppem_y: 16.,
+                ..Metrics::default()
+            },
+        };
+        // 90° 侧转 + 次像素偏移：canvas_matrix 与 bounds 的平移顺序一致，源图完整落在输出位图内。
+        let rotated = render(&glyph, 16., 1000, [0., 1., -1., 0.], [0.75, 0.25]).unwrap();
+        let rot_cov: u64 = rotated.pixels.iter().map(|&a| u64::from(a)).sum();
+        assert!(
+            rot_cov >= 255 * 14 * 14,
+            "90° 侧转位图覆盖量过低，疑似偏移错位裁剪：{rot_cov}"
+        );
+
+        // 非等比缩放 + 次像素偏移：水平压缩 0.5 时总墨迹应接近 8×16 像素。
+        let scaled = render(&glyph, 16., 1000, [0.5, 0., 0., 1.], [0.75, 0.25]).unwrap();
+        let scaled_cov: u64 = scaled.pixels.iter().map(|&a| u64::from(a)).sum();
+        assert!(
+            scaled_cov >= 255 * 7 * 14,
+            "非等比缩放位图覆盖量过低，疑似偏移错位裁剪：{scaled_cov}"
+        );
     }
 }

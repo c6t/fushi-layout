@@ -1028,6 +1028,7 @@ pub(super) fn fill_path(raw: &RawPath, orig_clip: IRect, sink: &mut dyn Sink) {
         return;
     }
     // clip_to_limit：边是 16.16 定点，裁剪的宽高必须放得进 SkFixed（skbug.com/40039252）。
+    // 超出 ±LIMIT 时按局部瓦片平移后逐块扫描，避免长页面/大偏移下非 AA 裁剪与填充被静默抹除。
     const LIMIT: i32 = 32767 >> 1;
     let limit_r = IRect {
         l: -LIMIT,
@@ -1035,13 +1036,34 @@ pub(super) fn fill_path(raw: &RawPath, orig_clip: IRect, sink: &mut dyn Sink) {
         r: LIMIT,
         b: LIMIT,
     };
-    let mut clip = orig_clip;
     if !irect_contains(&limit_r, &orig_clip) {
-        match orig_clip.intersect(&limit_r) {
-            Some(c) => clip = c,
-            None => return,
+        const TILE: i32 = 16000;
+        let mut ty0 = orig_clip.t;
+        while ty0 < orig_clip.b {
+            let ty1 = ty0.saturating_add(TILE).min(orig_clip.b);
+            let mut tx0 = orig_clip.l;
+            while tx0 < orig_clip.r {
+                let tx1 = tx0.saturating_add(TILE).min(orig_clip.r);
+                let shifted = raw.translated(-(tx0 as f32), -(ty0 as f32));
+                let local_clip = IRect {
+                    l: 0,
+                    t: 0,
+                    r: tx1 - tx0,
+                    b: ty1 - ty0,
+                };
+                let mut shift_sink = super::ShiftSink {
+                    inner: sink,
+                    dx: tx0,
+                    dy: ty0,
+                };
+                fill_path(&shifted, local_clip, &mut shift_sink);
+                tx0 = tx1;
+            }
+            ty0 = ty1;
         }
+        return;
     }
+    let clip = orig_clip;
 
     // SkRectPriv::MakeLargeS32：±2^29。
     const LARGE: f32 = (1_i32 << 29) as f32;

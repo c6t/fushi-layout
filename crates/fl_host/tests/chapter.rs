@@ -836,3 +836,94 @@ fn spoken_segments_follow_projected_scroll_and_actual_slice() {
         Err(Error::InvalidRange)
     ));
 }
+
+#[test]
+fn author_vertical_writing_mode_and_short_chapter_floats_stay_unclipped() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    // 作者正文显式声明竖排，即使宿主 view 传入 horizontal-tb，滚动轴与阅读范围也必须跟随文档实际书写模式。
+    let vertical_html = format!(
+        r#"<!doctype html><html style="writing-mode:vertical-rl"><style>@font-face{{font-family:A;src:url(../fonts/a.woff)}}body{{font-family:A;margin:0;writing-mode:vertical-rl}}p{{margin:0;line-height:2}}</style><body>{}</body></html>"#,
+        "<p>word word word</p>".repeat(24)
+    );
+    let page = call(
+        &mut host,
+        json!({
+            "op": "load_chapter",
+            "entry": "book/vert.html",
+            "chapter": "v1/vert",
+            "units": 72,
+            "html": vertical_html,
+            "view": settings("horizontal-tb", 16),
+        }),
+    )
+    .unwrap();
+    let limits = &page.metadata["limits"];
+    assert!(
+        limits[0][0].as_f64().unwrap() < 0.,
+        "竖排文档在横排宿主设置下也必须保留向左滚动空间：{limits}"
+    );
+
+    // 短章节包含超出正文高度的浮动块：阅读范围不应被 body 流高度截断。
+    let float_html = r#"<!doctype html><html data-fl-flow="neutral"><style>@font-face{font-family:A;src:url(../fonts/a.woff)}body{font-family:A;margin:0}p{margin:0;line-height:1}</style><body><div style="float:left;width:80px;height:120px">F</div><p>short</p></body></html>"#;
+    let short = call(
+        &mut host,
+        json!({
+            "op": "load_chapter",
+            "entry": "book/float.html",
+            "chapter": "v1/float",
+            "units": 2,
+            "html": float_html,
+            "view": settings("horizontal-tb", 16),
+        }),
+    )
+    .unwrap();
+    let sem = nodes(&mut host, &short, 0., 120.).unwrap();
+    assert!(
+        sem.as_array().is_some_and(|a| !a.is_empty()),
+        "短章节浮动内容窗口应保持可读"
+    );
+
+    // 单轴 overflow-x:hidden 长章节滚动到首屏之外时，底部文字必须正常绘出像素而不被首屏裁剪截断。
+    let long_clip_html = format!(
+        r#"<!doctype html><html data-fl-flow="neutral"><style>@font-face{{font-family:A;src:url(../fonts/a.woff)}}html,body{{margin:0;overflow-x:hidden;font-family:A;font-size:16px;line-height:1}}p{{margin:0;height:30px;color:#c00}}</style><body><div style="overflow-x:hidden;overflow-y:visible">{}</div></body></html>"#,
+        "<p>AAAA</p>".repeat(20)
+    );
+    let loaded = call(
+        &mut host,
+        json!({
+            "op": "load_chapter",
+            "entry": "book/scroll_x_hidden.html",
+            "chapter": "v1/scroll_x_hidden",
+            "units": 20,
+            "html": long_clip_html,
+            "view": settings("horizontal-tb", 16),
+        }),
+    )
+    .unwrap();
+    let max_y = loaded.metadata["limits"][1][1].as_f64().unwrap();
+    assert!(
+        max_y >= 400.,
+        "overflow-x:hidden 长章节必须保留完整纵向滚动范围：{max_y}"
+    );
+    let scrolled = scroll(&mut host, &loaded, 360.);
+    let blank = call(
+        &mut host,
+        json!({
+            "op": "load_chapter",
+            "entry": "book/blank.html",
+            "chapter": "v1/blank",
+            "units": 0,
+            "html": "<!doctype html><html data-fl-flow=\"neutral\"><style>body{margin:0}</style><body></body></html>",
+            "view": settings("horizontal-tb", 16),
+        }),
+    )
+    .unwrap();
+    assert_ne!(
+        scrolled.png, blank.png,
+        "滚动到 y=360 后单轴 overflow-x:hidden 容器内正文仍必须绘出"
+    );
+    assert_eq!(
+        scrolled.png, loaded.png,
+        "重复 30px 行高滚动 360px（整 12 行）后渲染画面应与首屏一致"
+    );
+}

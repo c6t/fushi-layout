@@ -1537,6 +1537,46 @@ mod shape_context_tests {
         // 不相交。
         assert!(map_case_feature(&Feature::new(tag, 1, 0..2), 4..8, &table, 4).is_none());
     }
+
+    #[test]
+    fn strong_script_at_run_start_is_not_overridden_by_previous_latin_char() {
+        let arabic_font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fonts/files/NotoNaskhArabic-Regular.ttf");
+        let mut fonts = crate::fonts::FontRegistry::new();
+        if arabic_font.exists() {
+            fonts.load_file("TestFont", &arabic_font).unwrap();
+        } else {
+            fonts
+                .load_bytes(
+                    "TestFont",
+                    include_bytes!("../tests/corpus/assets/ahem.woff").to_vec(),
+                )
+                .unwrap();
+        }
+        let font = fonts.get("TestFont").unwrap();
+        let opts = ShapeOptions {
+            font_size: 16.,
+            font_weight: 400,
+            rtl: true,
+            vertical: false,
+            lang: None,
+            letter_spacing: 0.,
+            word_spacing: 0.,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+            font: crate::font_features::FontContext::normal(),
+        };
+        let clean = shape_context_run("مرحبا", font, opts, None);
+        let after_latin = shape_context_run("مرحبا", font, opts, Some('o'));
+        let clean_ids: Vec<u16> = clean.glyphs.iter().map(|g| g.glyph_id).collect();
+        let after_ids: Vec<u16> = after_latin.glyphs.iter().map(|g| g.glyph_id).collect();
+        assert_eq!(
+            clean_ids, after_ids,
+            "段首强阿拉伯脚本不得被前段拉丁字符污染而失去连写"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2926,9 +2966,17 @@ pub(crate) fn shape_context_run_within(
     // GSUB/GPOS；整段按首字符跑会使混排中后续文字丢失字偶距、组合定位等。
     // Common/Inherited 跟随当前文字，开头的弱字符并入首个有明确脚本的片段。
     let script = maps::script();
-    let mut current = previous.map(|c| script.get(c));
+    let prev_script = previous.map(|c| script.get(c)).filter(|&sc| {
+        !matches!(
+            sc,
+            UnicodeScript::Common | UnicodeScript::Inherited | UnicodeScript::Unknown
+        )
+    });
+    let mut current = prev_script;
     let mut start = 0;
     let mut ranges = Vec::new();
+    let mut saw_strong = false;
+    let mut first_strong_matches_prev = true;
     for (index, ch) in text.char_indices() {
         let sc = script.get(ch);
         if matches!(
@@ -2937,14 +2985,22 @@ pub(crate) fn shape_context_run_within(
         ) {
             continue;
         }
+        if !saw_strong {
+            saw_strong = true;
+            if index == 0 && prev_script.is_some_and(|prev| prev != sc) {
+                first_strong_matches_prev = false;
+            }
+        }
         if index > 0 && current.is_some_and(|prev| prev != sc) {
             ranges.push(start..index);
             start = index;
         }
         current = Some(sc);
     }
+    let effective_previous =
+        previous.filter(|_| prev_script.is_some() && first_strong_matches_prev);
     if ranges.is_empty() {
-        return shape_with_caps(text, font, opts, previous, before, after);
+        return shape_with_caps(text, font, opts, effective_previous, before, after);
     }
     ranges.push(start..text.len());
     if opts.rtl && !opts.vertical {
@@ -2980,7 +3036,7 @@ pub(crate) fn shape_context_run_within(
             &text[range.clone()],
             font,
             local,
-            previous.filter(|_| range.start == 0),
+            effective_previous.filter(|_| range.start == 0),
             &pre_context,
             &post_context,
         );
@@ -4329,23 +4385,35 @@ pub fn pick_font_for_cluster<'a>(
     let mut first_drawable = None;
     let mut first_decomposed_fits = None;
     let mut first_decomposed_drawable = None;
+    let mut first_base_fits = None;
+    let mut first_base_drawable = None;
+    let cluster_drawable = |font: &LoadedFont| -> bool {
+        let Some(face) = font.rustybuzz_face(400) else {
+            return false;
+        };
+        let mut input = UnicodeBuffer::new();
+        input.push_str(cluster_text);
+        input.guess_segment_properties();
+        let shaped = rustybuzz::shape(&face, &[], input);
+        !shaped.glyph_infos().is_empty()
+            && shaped.glyph_infos().iter().all(|info| info.glyph_id != 0)
+    };
     for font in fonts.candidates_for_char(stack, base_ch) {
         first.get_or_insert(font);
         let direct_cmap = is_single_scalar && font.has_glyph(base_ch);
+        if !is_single_scalar && font.has_glyph(base_ch) {
+            if fits(font) {
+                first_base_fits.get_or_insert(font);
+            } else {
+                first_base_drawable.get_or_insert(font);
+            }
+        }
         let drawable = if direct_cmap {
             true
         } else {
             // cmap 没有预组字符时，HarfBuzz 仍可能用基字和组合符号绘出整簇。
             // 同理，仅命中基字不代表组合标记也可绘制，必须整簇检查 .notdef。
-            let Some(face) = font.rustybuzz_face(400) else {
-                continue;
-            };
-            let mut input = UnicodeBuffer::new();
-            input.push_str(cluster_text);
-            input.guess_segment_properties();
-            let shaped = rustybuzz::shape(&face, &[], input);
-            !shaped.glyph_infos().is_empty()
-                && shaped.glyph_infos().iter().all(|info| info.glyph_id != 0)
+            cluster_drawable(font)
         };
         if !drawable {
             continue;
@@ -4366,9 +4434,33 @@ pub fn pick_font_for_cluster<'a>(
         }
         first_drawable.get_or_insert(font);
     }
+    // 多标量字素簇（如键帽序列 `1\u{FE0F}\u{20E3}`）中，子集化表情/符号字体的 unicode-range
+    // 可能只覆盖后续组合标量（如 U+20E3）而排除 ASCII 基字符；在基字符候选未完全覆盖时再按
+    // 后续非控制标量扫描一次，仅接受可完整绘制整簇（无 .notdef）的字体。
+    if !is_single_scalar {
+        for sc in cluster_text.chars() {
+            if sc == base_ch
+                || sc.is_control()
+                || matches!(sc, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}')
+            {
+                continue;
+            }
+            for font in fonts.candidates_for_char(stack, sc) {
+                if !cluster_drawable(font) {
+                    continue;
+                }
+                if fits(font) {
+                    return Some(font);
+                }
+                first_drawable.get_or_insert(font);
+            }
+        }
+    }
     first_decomposed_fits
         .or(first_drawable)
         .or(first_decomposed_drawable)
+        .or(first_base_fits)
+        .or(first_base_drawable)
         .or(first)
 }
 

@@ -209,8 +209,9 @@ pub enum Direction {
     Rtl,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WritingMode {
+    #[default]
     HorizontalTb,
     VerticalRl,
     VerticalLr,

@@ -110,6 +110,7 @@ impl<'a> LayoutContext<'a> {
     ) -> BlockResult {
         let mut style = self.style(id).clone();
         style.resolve_box_percentages(containing_width);
+        self.record_resolved_insets(id, &style);
         if style.display == Display::None {
             self.box_rects.insert(id, zero_rect());
             return BlockResult::empty();

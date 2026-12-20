@@ -14,6 +14,7 @@ use std::io::Read;
 const MAX_SFNT_BYTES: usize = 64 * 1024 * 1024;
 
 const TAG_GLYF: [u8; 4] = *b"glyf";
+const TAG_HEAD: [u8; 4] = *b"head";
 const TAG_LOCA: [u8; 4] = *b"loca";
 const TAG_HMTX: [u8; 4] = *b"hmtx";
 const TAG_HHEA: [u8; 4] = *b"hhea";
@@ -241,18 +242,21 @@ fn decode_woff2(data: &[u8]) -> Result<Vec<u8>, String> {
     let find = |tag: [u8; 4]| raw_tables.iter().find(|t| t.0 == tag);
     let mut out: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(raw_tables.len());
     let mut x_mins: Option<Vec<i16>> = None;
+    let mut upgraded_loca = false;
     match (find(TAG_GLYF), find(TAG_LOCA)) {
         (Some(&(_, glyf, true)), Some(&(_, _, true))) => {
             let rebuilt = reconstruct_glyf(glyf)?;
             out.push((TAG_GLYF, rebuilt.glyf));
             out.push((TAG_LOCA, rebuilt.loca));
             x_mins = Some(rebuilt.x_mins);
+            upgraded_loca = rebuilt.upgraded_loca;
         }
         (Some(&(_, _, true)), _) | (_, Some(&(_, _, true))) => {
             return Err("glyf 与 loca 必须同时变换".to_owned());
         }
         _ => {}
     }
+    let mut patched_head = false;
     for &(tag, table, transformed) in &raw_tables {
         if tag == TAG_GLYF || tag == TAG_LOCA {
             if !transformed {
@@ -261,7 +265,15 @@ fn decode_woff2(data: &[u8]) -> Result<Vec<u8>, String> {
             continue;
         }
         if !transformed {
-            out.push((tag, table.to_vec()));
+            let mut owned = table.to_vec();
+            if upgraded_loca && tag == TAG_HEAD {
+                let slot = owned
+                    .get_mut(50..52)
+                    .ok_or_else(|| "升级长格式 loca 时 head 表长度不足".to_owned())?;
+                slot.copy_from_slice(&1i16.to_be_bytes());
+                patched_head = true;
+            }
+            out.push((tag, owned));
             continue;
         }
         if tag != TAG_HMTX {
@@ -283,6 +295,9 @@ fn decode_woff2(data: &[u8]) -> Result<Vec<u8>, String> {
             reconstruct_hmtx(table, num_h_metrics, num_glyphs, x_mins)?,
         ));
     }
+    if upgraded_loca && !patched_head {
+        return Err("升级长格式 loca 缺 head 表".to_owned());
+    }
     Ok(build_sfnt(flavor, out))
 }
 
@@ -291,6 +306,10 @@ struct RebuiltGlyf {
     loca: Vec<u8>,
     /// 每个字形的 xMin（空字形为 0），供 hmtx 逆变换补 lsb。
     x_mins: Vec<i16>,
+    /// 原字体使用短格式 `loca`（`index_format == 0`），但非压缩重建后的 `glyf`
+    /// 超过短格式上限（131,070 字节），已自动升级为 32 位长格式 `loca`，需同步更新
+    /// `head.indexToLocFormat = 1`。
+    upgraded_loca: bool,
 }
 
 /// WOFF2 §5.1–§5.3：从变换后的 glyf 数据重建标准 glyf 与 loca。
@@ -457,9 +476,14 @@ fn reconstruct_glyf(data: &[u8]) -> Result<RebuiltGlyf, String> {
     }
     offsets.push(glyf.len());
 
-    let mut loca: Vec<u8> = Vec::with_capacity(offsets.len() * 4);
+    let use_long_loca = index_format != 0
+        || offsets
+            .iter()
+            .any(|&o| o % 2 != 0 || u16::try_from(o / 2).is_err());
+    let upgraded_loca = index_format == 0 && use_long_loca;
+    let mut loca: Vec<u8> = Vec::with_capacity(offsets.len() * if use_long_loca { 4 } else { 2 });
     for &o in &offsets {
-        if index_format == 0 {
+        if !use_long_loca {
             let half = u16::try_from(o / 2).map_err(|_| "短格式 loca 放不下偏移".to_owned())?;
             loca.extend_from_slice(&half.to_be_bytes());
         } else {
@@ -467,7 +491,12 @@ fn reconstruct_glyf(data: &[u8]) -> Result<RebuiltGlyf, String> {
             loca.extend_from_slice(&full.to_be_bytes());
         }
     }
-    Ok(RebuiltGlyf { glyf, loca, x_mins })
+    Ok(RebuiltGlyf {
+        glyf,
+        loca,
+        x_mins,
+        upgraded_loca,
+    })
 }
 
 /// WOFF2 §5.2 点坐标三元组编码：标志字节最高位为 1 表示离线点，低 7 位选定 dx / dy 的字节数与符号。
@@ -688,5 +717,165 @@ mod tests {
         }
         woff1.extend_from_slice(&[0; 8]);
         assert!(decode_font_container(woff1).is_err());
+    }
+
+    #[test]
+    fn short_loca_auto_upgrades_to_long_loca_when_reconstructed_glyf_exceeds_limit() {
+        // 构造一个原为短格式 loca（index_format == 0）的 WOFF2 变换 glyf，
+        // 含 900 个 34 点简单字形，非压缩重建后约 165 KB > 131,070 字节。
+        let num_glyphs: u16 = 900;
+        let pts_per_glyph: u8 = 34;
+        let mut n_contour = Vec::with_capacity(usize::from(num_glyphs) * 2);
+        let mut n_points = Vec::with_capacity(usize::from(num_glyphs));
+        let mut flags = Vec::with_capacity(usize::from(num_glyphs) * usize::from(pts_per_glyph));
+        let mut glyphs =
+            Vec::with_capacity(usize::from(num_glyphs) * (usize::from(pts_per_glyph) + 1));
+        for _ in 0..num_glyphs {
+            n_contour.extend_from_slice(&1i16.to_be_bytes());
+            n_points.push(pts_per_glyph);
+            for _ in 0..pts_per_glyph {
+                flags.push(11); // on-curve, dx = +b0, dy = 0
+                glyphs.push(2);
+            }
+            glyphs.push(0); // instruction_len = 0 (u255 in glyphs stream)
+        }
+        let bbox_bitmap_len = usize::from(num_glyphs).div_ceil(32) * 4;
+        let bbox_stream = vec![0u8; bbox_bitmap_len];
+        let mut glyf_xform = Vec::new();
+        glyf_xform.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        glyf_xform.extend_from_slice(&0u16.to_be_bytes()); // option_flags
+        glyf_xform.extend_from_slice(&num_glyphs.to_be_bytes());
+        glyf_xform.extend_from_slice(&0u16.to_be_bytes()); // index_format == 0 (short loca)
+        let streams: [&[u8]; 7] = [
+            &n_contour,
+            &n_points,
+            &flags,
+            &glyphs,
+            &[],
+            &bbox_stream,
+            &[],
+        ];
+        for s in streams {
+            glyf_xform.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        }
+        for s in streams {
+            glyf_xform.extend_from_slice(s);
+        }
+
+        // 先验证 reconstruct_glyf 自动升级为长格式 loca。
+        let rebuilt = reconstruct_glyf(&glyf_xform).expect("应自动升级长格式 loca");
+        assert!(rebuilt.upgraded_loca);
+        assert!(rebuilt.glyf.len() > 131_070);
+        assert_eq!(rebuilt.loca.len(), (usize::from(num_glyphs) + 1) * 4);
+
+        // 再拼装完整 wOF2 容器（含 head 表 indexToLocFormat = 0，Brotli 无压缩块），
+        // 验证 decode_font_container 同步改写 head.indexToLocFormat = 1。
+        let mut head = vec![0u8; 54];
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[50..52].copy_from_slice(&0i16.to_be_bytes());
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(&head);
+        raw_stream.extend_from_slice(&glyf_xform);
+
+        // RFC 7932 无压缩 Brotli 元块（每次最多 65536 字节）。
+        let mut brotli = Vec::new();
+        let mut bits: u64 = 0;
+        let mut nbits: u32 = 0;
+        let push_bits =
+            |val: u64, count: u32, bits: &mut u64, nbits: &mut u32, out: &mut Vec<u8>| {
+                *bits |= val << *nbits;
+                *nbits += count;
+                while *nbits >= 8 {
+                    out.push((*bits & 0xFF) as u8);
+                    *bits >>= 8;
+                    *nbits -= 8;
+                }
+            };
+        push_bits(0, 1, &mut bits, &mut nbits, &mut brotli); // WBITS = 16
+        let mut off = 0;
+        while off < raw_stream.len() {
+            let chunk_len = (raw_stream.len() - off).min(65536);
+            push_bits(0, 1, &mut bits, &mut nbits, &mut brotli); // ISLAST = 0
+            push_bits(0, 2, &mut bits, &mut nbits, &mut brotli); // MNIBBLES = 4
+            push_bits(
+                (chunk_len - 1) as u64,
+                16,
+                &mut bits,
+                &mut nbits,
+                &mut brotli,
+            );
+            push_bits(1, 1, &mut bits, &mut nbits, &mut brotli); // ISUNCOMPRESSED = 1
+            if nbits > 0 {
+                brotli.push((bits & 0xFF) as u8);
+                bits = 0;
+                nbits = 0;
+            }
+            brotli.extend_from_slice(&raw_stream[off..off + chunk_len]);
+            off += chunk_len;
+        }
+        push_bits(1, 1, &mut bits, &mut nbits, &mut brotli); // ISLAST = 1
+        push_bits(1, 1, &mut bits, &mut nbits, &mut brotli); // ISLASTEMPTY = 1
+        if nbits > 0 {
+            brotli.push((bits & 0xFF) as u8);
+        }
+
+        let encode_base128 = |mut v: u32, out: &mut Vec<u8>| {
+            let mut tmp = [0u8; 5];
+            let mut n = 0;
+            loop {
+                tmp[n] = (v & 0x7F) as u8;
+                v >>= 7;
+                n += 1;
+                if v == 0 {
+                    break;
+                }
+            }
+            for i in (0..n).rev() {
+                let mut b = tmp[i];
+                if i > 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+            }
+        };
+
+        let mut dir = Vec::new();
+        // head (known tag index 1, transform = 0 => untransformed)
+        dir.push(1u8);
+        encode_base128(head.len() as u32, &mut dir);
+        // glyf (known tag index 10, transform = 0 => transformed)
+        dir.push(10u8);
+        encode_base128(rebuilt.glyf.len() as u32, &mut dir);
+        encode_base128(glyf_xform.len() as u32, &mut dir);
+        // loca (known tag index 11, transform = 0 => transformed, transformLength = 0)
+        dir.push(11u8);
+        encode_base128(rebuilt.loca.len() as u32, &mut dir);
+        encode_base128(0, &mut dir);
+
+        let total_len = 48 + dir.len() + brotli.len();
+        let mut wof2 = Vec::with_capacity(total_len);
+        wof2.extend_from_slice(b"wOF2");
+        wof2.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        wof2.extend_from_slice(&(total_len as u32).to_be_bytes());
+        wof2.extend_from_slice(&3u16.to_be_bytes()); // numTables
+        wof2.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        wof2.extend_from_slice(
+            &((rebuilt.glyf.len() + rebuilt.loca.len() + 64) as u32).to_be_bytes(),
+        );
+        wof2.extend_from_slice(&(brotli.len() as u32).to_be_bytes());
+        wof2.extend_from_slice(&[0u8; 24]); // major/minor/meta/priv
+        wof2.extend_from_slice(&dir);
+        wof2.extend_from_slice(&brotli);
+
+        let sfnt = decode_font_container(wof2).expect("WOFF2 短 loca 自动升级解码应成功");
+        let raw = rustybuzz::ttf_parser::RawFace::parse(&sfnt, 0).expect("输出 SFNT 应合法");
+        let head_out = raw
+            .table(rustybuzz::ttf_parser::Tag::from_bytes(b"head"))
+            .unwrap();
+        assert_eq!(i16::from_be_bytes([head_out[50], head_out[51]]), 1);
+        let loca_out = raw
+            .table(rustybuzz::ttf_parser::Tag::from_bytes(b"loca"))
+            .unwrap();
+        assert_eq!(loca_out.len(), (usize::from(num_glyphs) + 1) * 4);
     }
 }
