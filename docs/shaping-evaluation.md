@@ -19,8 +19,8 @@ cd tools/shaping-eval
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked
-cargo build --release --locked
-python3 compare.py "${CARGO_TARGET_DIR:-target}/release/shaping-eval"
+cargo build --release --locked --target-dir target
+python3 compare.py
 ```
 
 按 scripts.toml 遍历 26 种文字，提取冒烟 HTML 正文文本节点并合并空白，按文档语言和 fonts.css 第一字体整形，读取前校验 SHA-256。每段分别自动判断方向和强制从上到下，后者包含刻意施加的压力条件。仅比较默认字形特性和字体单位下的结果。每个不一致样本在标准错误中输出文字、样本序号、是否竖排、差异类型、首个不同的字形序号与新旧记录。记录依次为字形编号、UTF-8 字节簇、横纵前进量和横纵偏移。

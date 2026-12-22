@@ -40,7 +40,9 @@ class Samples(HTMLParser):
             self.samples.append((self.lang, ' '.join(data.split())))
 
 
-def compare(binary, script, file):
+def compare(script, file):
+    name = 'shaping-eval.exe' if sys.platform == 'win32' else 'shaping-eval'
+    binary = Path(__file__).resolve().parent / 'target' / 'release' / name
     lines = []
     for page in sorted((ROOT / 'corpus/smoke' / script).rglob('*.html')):
         parser = Samples()
@@ -70,7 +72,7 @@ def compare(binary, script, file):
           counts['glyph'], counts['position'], counts['missing'], *timings])), '|')
 
 
-def main(binary):
+def main():
     fonts = ROOT / 'fonts'
     files = {f['family']: f for f in json.loads((fonts / 'fonts.json').read_bytes())['files']}
     css = (fonts / 'fonts.css').read_text(encoding='utf-8')
@@ -83,8 +85,8 @@ def main(binary):
         path = fonts / 'files' / f['file']
         if sha256(path.read_bytes()).hexdigest() != f['sha256']:
             raise ValueError(path)
-        compare(binary, script, path)
+        compare(script, path)
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main()
