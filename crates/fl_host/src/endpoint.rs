@@ -102,8 +102,7 @@ impl Settings {
             pointers: crate::Pointers::new(&self.pointers),
             default_lang,
             kihon_hanmen: self.kihon_hanmen,
-            hanging_punctuation: self.hanging_punctuation == Some(true),
-            suppress_hanging_punctuation: self.hanging_punctuation == Some(false),
+            hanging_punctuation: self.hanging_punctuation,
             harmonize_fonts: self.harmonize_fonts,
             punctuation_style,
             ..View::default()
@@ -682,11 +681,10 @@ mod tests {
 
         let defaults = parse_with(json!({})).unwrap();
         assert!(!defaults.kihon_hanmen);
-        assert!(!defaults.hanging_punctuation);
-        assert!(!defaults.suppress_hanging_punctuation);
+        assert_eq!(defaults.hanging_punctuation, None);
         assert!(defaults.host_matrix_css().is_none());
         let disabled = parse_with(json!({"hanging_punctuation":false})).unwrap();
-        assert!(disabled.suppress_hanging_punctuation);
+        assert_eq!(disabled.hanging_punctuation, Some(false));
         assert!(disabled
             .host_matrix_css()
             .unwrap()
@@ -702,7 +700,7 @@ mod tests {
         }))
         .unwrap();
         assert!(enabled.kihon_hanmen);
-        assert!(enabled.hanging_punctuation);
+        assert_eq!(enabled.hanging_punctuation, Some(true));
         assert!(enabled.harmonize_fonts);
         assert_eq!(enabled.punctuation_style.as_deref(), Some("kaiming"));
 

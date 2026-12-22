@@ -306,10 +306,8 @@ impl LayoutContext<'_> {
                         }
                     }
                 }
-                InlinePayload::TextCombine { elem_id, .. } => {
-                    if boxes.insert(*elem_id) {
-                        ext.unite(self.vertical_box_height(self.style(*elem_id), baseline));
-                    }
+                InlinePayload::TextCombine { elem_id, .. } if boxes.insert(*elem_id) => {
+                    ext.unite(self.vertical_box_height(self.style(*elem_id), baseline));
                 }
                 InlinePayload::Atomic { elem_id } => {
                     let w = self.atomic_boxes[elem_id].margin_width;

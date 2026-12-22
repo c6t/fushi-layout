@@ -356,6 +356,34 @@ impl LayoutContext<'_> {
         cjk_spacing::apply_autospace(shaped, &offsets, spacing, axis_vertical, rtl);
     }
 
+    fn allocate_compression(
+        groups: [Vec<(usize, bool, f64)>; 3],
+        len: usize,
+        need: f64,
+    ) -> Option<Vec<(f64, f64)>> {
+        let mut out = vec![(0., 0.); len];
+        let mut left = need;
+        for group in groups {
+            let capacity = group.iter().map(|g| g.2).sum::<f64>();
+            if capacity <= 0. {
+                continue;
+            }
+            let ratio = (left / capacity).min(1.);
+            for (i, before, cap) in group {
+                if before {
+                    out[i].0 -= cap * ratio;
+                } else {
+                    out[i].1 -= cap * ratio;
+                }
+            }
+            left -= capacity * ratio;
+            if left <= 1e-8 {
+                return Some(out);
+            }
+        }
+        None
+    }
+
     /// JLREQ 追込。断行与绘制共用同一组真实可压缩边界，不从字形本身借宽。
     /// 返回完整的行内调整量；容量不足时不提交任何负间距。
     pub(super) fn compression_plan(
@@ -464,27 +492,7 @@ impl LayoutContext<'_> {
                 ));
             }
         }
-        let mut out = vec![(0., 0.); items.len()];
-        let mut left = need;
-        for group in groups {
-            let capacity = group.iter().map(|g| g.2).sum::<f64>();
-            if capacity <= 0. {
-                continue;
-            }
-            let ratio = (left / capacity).min(1.);
-            for (i, before, cap) in group {
-                if before {
-                    out[i].0 -= cap * ratio;
-                } else {
-                    out[i].1 -= cap * ratio;
-                }
-            }
-            left -= capacity * ratio;
-            if left <= 1e-8 {
-                return Some(out);
-            }
-        }
-        None
+        Self::allocate_compression(groups, items.len(), need)
     }
 
     /// JLREQ 附录 A 的复合类别取决于排版单元及相邻内容，不能由码点唯一决定。

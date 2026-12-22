@@ -750,6 +750,48 @@ impl<'a> LayoutContext<'a> {
         )
     }
 
+    // 显式块尺寸也参与列宽。嵌套块内部按自己的 text-align 排列文字。
+    fn ruby_block_width(&self, id: NodeId, vertical: bool) -> Option<f64> {
+        if self.dom.tag_name(id).is_none() || !self.is_block_level(id) {
+            return None;
+        }
+        let style = self.style(id);
+        self.resolve_length_raw(if vertical { style.height } else { style.width }, None)
+    }
+    fn ruby_block_extents(
+        &self,
+        ruby_elem: NodeId,
+        rt_elem: Option<NodeId>,
+        rtc_elem: Option<NodeId>,
+        vertical: bool,
+    ) -> (f64, f64, f64) {
+        let block_width = |id| self.ruby_block_width(id, vertical);
+        let base_extent = self
+            .dom
+            .node(ruby_elem)
+            .children
+            .iter()
+            .copied()
+            .filter(|&id| self.dom.tag_name(id) == Some("rb"))
+            .flat_map(|id| self.dom.node(id).children.iter().copied())
+            .filter_map(block_width)
+            .fold(0.0, f64::max);
+        let child_extent = |elem: Option<NodeId>| {
+            elem.map_or(0.0, |id| {
+                self.dom
+                    .node(id)
+                    .children
+                    .iter()
+                    .copied()
+                    .filter_map(block_width)
+                    .fold(0.0, f64::max)
+            })
+        };
+        let rt_extent = child_extent(rt_elem);
+        let rtc_extent = child_extent(rtc_elem);
+        (base_extent, rt_extent, rtc_extent)
+    }
+
     /// 测量 `line_items[idx]` 对应的 `RubyColumn` 的基文/注音宽度、space-around 分配与探出量。
     ///
     /// `following` 是本行之后的段落内容（含行尾被裁掉的空格）。Blink 处理 ruby 柱之后的
@@ -837,37 +879,9 @@ impl<'a> LayoutContext<'a> {
         } else {
             rtc.advances.iter().sum::<f64>()
         };
-        // 显式块尺寸也参与列宽。嵌套块内部按自己的 text-align 排列文字。
-        let block_width = |id: NodeId| -> Option<f64> {
-            if self.dom.tag_name(id).is_none() || !self.is_block_level(id) {
-                return None;
-            }
-            let style = self.style(id);
-            self.resolve_length_raw(if vertical { style.height } else { style.width }, None)
-        };
-        let base_extent = self
-            .dom
-            .node(*ruby_elem)
-            .children
-            .iter()
-            .copied()
-            .filter(|&id| self.dom.tag_name(id) == Some("rb"))
-            .flat_map(|id| self.dom.node(id).children.iter().copied())
-            .filter_map(block_width)
-            .fold(0.0, f64::max);
-        let child_extent = |elem: Option<NodeId>| {
-            elem.map_or(0.0, |id| {
-                self.dom
-                    .node(id)
-                    .children
-                    .iter()
-                    .copied()
-                    .filter_map(block_width)
-                    .fold(0.0, f64::max)
-            })
-        };
-        let rt_extent = child_extent(*rt_elem);
-        let rtc_extent = child_extent(*rtc_elem);
+        let block_width = |id| self.ruby_block_width(id, vertical);
+        let (base_extent, rt_extent, rtc_extent) =
+            self.ruby_block_extents(*ruby_elem, *rt_elem, *rtc_elem, vertical);
         let col_size = ceil_layout_unit(
             base_nat
                 .max(rt_nat)

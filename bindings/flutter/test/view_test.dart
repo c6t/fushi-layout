@@ -84,6 +84,8 @@ void main() {
     expect(defaultJson.containsKey('kihon_hanmen'), isFalse);
     expect(defaultJson.containsKey('hanging_punctuation'), isFalse);
     const FlSettings off = FlSettings(hangingPunctuation: false);
+    expect(off.hangingPunctuation, isFalse);
+    expect(off.copyWith(hangingPunctuation: null).hangingPunctuation, isNull);
     expect(off.toJson()['hanging_punctuation'], isFalse);
     expect(off, isNot(const FlSettings()));
     expect(off.copyWith(hangingPunctuation: null), const FlSettings());

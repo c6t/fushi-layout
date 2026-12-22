@@ -31,8 +31,9 @@ const NUM_LAST_HYPHENATED_LINES: usize = 2;
 const MIN_CANDIDATES: usize = 3;
 
 /// 出版模式直接记录整段的候选。浏览器兼容模式旁路记录贪心断行经过的候选和溢出。
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct BreakProbe {
+    pub(super) shape: Option<super::breaking::ParagraphShapeData>,
     /// 全部软断行机会：键是断点之后第一项的下标，值是在此断开时插入连字符的样式元素
     /// （断字点，Blink `LineBreakCandidate::is_hyphenated`）。
     pub(super) candidates: BTreeMap<usize, Option<NodeId>>,
@@ -206,8 +207,19 @@ impl LayoutContext<'_> {
         let original = (!exact && applies && wrap == TextWrapStyle::Balance)
             .then(|| (items.clone(), collapsed.to_vec()));
         // 出版模式的注音柱在回溯前必须保持原貌，试排仅用于识别强制区间。
+        let mut probe = BreakProbe::default();
         let greedy = if exact && applies {
-            self.compute_line_breaks(container, items, text, style, width, vertical, false)
+            self.compute_line_breaks_ext(
+                container,
+                items,
+                text,
+                style,
+                width,
+                width,
+                vertical,
+                false,
+                Some(&mut probe),
+            )
         } else {
             self.break_ruby_lines(container, items, text, width, width, vertical, collapsed)
         };
@@ -219,7 +231,12 @@ impl LayoutContext<'_> {
         })) {
             return greedy;
         }
-        let mut probe = BreakProbe::default();
+        let paragraphs = self.paragraph_ranges(container, &greedy, items, exact);
+        if exact {
+            return self.optimal_lines(
+                container, items, text, width, vertical, &greedy, paragraphs, &probe, collapsed,
+            );
+        }
         self.compute_line_breaks_ext(
             container,
             items,
@@ -231,12 +248,6 @@ impl LayoutContext<'_> {
             false,
             Some(&mut probe),
         );
-        let paragraphs = self.paragraph_ranges(container, &greedy, items, exact);
-        if exact {
-            return self.optimal_lines(
-                container, items, text, width, vertical, &greedy, paragraphs, &probe, collapsed,
-            );
-        }
         let score_disabled = self.score_line_break_disabled(style, items);
         if wrap == TextWrapStyle::Balance {
             let max_lines_for_balance = MAX_LINES_FOR_BALANCE;

@@ -199,6 +199,7 @@ impl LayoutContext<'_> {
                 Some(max_height),
             );
             self.line_slots = None;
+            let anchors = super::floats::remap_float_anchors(anchors, &original, items);
             let widths = column_width(self, &lines, items);
             let first_ends = self.first_segment_ends(container, items, text, style, true);
             if anchors.len() > leading {

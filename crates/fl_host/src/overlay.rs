@@ -133,63 +133,7 @@ impl Session {
                 path,
                 antialias: true,
             });
-            // 空分组直接剔除，不能重播背景滤镜或投影。
-            let mut stack = Vec::new();
-            for command in &snapshot.frame.commands {
-                match command {
-                    Command::Push { .. }
-                    | Command::PushPath { .. }
-                    | Command::PushOutside { .. }
-                    | Command::PushTransform { .. }
-                    | Command::PushShadow { .. }
-                    | Command::PushEffect { .. } => {
-                        stack.push(out.len());
-                        let push = match command {
-                            Command::PushShadow { .. } => Command::Push {
-                                opacity: 1.,
-                                clip: None,
-                                fold: false,
-                                transformed: false,
-                            },
-                            Command::PushEffect { opacity, clip, .. }
-                            | Command::Push { opacity, clip, .. } => Command::Push {
-                                opacity: *opacity,
-                                clip: clip.clone(),
-                                fold: false,
-                                transformed: matches!(
-                                    command,
-                                    Command::Push {
-                                        transformed: true,
-                                        ..
-                                    }
-                                ),
-                            },
-                            _ => command.clone(),
-                        };
-                        out.push(push);
-                    }
-                    Command::Pop => {
-                        if let Some(start) = stack.pop() {
-                            if out.len() == start + 1 {
-                                out.truncate(start);
-                            } else {
-                                out.push(Command::Pop);
-                            }
-                        }
-                    }
-                    Command::GlyphRun { .. } | Command::GlyphStroke { .. } => {
-                        let mut ink = command.clone();
-                        if let Command::GlyphRun { color, source, .. }
-                        | Command::GlyphStroke { color, source, .. } = &mut ink
-                        {
-                            *color = [r, g, b, color[3]];
-                            *source = None;
-                        }
-                        out.push(ink);
-                    }
-                    _ => {}
-                }
-            }
+            replay_ink(&snapshot.frame.commands, out, [r, g, b]);
             out.extend([Command::Pop, Command::Pop]);
         }
         Ok(frame)
@@ -205,5 +149,65 @@ impl Session {
         let mut frame = self.snapshot(version)?.frame.clone();
         frame.commands.extend(extra);
         Ok(frame)
+    }
+}
+
+fn replay_ink(commands: &[Command], out: &mut Vec<Command>, [r, g, b]: [u8; 3]) {
+    // 空分组直接剔除，不能重播背景滤镜或投影。
+    let mut stack = Vec::new();
+    for command in commands {
+        match command {
+            Command::Push { .. }
+            | Command::PushPath { .. }
+            | Command::PushOutside { .. }
+            | Command::PushTransform { .. }
+            | Command::PushShadow { .. }
+            | Command::PushEffect { .. } => {
+                stack.push(out.len());
+                let push = match command {
+                    Command::PushShadow { .. } => Command::Push {
+                        opacity: 1.,
+                        clip: None,
+                        fold: false,
+                        transformed: false,
+                    },
+                    Command::PushEffect { opacity, clip, .. }
+                    | Command::Push { opacity, clip, .. } => Command::Push {
+                        opacity: *opacity,
+                        clip: clip.clone(),
+                        fold: false,
+                        transformed: matches!(
+                            command,
+                            Command::Push {
+                                transformed: true,
+                                ..
+                            }
+                        ),
+                    },
+                    _ => command.clone(),
+                };
+                out.push(push);
+            }
+            Command::Pop => {
+                if let Some(start) = stack.pop() {
+                    if out.len() == start + 1 {
+                        out.truncate(start);
+                    } else {
+                        out.push(Command::Pop);
+                    }
+                }
+            }
+            Command::GlyphRun { .. } | Command::GlyphStroke { .. } => {
+                let mut ink = command.clone();
+                if let Command::GlyphRun { color, source, .. }
+                | Command::GlyphStroke { color, source, .. } = &mut ink
+                {
+                    *color = [r, g, b, color[3]];
+                    *source = None;
+                }
+                out.push(ink);
+            }
+            _ => {}
+        }
     }
 }

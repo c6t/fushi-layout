@@ -1363,7 +1363,8 @@ class FlSettings {
   final bool kihonHanmen;
 
   /// 是否启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
-  bool get hangingPunctuation => _hangingPunctuation ?? false;
+  /// null 跟随正文语种，false 显式关闭，true 显式开启。
+  bool? get hangingPunctuation => _hangingPunctuation;
 
   // 缺省跟随正文语种，显式 false 通过协议关闭。
   final bool? _hangingPunctuation;

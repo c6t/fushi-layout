@@ -171,7 +171,7 @@ pub(crate) fn jlreq_char_class(ch: char) -> JlreqCharClass {
     match ch {
         '«' => return JlreqCharClass::Cl01OpenBracket,
         '»' => return JlreqCharClass::Cl02CloseBracket,
-        '〳' | '〴' | '〵' => return JlreqCharClass::Cl08Inseparable,
+        '〳'..='〵' => return JlreqCharClass::Cl08Inseparable,
         '￥' | '＄' | '￡' | '＃' | '€' | '¥' | '£' => return JlreqCharClass::Cl12Prefix,
         '°' | '′' | '″' | '℃' | '￠' | '％' | '‰' | '㏋' | 'ℓ' | '㌃' | '㌍' | '㌔' | '㌘'
         | '㌢' | '㌣' | '㌦' | '㌧' | '㌫' | '㌶' | '㌻' | '㍉' | '㍊' | '㍍' | '㍑' | '㍗'

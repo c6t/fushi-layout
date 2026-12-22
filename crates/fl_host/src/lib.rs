@@ -78,11 +78,8 @@ pub struct View {
     /// 启用东亚基本版面网格（`line-grid: create kihon-hanmen; line-snap: baseline`）。
     /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
     pub kihon_hanmen: bool,
-    /// 启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
-    /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
-    pub hanging_punctuation: bool,
-    /// 显式关闭正文的语种默认悬挂。两项均未设置时由正文语言决定，强制启用优先。
-    pub suppress_hanging_punctuation: bool,
+    /// 缺省跟随正文语种，显式启用为 first allow-end，关闭为 none。作者 CSS 优先。
+    pub hanging_punctuation: Option<bool>,
     /// 启用跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
     /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
     pub harmonize_fonts: bool,
@@ -105,8 +102,7 @@ impl Default for View {
             pointers: Default::default(),
             default_lang: None,
             kihon_hanmen: false,
-            hanging_punctuation: false,
-            suppress_hanging_punctuation: false,
+            hanging_punctuation: None,
             harmonize_fonts: false,
             punctuation_style: None,
         }
@@ -238,12 +234,12 @@ impl View {
                     .to_owned(),
             );
         }
-        if self.hanging_punctuation {
+        if self.hanging_punctuation == Some(true) {
             rules.push(
                 "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }"
                     .to_owned(),
             );
-        } else if self.suppress_hanging_punctuation {
+        } else if self.hanging_punctuation == Some(false) {
             // 宿主关闭悬挂时显式给出继承值，覆盖引擎按语言提供的正文缺省值。
             // 作者仍可在根或正文元素上自行启用。
             rules.push("  :where(:root) { hanging-punctuation: none; }".to_owned());

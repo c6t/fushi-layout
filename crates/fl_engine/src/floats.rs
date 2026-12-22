@@ -700,6 +700,7 @@ impl LayoutContext<'_> {
                 Some(max_width),
             );
             self.line_slots = None;
+            let anchors = remap_float_anchors(anchors, &base_items, items);
             let (geoms, end_y, _) = self.line_geoms(
                 container,
                 &style,
@@ -841,6 +842,35 @@ pub(super) fn first_segment_end(first_ends: &HashMap<usize, usize>, line: &LineI
     first_ends
         .get(&line.range.start)
         .map_or(line.range.end, |&e| e.min(line.range.end))
+}
+
+/// 原始锚点记录的是柱前后的项数。每轮重新断行后，一个原柱可能已变成多片，
+/// 必须越过该柱的最后一片。按缓冲区末端对齐，不把相邻的零宽项计入该柱。
+pub(super) fn remap_float_anchors<'a>(
+    anchors: &'a [(NodeId, usize)],
+    original: &[InlineItem],
+    items: &[InlineItem],
+) -> std::borrow::Cow<'a, [(NodeId, usize)]> {
+    if items.len() == original.len() || anchors.is_empty() {
+        return std::borrow::Cow::Borrowed(anchors);
+    }
+    let (mut old, mut new) = (0, 0);
+    let mut mapped = Vec::with_capacity(anchors.len());
+    for &(id, before) in anchors {
+        while old < before && old < original.len() && new < items.len() {
+            let end = original[old].buf_end;
+            while new + 1 < items.len()
+                && items[new].ends_line_in_ruby()
+                && items[new].buf_end < end
+            {
+                new += 1;
+            }
+            new += 1;
+            old += 1;
+        }
+        mapped.push((id, new));
+    }
+    std::borrow::Cow::Owned(mapped)
 }
 
 /// 锚点 `k`（浮动之前的行内项数）是否属于行 `line`：在行内，或恰在行尾且本行不是强制换行

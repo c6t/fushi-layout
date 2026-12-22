@@ -3579,3 +3579,85 @@ fn hyphen_ladder_overflow_matches_all_legal_partitions() {
         }
     }
 }
+
+#[test]
+fn embedded_ruby_keeps_every_track_with_indent_and_first_line() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for mode in ["auto", "pretty", "balance"] {
+        for axis in ["width:160px", "height:160px;writing-mode:vertical-rl"] {
+            let html = format!(
+                r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+            p{{margin:0;{axis};text-indent:16px;text-wrap-style:{mode}}}
+            p::first-line{{color:blue}}rt,rtc{{font-size:8px}}</style>
+            <body><p>前文<ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>後文</p></body>"#,
+                "東".repeat(80),
+                "あ".repeat(160),
+                "か".repeat(161)
+            );
+            let dump = render_html(&html, &fonts, &base_options("spec/embedded-rtc.html"))
+                .unwrap()
+                .layout_dump;
+            let p = &dump.root.children[1].children[0];
+            let ruby = &p.children[0];
+            for (track, count) in [
+                (ruby, 80),
+                (&ruby.children[0], 160),
+                (&ruby.children[1], 161),
+            ] {
+                let cs = &track.texts[0].clusters;
+                assert_eq!(cs.len(), count);
+                assert!(cs.iter().all(|c| c.rects.len() == 1));
+                let row = |c: &Cluster| {
+                    if axis.starts_with("width") {
+                        c.rects[0].y
+                    } else {
+                        c.rects[0].x
+                    }
+                };
+                assert_ne!(row(&cs[0]), row(cs.last().unwrap()), "{mode} {axis}");
+            }
+            assert_eq!(p.texts.iter().map(|t| t.clusters.len()).sum::<usize>(), 4);
+        }
+    }
+}
+
+#[test]
+fn float_after_split_ruby_stays_after_the_last_fragment() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for vertical in [false, true] {
+        let axis = if vertical {
+            "height:96px;writing-mode:vertical-lr"
+        } else {
+            "width:96px"
+        };
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body,p{{margin:0;{axis};font:16px/48px var(--fl-font-japanese)}}
+        i{{float:left;width:16px;height:16px}}rt{{font-size:8px}}</style>
+        <body><p>前<ruby>{}<rt>{}</rt></ruby><i></i>後文</p>"#,
+            "東".repeat(20),
+            "あ".repeat(40)
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/ruby-anchor.html"))
+            .unwrap()
+            .layout_dump;
+        let p = &dump.root.children[1].children[0];
+        let cs = &p.children[0].texts[0].clusters;
+        let last = cs.last().unwrap().rects[0];
+        let float = p.children[1].rect;
+        let (a, b) = if vertical {
+            (float.x, last.x)
+        } else {
+            (float.y, last.y)
+        };
+        assert!(
+            b >= 3. * 48. && a + 48. > b,
+            "浮动位置 {float:?}，末字 {last:?}"
+        );
+    }
+}

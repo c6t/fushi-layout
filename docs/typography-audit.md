@@ -81,7 +81,7 @@
 - §5.1–5.3 的精确度量、半字号圈点与注音探出分别见 `glyph_metrics.rs`、`emphasis.rs` 与 `ruby_overhang.rs`。保留的旧版度量仍可显式选择，不能用旧版结果验收出版模式。
 - §5.4–5.6 的属性识别见 `style.rs` 和 `supports.rs`。含注音的段落与普通段落共用精确模式求解器。此次未改动冻结的光栅扩展。
 - §6 的 V1 检查具体几何不变量，V2 检查指定文本的排版指标。V3 的清单覆盖检查不等于逐页图像对照，V4 需要八路平台实测。单机测试不能验证后两项的全部要求。
-- §6.1 的语言和样式设置经过[宿主矩阵](../crates/fl_host/src/lib.rs)、[交互端点](../crates/fl_host/src/endpoint.rs)、[ABI 测试](../crates/fl_ffi/tests/c_abi.rs)与 [Flutter 设置](../bindings/flutter/lib/session.dart)。Rust 宿主 `View` 新增 `suppress_hanging_punctuation`，完整列举所有字段的调用方需要补上该字段，使用 `..View::default()` 的调用方沿用语言默认。行网格和字号协调仍由开关控制。
+- §6.1 的语言和样式设置经过[宿主矩阵](../crates/fl_host/src/lib.rs)、[交互端点](../crates/fl_host/src/endpoint.rs)、[ABI 测试](../crates/fl_ffi/tests/c_abi.rs)与 [Flutter 设置](../bindings/flutter/lib/session.dart)。Rust 宿主与 Flutter 共用可空布尔值表达语种默认、开启与关闭，迁移见 [宿主接口](host-api.md)。行网格和字号协调仍由开关控制。
 
 ## 本机实测
 
@@ -171,3 +171,11 @@ P5 后重新构建 macOS arm64 和 Android x86_64，分别完整跑 3858 次渲�
 - [V1 规范几何及穷举测试](../crates/fl_engine/tests/typography_specs.rs) 与 [V2 指标](../crates/fl_engine/tests/typography_v2_benchmark.rs) 使用锁定字体，先执行 `node conformance/fonts/fetch_fonts.mjs`。字体缺失时部分历史测试会提前返回。
 - [断点测试](../crates/fl_engine/tests/breaks.rs)、[软连字符](../crates/fl_engine/tests/explicit_soft_hyphen.rs)、[宿主几何](../crates/fl_host/tests/geometry.rs) 与 [脚本同步配置](../crates/fl_host/tests/endpoint.rs) 检查断点、DOM 范围、命中与重排状态。
 - 外部规则可参照 [JLREQ](https://www.w3.org/TR/jlreq/)、[CLREQ](https://www.w3.org/TR/clreq/)、[KLREQ](https://www.w3.org/TR/klreq/)、[ALREQ](https://www.w3.org/TR/alreq/)、[ILREQ](https://www.w3.org/TR/ilreq/)、[TLREQ](https://www.w3.org/TR/tlreq/)、[MLREQ](https://www.w3.org/TR/mlreq/) 和 [CSS Text 4](https://www.w3.org/TR/css-text-4/)。韩文可按字或词断行，默认优先语节是项目策略。不限行数的求解要求来自项目 §2.1.5。
+
+## 全段求解的边界与复核
+
+横排的 `floats.rs` 与竖排的 `vertical_floats.rs` 以同样的条件结束迭代。给定每行的偏移、可用宽度和跳过的距离，求解器在这组区间内选整段断点。排完行盒后按锚点重新放置浮动，连同尾部外推区间一起比较。只有区间向量长度和每一项的三个字段均相等，下一轮才具有相同输入。在确定性度量下这就是不动点。仅有行数相等或末行相等均不充分。
+
+浮动位置与断点相互依赖，离散跳行不保证收敛。六轮仍不相等时，保留第六轮的输入区间和对应的断行，不能声称此时浮动已稳定，也不保证在不同浮动位置之间找到全局最优。轮数与参与全段求解的行数无关。反例见 `float_after_split_ruby_stays_after_the_last_fragment`。在 96 px 宽、48 px 行距下，20 字基文拆片后，旧锚点让后置浮动落在 y = 48 px，末字却在 y = 172 px。重建行内项时，横竖排均需把后置浮动移至最后一片之后。
+
+三轨等距且每个基文字能整除读音步长时，用基文断点和已分配的余字数表示状态。对 n、2n、2n+1 的输入只有 2(n−1) 个内部节点。首行有独立样式时仍实测片段。非等距或不满足对齐条件时，独立柱可用单轨所需的最少行数排除不可达组合。没有这些条件的复杂柱仍可能枚举多轨组合，等距用例的线性节点数不能外推到任意字体与内容。

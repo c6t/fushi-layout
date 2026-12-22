@@ -872,6 +872,52 @@ impl<'a> LayoutContext<'a> {
         (rect, ann_baseline, ann_em, shift)
     }
 
+    fn record_empty_base_tail(
+        &self,
+        ruby_elem: NodeId,
+        rt_elem: Option<NodeId>,
+        ruby_x1: f64,
+        base_baseline: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) {
+        // 基文末尾的空行内容器本身仍产生零宽字体盒，脱流后代在这里取得静态位置。
+        if let Some(rt) = &rt_elem {
+            let siblings = &self.dom.node(ruby_elem).children;
+            if let Some(end) = siblings.iter().position(|id| id == rt) {
+                for &child in siblings[..end].iter().rev() {
+                    if self.is_out_of_flow(child) {
+                        continue;
+                    }
+                    match &self.dom.node(child).kind {
+                        NodeKind::Text(t) if t.trim().is_empty() => continue,
+                        NodeKind::Element { .. }
+                            if self.style(child).display == Display::Inline
+                                && self
+                                    .dom
+                                    .node(child)
+                                    .children
+                                    .iter()
+                                    .all(|&c| self.is_out_of_flow(c)) =>
+                        {
+                            let metrics = self.resolve_font_metrics(self.style(child));
+                            record_inline_bound(
+                                inline_elem_bounds,
+                                child,
+                                Rect {
+                                    x: ruby_x1,
+                                    y: base_baseline - metrics.ascent,
+                                    width: 0.,
+                                    height: metrics.ascent + metrics.descent,
+                                },
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn place_ruby_column_horizontal(
         &mut self,
         item: &InlineItem,
@@ -921,43 +967,13 @@ impl<'a> LayoutContext<'a> {
             height: base_h,
         };
         record_inline_bound(inline_elem_bounds, *ruby_elem, ruby_rect);
-        // 基文末尾的空行内容器本身仍产生零宽字体盒，脱流后代在这里取得静态位置。
-        if let Some(rt) = rt_elem {
-            let siblings = &self.dom.node(*ruby_elem).children;
-            if let Some(end) = siblings.iter().position(|id| id == rt) {
-                for &child in siblings[..end].iter().rev() {
-                    if self.is_out_of_flow(child) {
-                        continue;
-                    }
-                    match &self.dom.node(child).kind {
-                        NodeKind::Text(t) if t.trim().is_empty() => continue,
-                        NodeKind::Element { .. }
-                            if self.style(child).display == Display::Inline
-                                && self
-                                    .dom
-                                    .node(child)
-                                    .children
-                                    .iter()
-                                    .all(|&c| self.is_out_of_flow(c)) =>
-                        {
-                            let metrics = self.resolve_font_metrics(self.style(child));
-                            record_inline_bound(
-                                inline_elem_bounds,
-                                child,
-                                Rect {
-                                    x: ruby_x1,
-                                    y: base_baseline - metrics.ascent,
-                                    width: 0.,
-                                    height: metrics.ascent + metrics.descent,
-                                },
-                            );
-                        }
-                        _ => break,
-                    }
-                }
-            }
-        }
-
+        self.record_empty_base_tail(
+            *ruby_elem,
+            *rt_elem,
+            ruby_x1,
+            base_baseline,
+            inline_elem_bounds,
+        );
         let (rt_under, rtc_side) = self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
         let mut over_shift = 0.0_f64;
         let mut under_shift = 0.0_f64;

@@ -66,7 +66,7 @@ impl<'a> LayoutContext<'a> {
     ///
     /// - `indent_base`：解析 `text-indent` 百分比的行内尺寸。`text-wrap: balance` 以缩窄后的
     ///   可用宽度断行时（Blink `OverrideAvailableWidth`），缩进仍相对原可用宽度；
-    /// - `probe`：出版模式只构造全段断点表，返回空行表。归档后端记录贪心断行经过的
+    /// - `probe`：出版模式在试排前记录全段断点表，复用整形数据。归档后端记录贪心断行经过的
     ///   机会与溢出行，供二分平衡与兼容打分使用（见 `text_wrap.rs`）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_line_breaks_ext(
@@ -181,14 +181,12 @@ impl<'a> LayoutContext<'a> {
         } else {
             self.hyphenation_opportunities(items, logical_buf, &break_bytes)
         };
-        let shape_data =
-            (!for_min_content && max_inline_size.is_finite() && !(exact && probe.is_some()))
-                .then(|| self.paragraph_shape_data(items, vertical));
+        let shape_data = (!for_min_content && max_inline_size.is_finite())
+            .then(|| self.paragraph_shape_data(items, vertical));
         // 末行检查只查找本强制区间的尾端，不对每个断字点重复扫描整段。
         let mut ends = Vec::new();
         if exact
             && !for_min_content
-            && probe.is_none()
             && container_style.hyphenate.limit_last == crate::style::HyphenateLimitLast::Always
         {
             for (i, item) in items.iter().enumerate() {
@@ -374,18 +372,17 @@ impl<'a> LayoutContext<'a> {
             |it: &InlineItem| !exact || !it.is_soft_hyphen() || it.buf_start == it.buf_end;
         // 出版模式在整段底稿上直接建图。不能只收集贪心路径经过的断点，
         // 也不能让它的连续断字数、越界快进或行首重切覆盖其他路径的候选。
-        if exact {
-            if let Some(record) = probe.as_deref_mut() {
-                for (idx, pair) in items.windows(2).enumerate() {
-                    let hyphen = hyphen_candidate(idx);
-                    if (ordinary_break(&pair[0]) && break_bytes.contains(&pair[0].buf_end))
-                        || atomic_break(&pair[0], &pair[1])
-                        || hyphen.is_some()
-                    {
-                        record.candidates.insert(idx + 1, hyphen);
-                    }
+        let mut publication = if exact { probe.take() } else { None };
+
+        if let Some(record) = publication.as_deref_mut() {
+            for (idx, pair) in items.windows(2).enumerate() {
+                let hyphen = hyphen_candidate(idx);
+                if (ordinary_break(&pair[0]) && break_bytes.contains(&pair[0].buf_end))
+                    || atomic_break(&pair[0], &pair[1])
+                    || hyphen.is_some()
+                {
+                    record.candidates.insert(idx + 1, hyphen);
                 }
-                return Vec::new();
             }
         }
         while line_start < items.len() {
@@ -914,6 +911,9 @@ impl<'a> LayoutContext<'a> {
             });
             line_start = end;
         }
+        if let Some(record) = publication {
+            record.shape = shape_data;
+        }
         lines
     }
 
@@ -1023,6 +1023,7 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
     ) -> ParagraphShapeData {
         let mut safe_before = vec![true; items.len()];
+        let mut unsafe_items = vec![false; items.len()];
         let mut autospace_after = vec![0.0_f64; items.len()];
         let mut item_adv = vec![0.0_f64; items.len()];
         let mut has_negative = false;
@@ -1032,15 +1033,7 @@ impl<'a> LayoutContext<'a> {
         let mut max_ruby_overhang = 0.0_f64;
         let mut runs: Vec<TextNodePositions> = Vec::new();
         let mut open: Option<TextNodePositions> = None;
-        let finish_open = |open: &mut Option<TextNodePositions>,
-                           runs: &mut Vec<TextNodePositions>,
-                           end_advance: f64| {
-            if let Some(mut cur) = open.take() {
-                cur.total_advance = end_advance;
-                cur.item_x.push(ceil_layout_unit(end_advance));
-                runs.push(cur);
-            }
-        };
+
         let para = ParagraphContext::around(items, 0, items.len());
         let mut i = 0;
         while i < items.len() {
@@ -1066,6 +1059,7 @@ impl<'a> LayoutContext<'a> {
                 match &items[i].payload {
                     InlinePayload::RubyColumn { .. } => {
                         let m = self.measure_ruby_column(items, i, vertical, &items[i + 1..]);
+                        unsafe_items[i] = m.start_overhang != 0. || m.end_overhang != 0.;
                         item_adv[i] = m.advance;
                         max_ruby_overhang = max_ruby_overhang.max(m.start_overhang);
                     }
@@ -1121,79 +1115,17 @@ impl<'a> LayoutContext<'a> {
                 if is_rtl {
                     has_rtl_or_complex = true;
                 }
-                let axis_vert = vertical && sub.upright;
-                if !vertical {
-                    // Blink `ShapeResult::ApplyTextAutoSpacing` 只记录 `has_auto_spacing_after`，
-                    // 不把后一项标为 `safe_to_break_before = false`（折行时由 `UnapplyAutoSpacing`
-                    // 去掉行尾间距，不触发行尾重整形校验），因此 `safe_before` 在加自动间距前采样。
-                    let mut has_start_glyph = vec![false; sub.item_indices.len()];
-                    for g in &shaped.glyphs {
-                        let local = sub
-                            .local_ranges
-                            .partition_point(|&(_, hi)| hi <= g.cluster_byte);
-                        if let (Some(&li), Some(&(lo, _))) =
-                            (sub.item_indices.get(local), sub.local_ranges.get(local))
-                        {
-                            if g.cluster_byte == lo {
-                                has_start_glyph[local] = true;
-                                if g.unsafe_to_break {
-                                    safe_before[li] = false;
-                                }
-                            }
-                        }
-                    }
-                    for (local, &has_glyph) in has_start_glyph.iter().enumerate() {
-                        let (lo, hi) = sub.local_ranges[local];
-                        if lo < hi && !has_glyph {
-                            safe_before[sub.item_indices[local]] = false;
-                        }
-                    }
-                }
-                let track_autospace = !vertical
-                    && !is_rtl
-                    && self.style(sub.owner_elem).text_autospace
-                        == crate::style::TextAutospace::Normal;
-                let before_autospace: Vec<(f64, f64)> = if track_autospace {
-                    shaped
-                        .glyphs
-                        .iter()
-                        .map(|g| (g.x_advance, g.x_offset))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                self.apply_text_autospace(&mut shaped, &sub, items, end, axis_vert, is_rtl);
-                if track_autospace {
-                    for (g, &(old_adv, old_off)) in
-                        shaped.glyphs.iter().zip(before_autospace.iter())
-                    {
-                        let delta = g.x_advance - old_adv;
-                        if delta > 0.0 && (g.x_offset - old_off).abs() < 1e-6 {
-                            let local = sub
-                                .local_ranges
-                                .partition_point(|&(_, hi)| hi <= g.cluster_byte);
-                            if let Some(&li) = sub.item_indices.get(local) {
-                                autospace_after[li] += delta;
-                            }
-                        }
-                    }
-                }
-                // 逐字形归属前进量，构建整段前缀和（横竖排、LTR/RTL 共用）。
-                for g in &shaped.glyphs {
-                    let adv = g.inline_advance(axis_vert);
-                    if adv < 0.0 {
-                        has_negative = true;
-                    }
-                    let local = sub
-                        .local_ranges
-                        .partition_point(|&(_, hi)| hi <= g.cluster_byte);
-                    let li = sub
-                        .item_indices
-                        .get(local)
-                        .copied()
-                        .unwrap_or(sub.item_indices[0]);
-                    item_adv[li] += adv;
-                }
+
+                mark_safe_boundaries(&sub, &shaped, &mut safe_before);
+                has_negative |= self.record_advances(
+                    &sub,
+                    &mut shaped,
+                    items,
+                    vertical,
+                    is_rtl,
+                    &mut autospace_after,
+                    &mut item_adv,
+                );
                 if vertical || is_rtl {
                     if let Some(cur) = open.as_ref() {
                         let end_adv = cur.total_advance;
@@ -1201,120 +1133,24 @@ impl<'a> LayoutContext<'a> {
                     }
                     continue;
                 }
-                let continues = open.as_ref().is_some_and(|cur| {
-                    cur.range.end == first && same_text_node(&items[cur.range.start], &items[first])
-                });
-                let mut total = if continues {
-                    open.as_ref().map_or(0.0, |cur| cur.total_advance)
-                } else {
-                    if let Some(cur) = open.as_ref() {
-                        let end_adv = cur.total_advance;
-                        finish_open(&mut open, &mut runs, end_adv);
-                    }
-                    0.0
-                };
-                let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
-                let mut xs = vec![0.0_f64; starts.len()];
-                let mut last_x = ceil_layout_unit(total);
-                let mut next = 0usize;
-                let mut monotonic = true;
-                for glyph in &shaped.glyphs {
-                    let ci = starts.partition_point(|&at| at < glyph.cluster_byte);
-                    if ci >= starts.len() {
-                        continue;
-                    }
-                    if ci + 1 < next {
-                        monotonic = false;
-                        break;
-                    }
-                    if next <= ci {
-                        for x in &mut xs[next..ci] {
-                            *x = last_x;
-                        }
-                        last_x = ceil_layout_unit(total);
-                        xs[ci] = last_x;
-                    }
-                    total += glyph.x_advance;
-                    next = ci + 1;
-                }
-                if !monotonic {
-                    has_rtl_or_complex = true;
-                    if let Some(cur) = open.as_ref() {
-                        let end_adv = cur.total_advance;
-                        finish_open(&mut open, &mut runs, end_adv);
-                    }
-                    continue;
-                }
-                for x in xs.iter_mut().skip(next) {
-                    *x = last_x;
-                }
-                // 把本子段的字符与行内项起点 x 写入对应 DOM 文本节点的位置表。
-                let mut char_cursor = 0usize;
-                for (local, &item_idx) in sub.item_indices.iter().enumerate() {
-                    let (lo, hi) = sub.local_ranges[local];
-                    while char_cursor < starts.len() && starts[char_cursor] < lo {
-                        char_cursor += 1;
-                    }
-                    let item_start_x = if char_cursor < starts.len() && starts[char_cursor] < hi {
-                        xs[char_cursor]
-                    } else if let Some(cur) = open.as_ref() {
-                        cur.item_x.last().copied().unwrap_or(last_x)
-                    } else {
-                        last_x
-                    };
-                    if let Some(cur) = open.as_ref() {
-                        if cur.range.end != item_idx
-                            || !same_text_node(&items[cur.range.start], &items[item_idx])
-                        {
-                            finish_open(&mut open, &mut runs, item_start_x);
-                        }
-                    }
-                    let cur = open.get_or_insert_with(|| TextNodePositions {
-                        range: item_idx..item_idx,
-                        item_x: Vec::new(),
-                        chars: Vec::new(),
-                        total_advance: total,
-                    });
-                    cur.range.end = item_idx + 1;
-                    cur.item_x.push(item_start_x);
-                    while char_cursor < starts.len() && starts[char_cursor] < hi {
-                        cur.chars
-                            .push((item_idx, starts[char_cursor] - lo, xs[char_cursor]));
-                        char_cursor += 1;
-                    }
-                    cur.total_advance = total;
-                }
+                has_rtl_or_complex |= !record_positions(items, &sub, &shaped, &mut open, &mut runs);
             }
         }
         if let Some(cur) = open.as_ref() {
             let end_adv = cur.total_advance;
             finish_open(&mut open, &mut runs, end_adv);
         }
-        let mut prefix_adv = Vec::with_capacity(items.len() + 1);
-        prefix_adv.push(0.0);
-        let mut owner_change_prefix = Vec::with_capacity(items.len() + 1);
-        owner_change_prefix.push(0);
-        let mut acc = 0.0_f64;
-        let mut changes = 0usize;
-        for (k, item) in items.iter().enumerate() {
-            let mut edges = 0.0_f64;
-            for e in &item.edges {
-                if e.advance < 0.0 {
-                    has_negative = true;
-                }
-                edges += e.advance;
-            }
-            if item_adv[k] < 0.0 {
-                has_negative = true;
-            }
-            acc += item_adv[k] + edges;
-            prefix_adv.push(acc);
-            if k > 0 && items[k - 1].owner_elem != item.owner_elem {
-                changes += 1;
-            }
-            owner_change_prefix.push(changes);
-        }
+        let ShapePrefixes {
+            advances: prefix_adv,
+            owners: owner_change_prefix,
+            unsafe_prefix,
+            fractional,
+            negative,
+        } = shape_prefixes(items, &item_adv, &unsafe_items, vertical);
+        has_negative |= negative;
         ParagraphShapeData {
+            unsafe_prefix,
+            fractional,
             safe_before,
             autospace_after,
             runs,
@@ -1328,6 +1164,64 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_advances(
+        &self,
+        sub: &StyledFontSubrun,
+        shaped: &mut crate::text::ShapedRun,
+        items: &[InlineItem],
+        vertical: bool,
+        is_rtl: bool,
+        autospace_after: &mut [f64],
+        item_adv: &mut [f64],
+    ) -> bool {
+        let mut has_negative = false;
+        let axis_vert = vertical && sub.upright;
+        let end = sub.item_indices.last().expect("子段非空") + 1;
+        let track_autospace = !vertical
+            && !is_rtl
+            && self.style(sub.owner_elem).text_autospace == crate::style::TextAutospace::Normal;
+        let before_autospace: Vec<(f64, f64)> = if track_autospace {
+            shaped
+                .glyphs
+                .iter()
+                .map(|g| (g.x_advance, g.x_offset))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.apply_text_autospace(shaped, sub, items, end, axis_vert, is_rtl);
+        if track_autospace {
+            for (g, &(old_adv, old_off)) in shaped.glyphs.iter().zip(before_autospace.iter()) {
+                let delta = g.x_advance - old_adv;
+                if delta > 0.0 && (g.x_offset - old_off).abs() < 1e-6 {
+                    let local = sub
+                        .local_ranges
+                        .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+                    if let Some(&li) = sub.item_indices.get(local) {
+                        autospace_after[li] += delta;
+                    }
+                }
+            }
+        }
+        // 逐字形归属前进量，构建整段前缀和（横竖排、LTR/RTL 共用）。
+        for g in &shaped.glyphs {
+            let adv = g.inline_advance(axis_vert);
+            if adv < 0.0 {
+                has_negative = true;
+            }
+            let local = sub
+                .local_ranges
+                .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+            let li = sub
+                .item_indices
+                .get(local)
+                .copied()
+                .unwrap_or(sub.item_indices[0]);
+            item_adv[li] += adv;
+        }
+        has_negative
+    }
     /// 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行首短路路径：
     /// 折行后的行首若不在安全断行点（`first_safe > line_start`），Blink 会先重整形
     /// `line_start..first_safe`，按前后宽度差修正可用宽度，再在整段字符位置表上取
@@ -1435,6 +1329,8 @@ impl<'a> LayoutContext<'a> {
 
 /// 整段不折行时的字符位置、安全断行表与前缀行进和（对齐 Blink `ShapeResult::ComputePositionData`）。
 pub(super) struct ParagraphShapeData {
+    unsafe_prefix: Vec<usize>,
+    fractional: Vec<usize>,
     /// 每一行内项起点处是否可安全断行（`ShapeResultCharacterData::safe_to_break_before`）。
     safe_before: Vec<bool>,
     /// 每一行内项后方因 `text-autospace` 附加的行内间距（`HasAutoSpacingAfter`）。
@@ -1458,6 +1354,28 @@ pub(super) struct ParagraphShapeData {
 }
 
 impl ParagraphShapeData {
+    /// 只复用当前行内安全项。跨元素时除非每项已经落在布局单位上，否则必须逐段取整。
+    pub(super) fn candidate_width(&self, start: usize, end: usize, vertical: bool) -> Option<f64> {
+        if start == end {
+            return Some(0.);
+        }
+        if self.unsafe_prefix[end] != self.unsafe_prefix[start]
+            || self.has_rtl_or_complex
+            || !self.safe_before[start]
+            || !self.safe_before.get(end).copied().unwrap_or(true)
+        {
+            return None;
+        }
+        if !vertical
+            && self.owner_change_prefix[end] != self.owner_change_prefix[start + 1]
+            && self.fractional[end] != self.fractional[start]
+        {
+            return None;
+        }
+        let w = self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1];
+        Some(if vertical { w } else { ceil_layout_unit(w) })
+    }
+
     /// 同一文本元素内的安全边界可复用一次整形的前进量，行尾不继承下一字的自动间距。
     pub(super) fn safe_width(&self, start: usize, end: usize) -> Option<f64> {
         if start == end {
@@ -1480,6 +1398,213 @@ impl ParagraphShapeData {
         let idx = self.runs.partition_point(|r| r.range.end <= item_idx);
         let run = self.runs.get(idx)?;
         (run.range.start <= item_idx && item_idx < run.range.end).then_some(run)
+    }
+}
+
+fn finish_open(
+    open: &mut Option<TextNodePositions>,
+    runs: &mut Vec<TextNodePositions>,
+    end_advance: f64,
+) {
+    if let Some(mut cur) = open.take() {
+        cur.total_advance = end_advance;
+        cur.item_x.push(ceil_layout_unit(end_advance));
+        runs.push(cur);
+    }
+}
+fn mark_safe_boundaries(
+    sub: &StyledFontSubrun,
+    shaped: &crate::text::ShapedRun,
+    safe_before: &mut [bool],
+) {
+    // Blink `ShapeResult::ApplyTextAutoSpacing` 只记录 `has_auto_spacing_after`，
+    // 不把后一项标为 `safe_to_break_before = false`（折行时由 `UnapplyAutoSpacing`
+    // 去掉行尾间距，不触发行尾重整形校验），因此 `safe_before` 在加自动间距前采样。
+    let mut has_start_glyph = vec![false; sub.item_indices.len()];
+    for g in &shaped.glyphs {
+        let local = sub
+            .local_ranges
+            .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+        if let (Some(&li), Some(&(lo, _))) =
+            (sub.item_indices.get(local), sub.local_ranges.get(local))
+        {
+            if g.cluster_byte == lo {
+                has_start_glyph[local] = true;
+                if g.unsafe_to_break {
+                    safe_before[li] = false;
+                }
+            }
+        }
+    }
+    for (local, &has_glyph) in has_start_glyph.iter().enumerate() {
+        let (lo, hi) = sub.local_ranges[local];
+        if lo < hi && !has_glyph {
+            safe_before[sub.item_indices[local]] = false;
+        }
+    }
+}
+
+fn record_positions(
+    items: &[InlineItem],
+    sub: &StyledFontSubrun,
+    shaped: &crate::text::ShapedRun,
+    open: &mut Option<TextNodePositions>,
+    runs: &mut Vec<TextNodePositions>,
+) -> bool {
+    let first = sub.item_indices[0];
+    let continues = open.as_ref().is_some_and(|cur| {
+        cur.range.end == first && same_text_node(&items[cur.range.start], &items[first])
+    });
+    let mut total = if continues {
+        open.as_ref().map_or(0.0, |cur| cur.total_advance)
+    } else {
+        if let Some(cur) = open.as_ref() {
+            let end_adv = cur.total_advance;
+            finish_open(open, runs, end_adv);
+        }
+        0.0
+    };
+    let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
+    let mut xs = vec![0.0_f64; starts.len()];
+    let mut last_x = ceil_layout_unit(total);
+    let mut next = 0usize;
+    let mut monotonic = true;
+    for glyph in &shaped.glyphs {
+        let ci = starts.partition_point(|&at| at < glyph.cluster_byte);
+        if ci >= starts.len() {
+            return false;
+        }
+        if ci + 1 < next {
+            monotonic = false;
+            break;
+        }
+        if next <= ci {
+            for x in &mut xs[next..ci] {
+                *x = last_x;
+            }
+            last_x = ceil_layout_unit(total);
+            xs[ci] = last_x;
+        }
+        total += glyph.x_advance;
+        next = ci + 1;
+    }
+    if !monotonic {
+        if let Some(cur) = open.as_ref() {
+            let end_adv = cur.total_advance;
+            finish_open(open, runs, end_adv);
+        }
+        return false;
+    }
+    for x in xs.iter_mut().skip(next) {
+        *x = last_x;
+    }
+    store_positions(items, sub, open, runs, &starts, &xs, total, last_x);
+    true
+}
+#[allow(clippy::too_many_arguments)]
+fn store_positions(
+    items: &[InlineItem],
+    sub: &StyledFontSubrun,
+    open: &mut Option<TextNodePositions>,
+    runs: &mut Vec<TextNodePositions>,
+    starts: &[usize],
+    xs: &[f64],
+    total: f64,
+    last_x: f64,
+) {
+    // 把本子段的字符与行内项起点 x 写入对应 DOM 文本节点的位置表。
+    let mut char_cursor = 0usize;
+    for (local, &item_idx) in sub.item_indices.iter().enumerate() {
+        let (lo, hi) = sub.local_ranges[local];
+        while char_cursor < starts.len() && starts[char_cursor] < lo {
+            char_cursor += 1;
+        }
+        let item_start_x = if char_cursor < starts.len() && starts[char_cursor] < hi {
+            xs[char_cursor]
+        } else if let Some(cur) = open.as_ref() {
+            cur.item_x.last().copied().unwrap_or(last_x)
+        } else {
+            last_x
+        };
+        if let Some(cur) = open.as_ref() {
+            if cur.range.end != item_idx
+                || !same_text_node(&items[cur.range.start], &items[item_idx])
+            {
+                finish_open(open, runs, item_start_x);
+            }
+        }
+        let cur = open.get_or_insert_with(|| TextNodePositions {
+            range: item_idx..item_idx,
+            item_x: Vec::new(),
+            chars: Vec::new(),
+            total_advance: total,
+        });
+        cur.range.end = item_idx + 1;
+        cur.item_x.push(item_start_x);
+        while char_cursor < starts.len() && starts[char_cursor] < hi {
+            cur.chars
+                .push((item_idx, starts[char_cursor] - lo, xs[char_cursor]));
+            char_cursor += 1;
+        }
+        cur.total_advance = total;
+    }
+}
+struct ShapePrefixes {
+    advances: Vec<f64>,
+    owners: Vec<usize>,
+    unsafe_prefix: Vec<usize>,
+    fractional: Vec<usize>,
+    negative: bool,
+}
+fn shape_prefixes(
+    items: &[InlineItem],
+    item_adv: &[f64],
+    unsafe_items: &[bool],
+    vertical: bool,
+) -> ShapePrefixes {
+    let mut has_negative = false;
+    let mut prefix_adv = Vec::with_capacity(items.len() + 1);
+    prefix_adv.push(0.0);
+    let mut owner_change_prefix = Vec::with_capacity(items.len() + 1);
+    owner_change_prefix.push(0);
+    let mut acc = 0.0_f64;
+    let mut changes = 0usize;
+    for (k, item) in items.iter().enumerate() {
+        let mut edges = 0.0_f64;
+        for e in &item.edges {
+            if e.advance < 0.0 {
+                has_negative = true;
+            }
+            edges += e.advance;
+        }
+        if item_adv[k] < 0.0 {
+            has_negative = true;
+        }
+        acc += item_adv[k] + edges;
+        prefix_adv.push(acc);
+        if k > 0 && items[k - 1].owner_elem != item.owner_elem {
+            changes += 1;
+        }
+        owner_change_prefix.push(changes);
+    }
+    let mut unsafe_prefix = vec![0usize];
+    let mut fractional = vec![0usize];
+    for (k, it) in items.iter().enumerate() {
+        let safe_text = it.is_plain_text() && it.shaped_text.chars().all(|ch| {
+                (ch.is_ascii() && !ch.is_ascii_control() && !vertical)
+                || matches!(ch, '一'..='鿿' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '가'..='힣' | '、' | '。' | '，' | '．')
+            });
+        let safe_ruby = matches!(it.payload, InlinePayload::RubyColumn { .. }) && !unsafe_items[k];
+        let unsafe_item = !it.edges.is_empty() || !(safe_text || safe_ruby);
+        unsafe_prefix.push(unsafe_prefix[k] + usize::from(unsafe_item));
+        fractional.push(fractional[k] + usize::from((item_adv[k] * 64.).fract() != 0.));
+    }
+    ShapePrefixes {
+        advances: prefix_adv,
+        owners: owner_change_prefix,
+        unsafe_prefix,
+        fractional,
+        negative: has_negative,
     }
 }
 

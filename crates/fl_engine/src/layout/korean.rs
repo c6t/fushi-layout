@@ -1,5 +1,5 @@
 //! KLREQ 语节内的断行优先级。只对已有合法断点计价，不额外开放字间断点。
-use super::*;
+use super::{BTreeMap, InlineItem, LayoutContext};
 use crate::style::{LineBreak, WordBreak};
 use icu_properties::{maps, Script};
 
