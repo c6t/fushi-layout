@@ -1400,6 +1400,61 @@ mod tests {
     }
 
     #[test]
+    fn fixed_coordinate_limit_is_inclusive_on_every_edge() {
+        let limit = 32767_f32;
+        let outside = f32::from_bits(limit.to_bits() + 1);
+        let bounds = [-limit, -limit, limit, limit];
+        assert!(fits_in_fixed(bounds));
+        for i in 0..4 {
+            let mut r = bounds;
+            r[i] = outside.copysign(bounds[i]);
+            assert!(!fits_in_fixed(r), "越界的设备矩形 {r:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_device_rect_uses_path_coverage() {
+        let clip = RasterClip::device(16, 16);
+        let identity = Transform::identity();
+        let mut scale = identity;
+        scale.sx = 2.;
+        let cases = [
+            ([-40000., 1.37, 10.35, 9.75], identity, None),
+            ([1.37, -40000., 9.75, 10.35], identity, None),
+            ([1.37, 1.25, 40000., 9.75], identity, None),
+            ([1.37, 1.25, 9.75, 40000.], identity, None),
+            // 本地矩形在范围内，映射到设备后右边越界。
+            ([0.685, 1.25, 16400., 9.75], scale, None),
+            // 只有描边外沿越界。按中心线判定将错误进入定点分支。
+            (
+                [1.37, 2.25, 32767., 9.75],
+                identity,
+                Some(StrokeStyle::new(2.)),
+            ),
+        ];
+        for (rect, transform, stroke) in cases {
+            let paint = Paint::solid([35, 85, 135, 255], stroke);
+            let mut actual = [0_u8; 16 * 16 * 4];
+            let mut expected = actual;
+            draw_path(
+                &mut expected,
+                &clip,
+                &Path::rect(rect),
+                FillType::WINDING,
+                &paint,
+                transform,
+            )
+            .unwrap();
+            draw_rect(&mut actual, &clip, rect, &paint, transform).unwrap();
+            assert!(
+                expected.chunks_exact(4).any(|p| p[3] != 0),
+                "路径未绘制 {rect:?}"
+            );
+            assert!(actual == expected, "矩形应使用路径覆盖率 {rect:?}");
+        }
+    }
+
+    #[test]
     fn fill_rect_under_clip_is_masked() {
         let mut p = crate::test_pixmap::Pixmap::new(10, 10).unwrap();
         let mut c = RasterClip::device(10, 10);
