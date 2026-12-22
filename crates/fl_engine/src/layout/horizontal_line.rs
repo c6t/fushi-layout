@@ -92,37 +92,34 @@ impl<'a> LayoutContext<'a> {
             0.
         };
         let hang_first_idx = (hang_first > 0.).then_some(0usize);
-        let mut hang_end = 0.0_f64;
-        let mut hang_end_idx: Option<usize> = None;
-        if (hang.last || hang.force_end || hang.allow_end) && !has_hyphen {
-            if let Some(last_li) = line_items
-                .iter()
-                .rposition(|it| !it.is_forced_break())
-                .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
-            {
-                if let Some(ch) = line_items[last_li].shaped_text.chars().next() {
-                    let width_without_first = (line_width - hang_first).max(0.0);
-                    let stop = crate::text::cjk_spacing::is_hanging_stop_or_comma(ch);
-                    let close = crate::text::cjk_spacing::is_hanging_close_punct(ch);
-                    let should_hang = ((is_para_end && hang.last) || hang.force_end)
-                        && (close || stop)
-                        || hang.allow_end && width_without_first > max_width && stop;
-                    if should_hang {
-                        let adv = item_advance(last_li);
-                        if adv > 0.0 && adv <= hang_end_clear + 0.5 {
-                            hang_end = adv;
-                            hang_end_idx = Some(last_li);
-                        }
-                    }
-                }
-            }
+        let body = usize::from(hang_first_idx.is_some());
+        let no_end = (hang_first, 0., body, line_items.len());
+        if has_hyphen || !(hang.last || hang.force_end || hang.allow_end) {
+            return no_end;
         }
-        (
-            hang_first,
-            hang_end,
-            usize::from(hang_first_idx.is_some()),
-            hang_end_idx.unwrap_or(line_items.len()),
-        )
+        let Some(last) = line_items
+            .iter()
+            .rposition(|it| !it.is_forced_break())
+            .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
+        else {
+            return no_end;
+        };
+        let Some(ch) = line_items[last].shaped_text.chars().next() else {
+            return no_end;
+        };
+        let stop = crate::text::cjk_spacing::is_hanging_stop_or_comma(ch);
+        let close = crate::text::cjk_spacing::is_hanging_close_punct(ch);
+        let should_hang = ((is_para_end && hang.last) || hang.force_end) && (close || stop)
+            || hang.allow_end && (line_width - hang_first).max(0.) > max_width && stop;
+        if !should_hang {
+            return no_end;
+        }
+        let advance = item_advance(last);
+        if advance > 0. && advance <= hang_end_clear + 0.5 {
+            (hang_first, advance, body, last)
+        } else {
+            no_end
+        }
     }
 
     /// 显式换行在含注音与普通行使用同一个零宽光标盒，随所在行参与碎片化。
@@ -634,6 +631,24 @@ impl<'a> LayoutContext<'a> {
         (pieces, line_width)
     }
 
+    fn body_slots(
+        &self,
+        line_items: &[InlineItem],
+        body_start: usize,
+        body_end: usize,
+        hyphen: bool,
+    ) -> Vec<crate::text::cjk_spacing::JustifySlot> {
+        let mut slots = self.justification_slots(&line_items[body_start..body_end], hyphen);
+        if body_start > 0 {
+            for slot in &mut slots {
+                if slot.unit != usize::MAX {
+                    slot.unit += body_start;
+                }
+            }
+        }
+        slots
+    }
+
     /// 候选行与最终绘制共享双向重排、整形、标点悬挂及 Kashida 分配。
     #[allow(clippy::too_many_arguments)]
     fn prepare_horizontal_line(
@@ -712,18 +727,12 @@ impl<'a> LayoutContext<'a> {
         // 扩展机会按 `text-justify` 与 Blink `JustificationContext` 求出（auto 时空白与 CJK
         // 表意文字 / 符号前后都有机会）。悬挂标点本身排除在两端对齐区间之外，避免标点与正文脱节。
         let justify_slots = if should_justify && body_start < body_end {
-            let mut slots = self.justification_slots(
-                &line_items[body_start..body_end],
+            self.body_slots(
+                line_items,
+                body_start,
+                body_end,
                 hyphen.as_ref().is_some_and(|(_, runs)| !runs.is_empty()),
-            );
-            if body_start > 0 {
-                for slot in &mut slots {
-                    if slot.unit != usize::MAX {
-                        slot.unit += body_start;
-                    }
-                }
-            }
-            slots
+            )
         } else {
             Vec::new()
         };

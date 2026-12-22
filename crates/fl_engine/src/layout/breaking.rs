@@ -1016,6 +1016,46 @@ impl<'a> LayoutContext<'a> {
             )
     }
 
+    /// 计算非普通文本项的前进量，并保留注音借宽和纵中横字号对剪枝的约束。
+    fn measure_shape_object(
+        &self,
+        items: &[InlineItem],
+        i: usize,
+        vertical: bool,
+        max_font_size: &mut f64,
+        max_ruby_overhang: &mut f64,
+    ) -> (f64, bool) {
+        let mut width = 0.;
+        let mut borrows = false;
+        match &items[i].payload {
+            InlinePayload::RubyColumn { .. } => {
+                let m = self.measure_ruby_column(items, i, vertical, &items[i + 1..]);
+                borrows = m.start_overhang != 0. || m.end_overhang != 0.;
+                width = m.advance;
+                *max_ruby_overhang = max_ruby_overhang.max(m.start_overhang);
+            }
+            InlinePayload::TextCombine { elem_id, .. } => {
+                let fs = self.style(*elem_id).font_size;
+                width = fs;
+                *max_font_size = max_font_size.max(fs);
+            }
+            InlinePayload::Atomic { elem_id } => {
+                width = self.atomic_boxes.get(elem_id).map_or(0.0, |a| {
+                    if vertical {
+                        a.margin_height
+                    } else {
+                        a.margin_width
+                    }
+                });
+            }
+            InlinePayload::ListMarker { width: marker } => {
+                width = *marker;
+            }
+            InlinePayload::ForcedBreak { .. } | InlinePayload::Text { .. } => {}
+        }
+        (width, borrows)
+    }
+
     /// 整段不折行时的字符位置、安全断行表与前缀行进和（对齐 Blink `ShapeResult::ComputePositionData`）。
     pub(super) fn paragraph_shape_data(
         &self,
@@ -1044,44 +1084,19 @@ impl<'a> LayoutContext<'a> {
             }
             if !vertical && tab_stops::is_preserved_tab(&items[i]) {
                 has_tab = true;
-                if let Some(cur) = open.as_ref() {
-                    let end_adv = cur.total_advance;
-                    finish_open(&mut open, &mut runs, end_adv);
-                }
+                flush_positions(&mut open, &mut runs);
                 i += 1;
                 continue;
             }
             if !items[i].is_plain_text() {
-                if let Some(cur) = open.as_ref() {
-                    let end_adv = cur.total_advance;
-                    finish_open(&mut open, &mut runs, end_adv);
-                }
-                match &items[i].payload {
-                    InlinePayload::RubyColumn { .. } => {
-                        let m = self.measure_ruby_column(items, i, vertical, &items[i + 1..]);
-                        unsafe_items[i] = m.start_overhang != 0. || m.end_overhang != 0.;
-                        item_adv[i] = m.advance;
-                        max_ruby_overhang = max_ruby_overhang.max(m.start_overhang);
-                    }
-                    InlinePayload::TextCombine { elem_id, .. } => {
-                        let fs = self.style(*elem_id).font_size;
-                        item_adv[i] = fs;
-                        max_font_size = max_font_size.max(fs);
-                    }
-                    InlinePayload::Atomic { elem_id } => {
-                        item_adv[i] = self.atomic_boxes.get(elem_id).map_or(0.0, |a| {
-                            if vertical {
-                                a.margin_height
-                            } else {
-                                a.margin_width
-                            }
-                        });
-                    }
-                    InlinePayload::ListMarker { width } => {
-                        item_adv[i] = *width;
-                    }
-                    InlinePayload::ForcedBreak { .. } | InlinePayload::Text { .. } => {}
-                }
+                flush_positions(&mut open, &mut runs);
+                (item_adv[i], unsafe_items[i]) = self.measure_shape_object(
+                    items,
+                    i,
+                    vertical,
+                    &mut max_font_size,
+                    &mut max_ruby_overhang,
+                );
                 i += 1;
                 continue;
             }
@@ -1112,9 +1127,7 @@ impl<'a> LayoutContext<'a> {
                     first == 0 && self.line_start_trim(items, 0),
                 );
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
-                if is_rtl {
-                    has_rtl_or_complex = true;
-                }
+                has_rtl_or_complex |= is_rtl;
 
                 mark_safe_boundaries(&sub, &shaped, &mut safe_before);
                 has_negative |= self.record_advances(
@@ -1127,19 +1140,13 @@ impl<'a> LayoutContext<'a> {
                     &mut item_adv,
                 );
                 if vertical || is_rtl {
-                    if let Some(cur) = open.as_ref() {
-                        let end_adv = cur.total_advance;
-                        finish_open(&mut open, &mut runs, end_adv);
-                    }
+                    flush_positions(&mut open, &mut runs);
                     continue;
                 }
                 has_rtl_or_complex |= !record_positions(items, &sub, &shaped, &mut open, &mut runs);
             }
         }
-        if let Some(cur) = open.as_ref() {
-            let end_adv = cur.total_advance;
-            finish_open(&mut open, &mut runs, end_adv);
-        }
+        flush_positions(&mut open, &mut runs);
         let ShapePrefixes {
             advances: prefix_adv,
             owners: owner_change_prefix,
@@ -1398,6 +1405,13 @@ impl ParagraphShapeData {
         let idx = self.runs.partition_point(|r| r.range.end <= item_idx);
         let run = self.runs.get(idx)?;
         (run.range.start <= item_idx && item_idx < run.range.end).then_some(run)
+    }
+}
+
+fn flush_positions(open: &mut Option<TextNodePositions>, runs: &mut Vec<TextNodePositions>) {
+    if let Some(cur) = open.as_ref() {
+        let advance = cur.total_advance;
+        finish_open(open, runs, advance);
     }
 }
 
