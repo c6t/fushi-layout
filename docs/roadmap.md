@@ -45,7 +45,7 @@
 - **R1-1 脚本感知字体分派与度量协调（已落地实现）**：已落地按 Unicode Script 路由与跨字体 `x-height` 视觉谐调（`fonts.rs` `x_height_ratio` 协调缩放）及多基线对齐。
 - **R1-2 语言标签透传与可变字体 `opsz`（已落地实现）**：已落地 `DomTree::set_default_lang` / `effective_lang`、引擎无破坏加法入口 `fl_engine::render_html_with_lang`、命令行 `--lang <bcp47>`、宿主 `View.default_lang` / JSON `Settings.default_lang` 透传（不覆盖显式 `lang`）以及可变字体光学字号轴 `opsz` 自动绑定（`font_match.rs`）。
 - **R1-3 线性光空间文本抗锯齿与笔画浓度补偿（已落地实现）**：已在 `glyph_mask.rs` 与 `painter.rs` 落地 `Platform::Publication`（`Exact` 后端默认启用），采用 sRGB 2.4 线性光纯灰阶抗锯齿渲染、无微调线性轮廓与明暗主题笔画浓度补偿，消除横向 RGB 彩边。
-- **R1-4 整形库升级评估（规划中）**：独立验证并评估 `rustybuzz` → `HarfRust` 迁移。
+- **R1-4 整形库升级评估** 已完成[锁定语料的并行对照](shaping-evaluation.md)。5 个竖排样本存在位置差异，保留当前实现。
 
 ### 阶段 2：第一梯队 —— JLREQ & CLREQ 出版级排版攻坚（已落地实现）
 - **T2-1 基本版面（`kihon-hanmen`）与行网格（`line_grid.rs`，已落地实现）**：落地 `compute_kihon_hanmen` 与 CSS `line-grid` / `line-snap` 行网格锁定，标准 `<ruby>` 与混排西文落入预设行间不撑裂行距。

@@ -1,0 +1,12 @@
+[package]
+name = "shaping-eval"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+rustybuzz = { version = "=0.20.1", default-features = false }
+harfrust = { version = "=0.16.2", default-features = false, features = ["libm"] }
