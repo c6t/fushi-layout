@@ -407,6 +407,7 @@ struct LayoutContext<'a> {
     /// 的行为像原子行内盒一样参与基文行（下外边距边落在基线上、按宽度参与列宽与对齐）。
     ruby_base_depth: usize,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
+    caret_directions: BTreeMap<(NodeId, u32), bool>,
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
     /// 竖排字素簇的逻辑起始光标位置（排版时的 y）：RTL 段的字素簇起始在行右（下边），
     /// 供换列处折叠空白的零高度矩形取下一列首字素簇的光标。
@@ -1273,6 +1274,38 @@ struct LineVisualRun {
 struct LineVisualOrder {
     runs: Vec<LineVisualRun>,
     has_rtl: bool,
+}
+
+impl LayoutContext<'_> {
+    /// 保留最终视觉段的奇偶性。数字、孤立段与覆盖方向不能从字素自身推断。
+    fn record_caret_runs(&mut self, items: &[InlineItem], order: &LineVisualOrder) {
+        for run in &order.runs {
+            for &i in &run.items {
+                let item = &items[i];
+                let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = item.payload
+                else {
+                    continue;
+                };
+                let Some(slice) = self
+                    .text_clusters
+                    .get(&text_node_id)
+                    .and_then(|v| v.slices.get(cluster_idx))
+                else {
+                    continue;
+                };
+                let key = (text_node_id, slice.utf16_offset);
+                if run.rtl != (self.style(item.owner_elem).direction == Direction::Rtl) {
+                    self.caret_directions.insert(key, run.rtl);
+                } else if !self.caret_directions.is_empty() {
+                    self.caret_directions.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 impl LineVisualOrder {

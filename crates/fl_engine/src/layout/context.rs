@@ -54,6 +54,7 @@ impl<'a> LayoutContext<'a> {
             collapse_log: None,
             oof_static: BTreeMap::new(),
             ruby_base_depth: 0,
+            caret_directions: BTreeMap::new(),
             cluster_caret_end: BTreeMap::new(),
             vertical_caret_start: BTreeMap::new(),
             horizontal_annotation_space: Default::default(),

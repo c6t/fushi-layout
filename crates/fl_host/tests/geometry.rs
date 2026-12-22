@@ -2,6 +2,85 @@ use fl_host::{Error, Session, View};
 use std::path::Path;
 
 #[test]
+fn caret_uses_resolved_runs_across_inline_boundaries() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for mode in ["horizontal-tb", "vertical-lr"] {
+        for dir in ["ltr", "rtl"] {
+            let mut session = Session::default();
+            let html = format!(
+                r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{font:24px/2 var(--fl-font-hebrew);writing-mode:{mode}}}</style><p dir="{dir}">Aא<span>ב</span>12גZ</p>"#
+            );
+            let v = session.load(&html, &root, View::default()).unwrap();
+            let body = &session.snapshot(v).unwrap().text.body;
+            assert_eq!(body.value, "Aאב12גZ");
+            for (span, ch) in body.spans.iter().zip(body.value.chars()) {
+                let r = span.rects[0];
+                for f in [0.25, 0.75] {
+                    let (x, y) = if mode == "horizontal-tb" {
+                        (f, 0.5)
+                    } else {
+                        (0.5, f)
+                    };
+                    let hit = session
+                        .hit(v, r.x + r.width * x, r.y + r.height * y)
+                        .unwrap()
+                        .unwrap();
+                    let mut expected = span.source.clone();
+                    if (f > 0.5) != matches!(ch, 'א'..='ת') {
+                        expected.offset += 1;
+                    }
+                    assert_eq!(hit.caret, Some(expected), "{mode} {dir} {ch} {f}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_caret_uses_glyph_plane_and_rejects_empty_corners() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for angle in [45_f64, 90., 160.] {
+        let mut session = Session::default();
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>div{{position:absolute;left:80px;top:80px;width:120px;padding:30px;font:32px/2 var(--fl-font-latin);transform:rotate({angle}deg)}}</style><div>MM</div>"#
+        );
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let body = &session.snapshot(v).unwrap().text.body;
+        assert_eq!(body.value, "MM");
+        // 相邻同宽字素的中心连线给出局部行内轴，沿该轴移动四分之一字宽。
+        let a = body.spans[0].rects[0];
+        let b = body.spans[1].rects[0];
+        let dx = (b.x + b.width / 2.) - (a.x + a.width / 2.);
+        let dy = (b.y + b.height / 2.) - (a.y + a.height / 2.);
+        assert!(dy > 0.);
+        if angle == 90. {
+            assert!(dx.abs() < 1e-6);
+        }
+        if angle > 90. {
+            assert!(dx < 0.);
+        }
+        for span in &body.spans {
+            let r = span.rects[0];
+            for d in [-0.25, 0.25] {
+                let hit = session
+                    .hit(v, r.x + r.width / 2. + dx * d, r.y + r.height / 2. + dy * d)
+                    .unwrap()
+                    .unwrap();
+                let mut expected = span.source.clone();
+                expected.offset += u32::from(d > 0.);
+                assert_eq!(hit.caret, Some(expected), "{angle} {d}");
+            }
+        }
+        if angle == 45. {
+            let r = body.spans[0].rects[0];
+            let corner = session.hit(v, r.x + 0.1, r.y + 0.1).unwrap().unwrap();
+            assert_eq!(corner.position, None);
+            assert_eq!(corner.caret, None);
+        }
+    }
+}
+
+#[test]
 fn hit_respects_topmost_transform_and_viewport() {
     let mut s = Session::default();
     let version=s.load(r#"<!doctype html><style>body{margin:0}a{position:absolute;left:0;top:0;width:40px;height:40px;background:red}#top{transform:translateX(20px)}</style><a href="back"></a><a id="top" href="front"></a>"#,Path::new("."),View::default()).unwrap();

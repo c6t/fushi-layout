@@ -519,6 +519,7 @@ impl<'a> LayoutContext<'a> {
             let max_height = (max_height - indent).max(0.);
             // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
             let visual = self.line_visual_runs(col_items, container_id, &container_style);
+            self.record_caret_runs(col_items, &visual);
             let relocated = self.place_vertical_edges_visually(
                 col_items,
                 &visual,

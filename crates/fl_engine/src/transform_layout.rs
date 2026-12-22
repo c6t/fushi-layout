@@ -266,8 +266,16 @@ impl LayoutContext<'_> {
     ) -> HitMap {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = Vec::new();
-        self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
         let mut map = HitMap::default();
+        map.directions = std::mem::take(&mut self.caret_directions);
+        self.walk_geometry(
+            root,
+            Matrix4::IDENTITY,
+            false,
+            &mut clips,
+            &mut regions,
+            &mut map,
+        );
         for id in paint_order {
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
@@ -304,6 +312,7 @@ impl LayoutContext<'_> {
         parent_preserves: bool,
         clips: &mut Vec<(Projective, Rect)>,
         regions: &mut GeometryRegions,
+        map: &mut HitMap,
     ) {
         // 样式表与 DOM 是外部借用，取出引用后可以同时改写本上下文的几何表。
         let (styles, dom) = (self.styles, self.dom);
@@ -371,10 +380,11 @@ impl LayoutContext<'_> {
         for &c in &dom.node(id).children {
             match dom.node(c).kind {
                 NodeKind::Element { .. } => {
-                    self.walk_geometry(c, acc, preserves, clips, regions);
+                    self.walk_geometry(c, acc, preserves, clips, regions, map);
                 }
                 NodeKind::Text(_) if !identity => {
                     if let Some(tc) = self.text_clusters.get_mut(&c) {
+                        map.retain_plane(c, &screen, tc);
                         for list in &mut tc.rects {
                             for r in list {
                                 if let Some(mapped) = acc.map_rect_bounds(*r) {

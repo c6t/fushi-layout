@@ -34,6 +34,7 @@ enum Selection {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Axis {
+    node: NodeId,
     vertical: bool,
     reversed: bool,
     line_height: f64,
@@ -328,6 +329,7 @@ impl Model {
         let visible = style.is_none_or(|s| s.visibility == Visibility::Visible);
         let axis = style
             .map(|s| Axis {
+                node: id,
                 vertical: s.writing_mode.is_vertical()
                     && s.text_combine_upright != TextCombineUpright::All,
                 reversed: s.direction == Direction::Rtl,
@@ -415,7 +417,10 @@ impl Model {
                                     offset: cluster.offset,
                                 },
                                 &cluster.rects,
-                                axis,
+                                Axis {
+                                    node: child,
+                                    ..axis
+                                },
                                 selection,
                             );
                         }
@@ -508,26 +513,30 @@ impl Model {
                 {
                     return None;
                 }
-                s.rects
-                    .iter()
-                    .find(|r| {
-                        x >= r.x
-                            && x < r.x + r.width
-                            && y >= r.y
-                            && y < r.y + r.height
-                            && page.is_none_or(|b| page_owns(b, r))
-                    })
-                    .map(|r| (s, r))
+                s.rects.iter().enumerate().find_map(|(i, r)| {
+                    if page.is_some_and(|b| !page_owns(b, r)) {
+                        return None;
+                    }
+                    let target = fl_engine::transform3d::CaretFragment {
+                        node: s.axis.node,
+                        offset: s.source.offset,
+                        fragment: i,
+                        viewport: fl_engine::fragments::Rect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            height: r.height,
+                        },
+                        vertical: s.axis.vertical,
+                        reversed: s.axis.reversed,
+                    };
+                    map.caret_after(target, [x, y]).map(|after| (s, after))
+                })
             });
-        if let Some((s, r)) = span {
+        if let Some((s, after)) = span {
             hit.position = Some(&s.source);
             let mut caret = s.source.clone();
-            let after = if s.axis.vertical {
-                y >= r.y + r.height / 2.
-            } else {
-                x >= r.x + r.width / 2.
-            };
-            if after != s.axis.reversed {
+            if after {
                 caret.offset += s.range.len() as u32;
             }
             hit.caret = Some(caret);

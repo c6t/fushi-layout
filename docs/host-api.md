@@ -14,7 +14,7 @@
 | snapshot(version) | 只读借用同次排版的几何、滚动范围、字体和 fl-display 帧 | 拒绝空会话、跨窗口、旧版本和已关闭请求，借用期间不能销毁 |
 | enqueue / next_input | 按序接收或取出点击与滚动量 | 非有限坐标、队列超过 256 项返回错误。仅接收输入，视口移动通过 scroll_to 显式提交 |
 | hit(version, x, y) | 沿现有 HitMap 取变换和裁剪后的最上层元素、链接、图片及字素起点 | 视口外返回空，非有限输入报错，不自动导航 |
-| snapshot.text | 基文和注音分别映射到 UTF-16 字素起点，可取范围矩形、Unicode 句界和 HTML 语义段落 | 省略无矩形字素，br 用合成换行。已核对浏览器插入点与跨栏样例，混合双向文字尚待验证 |
+| snapshot.text | 基文和注音分别映射到 UTF-16 字素起点，可取范围矩形、Unicode 句界和 HTML 语义段落 | 省略无矩形字素，br 用合成换行。已核对浏览器插入点与跨栏样例，混合双向文字已覆盖横竖排、跨节点与数字嵌入 |
 | overlay_commands / highlighted_frame | 按每层 UTF-16 范围、正文或注音通道及 RGBA 生成独立高亮或完整帧；支持阿拉伯语连写词/合字子簇与婆罗米系 Akshara 无损叠加 | 字素或 Akshara 内偏移、越界与过期版本整批拒绝。同层共享透明度，不拆散 DOM 节点、不改变正文 `GlyphRun`，移除后原文档和原帧不变 |
 | close | 释放文档、资源及队列 | 可重复关闭，关闭后禁止复用 |
 
@@ -105,7 +105,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 令 `FL_CHROME` 指向安装的 chrome-headless-shell，在仓库根目录运行 `node conformance/fonts/fetch_fonts.mjs` 和 `cargo test -p fl_host --test browser_caret -- --ignored`。普通单测不启动浏览器，须另跑这条命令。Windows Chrome for Testing 158、DirectWrite，横排、日文竖排 ruby 基文与注音、跨栏四组共 27 个字素矩形和 54 个文内插入点通过。每个字素在行进方向 20% 和 80% 处各取一次 `caretPositionFromPoint`，按 DOM 路径和 UTF-16 偏移比对，范围取 `Range.getClientRects`，矩形沿用 1/64 CSS px。真实字体加载来自同一份锁定 CSS。
 
-`hit.position` 表示命中字素的起点，`hit.caret` 表示靠近的编辑边界。后者按级联书写方向、文本组合和基础方向选取，尚未覆盖混合双向文本的重排层级、旋转变换下的斜边以及行外空白处的最近光标。高亮沿用视口矩形，尚未恢复祖先任意裁剪路径。不得据此宣称阅读器选区或最终画面完成验收。
+`hit.position` 表示命中字素的起点，`hit.caret` 表示靠近的编辑边界。后者沿用横排和竖排最终视觉段的 UAX #9 方向，没有独立视觉段时使用级联方向。一般变换下先将视口点逆映射到字素的局部片段，在局部行内轴判断前后半边，排除旋转包围盒的空角。行外空白处仍不吸附到最近光标。高亮沿用视口矩形，尚未恢复祖先任意裁剪路径。不得据此宣称阅读器选区或最终画面完成验收。
 
 ## 安全 Rust 命令层与桌面试验
 
