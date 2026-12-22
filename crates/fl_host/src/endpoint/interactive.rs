@@ -305,6 +305,27 @@ impl Endpoint {
         })
     }
 
+    pub(super) fn interactive_field(
+        &self,
+        version: Version,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<&'static str>, Error> {
+        let Scripts::Running(page, _) = &self.scripts else {
+            return Ok(None);
+        };
+        let doc = self.session.current(version)?;
+        let map = &doc.snapshot.layout.hit_map;
+        Ok(match map.embedded_hit(x, y) {
+            Some(child) => page
+                .target(&child.route)
+                .and_then(|_| field_kind(child.dom, child.node)),
+            None => map
+                .hit_test(x, y)
+                .and_then(|id| field_kind(&doc.parsed.dom, id)),
+        })
+    }
+
     pub(super) fn interact(
         &mut self,
         version: Version,

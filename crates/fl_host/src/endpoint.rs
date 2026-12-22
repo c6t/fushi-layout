@@ -472,20 +472,8 @@ impl Endpoint {
                 }
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
-                    if let Scripts::Running(page, _) = &self.scripts {
-                        let doc = self.session.current(version)?;
-                        let map = &s.layout.hit_map;
-                        let field = match map.embedded_hit(x, y) {
-                            Some(child) => page
-                                .target(&child.route)
-                                .and_then(|_| interactive::field_kind(child.dom, child.node)),
-                            None => map
-                                .hit_test(x, y)
-                                .and_then(|id| interactive::field_kind(&doc.parsed.dom, id)),
-                        };
-                        if let Some(kind) = field {
-                            result.metadata["field"] = json!(kind);
-                        }
+                    if let Some(kind) = self.interactive_field(version, x, y)? {
+                        result.metadata["field"] = json!(kind);
                     }
                     if let Some(caret) = h.caret {
                         result.metadata["caret"] = json!({"path":caret.path,"node_index":caret.node_index,"offset":caret.offset});
