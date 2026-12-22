@@ -110,7 +110,7 @@ fn main() -> Result<(), String> {
             if mode == "auto" {
                 auto = median;
             } else {
-                let limit = if lang == "en" { 20 } else { 8 };
+                let limit = 8;
                 if auto > limit * median {
                     return Err(format!(
                         "{lang} 全段求解耗时 {auto} µs 超过 stable {median} µs 的 {limit} 倍"

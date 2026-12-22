@@ -1156,6 +1156,7 @@ impl<'a> LayoutContext<'a> {
         } = shape_prefixes(items, &item_adv, &unsafe_items, vertical);
         has_negative |= negative;
         ParagraphShapeData {
+            item_adv,
             unsafe_prefix,
             fractional,
             safe_before,
@@ -1336,6 +1337,7 @@ impl<'a> LayoutContext<'a> {
 
 /// 整段不折行时的字符位置、安全断行表与前缀行进和（对齐 Blink `ShapeResult::ComputePositionData`）。
 pub(super) struct ParagraphShapeData {
+    item_adv: Vec<f64>,
     unsafe_prefix: Vec<usize>,
     fractional: Vec<usize>,
     /// 每一行内项起点处是否可安全断行（`ShapeResultCharacterData::safe_to_break_before`）。
@@ -1361,6 +1363,18 @@ pub(super) struct ParagraphShapeData {
 }
 
 impl ParagraphShapeData {
+    /// 同元素的单向文字按字簇推进。保留原始前进量，避免前缀差的浮点消减影响词距交集。
+    pub(super) fn simple_advances(&self, start: usize, end: usize) -> Option<&[f64]> {
+        if self.has_negative
+            || self.owner_change_prefix[end] != self.owner_change_prefix[start + 1]
+            || self.autospace_after[end - 1] != 0.
+        {
+            return None;
+        }
+        self.candidate_width(start, end, false)?;
+        Some(&self.item_adv[start..end])
+    }
+
     /// 只复用当前行内安全项。跨元素时除非每项已经落在布局单位上，否则必须逐段取整。
     pub(super) fn candidate_width(&self, start: usize, end: usize, vertical: bool) -> Option<f64> {
         if start == end {

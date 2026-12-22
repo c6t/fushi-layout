@@ -1,6 +1,62 @@
 //! 行内项目收集、注音分组与纵中横。
 use super::*;
 
+/// 固定溢出最小且余白最少的前片宽度，按后片宽度递增扫描。
+/// 每轨只需记住已入场的最早断点以及其中恰好达到前片宽度的最早断点。
+/// 这样即使注音有负字距或重复前进量，也不必遍历三轨断点直积。
+fn best_ruby_prefix(
+    tracks: [&[(usize, f64)]; 3],
+    full: [f64; 3],
+    next_width: f64,
+) -> Option<(usize, usize, usize, f64, f64)> {
+    let used = tracks
+        .iter()
+        .flat_map(|t| t.iter().map(|c| c.1))
+        .reduce(f64::max)?;
+    let size = full.into_iter().fold(0., f64::max);
+    let mut events = Vec::new();
+    for (k, track) in tracks.iter().enumerate() {
+        for (i, &(_, width)) in track.iter().enumerate() {
+            events.push((full[k] - width, k, i));
+        }
+    }
+    events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut first = [usize::MAX; 3];
+    let mut widest = first;
+    let mut best = None;
+    for &(rest, k, i) in &events {
+        first[k] = first[k].min(i);
+        if tracks[k][i].1 == used {
+            widest[k] = widest[k].min(i);
+        }
+        let tail = (next_width - rest).max(0.);
+        let waste = (used + rest - size).max(0.);
+        let cost = tail * tail + waste * waste;
+        // 当前事件提供后片最大值。前片最大值可由同轨或另外两轨提供。
+        for driver in 0..3 {
+            let mut index = first;
+            index[k] = i;
+            if driver != k {
+                index[driver] = widest[driver];
+            }
+            if index.contains(&usize::MAX) || tracks[driver][index[driver]].1 != used {
+                continue;
+            }
+            if best.is_none_or(|prev| (cost, index) < prev) {
+                best = Some((cost, index));
+            }
+        }
+    }
+    let (_, [b, a, c]) = best?;
+    Some((
+        tracks[0][b].0,
+        tracks[1][a].0,
+        tracks[2][c].0,
+        tracks[0][b].1,
+        used,
+    ))
+}
+
 impl<'a> LayoutContext<'a> {
     fn collect_inline_items_raw(
         &mut self,
@@ -755,27 +811,11 @@ impl<'a> LayoutContext<'a> {
             let bases = feasible(bases);
             let readings = feasible(readings);
             let secondary = feasible(secondary);
-            let mut best = None;
-            let mut best_score = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
-            for &(kb, bw) in &bases {
-                for &(ka, aw) in &readings {
-                    for &(kc, cw) in &secondary {
-                        let used = bw.max(aw).max(cw);
-                        let over = (used - limit).max(0.);
-                        let rest = (base_size - bw).max(ann_size - aw).max(rtc_size - cw);
-                        // 先最小化溢出，再平衡本行余量和两段的柱内空白。
-                        let slack = (limit - used).max(0.);
-                        let waste = (used + rest - ruby_size).max(0.);
-                        let tail = (next_width - rest).max(0.);
-                        let score = (over, slack * slack, tail * tail + waste * waste);
-                        if score < best_score {
-                            best_score = score;
-                            best = Some((kb, ka, kc, bw, used));
-                        }
-                    }
-                }
-            }
-            best
+            best_ruby_prefix(
+                [&bases, &readings, &secondary],
+                [base_size, ann_size, rtc_size],
+                next_width,
+            )
         } else if ruby_size <= available + start_overhang {
             if !pushed {
                 return None;
@@ -1889,6 +1929,47 @@ impl<'a> LayoutContext<'a> {
         if let Some(anchors) = self.inline_float_anchors.as_mut() {
             for (_, anchor_idx) in anchors.iter_mut() {
                 *anchor_idx = old_to_new[(*anchor_idx).min(old_len)];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ruby_prefix_tests {
+    use super::best_ruby_prefix;
+
+    #[test]
+    fn sweep_matches_all_prefix_triples() {
+        let a = [(1, 2.), (2, 4.), (3, 3.), (4, 6.)];
+        let b = [(1, 5.), (2, 5.), (3, 6.)];
+        let c = [(1, 4.), (2, 7.), (3, 6.), (4, 8.)];
+        for tracks in [
+            [&a[..], &b[..], &c[..]],
+            [&c, &a, &b],
+            [&b, &c, &a],
+            [&a, &b, &[(0, 0.)]],
+        ] {
+            for next in 0..=18 {
+                let full = [10., 11., if tracks[2][0].0 == 0 { 0. } else { 12. }];
+                let mut best = None;
+                for &(i, x) in tracks[0] {
+                    for &(j, y) in tracks[1] {
+                        for &(k, z) in tracks[2] {
+                            let used = f64::max(x, y).max(z);
+                            let rest = (full[0] - x).max(full[1] - y).max(full[2] - z);
+                            let waste = (used + rest - full.into_iter().fold(0., f64::max)).max(0.);
+                            let tail = (next as f64 - rest).max(0.);
+                            let score = (-used, tail * tail + waste * waste, (i, j, k, x, used));
+                            if best.is_none_or(|old| score < old) {
+                                best = Some(score);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    best_ruby_prefix(tracks, full, next as f64),
+                    best.map(|s| s.2)
+                );
             }
         }
     }

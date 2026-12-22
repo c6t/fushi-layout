@@ -3661,3 +3661,61 @@ fn float_after_split_ruby_stays_after_the_last_fragment() {
         );
     }
 }
+
+#[test]
+fn embedded_unequal_ruby_tracks_fit_the_projected_lines() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for vertical in [false, true] {
+        let axis = if vertical {
+            "height:160px;writing-mode:vertical-rl"
+        } else {
+            "width:160px"
+        };
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+        p{{margin:0;{axis};text-indent:16px;text-wrap-style:balance}}
+        rt,rtc{{font-size:9px}}</style>
+        <body><p>前文<ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>後文</p>"#,
+            "東".repeat(80),
+            "あ".repeat(160),
+            "か".repeat(161)
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/nonintegral-rtc.html"))
+            .unwrap()
+            .layout_dump;
+        let ruby = &dump.root.children[1].children[0].children[0];
+        let mut rows = Vec::new();
+        for (track, count, step) in [
+            (ruby, 80, 16),
+            (&ruby.children[0], 160, 9),
+            (&ruby.children[1], 161, 9),
+        ] {
+            let cs = &track.texts[0].clusters;
+            assert_eq!(cs.len(), count);
+            assert!(cs.iter().all(|c| c.rects.len() == 1));
+            let line = |c: &Cluster| if vertical { c.rects[0].x } else { c.rects[0].y };
+            rows.push(
+                cs.chunk_by(|a, b| line(a) == line(b))
+                    .map(|row| row.len() * step)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // 每行最多 17 个注音字。首尾邻字与缩进占用 48 和 32 px，
+        // 十行可容纳 12 + 8*17 + 14 个字，九行必然不足。
+        assert!(rows.iter().all(|row| row.len() == 10), "{rows:?}");
+        for i in 0..10 {
+            let capacity = match i {
+                0 => 112,
+                9 => 128,
+                _ => 160,
+            };
+            assert!(
+                rows[0][i] <= rows[2][i] && rows[1][i] <= rows[2][i] && rows[2][i] <= capacity,
+                "{rows:?}"
+            );
+        }
+    }
+}
