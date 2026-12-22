@@ -41,6 +41,8 @@ pub(super) struct FirstLine {
 /// 贯穿排版的行级状态。
 #[derive(Default)]
 pub(super) struct LineState {
+    /// 首行断点出边使用伪元素样式，后续出边恢复正文，不能把首行字号延续到整段。
+    pub(super) continuation: Option<BTreeMap<NodeId, ComputedStyle>>,
     /// 当前生效的样式替换（`LayoutContext::style` 先查这里）。
     pub(super) overlay: BTreeMap<NodeId, ComputedStyle>,
     /// 正在放置首行时的首行盒样式，供装饰线链加入首行盒一层。
@@ -68,7 +70,11 @@ fn item_key(item: &InlineItem) -> (u8, NodeId, usize) {
             cluster_idx,
             ..
         } => (0, *text_node_id, *cluster_idx),
-        InlinePayload::RubyColumn { ruby_elem, .. } => (1, *ruby_elem, 0),
+        InlinePayload::RubyColumn {
+            ruby_elem,
+            base_items,
+            ..
+        } => base_items.first().map_or((1, *ruby_elem, 0), item_key),
         InlinePayload::TextCombine { elem_id, .. } => (2, *elem_id, 0),
         InlinePayload::ForcedBreak { elem_id, .. } => (3, *elem_id, 0),
         InlinePayload::Atomic { elem_id } => (4, *elem_id, 0),
@@ -341,7 +347,7 @@ impl LayoutContext<'_> {
         overlay
     }
 
-    /// 只贪心断出一行（首行按 `overlay` 的样式替换，否则不计 text-indent）。
+    /// 规划整个剩余区间，只提交当前行。首行按 `overlay` 收集，其余行不计缩进。
     fn break_one(
         &mut self,
         container_id: NodeId,
@@ -349,18 +355,21 @@ impl LayoutContext<'_> {
         width: f64,
         overlay: Option<BTreeMap<NodeId, ComputedStyle>>,
     ) -> Option<LineInfo> {
+        let previous = self.lines.continuation.take();
+        self.lines.continuation = overlay.as_ref().map(|_| self.lines.overlay.clone());
         let overlay = overlay.unwrap_or_else(|| self.without_indent(container_id));
         let lines = self.with_overlay(overlay, |ctx| {
-            ctx.break_ruby_lines(
+            ctx.wrap_inline_lines(
                 container_id,
                 &mut part.items,
                 &part.buf,
                 width,
-                width,
                 false,
                 &mut part.collapsed,
+                None,
             )
         });
+        self.lines.continuation = previous;
         lines.into_iter().next()
     }
 
@@ -456,6 +465,13 @@ impl LayoutContext<'_> {
         };
         if end >= first.items.len() {
             rest = Collected::default();
+        } else if let Some(offsets) = super::page_reflow::line_start_offset(&first.items, end).ruby
+        {
+            let key = item_key(&first.items[end - 1]);
+            let k = rest.items.iter().position(|it| item_key(it) == key)?;
+            let (_, right) = super::optimal::resume_ruby(&rest.items[k], offsets)?;
+            rest.items[k] = right;
+            rest = rest.suffix(k);
         } else {
             let key = item_key(&first.items[end]);
             let k = rest.items.iter().position(|it| item_key(it) == key)?;

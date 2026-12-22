@@ -81,6 +81,8 @@ pub struct View {
     /// 启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
     /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
     pub hanging_punctuation: bool,
+    /// 显式关闭正文的语种默认悬挂。两项均未设置时由正文语言决定，强制启用优先。
+    pub suppress_hanging_punctuation: bool,
     /// 启用跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
     /// 经低优先级零特指度宿主矩阵层注入，页面作者显式 CSS 始终优先覆盖。
     pub harmonize_fonts: bool,
@@ -104,6 +106,7 @@ impl Default for View {
             default_lang: None,
             kihon_hanmen: false,
             hanging_punctuation: false,
+            suppress_hanging_punctuation: false,
             harmonize_fonts: false,
             punctuation_style: None,
         }
@@ -240,6 +243,10 @@ impl View {
                 "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }"
                     .to_owned(),
             );
+        } else if self.suppress_hanging_punctuation {
+            // 宿主关闭悬挂时显式给出继承值，覆盖引擎按语言提供的正文缺省值。
+            // 作者仍可在根或正文元素上自行启用。
+            rules.push("  :where(:root) { hanging-punctuation: none; }".to_owned());
         }
         if self.harmonize_fonts {
             rules.push("  :where(:root) { -fl-font-harmonize: auto; }".to_owned());

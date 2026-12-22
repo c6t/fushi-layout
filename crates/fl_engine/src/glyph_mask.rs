@@ -201,6 +201,22 @@ fn mask_gamma(platform: Platform) -> &'static [[u8; 256]; 8] {
     }
 }
 
+/// 只在覆盖率中段改变字干，空白与实心像素保持不变。小字号反白字减轻光晕，
+/// 电子纸提高暗色笔画覆盖率。使用原始蒙版缓存，设备参数不进入字形几何。
+fn stem_lut(base: &[u8; 256], ppem: f32, luminance: u32, paper: bool) -> [u8; 256] {
+    let small = ((36. - ppem) / 24.).clamp(0., 1.);
+    let light = luminance as f32 / 255.;
+    let gain = if paper {
+        0.32 * (1. - light) - 0.08 * light
+    } else {
+        0.09 * (1. - light) - 0.18 * light
+    };
+    base.map(|value| {
+        let a = f32::from(value) / 255.;
+        ((a + small * gain * a * (1. - a)) * 255. + 0.5) as u8
+    })
+}
+
 fn build_mask_gamma(space: Luminance, contrast: f32) -> [[u8; 256]; 8] {
     let to_luma = |v: f32| space.to_luma(v);
     let from_luma = |v: f32| space.luma_inverse(v);
@@ -1273,7 +1289,17 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     // A8 的预混表按亮度（SkComputeLuminance）取一张。
     let luminance =
         (u32::from(color[0]) * 54 + u32::from(color[1]) * 183 + u32::from(color[2]) * 19) >> 8;
-    let lut_a8 = &tables[(luminance >> 5) as usize];
+    let base_lut = &tables[(luminance >> 5) as usize];
+    let tuned;
+    let lut_a8 = if platform == Platform::Publication && ppem < 36. {
+        static PAPER: OnceLock<bool> = OnceLock::new();
+        let paper = *PAPER
+            .get_or_init(|| std::env::var_os("FL_DISPLAY_PROFILE").is_some_and(|v| v == "epaper"));
+        tuned = stem_lut(base_lut, ppem, luminance, paper);
+        &tuned
+    } else {
+        base_lut
+    };
     // 直立竖排：Blink 的竖排原点（`OpenTypeVerticalData::GetVerticalTranslationsForGlyphs`，无 VORG 时）
     // 取 `SkFontGetBoundsForGlyph` 的顶边，即 CSS 字号下 `SkGlyph` 的整数边界；布局只能按设计轮廓
     // yMax 估计整数顶边（仅 glyf 字体），这里换成 Fontations 的实际顶边。
@@ -2008,6 +2034,20 @@ mod tests {
         assert_eq!(out[1], [172, 207, 172]);
         assert_eq!(pack_4x(&[255_u8; 12], 12)[2], [255, 255, 255]);
         assert!(out[0][2] > out[0][0] && out[2][0] > out[2][2]);
+    }
+
+    #[test]
+    fn stem_tuning_preserves_endpoints_and_tracks_polarity_and_ppem() {
+        let t = mask_gamma(Platform::Publication);
+        let paper = stem_lut(&t[0], 14., 0, true);
+        let dark = stem_lut(&t[7], 14., 255, false);
+        assert!(paper[128] > stem_lut(&t[0], 14., 0, false)[128]);
+        assert!(dark[128] < t[7][128]);
+        assert_eq!(stem_lut(&t[0], 48., 0, true), t[0]);
+        for table in [paper, dark] {
+            assert_eq!((table[0], table[255]), (0, 255));
+            assert!(table.windows(2).all(|w| w[0] <= w[1]));
+        }
     }
 
     #[test]

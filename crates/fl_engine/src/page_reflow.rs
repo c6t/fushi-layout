@@ -49,7 +49,7 @@
 //! 元素（偏移按包含块碎片化后的尺寸求，取决于窗口之外的内容）。块流之外的容器（表格、弹性、
 //! 网格、多栏、浮动、独立格式化上下文、列表项）不在 `chain` 里：它们整体作为一个兄弟按摘要跳过
 //! 或整体排版，不在内部开窗。
-use super::column_layout::{PagedFragments, Resume, ResumeAt};
+use super::column_layout::{LineStart, PagedFragments, Resume, ResumeAt};
 use super::{
     export, layout_run, page_margin_layout, union_rect, BlockResult, Display, DisplayList, Embed,
     FlowEntry, FragmentTree, InlineItem, LayoutConfig, LayoutContext, LayoutOutput, NodeId,
@@ -72,8 +72,36 @@ const CLIP_LIMIT: f64 = 4_194_304.;
 const MIN_WINDOW: usize = 16;
 
 /// 行盒首个行内项在逻辑行缓冲区里的字节位置（`Tracks::line_starts`）。
-pub(super) fn line_start_offset(items: &[InlineItem], start: usize) -> usize {
-    items.get(start).map_or(usize::MAX, |item| item.buf_start)
+pub(super) fn line_start_offset(items: &[InlineItem], start: usize) -> LineStart {
+    let byte = items.get(start).map_or(usize::MAX, |item| item.buf_start);
+    let mut ruby = None;
+    for (i, item) in items[..start]
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, it)| it.ends_line_in_ruby())
+    {
+        if let super::InlinePayload::RubyColumn {
+            base_items,
+            rt_items,
+            rtc_items,
+            ..
+        } = &item.payload
+        {
+            let offsets = ruby.get_or_insert([0; 3]);
+            offsets[0] += base_items.len();
+            // 上一片末尾的空格在下一片开头也有矩形，累计偏移时只计一次。
+            for (k, track) in [(1, rt_items), (2, rtc_items)] {
+                offsets[k] += track.len()
+                    - if i > 0 && items[i - 1].ends_line_in_ruby() {
+                        track.iter().take_while(|v| v.is_space()).count()
+                    } else {
+                        0
+                    };
+            }
+        }
+    }
+    LineStart { byte, ruby }
 }
 
 /// 文档结构的一次性分析：先序序号、可开窗的块流与与位置无关的块。
@@ -277,8 +305,10 @@ impl LayoutContext<'_> {
             return false;
         };
         next > 0
-            && items.get(next).is_some_and(|item| item.buf_start == offset)
-            && items[next - 1].buf_start < offset
+            && items
+                .get(next)
+                .is_some_and(|item| item.buf_start == offset.byte)
+            && items[next - 1].buf_start < offset.byte
     }
 
     /// 装上续排状态。文档分析在首次排版时求一次，供各段共用。

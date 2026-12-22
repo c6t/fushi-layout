@@ -30,7 +30,7 @@ pub(super) struct SavedVerticalSpace(Option<(ExclusionSpace, f64)>);
 pub(super) type PlacedVerticalFloats = Vec<(NodeId, f64, f64)>;
 
 /// 由已排的列求各列（列前注解间隙, 列宽）。
-type ColumnWidthsFn<'a, T> = &'a dyn Fn(&T, &[LineInfo]) -> Vec<(f64, f64)>;
+type ColumnWidthsFn<'a, T> = &'a dyn Fn(&T, &[LineInfo], &[InlineItem]) -> Vec<(f64, f64)>;
 
 impl LayoutContext<'_> {
     /// 建立独立格式化上下文的竖排盒子使用自己的排除区，块向基准归零；返回外层状态。
@@ -146,7 +146,7 @@ impl LayoutContext<'_> {
     pub(super) fn break_columns_around_floats(
         &mut self,
         container: NodeId,
-        items: &[InlineItem],
+        items: &mut Vec<InlineItem>,
         text: &str,
         style: &ComputedStyle,
         content_y: f64,
@@ -182,12 +182,24 @@ impl LayoutContext<'_> {
             end,
         );
         let mut result = Vec::new();
+        // 每次排除区变动后都从原柱重排，不能沿用上一轮宽度产生的注音切片。
+        let original = items.clone();
         for round in 0..MAX_COLUMN_ROUNDS {
+            if round != 0 {
+                items.clone_from(&original);
+            }
             self.line_slots = Some(slots.clone());
-            let lines =
-                self.compute_line_breaks(container, items, text, style, max_height, true, false);
+            let lines = self.wrap_inline_lines(
+                container,
+                items,
+                text,
+                max_height,
+                true,
+                &mut [],
+                Some(max_height),
+            );
             self.line_slots = None;
-            let widths = column_width(self, &lines);
+            let widths = column_width(self, &lines, items);
             let first_ends = self.first_segment_ends(container, items, text, style, true);
             if anchors.len() > leading {
                 // 撤销上一轮放下的段内浮动，按本轮的列重新放置。

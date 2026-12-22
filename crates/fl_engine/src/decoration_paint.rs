@@ -485,7 +485,7 @@ impl Run<'_> {
                 let portable = || {
                     self.glyphs
                         .iter()
-                        .filter_map(|glyph| {
+                        .flat_map(|glyph| {
                             ink_interval(&face, glyph, scale, top + 0.5, bottom - 0.5)
                         })
                         .collect::<Vec<_>>()
@@ -660,8 +660,8 @@ impl Stroke {
 struct Band {
     top: f32,
     bottom: f32,
-    left: f32,
-    right: f32,
+    spans: Vec<(f32, f32)>,
+    crossings: Vec<(f32, i32)>,
     point: [f32; 2],
     first: [f32; 2],
 }
@@ -680,8 +680,41 @@ impl Band {
             let at = |level: f32| x + (to[0] - x) * ((level - y) / dy).clamp(0., 1.);
             (at(self.top), at(self.bottom))
         };
-        self.left = self.left.min(x0).min(x1);
-        self.right = self.right.max(x0).max(x1);
+        self.spans.push((x0.min(x1), x0.max(x1)));
+        let mid = (self.top + self.bottom) * 0.5;
+        if (y <= mid) != (to[1] <= mid) {
+            self.crossings.push((
+                x + (to[0] - x) * (mid - y) / dy,
+                if dy > 0. { 1 } else { -1 },
+            ));
+        }
+    }
+
+    // 轮廓边在带内的投影，加上从顶到底全被墨迹覆盖的区段，恰好是墨迹投影。
+    // 中线用非零绕数填充，保留空心字、附标和分离笔画之间可以穿线的空隙。
+    fn intervals(mut self) -> Vec<(f32, f32)> {
+        self.crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0;
+        let mut start = 0.;
+        for (x, dir) in self.crossings {
+            if winding == 0 {
+                start = x;
+            }
+            winding += dir;
+            if winding == 0 {
+                self.spans.push((start, x));
+            }
+        }
+        self.spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = Vec::<(f32, f32)>::new();
+        for (l, r) in self.spans {
+            if let Some(last) = out.last_mut().filter(|s| s.1 >= l) {
+                last.1 = last.1.max(r);
+            } else if r > l {
+                out.push((l, r));
+            }
+        }
+        out
     }
     fn curve(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2]) {
         let start = self.point;
@@ -736,27 +769,34 @@ pub(super) fn ink_interval(
     scale: f64,
     top: f64,
     bottom: f64,
-) -> Option<(f64, f64)> {
+) -> Vec<(f64, f64)> {
     let id = GlyphId(glyph.glyph_id);
-    let bounds = face.glyph_bounding_box(id)?;
+    let Some(bounds) = face.glyph_bounding_box(id) else {
+        return Vec::new();
+    };
     let y0 = ((glyph.y - bottom) / scale) as f32;
     let y1 = ((glyph.y - top) / scale) as f32;
     if f32::from(bounds.y_max) <= y0 || f32::from(bounds.y_min) >= y1 {
-        return None;
+        return Vec::new();
     }
     let mut band = Band {
         top: y0,
         bottom: y1,
-        left: f32::INFINITY,
-        right: f32::NEG_INFINITY,
+        spans: Vec::new(),
+        crossings: Vec::new(),
         point: [0.; 2],
         first: [0.; 2],
     };
-    face.outline_glyph(id, &mut band)?;
-    (band.left < band.right).then_some((
-        glyph.x + f64::from(band.left) * scale,
-        glyph.x + f64::from(band.right) * scale,
-    ))
+    face.outline_glyph(id, &mut band);
+    band.intervals()
+        .into_iter()
+        .map(|(l, r)| {
+            (
+                glyph.x + f64::from(l) * scale,
+                glyph.x + f64::from(r) * scale,
+            )
+        })
+        .collect()
 }
 
 /// 交换坐标轴后转交给 [`Band`]：用于竖排直立字形，求物理 x 带内轮廓的 y 范围。
@@ -788,26 +828,53 @@ pub(super) fn upright_ink_interval(
     scale: f64,
     left: f64,
     right: f64,
-) -> Option<(f64, f64)> {
+) -> Vec<(f64, f64)> {
     let id = GlyphId(glyph.glyph_id);
-    let bounds = face.glyph_bounding_box(id)?;
+    let Some(bounds) = face.glyph_bounding_box(id) else {
+        return Vec::new();
+    };
     let x0 = ((left - glyph.x) / scale) as f32;
     let x1 = ((right - glyph.x) / scale) as f32;
     if f32::from(bounds.x_max) <= x0 || f32::from(bounds.x_min) >= x1 {
-        return None;
+        return Vec::new();
     }
     let mut band = Band {
         top: x0,
         bottom: x1,
-        left: f32::INFINITY,
-        right: f32::NEG_INFINITY,
+        spans: Vec::new(),
+        crossings: Vec::new(),
         point: [0.; 2],
         first: [0.; 2],
     };
-    face.outline_glyph(id, &mut Swapped(&mut band))?;
-    // 字体 y 轴向上；物理 y 向下。
-    (band.left < band.right).then_some((
-        glyph.y - f64::from(band.right) * scale,
-        glyph.y - f64::from(band.left) * scale,
-    ))
+    face.outline_glyph(id, &mut Swapped(&mut band));
+    band.intervals()
+        .into_iter()
+        .map(|(l, r)| {
+            (
+                glyph.y - f64::from(r) * scale,
+                glyph.y - f64::from(l) * scale,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn separated_strokes_keep_the_gap_in_the_decoration_band() {
+    use rustybuzz::ttf_parser::OutlineBuilder;
+    let mut band = Band {
+        top: 2.,
+        bottom: 4.,
+        spans: vec![],
+        crossings: vec![],
+        point: [0.; 2],
+        first: [0.; 2],
+    };
+    for x in [0., 7.] {
+        band.move_to(x, 0.);
+        band.line_to(x + 2., 0.);
+        band.line_to(x + 2., 6.);
+        band.line_to(x, 6.);
+        band.close();
+    }
+    assert_eq!(band.intervals(), vec![(0., 2.), (7., 9.)]);
 }

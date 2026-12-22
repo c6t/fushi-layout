@@ -146,6 +146,8 @@ impl<'a> LayoutContext<'a> {
                     k += 1;
                 }
                 InlinePayload::RubyColumn { .. } => {
+                    let (before, after) = justify_at(i);
+                    cursor_y += before;
                     let m = self.measure_ruby_column(col_items, i, true, para.after);
                     self.place_ruby_column_vertical(
                         &col_items[i],
@@ -156,7 +158,7 @@ impl<'a> LayoutContext<'a> {
                         cursor_y,
                         inline_elem_bounds,
                     );
-                    cursor_y += m.advance;
+                    cursor_y += m.advance + after;
                     k += 1;
                 }
                 InlinePayload::ForcedBreak { elem_id, cluster } => {
@@ -276,6 +278,7 @@ impl<'a> LayoutContext<'a> {
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
+        let emphasis_starts = self.emphasis_starts(col_items);
         let visual_items: Vec<usize> = if rtl {
             indices.iter().rev().copied().collect()
         } else {
@@ -464,7 +467,9 @@ impl<'a> LayoutContext<'a> {
                         width: box_w,
                         height: snap_layout_unit((y1 - y0).max(0.0)),
                     };
-                    self.paint_emphasis(it, rect, true);
+                    if emphasis_starts.get(li) == Some(&true) {
+                        self.paint_emphasis(it, rect, true);
+                    }
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                         tc.rects[cluster_idx].push(rect);
                     }
@@ -732,6 +737,26 @@ impl<'a> LayoutContext<'a> {
             let size = crate::fonts::cached_font_size(effective_font_size);
             (over_is_right, baseline_x, size, style.font_weight)
         };
+        // 蒙古文横向整形后侧转。用实际字体 Nirugu 的墨迹中线定位，不让回退字体的
+        // ascender / descender 差异在同列造成中脊横移。缺字时保留通用基线。
+        let nirugu = (!shape_vert
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+            && sub
+                .text
+                .chars()
+                .any(|c| matches!(c, '\u{1800}'..='\u{18AF}')))
+        .then(|| {
+            let face = font.ttf_face(font_weight)?;
+            let ink = face.glyph_bounding_box(face.glyph_index('\u{180A}')?)?;
+            Some(
+                (f64::from(ink.y_min) + f64::from(ink.y_max)) * 0.5 * size
+                    / f64::from(face.units_per_em()),
+            )
+        })
+        .flatten();
+        let baseline_x = nirugu.map_or(baseline_x, |dy| {
+            center_x + if over_is_right { -dy } else { dy }
+        });
         let vertical_face = (shape_vert && size > 0.0)
             .then(|| font.ttf_face(font_weight))
             .flatten()
@@ -1387,7 +1412,7 @@ impl<'a> LayoutContext<'a> {
     /// 竖排放置单条注音轨道（主 `<rt>` 或副 `<rtc>`，自动识别台湾直排注音符号 Bopomofo 专列与四声副列），
     /// 返回 `(轨道盒矩形, 该侧占用的横向厚度)`。
     #[allow(clippy::too_many_arguments)]
-    fn place_vertical_annotation_track(
+    pub(super) fn place_vertical_annotation_track(
         &mut self,
         ann_id: NodeId,
         base_items: &[InlineItem],

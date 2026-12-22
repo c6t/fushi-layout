@@ -42,7 +42,7 @@ struct Settings {
     #[serde(default)]
     kihon_hanmen: bool,
     #[serde(default)]
-    hanging_punctuation: bool,
+    hanging_punctuation: Option<bool>,
     #[serde(default)]
     harmonize_fonts: bool,
     #[serde(default)]
@@ -102,7 +102,8 @@ impl Settings {
             pointers: crate::Pointers::new(&self.pointers),
             default_lang,
             kihon_hanmen: self.kihon_hanmen,
-            hanging_punctuation: self.hanging_punctuation,
+            hanging_punctuation: self.hanging_punctuation == Some(true),
+            suppress_hanging_punctuation: self.hanging_punctuation == Some(false),
             harmonize_fonts: self.harmonize_fonts,
             punctuation_style,
             ..View::default()
@@ -682,6 +683,14 @@ mod tests {
         let defaults = parse_with(json!({})).unwrap();
         assert!(!defaults.kihon_hanmen);
         assert!(!defaults.hanging_punctuation);
+        assert!(!defaults.suppress_hanging_punctuation);
+        assert!(defaults.host_matrix_css().is_none());
+        let disabled = parse_with(json!({"hanging_punctuation":false})).unwrap();
+        assert!(disabled.suppress_hanging_punctuation);
+        assert!(disabled
+            .host_matrix_css()
+            .unwrap()
+            .contains("hanging-punctuation: none"));
         assert!(!defaults.harmonize_fonts);
         assert_eq!(defaults.punctuation_style, None);
 

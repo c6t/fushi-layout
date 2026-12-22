@@ -2,7 +2,7 @@
 //!
 //! - `text-spacing-trim`：`platform/fonts/shaping/text_spacing_trim.h` 的四个判定函数，
 //!   以及 `HanKerning` 的原始字符类别（`character_property_data_generator.cc::SetHanKerning`）；
-//! - `JlreqCharClass`：JLREQ 字符类别分类器（`cl-01`..`cl-27`）与 CSS Text 4 §9.2 悬挂载字符判定；
+//! - `JlreqCharClass`：JLREQ 字符类别分类器（`cl-01`..`cl-30`）与 CSS Text 4 §9.2 悬挂载字符判定；
 //! - `text-autospace`：UTR #59 East Asian Spacing 分类（同文件 `SetEastAsianSpacing`）与
 //!   `core/layout/inline/text_auto_space.cc` 的插入位置规则；
 //! - `text-justify`：`JustificationContext`（含 `cl-08` 不可分割对保护与 JLREQ §3.8 多级优先级）、
@@ -138,16 +138,30 @@ pub(crate) enum JlreqCharClass {
     Cl10ProlongedSound,
     /// `cl-11`：小假名（`ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ` 等）。
     Cl11SmallKana,
+    Cl12Prefix,
+    Cl13Suffix,
+    Cl14IdeographicSpace,
     /// `cl-15`：平假名。
     Cl15Hiragana,
     /// `cl-16`：片假名。
     Cl16Katakana,
+    Cl17Relation,
+    Cl18Operator,
     /// `cl-19`：汉字表意文字。
     Cl19Ideograph,
+    Cl20Reference,
+    Cl21Ornament,
+    Cl22SimpleRuby,
+    Cl23Jukugo,
+    Cl24Numeral,
+    Cl25Unit,
     /// `cl-26`：欧文词间空格。
     Cl26Space,
     /// `cl-27`：西文字母、数字与半角西文符号。
     Cl27Western,
+    Cl28WarichuOpen,
+    Cl29WarichuClose,
+    Cl30TateChuYoko,
     /// 其余字符。
     Other,
 }
@@ -155,6 +169,31 @@ pub(crate) enum JlreqCharClass {
 /// 将单个字符分类到 JLREQ / CLREQ 字符类别。
 pub(crate) fn jlreq_char_class(ch: char) -> JlreqCharClass {
     match ch {
+        '«' => return JlreqCharClass::Cl01OpenBracket,
+        '»' => return JlreqCharClass::Cl02CloseBracket,
+        '〳' | '〴' | '〵' => return JlreqCharClass::Cl08Inseparable,
+        '￥' | '＄' | '￡' | '＃' | '€' | '¥' | '£' => return JlreqCharClass::Cl12Prefix,
+        '°' | '′' | '″' | '℃' | '￠' | '％' | '‰' | '㏋' | 'ℓ' | '㌃' | '㌍' | '㌔' | '㌘'
+        | '㌢' | '㌣' | '㌦' | '㌧' | '㌫' | '㌶' | '㌻' | '㍉' | '㍊' | '㍍' | '㍑' | '㍗'
+        | '㎎' | '㎏' | '㎜' | '㎝' | '㎞' | '㎡' | '㏄' => {
+            return JlreqCharClass::Cl13Suffix
+        }
+        '　' => return JlreqCharClass::Cl14IdeographicSpace,
+        '＝' | '≠' | '≒' | '≃' | '≅' | '≈' | '≡' | '≢' | '＜' | '＞' | '≦' | '≧' | '≪' | '≫'
+        | '≶' | '≷' | '⋚' | '⋛' | '∧' | '∨' | '⌅' | '⌆' | '⊂' | '⊃' | '⊄' | '⊅' | '⊆' | '⊇'
+        | '⊊' | '⊋' | '∈' | '∋' | '∉' | '∪' | '∩' | '∥' | '∦' | '⇒' | '⇔' | '↔' | '∽' | '∝'
+        | '⊥' | '⊕' | '⊗' => return JlreqCharClass::Cl17Relation,
+        '＋' | '－' | '×' | '÷' | '±' | '∓' => return JlreqCharClass::Cl18Operator,
+        '０'..='９'
+        | 'Ａ'..='Ｚ'
+        | 'ａ'..='ｚ'
+        | '＆'
+        | '＊'
+        | '／'
+        | '＠'
+        | '＼'
+        | '｜'
+        | '〆' => return JlreqCharClass::Cl19Ideograph,
         '\u{300C}' | '\u{300E}' | '\u{FF08}' | '\u{3014}' | '\u{FF3B}' | '\u{FF5B}'
         | '\u{3008}' | '\u{300A}' | '\u{3010}' | '\u{3016}' | '\u{3018}' | '\u{301A}'
         | '\u{301D}' | '\u{201C}' | '\u{2018}' | '\u{2985}' | '\u{FF5F}' | '\u{FF62}' => {
@@ -827,7 +866,9 @@ impl JustificationContext {
 /// JLREQ §3.8 与 SEALREQ 两端对齐扩展优先级档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum JustifyPriority {
-    /// 优先级 1（最高优先扩展）：词间空格（`Cl26Space`）。
+    /// 已有和欧间距。
+    ScriptBoundary = 0,
+    /// 欧文词间空格。
     WordSpace = 1,
     /// 优先级 2（次优先扩展）：中点类（`Cl05MiddleDot`）两侧、开闭括弧外侧、和欧/中西文交界处。
     PunctOrScriptBoundary = 2,
@@ -843,6 +884,7 @@ impl JustifyPriority {
     #[inline]
     pub(crate) fn weight(self) -> f64 {
         match self {
+            Self::ScriptBoundary => 1.0,
             Self::WordSpace => 3.0,
             Self::PunctOrScriptBoundary => 1.5,
             Self::Ideograph => 1.0,
@@ -880,7 +922,9 @@ pub(crate) fn justify_boundary_priority(
         rc == Some(JlreqCharClass::Cl01OpenBracket) || lc == Some(JlreqCharClass::Cl02CloseBracket);
     let is_cjk_western = (is_cjk_letter(lc) && rc == Some(JlreqCharClass::Cl27Western))
         || (lc == Some(JlreqCharClass::Cl27Western) && is_cjk_letter(rc));
-    if is_middle_dot || is_bracket_outer || is_cjk_western {
+    if is_cjk_western {
+        JustifyPriority::ScriptBoundary
+    } else if is_middle_dot || is_bracket_outer {
         JustifyPriority::PunctOrScriptBoundary
     } else {
         JustifyPriority::Ideograph
@@ -933,10 +977,57 @@ pub(crate) fn distribute_weighted_justification(extra: f64, weights: &[f64]) -> 
     out
 }
 
-/// 按 JLREQ §3.8 优先级权重把 `extra` 分配给 `slots`（`GlyphMetricsBackend::Exact` 使用）。
-pub(crate) fn distribute_priority_justification(extra: f64, slots: &[JustifySlot]) -> Vec<f64> {
-    let weights: Vec<f64> = slots.iter().map(|s| s.priority.weight()).collect();
-    distribute_weighted_justification(extra, &weights)
+/// 同一档位均摊，超过其容量后才进入下一档。纯东南亚段落保留短语空格与音节协同分配。
+pub(crate) fn distribute_priority_justification(
+    extra: f64,
+    slots: &[JustifySlot],
+    em: f64,
+) -> Vec<f64> {
+    use JustifyPriority::*;
+    if slots
+        .iter()
+        .all(|s| matches!(s.priority, SeaSyllable | WordSpace))
+    {
+        return distribute_weighted_justification(
+            extra,
+            &slots
+                .iter()
+                .map(|s| s.priority.weight())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut amounts = vec![0.; slots.len()];
+    let mut left = extra;
+    for (priority, cap) in [
+        (ScriptBoundary, em / 12.),
+        (WordSpace, em / 4.),
+        (PunctOrScriptBoundary, em / 8.),
+        (Ideograph, em / 12.),
+        (SeaSyllable, em / 32.),
+    ] {
+        let count = slots.iter().filter(|s| s.priority == priority).count();
+        if count == 0 {
+            continue;
+        }
+        let share = (left / count as f64).min(cap);
+        for (i, s) in slots.iter().enumerate() {
+            if s.priority == priority {
+                amounts[i] = share;
+            }
+        }
+        left = (left - share * count as f64).max(0.);
+        if left == 0. {
+            break;
+        }
+    }
+    // 极疏行耗尽所有自然容量后，按容量比例扩展整套间距，保持各档相对次序。
+    if left > 0. {
+        let residual = distribute_weighted_justification(left, &amounts);
+        for (dst, extra) in amounts.iter_mut().zip(residual) {
+            *dst += extra;
+        }
+    }
+    amounts
 }
 
 /// 按 Blink `ShapeResultSpacing` 把 `extra` 分给各机会：每处
@@ -1087,7 +1178,7 @@ mod tests {
         assert_eq!(jlreq_char_class(' '), JlreqCharClass::Cl26Space);
         assert_eq!(jlreq_char_class('A'), JlreqCharClass::Cl27Western);
         assert_eq!(jlreq_char_class('7'), JlreqCharClass::Cl27Western);
-        assert_eq!(jlreq_char_class('　'), JlreqCharClass::Other);
+        assert_eq!(jlreq_char_class('　'), JlreqCharClass::Cl14IdeographicSpace);
     }
 
     #[test]
@@ -1158,6 +1249,48 @@ mod tests {
     }
 
     #[test]
+    fn jlreq_annex_classes_and_tier_capacity() {
+        use JlreqCharClass::*;
+        for (ch, expected) in [
+            ('«', Cl01OpenBracket),
+            ('»', Cl02CloseBracket),
+            ('〴', Cl08Inseparable),
+            ('￥', Cl12Prefix),
+            ('㎏', Cl13Suffix),
+            ('　', Cl14IdeographicSpace),
+            ('≧', Cl17Relation),
+            ('÷', Cl18Operator),
+            ('Ｚ', Cl19Ideograph),
+        ] {
+            assert_eq!(jlreq_char_class(ch), expected);
+        }
+        use JustifyPriority::*;
+        let slots = [ScriptBoundary, WordSpace, PunctOrScriptBoundary, Ideograph].map(|priority| {
+            JustifySlot {
+                unit: 0,
+                before: false,
+                priority,
+            }
+        });
+        assert_eq!(
+            distribute_priority_justification(1., &slots, 24.),
+            vec![1., 0., 0., 0.]
+        );
+        assert_eq!(
+            distribute_priority_justification(5., &slots, 24.),
+            vec![2., 3., 0., 0.]
+        );
+        assert_eq!(
+            distribute_priority_justification(9., &slots, 24.),
+            vec![2., 6., 1., 0.]
+        );
+        assert_eq!(
+            distribute_priority_justification(12., &slots, 24.),
+            vec![2., 6., 3., 1.]
+        );
+    }
+
+    #[test]
     fn priority_and_weighted_justification_distribution() {
         assert_eq!(
             justify_boundary_priority(Some(' '), Some('A')),
@@ -1181,7 +1314,7 @@ mod tests {
         );
         assert_eq!(
             justify_boundary_priority(Some('漢'), Some('A')),
-            JustifyPriority::PunctOrScriptBoundary
+            JustifyPriority::ScriptBoundary
         );
         assert_eq!(
             justify_boundary_priority(Some('漢'), Some('字')),

@@ -209,9 +209,20 @@ fn default_typography_enables_cjk_autospace_and_text_spacing_none_opts_out() {
     let trim_none_w = body.children[3].rect.width;
     let probe_w = body.children[4].rect.width;
 
-    // 默认开启两处和欧间距（每处 1/8 * 16px = 2px，共 4px）。
+    // 归档度量仍验证原有八分字宽。出版模式按 §2.1.4 对两处边界分别加四分字宽。
+    let legacy = glyph_metrics::with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(
+            html,
+            &fonts_dir,
+            &base_options("spec/legacy-text-spacing.html"),
+        )
+        .unwrap()
+        .layout_dump
+    });
+    let spans = &legacy.root.children[1].children;
+    assert!((spans[0].rect.width - spans[1].rect.width - 4.0).abs() < 1e-6);
     assert!(
-        (default_w - opt_out_w - 4.0).abs() < 1e-6,
+        (default_w - opt_out_w - 8.0).abs() < 1e-6,
         "默认应开启和欧间距：default_w={default_w}, opt_out_w={opt_out_w}"
     );
     // 默认挤压连续句号与闭括弧（1.5em = 24px），`text-spacing: none` 保持全宽（2em = 32px）。
@@ -309,7 +320,7 @@ fn paragraph_line_widths(node: &BoxNode) -> Vec<f64> {
         }
     }
     for child in &node.children {
-        if child.tag == "ruby" {
+        if matches!(child.tag.as_str(), "ruby" | "span") {
             for run in &child.texts {
                 for cluster in &run.clusters {
                     for &r in &cluster.rects {
@@ -2657,4 +2668,914 @@ fn alreq_kashida_translucent_avoids_overlap_tiling_and_preserves_wide_gamut_sour
         p3_kashida_boxes >= 1,
         "广色域 Kashida 基线带 Command::Box 必须保留与文本一致的 source={expected_src:?}"
     );
+}
+
+fn optimal_probe(text: &str, css: &str) -> Vec<f64> {
+    paragraph_line_widths(&optimal_paragraph(text, css))
+}
+
+fn optimal_paragraph(text: &str, css: &str) -> BoxNode {
+    let html = format!(
+        r#"<!doctype html><style>
+        @font-face {{font-family: Probe; src:url("tests/corpus/assets/ahem.woff")}}
+        body,p {{margin:0}} p {{font:16px/24px Probe;width:272px;{css}}}
+        </style><body><p>{text}</p>"#
+    );
+    let dump = render_html(
+        &html,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &base_options("spec/full-paragraph.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    dump.root.children[1].children[0].clone()
+}
+
+#[test]
+fn optimal_breaks_reach_first_line_beyond_64_lines_even_with_ruby() {
+    // 每组共 30em，组间相邻的 12em 与 6em 不能同排。两行解只有
+    // 17+12 与 13+16，非末行余白平方和分别为 25 与 17 平方 em。
+    let text =
+        "aaaaaa bbbbbb <ruby>ccc<rt>ccc</rt></ruby> dddddddddddd ".repeat(40) + "mmmmmm nnnnnn";
+    for css in [
+        "",
+        "text-wrap-style:pretty",
+        "text-wrap-style:balance",
+        "white-space:pre-wrap",
+        "white-space:break-spaces",
+    ] {
+        let widths = optimal_probe(&text, css);
+        assert_eq!(widths.len(), 81, "{css}: {widths:?}");
+        // 保留空白时行尾还有一个 16px 的空格矩形，pre-wrap 悬挂、break-spaces 占宽。
+        let extra = if css.contains("white-space") { 16. } else { 0. };
+        for pair in widths[..80].chunks_exact(2) {
+            assert_eq!(pair, [208. + extra, 256. + extra], "{css}");
+        }
+    }
+    assert_eq!(optimal_probe(&text, "text-wrap-style:stable")[0], 272.);
+}
+
+#[test]
+fn block_hyphen_limits_apply_across_inline_style_changes() {
+    for wrap in ["auto", "pretty", "balance", "stable"] {
+        let css = format!("width:48px;text-wrap-style:{wrap}");
+        for (deny, allow) in [
+            ("hyphenate-limit-lines:0", "hyphenate-limit-lines:no-limit"),
+            ("hyphenate-limit-last:always", "hyphenate-limit-last:none"),
+        ] {
+            let word = |rule| format!(r#"<span style="{rule}">aa&shy;bb</span>"#);
+            assert_eq!(
+                optimal_probe(&word(allow), &format!("{css};{deny}")),
+                [64.],
+                "{wrap} {deny}"
+            );
+            assert_eq!(
+                optimal_probe(&word(deny), &format!("{css};{allow}")),
+                [48., 32.],
+                "{wrap} {allow}"
+            );
+        }
+        let tail = "b".repeat(40);
+        let word = format!(r#"aa&shy;<span style="font-size:1px">{tail}</span>"#);
+        // 两种字号的簇顶不同，直接检查块高与下一段文字的起点。
+        let p = optimal_paragraph(&word, &format!("{css};hyphenate-limit-last:always"));
+        let unbroken = optimal_paragraph(&word, "white-space:nowrap");
+        assert_eq!(p.rect.height, unbroken.rect.height, "{wrap}");
+        assert_eq!(
+            p.children[0].texts[0].clusters[0].rects[0].x - p.rect.x,
+            32.,
+            "{wrap}"
+        );
+    }
+}
+
+#[test]
+fn wrapping_descendant_opts_back_into_whole_paragraph_optimization() {
+    let words = "aaaaaa bbbbbb ccc dddddddddddd mmmmmm nnnnnn";
+    let text = format!(r#"<span style="white-space:normal">{words}</span>"#);
+    for parent in ["nowrap", "pre"] {
+        let css = format!("white-space:{parent}");
+        assert_eq!(optimal_probe(words, &css), [704.], "{parent}");
+        assert_eq!(optimal_probe(&text, &css), [208., 256., 208.], "{parent}");
+        let stable = format!("{css};text-wrap-style:stable");
+        assert_eq!(optimal_probe(&text, &stable)[0], 272., "{parent}");
+        let mixed = format!("aaaaaaaaaa&shy;bbbbbbbbbb<br>{text}");
+        assert_eq!(
+            optimal_probe(&mixed, &css),
+            [320., 208., 256., 208.],
+            "{parent}"
+        );
+        for outer in [&css, &stable] {
+            let anywhere = format!("{outer};overflow-wrap:anywhere");
+            for protected in [
+                "aaaaaaaaaa&shy;bbbbbbbbbb",
+                "aaaaaaaaaabbbbbbbbbb",
+                "aaaaaaaaaa<i style='display:inline-block;width:16px'></i>bbbbbbbbb",
+            ] {
+                let mixed = format!("{protected}<br>{text}");
+                assert_eq!(
+                    optimal_probe(&mixed, &anywhere)[0],
+                    320.,
+                    "{outer}: {protected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unavoidable_overflow_does_not_disable_the_rest_of_the_paragraph() {
+    let text = "aaaaaaaaaaaaaaaaaaaa aaaaaa bbbbbb ccc dddddddddddd mmmmmm nnnnnn";
+    assert_eq!(optimal_probe(text, ""), [320., 208., 256., 208.]);
+}
+
+#[test]
+fn optimal_breaks_match_exhaustive_word_partitions() {
+    // 独立枚举短段的全部分割，不依赖求解器、贪心行数或候选剪枝。
+    for lengths in [
+        [6, 6, 3, 12, 6, 6],
+        [9, 4, 5, 3, 8, 5],
+        [4, 2, 3, 7, 6, 8],
+        [3, 4, 7, 3, 4, 7],
+    ] {
+        let text = lengths.map(|n| "a".repeat(n)).join(" ");
+        let widths = optimal_probe(&text, "");
+        let score = |lines: &[usize]| {
+            // 以 1/3 em 为单位，平方后代价乘九，全程使用整数。
+            let mut cost = 9 * 4 * 17 * lines.len();
+            for &w in &lines[..lines.len() - 1] {
+                cost += 9 * (17 - w) * (17 - w);
+            }
+            if lines.last() == lengths.last() {
+                let shortfall = 17usize.saturating_sub(3 * lines.last().unwrap());
+                cost += shortfall * shortfall;
+            }
+            cost
+        };
+        let mut best = usize::MAX;
+        for mask in 0..32 {
+            let mut lines = vec![lengths[0]];
+            for (i, &n) in lengths[1..].iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    lines.push(n);
+                } else {
+                    *lines.last_mut().unwrap() += 1 + n;
+                }
+            }
+            if lines.iter().all(|&n| n <= 17) {
+                best = best.min(score(&lines));
+            }
+        }
+        let actual: Vec<_> = widths.iter().map(|w| (w / 16.) as usize).collect();
+        assert_eq!(score(&actual), best, "{text}: {actual:?}");
+    }
+}
+
+#[test]
+fn default_korean_prefers_whole_eojeols_and_keeps_a_short_suffix_attached() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ko-KR"><link rel="stylesheet" href="fonts.css">
+        <style>body{margin:0;font:16px/22px var(--fl-font-hangul)} p{margin:0;width:90px}</style>
+        <body><p>한국어는 한국어를 배웁니다</p><p>가나다라마바사</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ko-auto.html"))
+        .unwrap()
+        .layout_dump;
+    let ps = &dump.root.children[1].children;
+    for word in split_clusters_by_space(&ps[0].texts[0].clusters) {
+        assert!(word.iter().all(|c| c.rects[0].y == word[0].rects[0].y));
+    }
+    let long = &ps[1].texts[0].clusters;
+    assert!(long[0].rects[0].y < long[6].rects[0].y);
+    assert_eq!(long[5].rects[0].y, long[6].rects[0].y);
+}
+
+#[test]
+fn ruby_cannot_borrow_space_from_another_line_or_latin_text() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{margin:0;font-family:var(--fl-font-japanese);font-size:20px;text-autospace:no-autospace}
+        p{margin:0}rt{font-size:10px}p:first-child{width:67px}</style>
+        <body><p>漢<ruby>承<rt>うけたまわ</rt></ruby>る</p><p><ruby>承<rt>うけたまわ</rt></ruby>A</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/overhang-break.html"))
+        .unwrap()
+        .layout_dump;
+    let ps = &dump.root.children[1].children;
+    // 漢 20px + 注音 50px。借用下一行「る」的 5px 会误判 67px 足以容纳两者。
+    let first = &ps[0];
+    assert!(first.children[0].rect.y > first.texts[0].clusters[0].rects[0].y);
+    let latin = &ps[1];
+    let ruby = latin.children[0].rect;
+    assert_eq!(latin.texts[0].clusters[0].rects[0].x, ruby.x + ruby.width);
+}
+
+#[test]
+fn tabs_and_forced_breaks_do_not_suspend_optimization() {
+    let phrase = "aaaaaa bbbbbb ccc dddddddddddd mmmmmm nnnnnn";
+    let text = format!("a\tb<br>{phrase}<br>{phrase}");
+    let widths = optimal_probe(&text, "white-space:pre-wrap;tab-size:4");
+    assert_eq!(widths, [80., 224., 272., 208., 224., 272., 208.]);
+}
+
+#[test]
+fn body_punctuation_defaults_follow_language_and_inherited_opt_out() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{margin:0;font-family:var(--fl-font-japanese);font-size:20px;line-height:24px}
+        p{width:80px;margin:0}section{hanging-punctuation:none}</style>
+        <body><p>あいうえ。</p><p lang="en">あいうえ。</p><section><p>あいうえ。</p>
+        <p style="hanging-punctuation:allow-end">あいうえ。</p></section></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ja-default-hanging.html"))
+        .unwrap()
+        .layout_dump;
+    let body = &dump.root.children[1].children;
+    assert_eq!(body[0].rect.height, 24.);
+    assert_eq!(body[1].rect.height, 48.);
+    assert_eq!(body[2].children[0].rect.height, 48.);
+    assert_eq!(body[2].children[1].rect.height, 24.);
+}
+
+#[test]
+fn emergency_breaks_are_optimized_without_splitting_short_words() {
+    // 20 字母的词必须断一次。前面已有 6 字母短词，后面有两个短词。
+    // 可通过在长词中部断一次同时排满前两行，不应只考虑贪心预排给出的第 17 字断点。
+    let text = "aaaaaa bbbbbbbbbbbbbbbbbbbb cccccc dddddddddddd";
+    for css in ["overflow-wrap:anywhere", "overflow-wrap:break-word"] {
+        assert_eq!(optimal_probe(text, css), [272., 272., 192.], "{css}");
+    }
+}
+
+#[test]
+fn whole_paragraph_path_is_used_for_vertical_floats_and_first_line() {
+    let text = "aaaaaa bbbbbb ccc dddddddddddd mmmmmm nnnnnn";
+    let html = format!(
+        r#"<!doctype html><style>
+        @font-face {{font-family: Probe;src:url("tests/corpus/assets/ahem.woff")}}
+        body,p {{margin:0;font:16px/24px Probe}}
+        #h {{width:272px}} #h::first-line {{color:red}}
+        #v {{height:288px;writing-mode:vertical-lr;text-orientation:sideways}}
+        i {{float:left;height:16px;width:100px}}
+        </style><body><p id="h">{text}</p><p id="v"><i></i>{text}</p>"#
+    );
+    let dump = render_html(
+        &html,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &base_options("spec/optimal-entries.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    let ps = &dump.root.children[1].children;
+    assert_eq!(paragraph_line_widths(&ps[0]), [208., 256., 208.]);
+    let clusters = &ps[1].texts[0].clusters;
+    let a = clusters[0].rects[0];
+    let c = clusters[14].rects[0];
+    let d = clusters[18].rects[0];
+    assert!(c.x > a.x, "浮动旁的首列应在第三个词之前折列");
+    assert_eq!(c.x, d.x);
+}
+
+#[test]
+fn vertical_auto_hyphenation_shapes_only_selected_marks_and_keeps_source_clusters() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for mode in ["vertical-rl", "vertical-lr"] {
+        let html = format!(
+            r#"<!doctype html><html lang="en"><link rel="stylesheet" href="fonts.css">
+        <style>body{{margin:0;font:20px/26px var(--fl-font-latin)}}
+        p{{writing-mode:{mode};height:94px;hyphenate-character:"X";hyphens:auto;color:#112233}}
+        .off{{hyphenate-limit-lines:0;color:#442233}}span{{color:#119988}}</style>
+        <body><p>internationalization</p><p class="off">internationalization</p><span>X</span>"#
+        );
+        let frame = render_html(&html, &fonts, &base_options("spec/vertical-auto.html")).unwrap();
+        let xid = glyph_ids_with_color(&frame.display_list, [17, 153, 136, 255])[0];
+        let active = glyph_ids_with_color(&frame.display_list, [17, 34, 51, 255]);
+        let off = glyph_ids_with_color(&frame.display_list, [68, 34, 51, 255]);
+        assert!(active.contains(&xid), "{mode}: {active:?}");
+        assert!(!off.contains(&xid));
+        let body = &frame.layout_dump.root.children[1];
+        let cols = |p: &BoxNode| {
+            dedup_sorted_coords(
+                p.texts[0]
+                    .clusters
+                    .iter()
+                    .flat_map(|c| c.rects.iter().map(|r| r.x))
+                    .collect(),
+                1.,
+            )
+        };
+        assert!(cols(&body.children[0]).len() >= 2);
+        assert_eq!(cols(&body.children[1]).len(), 1);
+        assert_eq!(
+            body.children[0].texts[0].clusters.len(),
+            "internationalization".len()
+        );
+    }
+}
+
+#[test]
+fn justified_japanese_compresses_punctuation_before_mixed_spacing() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>body{font:20px/30px var(--fl-font-japanese);margin:0}p{margin:0;text-align:justify;width:77px}p.off{text-spacing-trim:space-all}</style>
+    <body><p>春。夏秋</p><p class="off">春。夏秋</p>"#;
+    let frame = render_html(html, &fonts, &base_options("spec/compression.html")).unwrap();
+    let p = &frame.layout_dump.root.children[1].children;
+    let c = &p[0].texts[0].clusters;
+    assert_eq!(c[0].rects[0].y, c[3].rects[0].y);
+    assert!((c[1].rects[0].width - 17.).abs() < 0.02, "{c:?}");
+    let c = &p[1].texts[0].clusters;
+    assert_ne!(c[0].rects[0].y, c[3].rects[0].y);
+}
+
+#[test]
+fn emphasis_crossing_an_inline_element_marks_one_akshara() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let html = format!(
+            r#"<!doctype html><html lang="hi"><link rel="stylesheet" href="fonts.css">
+        <style>p{{writing-mode:{mode};font:32px var(--fl-font-devanagari);text-emphasis:'x' #e03030}}</style>
+        <body><p>क्<span>ष</span></p>"#
+        );
+        let frame =
+            render_html(&html, &fonts, &base_options("spec/emphasis-akshara.html")).unwrap();
+        assert_eq!(
+            glyph_ids_with_color(&frame.display_list, [224, 48, 48, 255]).len(),
+            1,
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn horizontal_bopomofo_reserves_a_side_column_and_obeys_explicit_over() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="zh-TW"><link rel="stylesheet" href="fonts.css"><style>
+    body{font:24px/36px var(--fl-font-han-traditional);margin:0}p{margin:0} .over{ruby-position:over}
+    </style><body><p><ruby>子<rt>ㄗˇ</rt>的<rt>˙ㄉㄜ</rt></ruby>文</p><p><ruby class="over">子<rt>ㄗˇ</rt></ruby></p>"#;
+    let frame = render_html(html, &fonts, &base_options("spec/horizontal-bopomofo.html")).unwrap();
+    let rows = &frame.layout_dump.root.children[1].children;
+    let ruby = &rows[0].children[0];
+    let base = ruby.texts[0].clusters[0].rects[0];
+    let tracks = &ruby.children;
+    let letters = &tracks[0].texts[0].clusters;
+    let letter = letters[0].rects[0];
+    let tone = letters[1].rects[0];
+    assert!(
+        letter.x >= base.x + base.width - 0.02 && tone.x > letter.x,
+        "{base:?} {letter:?} {tone:?}"
+    );
+    assert!(tone.x + tone.width <= ruby.texts[1].clusters[0].rects[0].x + 0.02);
+    let neutral = &tracks[1].texts[0].clusters;
+    assert!(neutral[0].rects[0].y < neutral[1].rects[0].y);
+    assert!(
+        neutral[2].rects[0].x + neutral[2].rects[0].width
+            <= rows[0].texts[0].clusters[0].rects[0].x + 0.02
+    );
+    let over = &rows[1].children[0];
+    assert!(
+        over.children[0].texts[0].clusters[0].rects[0].y < over.texts[0].clusters[0].rects[0].y
+    );
+}
+
+#[test]
+fn first_line_cost_uses_regular_font_for_all_successor_lines() {
+    // 首行按 20px 只能放 12 字，后续按 16px 可放 15 字。若把 20px 误用于全段，
+    // 会选择 8、7、8 字的三行解。正确切分只需 11、13 字两行。
+    let html = r#"<!doctype html><style>@font-face{font-family:T;src:url("tests/corpus/assets/ahem.woff")}
+    body,p{margin:0}p{width:240px;font:16px/24px T}p::first-line{font-size:20px}</style>
+    <body><p>aa bb cc dd eeee ffffffff</p>"#;
+    let frame = render_html(
+        html,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &base_options("spec/first-line-cost.html"),
+    )
+    .unwrap();
+    assert_eq!(
+        paragraph_line_widths(&frame.layout_dump.root.children[1].children[0]),
+        [220., 208.]
+    );
+}
+
+#[test]
+fn ruby_borrows_one_reading_em_only_with_room_on_both_sides_or_start_alignment() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{margin:0;font-family:var(--fl-font-japanese);font-size:20px}
+        p{margin:0}rt{font-size:10px}.start ruby{ruby-align:start}.off ruby{ruby-overhang:none}</style>
+        <body><p>あ<ruby>承<rt>うけたまわ</rt></ruby>る</p><p class="start"><ruby>承<rt>うけたまわ</rt></ruby>る</p>
+        <p class="off">あ<ruby>承<rt>うけたまわ</rt></ruby>る</p><p class="off start"><ruby>承<rt>うけたまわ</rt></ruby>る</p></body>"#;
+    let mut opts = base_options("spec/ruby-both.html");
+    opts.font_size_px = 20.;
+    let dump = render_html(html, &fonts, &opts).unwrap().layout_dump;
+    let ps = &dump.root.children[1].children;
+    // 以同一字体关闭探出后的实测位置为基准，保留假名的字偶调整。
+    let after = |i: usize| ps[i].texts.last().unwrap().clusters[0].rects[0].x;
+    assert_eq!(after(2) - after(0), 20.);
+    assert_eq!(after(3) - after(1), 10.);
+}
+
+#[test]
+fn justified_ruby_lines_share_space_between_columns_on_both_axes() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{margin:0;font:20px var(--fl-font-japanese)}
+        p{margin:0;width:120px;height:120px;text-align:justify;text-align-last:justify}
+        .v{writing-mode:vertical-rl}rt{font-size:10px}</style>
+        <body><p>前<ruby>東<rt>とう</rt></ruby><ruby>京<rt>きょ</rt></ruby>後</p>
+        <p class="v">前<ruby>東<rt>とう</rt></ruby><ruby>京<rt>きょ</rt></ruby>後</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ruby-justify.html"))
+        .unwrap()
+        .layout_dump;
+    for (i, p) in dump.root.children[1].children.iter().enumerate() {
+        let first = p.texts[0].clusters[0].rects[0];
+        let last = p.texts[1].clusters[0].rects[0];
+        let length = if i == 0 {
+            last.x + last.width - first.x
+        } else {
+            last.y + last.height - first.y
+        };
+        assert!(
+            (length - 120.).abs() <= 1. / 64.,
+            "轴 {i} 的实际长度为 {length}"
+        );
+    }
+}
+
+#[test]
+fn ruby_and_plain_lines_align_the_same_hanging_edges() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>body{margin:0;font:20px var(--fl-font-japanese)}
+    p{width:160px;margin:0;padding:0 30px;hanging-punctuation:first last}rt{font-size:10px}
+    .right{text-align:right}</style><body>
+    <p>「東京」</p><p>「<ruby>東京<rt>とうきょう</rt></ruby>」</p>
+    <p class="right">「東京」</p><p class="right">「<ruby>東京<rt>とうきょう</rt></ruby>」</p>
+    </body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ruby-hang.html"))
+        .unwrap()
+        .layout_dump;
+    let ps = &dump.root.children[1].children;
+    assert_eq!(
+        ps[0].texts[0].clusters[0].rects[0].x,
+        ps[1].texts[0].clusters[0].rects[0].x
+    );
+    assert_eq!(
+        ps[2].texts[0].clusters[3].rects[0].x,
+        ps[3].texts[1].clusters[0].rects[0].x
+    );
+}
+
+#[test]
+fn balance_chooses_internal_ruby_breaks_with_the_rest_of_the_paragraph() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>body{margin:0;font:20px/2 var(--fl-font-japanese)}
+    p{margin:0;width:80px;text-wrap-style:balance}rt{font-size:10px}
+    .v{writing-mode:vertical-rl;height:80px;width:auto}</style><body>
+    <p><ruby>東西南北山川<rt>あいうえおかきくけこさし</rt></ruby></p>
+    <p class="v"><ruby>東西南北山川<rt>あいうえおかきくけこさし</rt></ruby></p>
+    <p>前<ruby>東西南北山<rt>あいうえおかきくけこ</rt></ruby></p>
+    </body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/joint-ruby.html"))
+        .unwrap()
+        .layout_dump;
+    for (i, p) in dump.root.children[1].children.iter().enumerate() {
+        let ruby = &p.children[0];
+        let expected = if i == 2 { 2 } else { 3 };
+        for (n, track) in [(expected, ruby), (2 * expected, &ruby.children[0])] {
+            let coords: Vec<_> = track.texts[0]
+                .clusters
+                .iter()
+                .map(|c| {
+                    assert_eq!(c.rects.len(), 1);
+                    if i == 1 {
+                        c.rects[0].x
+                    } else {
+                        c.rects[0].y
+                    }
+                })
+                .collect();
+            assert_eq!(
+                coords.iter().take_while(|&&x| x == coords[0]).count(),
+                n,
+                "段落 {i}，坐标 {coords:?}"
+            );
+            assert!(coords[n..].iter().all(|&x| x == coords[n]));
+        }
+    }
+}
+
+#[test]
+fn first_line_resumes_inside_ruby_without_repeating_the_first_fragment() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>body{margin:0;font:20px/2 var(--fl-font-japanese)}
+    p{margin:0;width:80px;text-wrap-style:balance}p::first-line{color:blue}rt{font-size:10px}</style>
+    <body><p><ruby>東西南北山川<rt>あいうえおかきくけこさし</rt></ruby></p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/joint-first.html"))
+        .unwrap()
+        .layout_dump;
+    let ruby = &dump.root.children[1].children[0].children[0];
+    for track in [ruby, &ruby.children[0]] {
+        for c in &track.texts[0].clusters {
+            assert_eq!(c.rects.len(), 1, "{c:?}");
+        }
+    }
+}
+
+#[test]
+fn long_three_track_ruby_keeps_all_clusters_through_more_than_64_lines() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = format!(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{{margin:0;font:20px/3 var(--fl-font-japanese)}}
+        p{{margin:0;width:40px;text-wrap-style:balance}}rt,rtc{{font-size:10px}}</style>
+        <body><p><ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby></p></body>"#,
+        "東西".repeat(65),
+        "あいうえ".repeat(65),
+        "かきくけ".repeat(65)
+    );
+    let dump = render_html(&html, &fonts, &base_options("spec/long-three.html"))
+        .unwrap()
+        .layout_dump;
+    let ruby = &dump.root.children[1].children[0].children[0];
+    for (track, step) in [(ruby, 2), (&ruby.children[0], 4), (&ruby.children[1], 4)] {
+        let clusters = &track.texts[0].clusters;
+        assert_eq!(clusters.len(), 65 * step);
+        let mut prev = None;
+        for line in clusters.chunks_exact(step) {
+            let y = line[0].rects[0].y;
+            assert!(prev.is_none_or(|p| p < y));
+            assert!(line.iter().all(|c| c.rects.len() == 1 && c.rects[0].y == y));
+            prev = Some(y);
+        }
+    }
+}
+
+#[test]
+fn unavoidable_ruby_overflow_is_minimized_across_all_tracks() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    // 两个基字最多分两行。12 个 10px 注音字在 40px 栏内不可避免地超宽。
+    // 6 + 6 的超宽平方和为 800，优于只把放得下的 4 个字留在首行的 1600。
+    for wrap in ["auto", "pretty", "balance"] {
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:20px/3 var(--fl-font-japanese)}}
+            p{{margin:0;width:40px;text-wrap-style:{wrap}}}rt,rtc{{font-size:10px}}
+            p:nth-child(2){{writing-mode:vertical-rl;width:160px;height:40px}}
+            p:nth-child(3)::first-line{{color:blue}}</style>
+            <body><p><ruby>東西<rt>あいうえおかきくけこさし</rt></ruby></p>
+            <p><ruby>東西<rt>あいうえおかきくけこさし</rt></ruby></p>
+            <p><ruby>東西<rt>あいうえおかきくけこさし</rt><rtc>南北</rtc></ruby></p></body>"#
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/overflow-ruby.html"))
+            .unwrap()
+            .layout_dump;
+        let ps = &dump.root.children[1].children;
+        assert_eq!(ps.len(), 3);
+        for (p, node) in ps.iter().enumerate() {
+            let ruby = &node.children[0];
+            let cs = &ruby.children[0].texts[0].clusters;
+            let line = |i: usize| {
+                if p == 1 {
+                    cs[i].rects[0].x
+                } else {
+                    cs[i].rects[0].y
+                }
+            };
+            assert_eq!(cs.len(), 12);
+            assert_ne!(line(0), line(6), "{wrap} 段 {p}");
+            for (i, c) in cs.iter().enumerate() {
+                assert_eq!(c.rects.len(), 1);
+                assert_eq!(line(i), line(i / 6 * 6), "{wrap} 段 {p} 第 {i} 字");
+            }
+        }
+    }
+}
+
+#[test]
+fn unequal_ruby_tracks_match_exhaustive_two_line_cost() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    // 以半个基文字为单位，三轨总长分别为 10、13、7，行宽为 8。
+    // 主注音至少需要两行，穷举全部 4×12×6 个内部断点组合。
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>body{margin:0;font:20px/3 var(--fl-font-japanese)}
+    p{margin:0;width:80px;text-wrap-style:balance}rt,rtc{font-size:10px}</style>
+    <body><p><ruby>東西南北山<rt>あいうえおかきくけこさしす</rt><rtc>たちつてとなに</rtc></ruby></p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/unequal-ruby.html"))
+        .unwrap()
+        .layout_dump;
+    let ruby = &dump.root.children[1].children[0].children[0];
+    let first = [ruby, &ruby.children[0], &ruby.children[1]].map(|track| {
+        let cs = &track.texts[0].clusters;
+        let y = cs[0].rects[0].y;
+        let n = cs.iter().take_while(|c| c.rects[0].y == y).count();
+        assert!(n > 0 && n < cs.len());
+        assert!(cs[n..].iter().all(|c| c.rects[0].y == cs[n].rects[0].y));
+        n
+    });
+    let score = |[b, a, c]: [usize; 3]| {
+        let left = (2 * b).max(a).max(c);
+        let right = (10 - 2 * b).max(13 - a).max(7 - c);
+        if left > 8 || right > 8 {
+            return usize::MAX;
+        }
+        (8 - left).pow(2) + (8 - right).pow(2) + 16 * (left + right - 13)
+    };
+    let mut best = usize::MAX;
+    for b in 1..5 {
+        for a in 1..13 {
+            for c in 1..7 {
+                best = best.min(score([b, a, c]));
+            }
+        }
+    }
+    assert_eq!(best, 5);
+    assert_eq!(score(first), best, "三轨断点 {first:?}");
+}
+
+#[test]
+fn unequal_three_track_ruby_balances_more_than_64_lines_without_dropping_a_tail() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    // 副注音仅多一个字，但全部断点直积超过八百万。总宽至少 66 行，
+    // 每行三轨都必须推进，不能把第 261 个注音单独留在最后一行。
+    for mode in ["auto", "balance"] {
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:20px/3 var(--fl-font-japanese)}}
+            p{{margin:0;width:40px;text-wrap-style:{mode}}}rt,rtc{{font-size:10px}}</style>
+            <body><p><ruby>{}<rt>{}</rt><rtc>{}こ</rtc></ruby></p></body>"#,
+            "東西".repeat(65),
+            "あいうえ".repeat(65),
+            "かきくけ".repeat(65)
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/unequal-long-three.html"))
+            .unwrap()
+            .layout_dump;
+        let ruby = &dump.root.children[1].children[0].children[0];
+        for (track, count, cap) in [
+            (ruby, 130, 2),
+            (&ruby.children[0], 260, 4),
+            (&ruby.children[1], 261, 4),
+        ] {
+            let clusters = &track.texts[0].clusters;
+            assert_eq!(clusters.len(), count);
+            assert!(clusters.iter().all(|c| c.rects.len() == 1));
+            let rows = clusters
+                .chunk_by(|a, b| a.rects[0].y == b.rects[0].y)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 66, "{mode}");
+            assert!(rows.iter().all(|row| row.len() <= cap));
+        }
+    }
+}
+
+#[test]
+fn korean_stacked_particles_keep_a_stem_syllable_in_both_writing_modes() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ko-KR"><link rel="stylesheet" href="fonts.css">
+      <style>body{margin:0;font:16px/22px var(--fl-font-hangul)}p{margin:0;width:92px}
+      p:last-child{writing-mode:vertical-rl;height:100px;width:200px}</style>
+      <body><p>서울대학교에서부터</p><p>서울대학교에서부터</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ko-stacked.html"))
+        .unwrap()
+        .layout_dump;
+    for (axis, p) in dump.root.children[1].children.iter().enumerate() {
+        let cs = &p.texts[0].clusters;
+        let line = |i: usize| {
+            if axis == 0 {
+                cs[i].rects[0].y
+            } else {
+                cs[i].rects[0].x
+            }
+        };
+        assert_eq!(cs.len(), 9);
+        assert_ne!(line(0), line(8));
+        assert!(
+            (4..9).all(|i| line(i) == line(8)),
+            "复合助词须和词干末字同排，方向 {axis}"
+        );
+    }
+}
+
+#[test]
+fn korean_particle_chains_cross_inlines_and_preserve_author_breaks() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ko"><link rel="stylesheet" href="fonts.css">
+      <style>body{margin:0;font:16px/22px var(--fl-font-hangul)}p{margin:0;width:92px}
+      .any{line-break:anywhere}.all{word-break:break-all}</style>
+      <body><p>서울대학교<span>에서</span>부터는</p><p>서울대학교에서부터는</p><p class="any">서울대학교에서부터는</p><p class="all">서울대학교에서부터는</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ko-stacked-inline.html"))
+        .unwrap()
+        .layout_dump;
+    let ps = &dump.root.children[1].children;
+    let y = |cs: &[Cluster], i: usize| cs[i].rects[0].y;
+    let split = &ps[0];
+    let last = y(&split.texts[0].clusters, 4);
+    assert_ne!(y(&split.texts[0].clusters, 0), last);
+    for t in [&split.children[0].texts[0], &split.texts[1]] {
+        assert!(t.clusters.iter().all(|c| c.rects[0].y == last));
+    }
+    let decomposed = &ps[1].texts[0].clusters;
+    assert_ne!(y(decomposed, 0), y(decomposed, 4));
+    assert!(decomposed[4..]
+        .iter()
+        .all(|c| c.rects[0].y == y(decomposed, 4)));
+    for p in &ps[2..] {
+        let cs = &p.texts[0].clusters;
+        assert_eq!(y(cs, 0), y(cs, 5));
+        assert_ne!(y(cs, 5), y(cs, 6));
+    }
+}
+
+#[test]
+fn japanese_numeric_runs_are_protected_at_emergency_breaks_in_both_axes() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+      <style>body{margin:0;font:20px/30px var(--fl-font-japanese)}
+      p{margin:0;width:40px;overflow-wrap:anywhere}p:nth-child(even){writing-mode:vertical-rl;height:40px;width:200px}</style>
+      <body><p>漢１２３４字</p><p>漢１２３４字</p><p>漢123456字</p><p>漢123456字</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ja-digit-sequence.html"))
+        .unwrap()
+        .layout_dump;
+    for (idx, p) in dump.root.children[1].children.iter().enumerate() {
+        let cs = &p.texts[0].clusters;
+        let line = |i: usize| {
+            if idx % 2 == 0 {
+                cs[i].rects[0].y
+            } else {
+                cs[i].rects[0].x
+            }
+        };
+        assert_ne!(line(0), line(1));
+        assert!(
+            (1..cs.len() - 1).all(|i| line(i) == line(1)),
+            "连数字在第 {idx} 段被拆开"
+        );
+        assert_ne!(line(1), line(cs.len() - 1));
+    }
+}
+
+#[test]
+fn japanese_justification_preserves_internal_numeric_advances() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+      <style>body{margin:0;font:20px/30px var(--fl-font-japanese)}
+      p{margin:0;width:380px;text-autospace:no-autospace}
+      p+p{text-align:justify;text-align-last:justify;text-justify:inter-character}</style>
+      <body><p>漢１，２３４．５６字文</p><p>漢１，２３４．５６字文</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/ja-digit-justify.html"))
+        .unwrap()
+        .layout_dump;
+    let ps = &dump.root.children[1].children;
+    let x = |p: usize, i: usize| ps[p].texts[0].clusters[i].rects[0].x;
+    assert!(x(1, 10) > x(0, 10) + 20.);
+    for i in 2..=8 {
+        assert!(
+            ((x(0, i) - x(0, 1)) - (x(1, i) - x(1, 1))).abs() < 1. / 64.,
+            "连数字内部第 {i} 处被扩张"
+        );
+    }
+}
+
+#[test]
+fn justified_rivers_keep_distinct_incoming_lines_at_the_same_break() {
+    // 枚举 512 种词间分割后，纯余白最小解是 2/5/8/10（339）。
+    // 计入相邻行扩张词距的交集平方后，该解升至 351.5，3/5/8/10 为 347.75。
+    // 在第 5 词处只保留当前最低分，会丢掉后者。
+    let words = [6, 3, 3, 4, 5, 3, 7, 2, 7, 3]
+        .map(|n| "a".repeat(n))
+        .join(" ");
+    let letters = |text: &str, css: &str| {
+        let p = optimal_paragraph(text, css);
+        let mut rows = std::collections::BTreeMap::new();
+        for c in p.texts.iter().flat_map(|run| &run.clusters) {
+            if c.text == "a" {
+                let r = c.rects[0];
+                let pos = if css.contains("vertical-rl") {
+                    -r.x
+                } else {
+                    r.y
+                };
+                *rows.entry(pos.round() as i32).or_insert(0) += 1;
+            }
+        }
+        rows.into_values().collect::<Vec<_>>()
+    };
+    assert_eq!(letters(&words, "text-align:left"), [9, 12, 12, 10]);
+    assert_eq!(
+        letters(&words, "text-align:justify;text-justify:none"),
+        [9, 12, 12, 10]
+    );
+    assert_eq!(letters(&words, "text-align:justify"), [12, 9, 12, 10]);
+
+    for css in [
+        "text-align:justify;direction:rtl;unicode-bidi:bidi-override",
+        "text-align:justify;text-wrap-style:pretty",
+        "text-align:justify;text-wrap-style:balance",
+        "text-align:justify;text-align-last:justify",
+        "text-align:justify;writing-mode:vertical-rl;height:272px;width:auto;text-orientation:sideways",
+    ] {
+        assert_eq!(letters(&words, css), [12, 9, 12, 10], "{css}");
+    }
+    // 末尾增加足够多的满行词。第一个词无法并入上一行，前缀仍须保留两种到达路径。
+    let long = words + &" aaaaaaaaaaaaaaaaa".repeat(70);
+    let rows = letters(&long, "text-align:justify");
+    assert_eq!(rows.len(), 74);
+    assert_eq!(&rows[..4], [12, 9, 12, 10]);
+}
+
+#[test]
+fn hyphen_ladder_compares_overflow_across_the_whole_word() {
+    // 5em 行宽，连续断字上限为一行。第一个断点产生 3+8em，
+    // 第二个断点产生 6+5em。后者溢出 1em，前者溢出 3em。
+    let word = "aa&shy;bbb&shy;ccccc";
+    for mode in ["auto", "pretty", "balance"] {
+        let css = format!("width:80px;hyphenate-limit-lines:1;text-wrap-style:{mode}");
+        assert_eq!(optimal_probe(word, &css), [96., 80.], "{mode}");
+        let long = format!("{word}{}", " aaaaa".repeat(70));
+        let rows = optimal_probe(&long, &css);
+        assert_eq!(rows.len(), 72);
+        assert_eq!(&rows[..2], [96., 80.], "{mode}");
+    }
+}
+
+#[test]
+fn hyphen_ladder_overflow_matches_all_legal_partitions() {
+    // 独立枚举所有词内切分。单词内每个选中的断点都产生一行连续断字。
+    for lengths in [
+        [2, 3, 2, 3, 5],
+        [3, 1, 4, 2, 4],
+        [4, 5, 1, 1, 3],
+        [1, 1, 1, 1, 8],
+        [2, 2, 2, 2, 2],
+    ] {
+        let word = lengths.map(|n| "a".repeat(n)).join("&shy;");
+        for limit in 0..=3 {
+            for width in [3, 5, 7] {
+                let mut best = usize::MAX;
+                for mask in 0u32..16 {
+                    if mask.count_ones() > limit {
+                        continue;
+                    }
+                    let mut used = 0;
+                    let mut cost = 0;
+                    for (i, n) in lengths.iter().enumerate() {
+                        used += n;
+                        if mask & (1 << i) != 0 {
+                            cost += (used + 1usize).saturating_sub(width).pow(2);
+                            used = 0;
+                        }
+                    }
+                    best = best.min(cost + used.saturating_sub(width).pow(2));
+                }
+                let css = format!("width:{}px;hyphenate-limit-lines:{limit}", width * 16);
+                let rows = optimal_probe(&word, &css);
+                assert!(rows.len() <= limit as usize + 1, "{word} {css} {rows:?}");
+                let actual: usize = rows
+                    .iter()
+                    .map(|w| ((*w / 16.) as usize).saturating_sub(width).pow(2))
+                    .sum();
+                assert_eq!(actual, best, "{word} {css} {rows:?}");
+            }
+        }
+    }
 }

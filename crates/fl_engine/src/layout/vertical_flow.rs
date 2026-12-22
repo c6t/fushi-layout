@@ -145,18 +145,19 @@ impl<'a> LayoutContext<'a> {
             && (!float_anchors.is_empty()
                 || self.vertical_floats_extent().is_some_and(|end| end > base))
         {
-            let widths = |this: &Self, lines: &[LineInfo]| -> Vec<(f64, f64)> {
-                let (annotations, _) =
-                    this.line_annotations(container_id, lines, &items, true, is_lr, false);
-                this.vertical_column_widths(lines, &items, line_height)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, w)| (annotations.get(i).map_or(0., |a| a.gap_before), w))
-                    .collect()
-            };
+            let widths =
+                |this: &Self, lines: &[LineInfo], items: &[InlineItem]| -> Vec<(f64, f64)> {
+                    let (annotations, _) =
+                        this.line_annotations(container_id, lines, items, true, is_lr, false);
+                    this.vertical_column_widths(lines, items, line_height)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, w)| (annotations.get(i).map_or(0., |a| a.gap_before), w))
+                        .collect()
+                };
             self.break_columns_around_floats(
                 container_id,
-                &items,
+                &mut items,
                 &logical_buf,
                 &container_style,
                 content_y,
@@ -482,7 +483,20 @@ impl<'a> LayoutContext<'a> {
                 content_x + col_offset + extent.over - root_over
             };
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
-            let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
+            let mut merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
+            // 断字仅修改当前列的整形副本，保留原文、命中簇及续排位置。
+            if let Some(owner) = line.hyphen_owner {
+                let mark = self.hyphen_text(self.style(owner)).0;
+                if let Some(last) = merged.to_mut().last_mut() {
+                    if let InlinePayload::Text { is_soft_hyphen, .. } = &mut last.payload {
+                        if *is_soft_hyphen {
+                            last.shaped_text.clear();
+                            *is_soft_hyphen = false;
+                        }
+                        last.shaped_text.push_str(mark);
+                    }
+                }
+            }
             let col_items = merged.as_ref();
             if col_items.is_empty() {
                 continue;
@@ -714,8 +728,17 @@ impl<'a> LayoutContext<'a> {
                 &justify_slots,
                 justify_extra,
                 col_items.len(),
+                container_style.font_size,
                 &|li| visual_rank[li],
             );
+            let compression = effective_col_height - max_height;
+            let plan = self.compression_plan(col_items, &container_style, compression);
+            let justify_extra = if plan.is_some() {
+                -compression
+            } else {
+                justify_extra
+            };
+            let justify_space = plan.unwrap_or(justify_space);
             let visual_hang_top = if container_style.direction == Direction::Rtl {
                 hang_end
             } else {
@@ -827,6 +850,7 @@ impl<'a> LayoutContext<'a> {
                     .take(col_count)
                     .map(|a| (a.fragment_lead, a.gap_before)),
             );
+            self.record_hyphen_ends(container_id, &lines);
             self.tracks.lines.insert(container_id, track);
             self.tracks.line_starts.insert(container_id, track_starts);
         }

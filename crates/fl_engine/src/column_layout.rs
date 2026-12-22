@@ -45,6 +45,8 @@ const MAX_STRETCHES: usize = 128;
 #[derive(Default)]
 pub(super) struct Tracks {
     pub enabled: bool,
+    /// 记录实际使用连字符的行，碎片化时才知道下一行是否换栏、翻页或跨对页。
+    pub hyphen_ends: BTreeMap<NodeId, BTreeMap<usize, crate::style::HyphenateLimitLast>>,
     /// 每个行内格式化上下文的行盒：（行盒块起点相对内容区块起点的逻辑偏移，该行首个绘制项序号），
     /// 末尾再追加一项（内容块终点，绘制项总数）。
     pub lines: BTreeMap<NodeId, Vec<(f64, usize)>>,
@@ -58,9 +60,9 @@ pub(super) struct Tracks {
     /// 与 `lines` 一一对应：每个行盒首个行内项在逻辑行缓冲区里的字节位置（不含末尾那一项）。
     /// 宽度不同的重排里同一段落的逻辑缓冲区不变，接续排版按它找回断开处的行首
     /// （Blink `InlineBreakToken` 的文本偏移）。
-    pub line_starts: BTreeMap<NodeId, Vec<usize>>,
+    pub line_starts: BTreeMap<NodeId, Vec<LineStart>>,
     /// 接续排版：段落里必须在该逻辑缓冲区字节位置之前断行（`page_reflow`）。
-    pub forced_line_starts: BTreeMap<NodeId, usize>,
+    pub forced_line_starts: BTreeMap<NodeId, LineStart>,
     /// 排版期按栏坐标排行盒的顺序填充分栏容器（含浮动，见 floats.rs 的 `Fragmentainer`）。
     pub aligned: BTreeSet<NodeId>,
     /// 碎片化取用的子盒列表（只依赖文档与样式，一次排版里不变）。
@@ -75,6 +77,32 @@ pub(super) struct ChildCache {
 }
 
 impl Tracks {
+    fn fragment_appeal(
+        &self,
+        id: NodeId,
+        stop: usize,
+        column: usize,
+        cols: Columns<'_>,
+        normal: Appeal,
+    ) -> Appeal {
+        use crate::style::HyphenateLimitLast::*;
+        let Some(limit) = self.hyphen_ends.get(&id).and_then(|map| map.get(&stop)) else {
+            return normal;
+        };
+        let avoid = match limit {
+            None => false,
+            Always | Column => true,
+            Page => cols.pages.is_some(),
+            // 首页是单独的封面，之后每两页构成一组。接续重排必须使用真实页序号。
+            Spread => cols.pages.is_some_and(|p| p.real(column) % 2 == 0),
+        };
+        if avoid {
+            normal.min(Appeal::ViolatingHyphenLimit)
+        } else {
+            normal
+        }
+    }
+
     pub(super) fn record_leads(
         &mut self,
         id: NodeId,
@@ -301,6 +329,13 @@ pub(super) struct Resume {
     pub at: ResumeAt,
 }
 
+/// 同一个基文字节位置可能对应不同的注音分配。换页必须恢复全部轨道的断点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LineStart {
+    pub byte: usize,
+    pub ruby: Option<[usize; 3]>,
+}
+
 /// 碎片容器起点的断点记号（Blink `BlockBreakToken` / `InlineBreakToken` 的子集），
 /// 与行内尺寸无关，因此可以带到按另一行内尺寸重排的排版里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,7 +343,7 @@ pub(super) enum ResumeAt {
     /// 在块级盒之前断开。
     Before(NodeId),
     /// 在段落里逻辑缓冲区字节位置为该值的行内项处断开（该行内项是新行的行首）。
-    Line(NodeId, usize),
+    Line(NodeId, LineStart),
 }
 
 /// 原生分页的碎片化结果。
@@ -594,6 +629,7 @@ impl Offset {
 enum Appeal {
     ViolatingAvoid,
     ViolatingOrphansWidows,
+    ViolatingHyphenLimit,
     Perfect,
 }
 
@@ -1963,7 +1999,13 @@ impl LayoutContext<'_> {
                         early = true;
                         break;
                     }
-                    let appeal = line_appeal(stop - start, count - stop, orphans, widows);
+                    let appeal = self.tracks.fragment_appeal(
+                        id,
+                        stop,
+                        pos.column,
+                        cols,
+                        line_appeal(stop - start, count - stop, orphans, widows),
+                    );
                     pass.offer(at, appeal, pos.column);
                 }
             }
@@ -1992,7 +2034,13 @@ impl LayoutContext<'_> {
                     pass.note_shortage(shortage);
                     stop = start + 1;
                 } else {
-                    let appeal = line_appeal(stop - start, count - stop, orphans, widows);
+                    let appeal = self.tracks.fragment_appeal(
+                        id,
+                        stop,
+                        pos.column,
+                        cols,
+                        line_appeal(stop - start, count - stop, orphans, widows),
+                    );
                     if pass.natural_break(appeal, pos.column, Some(shortage)) {
                         return *pos;
                     }

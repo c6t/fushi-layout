@@ -368,7 +368,9 @@ impl ComputedStyle {
         s.color = line.color;
         s.text_fill = line.text_fill;
         s.ruby_position = line.ruby_position;
+        s.ruby_inter_character = line.ruby_inter_character;
         s.hanging_punctuation = line.hanging_punctuation;
+        s.hanging_punctuation_specified = line.hanging_punctuation_specified;
         s.line_snap = line.line_snap;
         s.punctuation_style = line.punctuation_style;
         s

@@ -1183,6 +1183,8 @@ mod horizontal_line;
 mod inline_flow;
 mod inline_items;
 mod intrinsic;
+mod korean;
+mod optimal;
 mod orthogonal_flow;
 mod paint;
 mod ruby_line;
@@ -1395,6 +1397,7 @@ struct RubySubLine {
     /// `breaks[j]`：第 `lead + j` 项之后是否为合法断点。
     breaks: Vec<bool>,
     glyphs: usize,
+    independent: bool,
 }
 
 impl RubySubLine {

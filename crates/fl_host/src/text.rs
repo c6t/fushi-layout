@@ -21,6 +21,7 @@ pub struct Span {
     pub source: Position,
     pub rects: Vec<Rect>,
     axis: Axis,
+    syllable: Range<usize>,
     selection: Selection,
 }
 
@@ -74,6 +75,7 @@ impl Text {
         self.value.push_str(value);
         self.spans.push(Span {
             range: start..self.len,
+            syllable: self.spans.len()..self.spans.len() + 1,
             byte_start: self.value.len() - value.len(),
             source,
             rects: rects.to_vec(),
@@ -90,6 +92,25 @@ impl Text {
         }
         let byte_start = self.paragraph_byte_start;
         self.paragraph_byte_start = self.value.len();
+        // 在段落拼接完成后分簇，保留各 DOM 片段的路径与矩形，交互端点按整簇移动。
+        let paragraph = &self.value[byte_start..];
+        if !paragraph.is_ascii() {
+            let breaks = fl_engine::akshara::akshara_boundaries(paragraph);
+            let mut first = self.spans.partition_point(|s| s.range.end <= start);
+            for end in first + 1..=self.spans.len() {
+                if end == self.spans.len()
+                    || self.spans[end].selection != self.spans[first].selection
+                    || breaks
+                        .binary_search(&(self.spans[end].byte_start - byte_start))
+                        .is_ok()
+                {
+                    for s in &mut self.spans[first..end] {
+                        s.syllable = first..end;
+                    }
+                    first = end;
+                }
+            }
+        }
         let mut pos = start;
         for sentence in self.value[byte_start..].split_sentence_bounds() {
             let end = pos + sentence.encode_utf16().count();
@@ -171,7 +192,10 @@ impl Text {
                 self.spans[first].range.start..self.spans[last].range.end
             }
             Selection::Text if sentence => self.sentence(offset)?,
-            Selection::Text => span.range.clone(),
+            Selection::Text => {
+                self.spans[span.syllable.start].range.start
+                    ..self.spans[span.syllable.end - 1].range.end
+            }
         })
     }
 
@@ -200,14 +224,14 @@ impl Text {
             .spans
             .binary_search_by_key(&offset, |s| s.range.start)
             .ok()?;
-        Some(&self.spans[i].source)
+        (self.spans[i].syllable.start == i).then_some(&self.spans[i].source)
     }
 
     pub fn offset(&self, position: &Position) -> Option<usize> {
         self.spans
             .iter()
             .find(|s| s.source == *position)
-            .map(|s| s.range.start)
+            .map(|s| self.spans[s.syllable.start].range.start)
     }
 
     /// 精确查找，不跨段落，不把代理对或组合字素切开。返回的范围可直接用于高亮。
@@ -223,7 +247,8 @@ impl Text {
             offset += self.value[byte..pos].encode_utf16().count();
             byte = pos;
             let end = offset + length;
-            if self.paragraph(offset).is_some_and(|p| end <= p.end)
+            if self.position(offset).is_some()
+                && self.paragraph(offset).is_some_and(|p| end <= p.end)
                 && (end == self.len || self.position(end).is_some())
             {
                 matches.push(offset..end);
@@ -499,8 +524,9 @@ impl Model {
             .ruby
             .spans
             .iter()
-            .chain(&self.body.spans)
-            .find_map(|s| {
+            .map(|s| (&self.ruby, s))
+            .chain(self.body.spans.iter().map(|s| (&self.body, s)))
+            .find_map(|(text, s)| {
                 let p = &s.source.path;
                 if !(path.is_empty()
                     || p == path
@@ -517,18 +543,21 @@ impl Model {
                             && y < r.y + r.height
                             && page.is_none_or(|b| page_owns(b, r))
                     })
-                    .map(|r| (s, r))
+                    .map(|r| (text, s, r))
             });
-        if let Some((s, r)) = span {
-            hit.position = Some(&s.source);
-            let mut caret = s.source.clone();
+        if let Some((text, s, r)) = span {
+            let head = &text.spans[s.syllable.start];
+            let tail = &text.spans[s.syllable.end - 1];
+            hit.position = Some(&head.source);
+            let mut caret = head.source.clone();
             let after = if s.axis.vertical {
                 y >= r.y + r.height / 2.
             } else {
                 x >= r.x + r.width / 2.
             };
             if after != s.axis.reversed {
-                caret.offset += s.range.len() as u32;
+                caret = tail.source.clone();
+                caret.offset += tail.range.len() as u32;
             }
             hit.caret = Some(caret);
         }

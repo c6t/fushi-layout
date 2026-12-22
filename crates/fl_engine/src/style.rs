@@ -332,8 +332,7 @@ pub enum WhiteSpace {
     BreakSpaces,
 }
 
-/// CSS Text 4 `text-wrap-style`（继承属性）。`stable` 与 `auto` 一样按贪心断行
-/// （Blink `ShouldWrapLineGreedy`）。
+/// CSS Text 4 `text-wrap-style`（继承属性）。出版模式默认全段求解，`stable` 保留贪心断行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextWrapStyle {
     Auto,
@@ -930,6 +929,8 @@ pub struct ComputedStyle {
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreak,
     pub ruby_position: RubyPosition,
+    /// 未指定时由注音内容与有效语种决定是否采用字间注音。
+    pub(crate) ruby_inter_character: Option<bool>,
     pub ruby_align: RubyAlign,
     pub ruby_overhang: RubyOverhang,
     pub text_combine_upright: TextCombineUpright,
@@ -938,6 +939,8 @@ pub struct ComputedStyle {
     pub text_justify: TextJustify,
     /// CSS Text 4 §9.2 `hanging-punctuation`（继承）。
     pub hanging_punctuation: HangingPunctuation,
+    /// 区分继承的作者关闭声明与尚未指定的初值，避免正文缺省值覆盖显式 none。
+    pub(crate) hanging_punctuation_specified: bool,
     /// CSS Line Grid 1 `line-grid`（非继承）。
     pub line_grid: LineGrid,
     /// CSS Line Grid 1 `line-snap`（继承）。
@@ -1120,6 +1123,7 @@ impl ComputedStyle {
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreak::Auto,
             ruby_position: RubyPosition::Over,
+            ruby_inter_character: None,
             ruby_align: RubyAlign::SpaceAround,
             ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
@@ -1127,6 +1131,7 @@ impl ComputedStyle {
             text_autospace: TextAutospace::Normal,
             text_justify: TextJustify::Auto,
             hanging_punctuation: HangingPunctuation::NONE,
+            hanging_punctuation_specified: false,
             line_grid: LineGrid::MatchParent,
             line_snap: LineSnap::None,
             punctuation_style: PunctuationStyle::Normal,
@@ -1304,6 +1309,7 @@ impl ComputedStyle {
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
             ruby_position: parent.ruby_position,
+            ruby_inter_character: parent.ruby_inter_character,
             ruby_align: parent.ruby_align,
             ruby_overhang: parent.ruby_overhang,
             text_combine_upright: parent.text_combine_upright,
@@ -1311,6 +1317,7 @@ impl ComputedStyle {
             text_autospace: parent.text_autospace,
             text_justify: parent.text_justify,
             hanging_punctuation: parent.hanging_punctuation,
+            hanging_punctuation_specified: parent.hanging_punctuation_specified,
             line_grid: LineGrid::MatchParent,
             line_snap: parent.line_snap,
             punctuation_style: parent.punctuation_style,
@@ -2324,6 +2331,20 @@ impl StyleEngine {
         } else {
             ComputedStyle::inherit_from(parent_style)
         };
+
+        // 正文层按有效语言启用句读悬挂，元素自身的级联声明在后面覆盖。
+        if pseudo.is_none()
+            && !style.hanging_punctuation_specified
+            && matches!(dom.tag_name(id), Some("p" | "li" | "blockquote" | "dd"))
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            style.hanging_punctuation.allow_end = dom.effective_lang(id).is_some_and(|lang| {
+                let primary = lang.split(['-', '_']).next().unwrap_or_default();
+                ["zh", "ja", "ko"]
+                    .iter()
+                    .any(|tag| primary.eq_ignore_ascii_case(tag))
+            });
+        }
 
         // HTML 旧式 font 呈现提示优先级低于作者样式。字号按 UA 中号计算，
         // 与根元素或祖先的 CSS 字号无关。伪元素只通过继承获得宿主的最终值。
@@ -3892,12 +3913,15 @@ fn apply_text_declaration(
             let trimmed = val.trim();
             if trimmed.eq_ignore_ascii_case("initial") {
                 style.ruby_position = RubyPosition::Over;
+                style.ruby_inter_character = Some(false);
             } else if trimmed.eq_ignore_ascii_case("inherit")
                 || trimmed.eq_ignore_ascii_case("unset")
             {
                 style.ruby_position = parent.ruby_position;
+                style.ruby_inter_character = parent.ruby_inter_character;
             } else if let Some(pos) = parse_ruby_position(trimmed) {
                 style.ruby_position = pos;
+                style.ruby_inter_character = Some(trimmed.eq_ignore_ascii_case("inter-character"));
             }
         }
         "line-break" | "-epub-line-break" | "-webkit-line-break" => {
@@ -3981,14 +4005,14 @@ fn apply_text_declaration(
         }
         "hanging-punctuation" => {
             let lower = val.to_ascii_lowercase();
-            match lower.as_str() {
-                "initial" => style.hanging_punctuation = HangingPunctuation::NONE,
-                "inherit" | "unset" => style.hanging_punctuation = parent.hanging_punctuation,
-                _ => {
-                    if let Some(hp) = HangingPunctuation::parse(val) {
-                        style.hanging_punctuation = hp;
-                    }
-                }
+            let value = match lower.as_str() {
+                "initial" => Some(HangingPunctuation::NONE),
+                "inherit" | "unset" => Some(parent.hanging_punctuation),
+                _ => HangingPunctuation::parse(val),
+            };
+            if let Some(value) = value {
+                style.hanging_punctuation = value;
+                style.hanging_punctuation_specified = true;
             }
         }
         "line-grid" => {

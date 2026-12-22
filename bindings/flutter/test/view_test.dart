@@ -83,6 +83,11 @@ void main() {
     expect(defaultJson.containsKey('default_lang'), isFalse);
     expect(defaultJson.containsKey('kihon_hanmen'), isFalse);
     expect(defaultJson.containsKey('hanging_punctuation'), isFalse);
+    const FlSettings off = FlSettings(hangingPunctuation: false);
+    expect(off.toJson()['hanging_punctuation'], isFalse);
+    expect(off, isNot(const FlSettings()));
+    expect(off.copyWith(hangingPunctuation: null), const FlSettings());
+    expect(off.copyWith(dpr: 2).toJson()['hanging_punctuation'], isFalse);
     expect(defaultJson.containsKey('harmonize_fonts'), isFalse);
     expect(defaultJson.containsKey('punctuation_style'), isFalse);
 

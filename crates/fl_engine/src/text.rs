@@ -1260,6 +1260,62 @@ fn is_css_white_space(ch: char, lb: UaxLb) -> bool {
 /// `line-break: anywhere` 下都不悬挂、其前可断，这里按参考端取 U+3000。
 const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 
+/// JLREQ 连数字包含全角、半角及混合形式。普通 UAX #14 会将全角数字按 ID 处理。
+pub(crate) fn decimal_digit(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_digit()
+    } else {
+        maps::general_category().get(c) == GeneralCategory::DecimalNumber
+    }
+}
+
+pub(crate) fn decimal_separator(c: char) -> bool {
+    matches!(c, ',' | '.' | '，' | '．')
+}
+
+/// 只有两边都是数字的逗号、小数点才属于连数字。句末标点仍可按禁则定位。
+pub(crate) fn numeric_boundary(
+    mut before: impl Iterator<Item = char>,
+    mut after: impl Iterator<Item = char>,
+) -> bool {
+    let (Some(left), Some(right)) = (before.next(), after.next()) else {
+        return false;
+    };
+    if decimal_digit(left) {
+        decimal_digit(right)
+            || (decimal_separator(right) && after.next().is_some_and(decimal_digit))
+    } else {
+        decimal_separator(left) && decimal_digit(right) && before.next().is_some_and(decimal_digit)
+    }
+}
+
+pub(crate) fn keep_japanese_digits(lang: Option<&str>, line: LineBreak, word: WordBreak) -> bool {
+    line != LineBreak::Anywhere
+        && word != WordBreak::BreakAll
+        && lang.is_some_and(|l| {
+            l.split(['-', '_'])
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ja"))
+        })
+        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+}
+
+/// 普通软换行与溢出应急换行都必须尊重的文字边界。调用方已检查字节与音节边界。
+pub(crate) fn protected_script_boundary(text: &str, pos: usize, loose: bool) -> bool {
+    let (Some(left), Some(right)) = (text[..pos].chars().next_back(), text[pos..].chars().next())
+    else {
+        return false;
+    };
+    (!loose
+        && ((left == right
+            && cjk_spacing::jlreq_char_class(left)
+                == cjk_spacing::JlreqCharClass::Cl08Inseparable)
+            || matches!((left, right), ('〳' | '〴', '〵'))))
+        || crate::akshara::mongolian_forbids_break_or_spacing(left, right)
+        || ((matches!(left, '\u{0F00}'..='\u{0FFF}') || matches!(right, '\u{0F00}'..='\u{0FFF}'))
+            && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false))
+}
+
 /// `Exact` 度量后端下的多语种规范断行边界守卫（W3C ILREQ / SEALREQ / TLREQ / MLREQ）。
 ///
 /// 仅对文本内部偏移 `0 < pos < text.len()` 生效，且始终保留 UAX #14 强制换行（`BK/CR/LF/NL`）：
@@ -1268,7 +1324,7 @@ const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 /// 2. 保护传统蒙古文 `NNBS` / `MVS` / `FVS1..4` 词格后缀粘连不断行；
 /// 3. 邻接藏文区（`U+0F00..=U+0FFF`）时执行 TLREQ 断行禁则（`NB-tsek` 两侧、`shad` 前、
 ///    音节内部均禁断）。
-fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
+fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>, loose: bool) {
     if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
         || text.is_ascii()
         || breaks.is_empty()
@@ -1284,27 +1340,10 @@ fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
         if !text.is_char_boundary(pos) {
             return false;
         }
-        let (Some(prev_ch), Some(next_ch)) =
-            (text[..pos].chars().next_back(), text[pos..].chars().next())
-        else {
-            return false;
-        };
-        if is_uax14_mandatory_break(lb_map.get(prev_ch)) {
-            return true;
-        }
-        if akshara_bounds.binary_search(&pos).is_err() {
-            return false;
-        }
-        if crate::akshara::mongolian_forbids_break_or_spacing(prev_ch, next_ch) {
-            return false;
-        }
-        if (matches!(prev_ch, '\u{0F00}'..='\u{0FFF}')
-            || matches!(next_ch, '\u{0F00}'..='\u{0FFF}'))
-            && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false)
-        {
-            return false;
-        }
-        true
+        let prev_ch = text[..pos].chars().next_back().unwrap();
+        is_uax14_mandatory_break(lb_map.get(prev_ch))
+            || (akshara_bounds.binary_search(&pos).is_ok()
+                && !protected_script_boundary(text, pos, loose))
     });
 }
 
@@ -1368,7 +1407,7 @@ fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTr
             }
         })
         .collect();
-    filter_exact_script_line_breaks(text, &mut breaks);
+    filter_exact_script_line_breaks(text, &mut breaks, false);
     breaks
 }
 
@@ -1935,6 +1974,18 @@ mod tests {
                 assert!(complex_break_offsets("स्ते").is_empty());
             },
         );
+    }
+
+    #[test]
+    fn exact_inseparable_pairs_survive_break_all_and_anywhere() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        for pair in ["——", "――", "……", "‥‥"] {
+            for mode in [LineBreak::Auto, LineBreak::Strict, LineBreak::Anywhere] {
+                let breaks =
+                    line_break_opportunities_for_lang(pair, mode, WordBreak::BreakAll, Some("zh"));
+                assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [pair.len()]);
+            }
+        }
     }
 
     /// `Exact` 模式下 `break-all` 与 `line-break: anywhere` 严格保护 ILREQ / SEALREQ 音节簇完整性。
@@ -2593,7 +2644,10 @@ pub fn line_break_opportunities_with_white_space(
             start = end;
         }
     }
-    filter_exact_script_line_breaks(text, &mut breaks);
+    filter_exact_script_line_breaks(text, &mut breaks, line_break == LineBreak::Loose);
+    if keep_japanese_digits(lang, line_break, word_break) {
+        breaks.retain(|&pos| !numeric_boundary(text[..pos].chars().rev(), text[pos..].chars()));
+    }
     breaks
 }
 
@@ -2622,7 +2676,7 @@ pub fn resegment_dictionary_at_line_start(
     }
     let changed = dictbe::resegment_from(text, line_start, breaks);
     if changed.is_some() {
-        filter_exact_script_line_breaks(text, breaks);
+        filter_exact_script_line_breaks(text, breaks, line_break == LineBreak::Loose);
     }
     changed
 }

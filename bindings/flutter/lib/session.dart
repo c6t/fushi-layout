@@ -1347,9 +1347,10 @@ class FlSettings {
       this.pointers = const [],
       this.defaultLang,
       this.kihonHanmen = false,
-      this.hangingPunctuation = false,
+      bool? hangingPunctuation,
       this.harmonizeFonts = false,
-      this.punctuationStyle});
+      this.punctuationStyle})
+      : _hangingPunctuation = hangingPunctuation;
   final List<FlPointer> pointers;
   final ui.Size size;
   final double dpr, fontSize;
@@ -1362,7 +1363,10 @@ class FlSettings {
   final bool kihonHanmen;
 
   /// 是否启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
-  final bool hangingPunctuation;
+  bool get hangingPunctuation => _hangingPunctuation ?? false;
+
+  // 缺省跟随正文语种，显式 false 通过协议关闭。
+  final bool? _hangingPunctuation;
 
   /// 是否启用跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
   final bool harmonizeFonts;
@@ -1382,7 +1386,7 @@ class FlSettings {
     List<FlPointer>? pointers,
     Object? defaultLang = _unset,
     bool? kihonHanmen,
-    bool? hangingPunctuation,
+    Object? hangingPunctuation = _unset,
     bool? harmonizeFonts,
     Object? punctuationStyle = _unset,
   }) =>
@@ -1397,7 +1401,9 @@ class FlSettings {
             ? this.defaultLang
             : defaultLang as String?,
         kihonHanmen: kihonHanmen ?? this.kihonHanmen,
-        hangingPunctuation: hangingPunctuation ?? this.hangingPunctuation,
+        hangingPunctuation: identical(hangingPunctuation, _unset)
+            ? _hangingPunctuation
+            : hangingPunctuation as bool?,
         harmonizeFonts: harmonizeFonts ?? this.harmonizeFonts,
         punctuationStyle: identical(punctuationStyle, _unset)
             ? this.punctuationStyle
@@ -1426,7 +1432,7 @@ class FlSettings {
           _pointersEqual(pointers, other.pointers) &&
           defaultLang == other.defaultLang &&
           kihonHanmen == other.kihonHanmen &&
-          hangingPunctuation == other.hangingPunctuation &&
+          _hangingPunctuation == other._hangingPunctuation &&
           harmonizeFonts == other.harmonizeFonts &&
           punctuationStyle == other.punctuationStyle;
 
@@ -1440,7 +1446,7 @@ class FlSettings {
         Object.hashAll(pointers),
         defaultLang,
         kihonHanmen,
-        hangingPunctuation,
+        _hangingPunctuation,
         harmonizeFonts,
         punctuationStyle,
       );
@@ -1455,7 +1461,8 @@ class FlSettings {
         if (pointers.isNotEmpty) 'pointers': [for (final p in pointers) p.wire],
         if (defaultLang != null) 'default_lang': defaultLang,
         if (kihonHanmen) 'kihon_hanmen': true,
-        if (hangingPunctuation) 'hanging_punctuation': true,
+        if (_hangingPunctuation != null)
+          'hanging_punctuation': _hangingPunctuation,
         if (harmonizeFonts) 'harmonize_fonts': true,
         if (punctuationStyle != null) 'punctuation_style': punctuationStyle,
       };

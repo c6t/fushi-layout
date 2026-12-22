@@ -339,6 +339,7 @@ impl<'a> LayoutContext<'a> {
                     origin_x,
                     geoms[line_idx],
                     max_width,
+                    is_last_line,
                     line.trim_start,
                     line.hyphen_owner,
                     &mut inline_elem_bounds,
@@ -445,6 +446,7 @@ impl<'a> LayoutContext<'a> {
                 &mut track,
                 geoms.iter().map(|g| (g.fragment_lead, g.fragment_gap)),
             );
+            self.record_hyphen_ends(container_id, &lines);
             self.tracks.lines.insert(container_id, track);
             self.tracks.line_starts.insert(container_id, track_starts);
         }

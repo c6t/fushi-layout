@@ -520,6 +520,7 @@ impl<'a> LayoutContext<'a> {
                         &items[line.start],
                         available,
                         0.0,
+                        self.line_width_at(i + 1, width),
                         used > available,
                         true,
                         vertical,
@@ -554,6 +555,7 @@ impl<'a> LayoutContext<'a> {
                             &items[line.end],
                             remaining,
                             start_overhang,
+                            self.line_width_at(i + 1, width),
                             true,
                             false,
                             vertical,
@@ -589,11 +591,13 @@ impl<'a> LayoutContext<'a> {
     /// - `first_on_line`：该列是行内首项，重试也缩不短时不能再向前回退，接受拆分结果；
     /// - `vertical`：竖排时基文与注音子行按竖排前进量整形（Blink 断行器只看行内尺寸，与书写
     ///   方向无关）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split_ruby_column(
         &self,
         item: &InlineItem,
         available: f64,
         start_overhang: f64,
+        next_width: f64,
         pushed: bool,
         first_on_line: bool,
         vertical: bool,
@@ -612,11 +616,15 @@ impl<'a> LayoutContext<'a> {
         else {
             return None;
         };
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
         if !base_items
             .iter()
             .chain(rt_items)
             .chain(rtc_items)
-            .all(InlineItem::is_plain_text)
+            .all(|it| {
+                it.is_plain_text() || exact && matches!(it.payload, InlinePayload::Atomic { .. })
+            })
         {
             return None;
         }
@@ -633,7 +641,10 @@ impl<'a> LayoutContext<'a> {
         let rtc_sub = rtc_elem
             .filter(|_| !rtc_items.is_empty())
             .map(|id| self.ruby_sub_line(rtc_items, id, rtc_lead, vertical));
-        if base.is_monolithic(&ann) && rtc_sub.as_ref().is_none_or(|r| base.is_monolithic(r)) {
+        if !exact
+            && base.is_monolithic(&ann)
+            && rtc_sub.as_ref().is_none_or(|r| base.is_monolithic(r))
+        {
             return None;
         }
         let (base_size, ann_size) = (base.width(base.len()), ann.width(ann.len()));
@@ -692,7 +703,80 @@ impl<'a> LayoutContext<'a> {
             let r = retry(retry_size);
             ((r.3 > 0.0 && r.3 != retry_size) || (first_on_line && r.0 < base.len())).then_some(r)
         };
-        let chosen = if ruby_size <= available + start_overhang {
+        let chosen = if exact {
+            if !pushed && ruby_size <= available + start_overhang {
+                return None;
+            }
+            // 同时比较基文、主注音和副注音的合法断点。每条轨道必须留下可显示的
+            // 下一段，不能把一整条注音耗在基文的前半段，也不能截断原子盒。
+            let limit = available + start_overhang;
+            // 注音本身无需拆分，且整柱能移到下一行时，优先保持这一组的对应关系。
+            if !first_on_line && ann_size.max(rtc_size) <= limit && ruby_size <= next_width {
+                return None;
+            }
+            let cuts = |track: &RubySubLine| {
+                let mut cuts = Vec::new();
+                let mut width = 0.;
+                let mut ink = 0.;
+                let last = track
+                    .items
+                    .iter()
+                    .rposition(|it| !it.is_space())
+                    .unwrap_or(0);
+                for (i, item) in track.items.iter().enumerate().take(last) {
+                    width += track.advances[i];
+                    if !item.is_space() {
+                        ink = width;
+                    }
+                    if track.breaks[i] && ink > 0. {
+                        cuts.push((track.lead + i + 1, ink));
+                    }
+                }
+                cuts
+            };
+            let bases = cuts(&base);
+            let readings = cuts(&ann);
+            let secondary = rtc_sub.as_ref().map(&cuts).unwrap_or_else(|| vec![(0, 0.)]);
+            // 三轨最大宽度的最小值等于各轨最短合法前缀中的最大值。
+            // 只枚举达到最小溢出的前缀，避免长双轨注音遍历整段的笛卡尔积。
+            let shortest = |cuts: &[(usize, f64)]| cuts.iter().map(|c| c.1).reduce(f64::min);
+            let minimum = shortest(&bases)?
+                .max(shortest(&readings)?)
+                .max(shortest(&secondary)?);
+            if minimum > limit && !first_on_line {
+                return None;
+            }
+            let bound = minimum.max(limit);
+            let feasible = |cuts: Vec<(usize, f64)>| {
+                cuts.into_iter()
+                    .filter(|c| c.1 <= bound)
+                    .collect::<Vec<_>>()
+            };
+            let bases = feasible(bases);
+            let readings = feasible(readings);
+            let secondary = feasible(secondary);
+            let mut best = None;
+            let mut best_score = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            for &(kb, bw) in &bases {
+                for &(ka, aw) in &readings {
+                    for &(kc, cw) in &secondary {
+                        let used = bw.max(aw).max(cw);
+                        let over = (used - limit).max(0.);
+                        let rest = (base_size - bw).max(ann_size - aw).max(rtc_size - cw);
+                        // 先最小化溢出，再平衡本行余量和两段的柱内空白。
+                        let slack = (limit - used).max(0.);
+                        let waste = (used + rest - ruby_size).max(0.);
+                        let tail = (next_width - rest).max(0.);
+                        let score = (over, slack * slack, tail * tail + waste * waste);
+                        if score < best_score {
+                            best_score = score;
+                            best = Some((kb, ka, kc, bw, used));
+                        }
+                    }
+                }
+            }
+            best
+        } else if ruby_size <= available + start_overhang {
             if !pushed {
                 return None;
             }
@@ -799,6 +883,10 @@ impl<'a> LayoutContext<'a> {
             self.dom.effective_lang(elem).as_deref(),
         );
         RubySubLine {
+            independent: run
+                .shaped
+                .iter()
+                .all(|(_, s)| s.glyphs.iter().all(|g| !g.unsafe_to_break)),
             lead,
             breaks: ends.iter().map(|end| opportunities.contains(end)).collect(),
             glyphs: run.shaped.iter().map(|(_, s)| s.glyphs.len()).sum(),

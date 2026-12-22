@@ -2,6 +2,18 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
+    /// 容器禁止软换行时，行内后代仍可用自己的 white-space 恢复换行。
+    pub(super) fn has_wrappable_child(&self, items: &[InlineItem]) -> bool {
+        items.iter().any(|it| self.item_allows_wrap(it))
+    }
+
+    pub(super) fn item_allows_wrap(&self, item: &InlineItem) -> bool {
+        !matches!(
+            self.style(item.owner_elem).white_space,
+            WhiteSpace::Nowrap | WhiteSpace::Pre
+        )
+    }
+
     pub(super) fn resolve_font_metrics(&self, style: &ComputedStyle) -> FontMetrics {
         self.fonts.primary_font(&style.font_family).map_or_else(
             || {
@@ -54,8 +66,8 @@ impl<'a> LayoutContext<'a> {
     ///
     /// - `indent_base`：解析 `text-indent` 百分比的行内尺寸。`text-wrap: balance` 以缩窄后的
     ///   可用宽度断行时（Blink `OverrideAvailableWidth`），缩进仍相对原可用宽度；
-    /// - `probe`：记下贪心断行经过的全部断行机会与溢出行，供打分断行与二分平衡使用
-    ///   （见 `text_wrap.rs`）。
+    /// - `probe`：出版模式只构造全段断点表，返回空行表。归档后端记录贪心断行经过的
+    ///   机会与溢出行，供二分平衡与兼容打分使用（见 `text_wrap.rs`）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_line_breaks_ext(
         &self,
@@ -71,12 +83,7 @@ impl<'a> LayoutContext<'a> {
     ) -> Vec<LineInfo> {
         // `max-content` 查询（可用宽为正无穷且无需记录打分探针）永远不会因超宽软折行，
         // 只在强制换行或注音内显式换行处分行。
-        let has_wrappable_child = items.iter().any(|it| {
-            !matches!(
-                self.style(it.owner_elem).white_space,
-                WhiteSpace::Nowrap | WhiteSpace::Pre
-            )
-        });
+        let has_wrappable_child = self.has_wrappable_child(items);
         // 只有行内子项都不可折行时才跳过软断点分析。
         let no_soft_wrap = matches!(
             container_style.white_space,
@@ -169,29 +176,54 @@ impl<'a> LayoutContext<'a> {
             0..=logical_buf.len(),
             &mut break_bytes,
         );
-        let hyphen_points = if vertical {
+        let hyphen_points = if vertical && !exact {
             BTreeMap::new()
         } else {
             self.hyphenation_opportunities(items, logical_buf, &break_bytes)
         };
+        let shape_data =
+            (!for_min_content && max_inline_size.is_finite() && !(exact && probe.is_some()))
+                .then(|| self.paragraph_shape_data(items, vertical));
+        // 末行检查只查找本强制区间的尾端，不对每个断字点重复扫描整段。
+        let mut ends = Vec::new();
+        if exact
+            && !for_min_content
+            && probe.is_none()
+            && container_style.hyphenate.limit_last == crate::style::HyphenateLimitLast::Always
+        {
+            for (i, item) in items.iter().enumerate() {
+                if item.is_forced_break() {
+                    ends.push((i, i));
+                } else if item.ends_line_in_ruby() {
+                    ends.push((i, i + 1));
+                }
+            }
+        }
         // 检查 CSS Text 4 `hyphenate-limit-lines` 与 `hyphenate-limit-last` 是否允许在 `idx` 后断字。
         let hyphen_allowed = |owner: NodeId,
                               idx: usize,
                               last_word_of_paragraph: bool,
                               consecutive_hyphens: u16,
-                              next_line_avail: f64|
+                              next_line: usize|
          -> bool {
-            let hyph_style = &self.style(owner).hyphenate;
+            // CSS Text 4 §6.3.5 的连续行与末行限制作用于块容器，
+            // 断字符号和断字词典仍取文字所属元素。
+            let hyph_style = if exact {
+                &container_style.hyphenate
+            } else {
+                &self.style(owner).hyphenate
+            };
             if let Some(limit) = hyph_style.limit_lines {
                 if limit == 0 || (!for_min_content && consecutive_hyphens >= limit) {
                     return false;
                 }
             }
-            if !for_min_content && hyph_style.limit_last != crate::style::HyphenateLimitLast::None {
-                if last_word_of_paragraph {
+            if !for_min_content && hyph_style.limit_last == crate::style::HyphenateLimitLast::Always
+            {
+                if !exact && last_word_of_paragraph {
                     return false;
                 }
-                if exact && next_line_avail.is_finite() {
+                if exact && max_inline_size.is_finite() {
                     let mut next_start = idx + 1;
                     while next_start < items.len() && items[next_start].is_space() {
                         next_start += 1;
@@ -199,35 +231,62 @@ impl<'a> LayoutContext<'a> {
                     if next_start >= items.len() {
                         return false;
                     }
-                    let mut para_end = next_start;
-                    while para_end < items.len() {
-                        if items[para_end].is_forced_break() {
-                            break;
-                        }
-                        let ruby_end = items[para_end].ends_line_in_ruby();
-                        para_end += 1;
-                        if ruby_end {
-                            break;
-                        }
-                    }
+                    let para_end = ends
+                        .get(ends.partition_point(|&(i, _)| i < next_start))
+                        .map_or(items.len(), |&(_, end)| end);
                     let tail_end = trim_trailing_spaces(items, next_start, para_end);
                     if next_start >= tail_end {
                         return false;
                     }
-                    let min_char_w = (self.style(owner).font_size * 0.2).max(1.0);
-                    let max_items = ((next_line_avail.max(0.0) / min_char_w).ceil() as usize)
-                        .saturating_add(16);
-                    if tail_end - next_start <= max_items {
-                        let next_trim_start = self.line_start_trim(items, next_start);
-                        let rem_w = self.measure_line_inline_size_at(
-                            &items[next_start..tail_end],
+                    // 后续元素可换字号、字距，不能用断字处的字号推算剩余行数。
+                    let cloned = if vertical {
+                        0.
+                    } else {
+                        self.cloned_start_size(container_id, items, next_start)
+                    };
+                    let origin = if vertical {
+                        0.
+                    } else {
+                        cloned
+                            + self.line_float_offset(
+                                next_line,
+                                max_inline_size,
+                                container_style.direction == Direction::Rtl,
+                            )
+                    };
+                    let avail = (self.line_width_at(next_line, max_inline_size) - cloned).max(0.);
+                    let trim = self.line_start_trim(items, next_start);
+                    let rem_w = shape_data
+                        .as_ref()
+                        .filter(|_| !vertical && !trim)
+                        .and_then(|data| data.safe_width(next_start, tail_end))
+                        .unwrap_or_else(|| {
+                            self.measure_line_inline_size_at(
+                                &items[next_start..tail_end],
+                                vertical,
+                                ParagraphContext::around(items, next_start, tail_end)
+                                    .with_tab_origin(origin),
+                                trim,
+                            )
+                        });
+                    if rem_w <= avail + 1. / 64.
+                        || self.fits_adjusted_end(
+                            items,
+                            container_style,
+                            next_start,
+                            tail_end,
                             vertical,
-                            ParagraphContext::around(items, next_start, tail_end),
-                            next_trim_start,
-                        );
-                        if rem_w <= next_line_avail + (1.0 / 64.0) {
-                            return false;
-                        }
+                            origin,
+                            trim,
+                            rem_w,
+                            avail,
+                            None,
+                            para_end < items.len(),
+                            true,
+                            false,
+                        )
+                    {
+                        return false;
                     }
                 }
             }
@@ -237,15 +296,15 @@ impl<'a> LayoutContext<'a> {
         let hyphen_after = |line_start: usize,
                             idx: usize,
                             consecutive_hyphens: u16,
-                            next_line_avail: f64|
+                            next_line: usize|
          -> Option<NodeId> {
-            if idx + 1 >= items.len() {
+            if idx + 1 >= items.len() || (exact && !self.item_allows_wrap(&items[idx])) {
                 return None;
             }
             if items[idx].is_soft_hyphen() {
                 let owner = items[idx].owner_elem;
                 return (self.style(owner).hyphens != Hyphens::None
-                    && hyphen_allowed(owner, idx, false, consecutive_hyphens, next_line_avail))
+                    && hyphen_allowed(owner, idx, false, consecutive_hyphens, next_line))
                 .then_some(owner);
             }
             let point = hyphen_points.get(&items[idx].buf_end)?;
@@ -258,7 +317,7 @@ impl<'a> LayoutContext<'a> {
                 idx,
                 point.last_word_of_paragraph,
                 consecutive_hyphens,
-                next_line_avail,
+                next_line,
             ) {
                 return None;
             }
@@ -266,7 +325,7 @@ impl<'a> LayoutContext<'a> {
         };
         // Blink `AppendCandidates` 对每个词列出全部断字点，不套用 `ShouldHyphenate` 的段末词规则。
         let hyphen_candidate = |idx: usize| -> Option<NodeId> {
-            if idx + 1 >= items.len() {
+            if idx + 1 >= items.len() || (exact && !self.item_allows_wrap(&items[idx])) {
                 return None;
             }
             if items[idx].is_soft_hyphen() {
@@ -279,11 +338,6 @@ impl<'a> LayoutContext<'a> {
         };
 
         let mut lines: Vec<LineInfo> = Vec::new();
-        let shape_data = if !for_min_content && max_inline_size.is_finite() {
-            Some(self.paragraph_shape_data(items, vertical))
-        } else {
-            None
-        };
         let mut line_start: usize = 0;
         // CSS Text 的原子行内盒边界有独立断行机会；UAX #14 在 U+FFFC 与标点
         // 相邻时会漏掉它们。空行内盒边距的占位项不属于原子对象。
@@ -302,6 +356,9 @@ impl<'a> LayoutContext<'a> {
             })
         };
         let atomic_break = |left: &InlineItem, right: &InlineItem| {
+            if exact && !self.item_allows_wrap(left) && !self.item_allows_wrap(right) {
+                return false;
+            }
             if sticky_images {
                 if let Some(can) = self.sticky_atomic_break(left, right, atomic) {
                     return can;
@@ -311,6 +368,26 @@ impl<'a> LayoutContext<'a> {
                 || (atomic(right) && !glue(left.shaped_text.chars().next_back()))
         };
 
+        // UAX #14 也会在 U+00AD 后给出断点。该位置必须经过断字限制，
+        // 不能在禁止断字时再作为普通断点使用。hyphens:none 的空项不占缓冲区。
+        let ordinary_break =
+            |it: &InlineItem| !exact || !it.is_soft_hyphen() || it.buf_start == it.buf_end;
+        // 出版模式在整段底稿上直接建图。不能只收集贪心路径经过的断点，
+        // 也不能让它的连续断字数、越界快进或行首重切覆盖其他路径的候选。
+        if exact {
+            if let Some(record) = probe.as_deref_mut() {
+                for (idx, pair) in items.windows(2).enumerate() {
+                    let hyphen = hyphen_candidate(idx);
+                    if (ordinary_break(&pair[0]) && break_bytes.contains(&pair[0].buf_end))
+                        || atomic_break(&pair[0], &pair[1])
+                        || hyphen.is_some()
+                    {
+                        record.candidates.insert(idx + 1, hyphen);
+                    }
+                }
+                return Vec::new();
+            }
+        }
         while line_start < items.len() {
             while line_start < items.len() && items[line_start].is_space() {
                 line_start += 1;
@@ -362,12 +439,7 @@ impl<'a> LayoutContext<'a> {
                     .count(),
             )
             .unwrap_or(u16::MAX);
-            // 下一行可用行内宽度（供 `hyphenate-limit-last` 判断余段是否可单行放下）。
-            let next_line_avail = if for_min_content {
-                max_inline_size
-            } else {
-                self.line_width_at(lines.len() + 1, max_inline_size)
-            };
+            let next_line = lines.len() + 1;
             let indent = line_indent(container_style, indent_base, lines.is_empty());
             // 浮动逐行排除区给出的本行宽度（缩进百分比仍相对整个内容宽度）。
             let line_size = if for_min_content {
@@ -405,7 +477,8 @@ impl<'a> LayoutContext<'a> {
             let mut overflowed = false;
             // 行内项 `idx` 之后是否为（未被连字符推迟的）断行机会。
             let soft_break_after = |idx: usize| {
-                break_bytes.contains(&items[idx].buf_end)
+                ordinary_break(&items[idx])
+                    && break_bytes.contains(&items[idx].buf_end)
                     && !(idx == line_start
                         && self.style(items[idx].owner_elem).word_break == WordBreak::BreakAll
                         && container_style.line_break != crate::style::LineBreak::Anywhere
@@ -439,8 +512,7 @@ impl<'a> LayoutContext<'a> {
                     trim_start,
                     |idx| {
                         let next_idx = idx + 1;
-                        let hyphen =
-                            hyphen_after(line_start, idx, consecutive_hyphens, next_line_avail);
+                        let hyphen = hyphen_after(line_start, idx, consecutive_hyphens, next_line);
                         let is_break = next_idx == items.len()
                             || atomic_break(&items[idx], &items[next_idx])
                             || soft_break_after(idx)
@@ -453,7 +525,7 @@ impl<'a> LayoutContext<'a> {
                         for idx in line_start..bo {
                             let next_idx = idx + 1;
                             let hyphen =
-                                hyphen_after(line_start, idx, consecutive_hyphens, next_line_avail);
+                                hyphen_after(line_start, idx, consecutive_hyphens, next_line);
                             let is_break = next_idx == items.len()
                                 || atomic_break(&items[idx], &items[next_idx])
                                 || soft_break_after(idx)
@@ -469,137 +541,91 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             let compute_fit_end = |next_idx: usize, forced: bool| -> usize {
-                let mut fit_end =
-                    hang_trailing_white_space(items, logical_buf, line_start, next_idx);
-                // CSS Text §4.1.3：pre-wrap 软折行时，行尾保留的空格悬挂；
-                // 它们仍然在当前行生成矩形，break-spaces 则必须占用可用宽度。
-                if next_idx < items.len() && !forced {
-                    while fit_end > line_start {
-                        let tail = &items[fit_end - 1];
-                        if tail.shaped_text != " "
-                            || self.style(tail.owner_elem).white_space != WhiteSpace::PreWrap
-                        {
-                            break;
-                        }
-                        fit_end -= 1;
-                    }
-                }
-                fit_end
+                self.candidate_fit_end(items, logical_buf, line_start, next_idx, forced)
             };
-            let evaluate_candidate = |next_idx: usize,
-                                      forced: bool,
-                                      hyphen: Option<NodeId>|
-             -> bool {
-                let fit_end = compute_fit_end(next_idx, forced);
-                let mut w = self.measure_line_inline_size_at(
-                    &items[line_start..fit_end],
-                    vertical,
-                    ParagraphContext::around(items, line_start, fit_end)
-                        .with_tab_origin(tab_origin),
-                    trim_start,
-                );
-                if let Some(owner) = hyphen {
-                    w += self.hyphen_advance(owner);
-                }
-                let mut candidate_fits = fits(w);
-                // 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行尾重整形校验：
-                // 断点落在同一文本节点内部且后一项带 `unsafe_to_break` 时，回退到前一个安全点，
-                // 检查 `safe_width(LayoutUnit) + reshaped_tail(f32) <= available_space`。
-                if candidate_fits
-                    && !vertical
-                    && !forced
-                    && hyphen.is_none()
-                    && fit_end == next_idx
-                    && next_idx < items.len()
-                    && !items[fit_end - 1].is_space()
-                    && same_text_node(&items[fit_end - 1], &items[fit_end])
-                {
-                    if let Some(shape_data) = shape_data.as_ref() {
-                        let safe = &shape_data.safe_before;
-                        if !safe[fit_end] {
-                            let mut last_safe = fit_end;
-                            while last_safe > line_start && !safe[last_safe] {
-                                last_safe -= 1;
-                            }
-                            if last_safe > line_start {
-                                let safe_width = self.measure_line_inline_size_at(
-                                    &items[line_start..last_safe],
-                                    false,
-                                    ParagraphContext {
-                                        before: &items[..line_start],
-                                        after: &items[last_safe..],
-                                        tab_origin,
-                                    },
-                                    trim_start,
-                                );
-                                let tail_width = self.measure_unsnapped_text_slice(
-                                    &items[last_safe..fit_end],
-                                    ParagraphContext {
-                                        before: &items[..last_safe],
-                                        after: &[],
-                                        tab_origin: 0.0,
-                                    },
-                                    false,
-                                );
-                                let tail_edges: f64 = items[last_safe..fit_end]
-                                    .iter()
-                                    .flat_map(|it| it.edges.iter())
-                                    .map(|e| e.advance)
-                                    .sum();
-                                let available_space = max_inline_size + (1.0 / 64.0) - tail_edges;
-                                candidate_fits =
-                                    tail_width <= (available_space - safe_width) as f32;
-                            }
-                        }
+            let evaluate_candidate =
+                |next_idx: usize, forced: bool, hyphen: Option<NodeId>| -> bool {
+                    let fit_end = compute_fit_end(next_idx, forced);
+                    let mut w = self.measure_line_inline_size_at(
+                        &items[line_start..fit_end],
+                        vertical,
+                        ParagraphContext::around(items, line_start, fit_end)
+                            .with_tab_origin(tab_origin),
+                        trim_start,
+                    );
+                    if let Some(owner) = hyphen {
+                        w += self.hyphen_advance(owner);
                     }
-                }
-                // JLREQ §3.8.2 ぶら下がり / CSS Text 4 §9.2 `hanging-punctuation: allow-end | force-end`：
-                // `Exact` 模式下，行末单个可见句读（`force-end` 含闭标点）扣除后若前缀放得下，
-                // 允许该标点悬挂于本行行尾外缘（总宽不超过可用宽 + 1em）。
-                if !candidate_fits
-                    && exact
-                    && !for_min_content
-                    && (container_style.hanging_punctuation.allow_end
-                        || container_style.hanging_punctuation.force_end)
-                    && !forced
-                    && hyphen.is_none()
-                    && fit_end > line_start
-                {
-                    let last = &items[fit_end - 1];
-                    if last.is_plain_text() && !last.is_space() && !last.is_soft_hyphen() {
-                        if let Some(ch) = last.shaped_text.chars().next() {
-                            let hangable = crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
-                                || (container_style.hanging_punctuation.force_end
-                                    && crate::text::cjk_spacing::is_hanging_close_punct(ch));
-                            let font_size = self.style(last.owner_elem).font_size;
-                            if hangable && w <= max_inline_size + font_size + (1.0 / 64.0) {
-                                let w_without_hang = self.measure_line_inline_size_at(
-                                    &items[line_start..fit_end - 1],
-                                    vertical,
-                                    ParagraphContext::around(items, line_start, fit_end - 1)
-                                        .with_tab_origin(tab_origin),
-                                    trim_start,
-                                );
-                                if fits(w_without_hang) {
-                                    candidate_fits = true;
+                    let mut candidate_fits = fits(w);
+                    // 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行尾重整形校验：
+                    // 断点落在同一文本节点内部且后一项带 `unsafe_to_break` 时，回退到前一个安全点，
+                    // 检查 `safe_width(LayoutUnit) + reshaped_tail(f32) <= available_space`。
+                    if candidate_fits
+                        && !vertical
+                        && !forced
+                        && hyphen.is_none()
+                        && fit_end == next_idx
+                        && next_idx < items.len()
+                        && !items[fit_end - 1].is_space()
+                        && same_text_node(&items[fit_end - 1], &items[fit_end])
+                    {
+                        if let Some(shape_data) = shape_data.as_ref() {
+                            let safe = &shape_data.safe_before;
+                            if !safe[fit_end] {
+                                let mut last_safe = fit_end;
+                                while last_safe > line_start && !safe[last_safe] {
+                                    last_safe -= 1;
+                                }
+                                if last_safe > line_start {
+                                    let safe_width = self.measure_line_inline_size_at(
+                                        &items[line_start..last_safe],
+                                        false,
+                                        ParagraphContext {
+                                            before: &items[..line_start],
+                                            after: &items[last_safe..],
+                                            tab_origin,
+                                        },
+                                        trim_start,
+                                    );
+                                    let tail_width = self.measure_unsnapped_text_slice(
+                                        &items[last_safe..fit_end],
+                                        ParagraphContext {
+                                            before: &items[..last_safe],
+                                            after: &[],
+                                            tab_origin: 0.0,
+                                        },
+                                        false,
+                                    );
+                                    let tail_edges: f64 = items[last_safe..fit_end]
+                                        .iter()
+                                        .flat_map(|it| it.edges.iter())
+                                        .map(|e| e.advance)
+                                        .sum();
+                                    let available_space =
+                                        max_inline_size + (1.0 / 64.0) - tail_edges;
+                                    candidate_fits =
+                                        tail_width <= (available_space - safe_width) as f32;
                                 }
                             }
                         }
                     }
-                }
-                candidate_fits
-                    || (!for_min_content
-                        && hyphen.is_none()
-                        && self.end_trim(
-                            &items[line_start..fit_end],
-                            ParagraphContext::around(items, line_start, fit_end)
-                                .with_tab_origin(tab_origin),
-                            Some(w),
-                            max_inline_size,
+                    candidate_fits
+                        || self.fits_adjusted_end(
+                            items,
+                            container_style,
+                            line_start,
+                            fit_end,
                             vertical,
+                            tab_origin,
                             trim_start,
-                        ))
-            };
+                            w,
+                            max_inline_size,
+                            hyphen,
+                            forced,
+                            exact,
+                            for_min_content,
+                        )
+                };
             // O(L) 快进：基于整段一次整形得到的前缀和，跳过远低于可用行宽的前缀断点，
             // 只在逼近行宽边界时做精确整形复核，消除 CJK / 多断点文本上的 O(L²) 重复整形。
             // 存在负间距、制表符或 `line-break: anywhere` 时退回逐点扫描，保证边界条件完全等价。
@@ -631,8 +657,7 @@ impl<'a> LayoutContext<'a> {
                         if forced_after(scan) {
                             break;
                         }
-                        let hyphen =
-                            hyphen_after(line_start, scan, consecutive_hyphens, next_line_avail);
+                        let hyphen = hyphen_after(line_start, scan, consecutive_hyphens, next_line);
                         if hyphen.is_some() {
                             break;
                         }
@@ -711,7 +736,7 @@ impl<'a> LayoutContext<'a> {
             while idx < items.len() {
                 let next_idx = idx + 1;
                 let forced = forced_after(idx);
-                let hyphen = hyphen_after(line_start, idx, consecutive_hyphens, next_line_avail);
+                let hyphen = hyphen_after(line_start, idx, consecutive_hyphens, next_line);
                 // anywhere 可在 SHY 前断行，但已有更早合法断点时，应先把连字符的
                 // 宽度计入当前候选。放不下就退回前一断点，不把零宽 SHY 推到行首。
                 let defer_to_hyphen = best.is_some()
@@ -803,7 +828,7 @@ impl<'a> LayoutContext<'a> {
                                             line_start,
                                             idx,
                                             consecutive_hyphens,
-                                            next_line_avail,
+                                            next_line,
                                         );
                                         (next_idx == items.len()
                                             || items[idx].is_forced_break()
@@ -828,13 +853,26 @@ impl<'a> LayoutContext<'a> {
                         let akshara_bounds = word_has_non_ascii
                             .then(|| crate::akshara::akshara_boundaries(logical_buf));
                         let inside_akshara = |idx: usize| -> bool {
+                            if exact
+                                && (!self.item_allows_wrap(&items[idx - 1])
+                                    || !self.item_allows_wrap(&items[idx])
+                                    || self.joins_japanese_digits(items, idx))
+                            {
+                                return true;
+                            }
                             let Some(bounds) = akshara_bounds.as_deref() else {
                                 return false;
                             };
                             let pos = items[idx].buf_start;
                             pos > 0
                                 && pos < logical_buf.len()
-                                && bounds.binary_search(&pos).is_err()
+                                && (bounds.binary_search(&pos).is_err()
+                                    || crate::text::protected_script_boundary(
+                                        logical_buf,
+                                        pos,
+                                        container_style.line_break
+                                            == crate::style::LineBreak::Loose,
+                                    ))
                         };
                         let mut fit_end = line_start + 1;
                         while fit_end < legal_end && inside_akshara(fit_end) {
@@ -879,8 +917,111 @@ impl<'a> LayoutContext<'a> {
         lines
     }
 
+    pub(super) fn candidate_fit_end(
+        &self,
+        items: &[InlineItem],
+        logical_buf: &str,
+        line_start: usize,
+        next_idx: usize,
+        forced: bool,
+    ) -> usize {
+        let mut fit_end = hang_trailing_white_space(items, logical_buf, line_start, next_idx);
+        // CSS Text §4.1.3：pre-wrap 软折行时，行尾保留的空格悬挂；
+        // 它们仍然在当前行生成矩形，break-spaces 则必须占用可用宽度。
+        if next_idx < items.len() && !forced {
+            while fit_end > line_start {
+                let tail = &items[fit_end - 1];
+                if tail.shaped_text != " "
+                    || self.style(tail.owner_elem).white_space != WhiteSpace::PreWrap
+                {
+                    break;
+                }
+                fit_end -= 1;
+            }
+        }
+        fit_end
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fits_adjusted_end(
+        &self,
+        items: &[InlineItem],
+        container_style: &ComputedStyle,
+        line_start: usize,
+        fit_end: usize,
+        vertical: bool,
+        tab_origin: f64,
+        trim_start: bool,
+        w: f64,
+        max_inline_size: f64,
+        hyphen: Option<NodeId>,
+        forced: bool,
+        exact: bool,
+        for_min_content: bool,
+    ) -> bool {
+        // JLREQ §3.8.2 ぶら下がり / CSS Text 4 §9.2 `hanging-punctuation: allow-end | force-end`：
+        // `Exact` 模式下，行末单个可见句读（`force-end` 含闭标点）扣除后若前缀放得下，
+        // 允许该标点悬挂于本行行尾外缘（总宽不超过可用宽 + 1em）。
+        if exact
+            && !for_min_content
+            && (container_style.hanging_punctuation.allow_end
+                || container_style.hanging_punctuation.force_end)
+            && !forced
+            && hyphen.is_none()
+            && fit_end > line_start
+        {
+            let last = &items[fit_end - 1];
+            if last.is_plain_text() && !last.is_space() && !last.is_soft_hyphen() {
+                if let Some(ch) = last.shaped_text.chars().next() {
+                    let hangable = crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                        || (container_style.hanging_punctuation.force_end
+                            && crate::text::cjk_spacing::is_hanging_close_punct(ch));
+                    let font_size = self.style(last.owner_elem).font_size;
+                    if hangable && w <= max_inline_size + font_size + (1.0 / 64.0) {
+                        let w_without_hang = self.measure_line_inline_size_at(
+                            &items[line_start..fit_end - 1],
+                            vertical,
+                            ParagraphContext::around(items, line_start, fit_end - 1)
+                                .with_tab_origin(tab_origin),
+                            trim_start,
+                        );
+                        if w_without_hang <= max_inline_size + 1. / 64. {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if exact
+            && !for_min_content
+            && self
+                .compression_plan(
+                    &items[line_start..fit_end],
+                    container_style,
+                    w - max_inline_size,
+                )
+                .is_some()
+        {
+            return true;
+        }
+        !for_min_content
+            && hyphen.is_none()
+            && self.end_trim(
+                &items[line_start..fit_end],
+                ParagraphContext::around(items, line_start, fit_end).with_tab_origin(tab_origin),
+                Some(w),
+                max_inline_size,
+                vertical,
+                trim_start,
+            )
+    }
+
     /// 整段不折行时的字符位置、安全断行表与前缀行进和（对齐 Blink `ShapeResult::ComputePositionData`）。
-    fn paragraph_shape_data(&self, items: &[InlineItem], vertical: bool) -> ParagraphShapeData {
+    pub(super) fn paragraph_shape_data(
+        &self,
+        items: &[InlineItem],
+        vertical: bool,
+    ) -> ParagraphShapeData {
         let mut safe_before = vec![true; items.len()];
         let mut autospace_after = vec![0.0_f64; items.len()];
         let mut item_adv = vec![0.0_f64; items.len()];
@@ -1293,7 +1434,7 @@ impl<'a> LayoutContext<'a> {
 }
 
 /// 整段不折行时的字符位置、安全断行表与前缀行进和（对齐 Blink `ShapeResult::ComputePositionData`）。
-struct ParagraphShapeData {
+pub(super) struct ParagraphShapeData {
     /// 每一行内项起点处是否可安全断行（`ShapeResultCharacterData::safe_to_break_before`）。
     safe_before: Vec<bool>,
     /// 每一行内项后方因 `text-autospace` 附加的行内间距（`HasAutoSpacingAfter`）。
@@ -1317,6 +1458,24 @@ struct ParagraphShapeData {
 }
 
 impl ParagraphShapeData {
+    /// 同一文本元素内的安全边界可复用一次整形的前进量，行尾不继承下一字的自动间距。
+    pub(super) fn safe_width(&self, start: usize, end: usize) -> Option<f64> {
+        if start == end {
+            return Some(0.);
+        }
+        if self.has_tab
+            || self.has_rtl_or_complex
+            || !self.safe_before[start]
+            || !self.safe_before.get(end).copied().unwrap_or(true)
+            || self.owner_change_prefix[end] != self.owner_change_prefix[start + 1]
+        {
+            return None;
+        }
+        Some(ceil_layout_unit(
+            self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1],
+        ))
+    }
+
     fn run_containing(&self, item_idx: usize) -> Option<&TextNodePositions> {
         let idx = self.runs.partition_point(|r| r.range.end <= item_idx);
         let run = self.runs.get(idx)?;
@@ -1479,6 +1638,31 @@ impl<'a> LayoutContext<'a> {
         floor.max(line_start)
     }
 
+    /// 行内语种可覆盖容器语种。普通与应急断点都不能割开日文连数字。
+    pub(super) fn joins_japanese_digits(&self, items: &[InlineItem], at: usize) -> bool {
+        let left = &items[at - 1];
+        if !left.is_plain_text()
+            || !items[at].is_plain_text()
+            || !crate::text::numeric_boundary(
+                items[..at]
+                    .iter()
+                    .rev()
+                    .map_while(|it| it.shaped_text.chars().next_back()),
+                items[at..]
+                    .iter()
+                    .map_while(|it| it.shaped_text.chars().next()),
+            )
+        {
+            return false;
+        }
+        let st = self.style(left.owner_elem);
+        crate::text::keep_japanese_digits(
+            self.dom.effective_lang(left.owner_elem).as_deref(),
+            st.line_break,
+            st.word_break,
+        )
+    }
+
     /// 按各行内元素的样式过滤整段断点底稿，结果写入 `out` 在 `span` 内的部分。
     ///
     /// `drafts` 是各 word-break 取值的整段断点（容器取值排第一）。断点只按其左侧元素的样式
@@ -1518,29 +1702,23 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        let has_wrappable_child = items.iter().any(|item| {
-            !matches!(
-                self.style(item.owner_elem).white_space,
-                WhiteSpace::Nowrap | WhiteSpace::Pre
-            )
-        });
         if matches!(
             container_style.white_space,
             WhiteSpace::Nowrap | WhiteSpace::Pre
-        ) && !has_wrappable_child
+        ) && !self.has_wrappable_child(items)
         {
             return;
         }
-        for pair in items[first..(end + 1).min(items.len())].windows(2) {
+        for (offset, pair) in items[first..(end + 1).min(items.len())]
+            .windows(2)
+            .enumerate()
+        {
             if pair[0].buf_end < lo || pair[0].buf_end > hi {
                 continue;
             }
-            if pair.iter().all(|item| {
-                matches!(
-                    self.style(item.owner_elem).white_space,
-                    WhiteSpace::Nowrap | WhiteSpace::Pre
-                )
-            }) {
+            if self.joins_japanese_digits(items, first + offset + 1)
+                || !self.has_wrappable_child(pair)
+            {
                 out.remove(&pair[0].buf_end);
             }
         }
@@ -1670,6 +1848,27 @@ impl<'a> LayoutContext<'a> {
             }
         }
         linear
+    }
+
+    pub(super) fn record_hyphen_ends(&mut self, container: NodeId, lines: &[LineInfo]) {
+        self.tracks.hyphen_ends.remove(&container);
+        for (idx, line) in lines.iter().enumerate() {
+            if let Some(owner) = line.hyphen_owner {
+                let block = crate::glyph_metrics::backend()
+                    == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+                let limit = self
+                    .style(if block { container } else { owner })
+                    .hyphenate
+                    .limit_last;
+                if limit != crate::style::HyphenateLimitLast::None {
+                    self.tracks
+                        .hyphen_ends
+                        .entry(container)
+                        .or_default()
+                        .insert(idx + 1, limit);
+                }
+            }
+        }
     }
 
     /// 行尾连字符的行进宽度。

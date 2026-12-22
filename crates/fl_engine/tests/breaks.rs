@@ -435,3 +435,25 @@ fn japanese_unsafe_end_reshape_and_autospace_preserve_blink_line_breaks() {
     assert_eq!(clusters[16].rects[0].y, clusters[23].rects[0].y);
     assert!(clusters[24].rects[0].y > clusters[23].rects[0].y);
 }
+
+#[test]
+fn japanese_numeric_runs_stay_together_without_a_forced_character_break_policy() {
+    for text in ["１２３４", "１2３4", "1234", "１，２３４．５６", "1,234.56"] {
+        for style in [LineBreak::Auto, LineBreak::Normal, LineBreak::Strict] {
+            let breaks =
+                line_break_opportunities_for_lang(text, style, WordBreak::Normal, Some("ja-JP"));
+            assert_eq!(
+                breaks.into_iter().collect::<Vec<_>>(),
+                [text.len()],
+                "{style:?} {text}"
+            );
+        }
+        let any = line_break_opportunities_for_lang(
+            text,
+            LineBreak::Anywhere,
+            WordBreak::Normal,
+            Some("ja"),
+        );
+        assert_eq!(any.len(), text.chars().count());
+    }
+}

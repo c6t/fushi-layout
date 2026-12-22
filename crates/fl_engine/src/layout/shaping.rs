@@ -718,6 +718,38 @@ impl<'a> LayoutContext<'a> {
         out
     }
 
+    /// 台湾横排注音也可采用直立字间专列，显式 over/under 保持普通上下轨道。
+    pub(super) fn inter_character_width(
+        &self,
+        base: &[InlineItem],
+        ann_id: Option<NodeId>,
+        ann: &[InlineItem],
+    ) -> Option<f64> {
+        let id = ann_id?;
+        let st = self.style(id);
+        if st.writing_mode.is_vertical()
+            || !st.ruby_inter_character.unwrap_or_else(|| {
+                self.dom.effective_lang(id).is_some_and(|lang| {
+                    let lang = lang.to_ascii_lowercase();
+                    lang == "zh-tw" || lang.starts_with("zh-tw-") || lang.starts_with("zh-hant")
+                })
+            })
+        {
+            return None;
+        }
+        let syl = parse_vertical_bopomofo(base, visible_ruby_text(ann))?;
+        let width = self.resolve_font_metrics(st).line_height_normal;
+        Some(
+            crate::ruby::layout_bopomofo_vertical(
+                &syl,
+                self.style(base[0].owner_elem).font_size,
+                st.font_size,
+                width,
+            )
+            .total_width,
+        )
+    }
+
     /// 测量 `line_items[idx]` 对应的 `RubyColumn` 的基文/注音宽度、space-around 分配与探出量。
     ///
     /// `following` 是本行之后的段落内容（含行尾被裁掉的空格）。Blink 处理 ruby 柱之后的
@@ -782,7 +814,14 @@ impl<'a> LayoutContext<'a> {
         let bopomofo_rtc = vertical
             .then(|| parse_vertical_bopomofo(base_items, rtc_items))
             .flatten();
-        let rt_nat = if let Some(syl) = &bopomofo_rt {
+        let side_width = if vertical {
+            None
+        } else {
+            self.inter_character_width(base_items, *rt_elem, rt_items)
+        };
+        let rt_nat = if side_width.is_some() {
+            0.
+        } else if let Some(syl) = &bopomofo_rt {
             let rt_w = rt_elem
                 .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
                 .unwrap_or(rt_fs);
@@ -915,7 +954,8 @@ impl<'a> LayoutContext<'a> {
         } else {
             ceil_layout_unit(base.advances.iter().sum()).min(col_size)
         };
-        let measured_col_size = if (rt_items.is_empty() && rtc_items.is_empty())
+        let measured_col_size = if side_width.is_some()
+            || (rt_items.is_empty() && rtc_items.is_empty())
             || rt_extent > 0.0
             || rtc_extent > 0.0
             || bopomofo_rt.is_some()
@@ -933,7 +973,8 @@ impl<'a> LayoutContext<'a> {
             col_size: measured_col_size,
             start_overhang,
             end_overhang,
-            advance: (base_width - start_overhang - end_overhang).max(0.0),
+            advance: (base_width - start_overhang - end_overhang).max(0.0)
+                + side_width.unwrap_or_default(),
             base,
             rt,
             rtc,

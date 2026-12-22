@@ -190,3 +190,19 @@ fn transformed_multiline_link_uses_projected_fragment_bounds() {
         }
     }
 }
+
+#[test]
+fn split_akshara_has_no_interior_selection_or_search_endpoint() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut s = Session::default();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>p{font:32px var(--fl-font-devanagari)}</style><p>क्<span>ष</span>त</p>"#;
+    let v = s.load(html, &root, View::default()).unwrap();
+    let text = &s.snapshot(v).unwrap().text.body;
+    assert_eq!(text.value, "क्षत");
+    assert_eq!(text.find_ranges("क्ष"), vec![0..3]);
+    assert!(text.find_ranges("ष").is_empty());
+    assert!(text.rects(0..2).is_none());
+    assert!(text.position(2).is_none());
+    assert!(text.position(3).is_some());
+    assert!(!text.rects(0..3).unwrap().is_empty());
+}

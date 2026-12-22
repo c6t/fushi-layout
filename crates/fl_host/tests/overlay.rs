@@ -214,6 +214,31 @@ fn arabic_cursive_and_devanagari_akshara_overlays_preserve_shaping_and_slice_lig
     assert_eq!(lam_alef_hamza[0].len(), 2);
     let la_hamza_first = lam_alef_hamza[0].start..(lam_alef_hamza[0].start + 1);
     let la_hamza_second = (lam_alef_hamza[0].start + 1)..lam_alef_hamza[0].end;
+    let ink = session
+        .ink_highlighted_frame(
+            version,
+            &[Highlight {
+                track: Track::Body,
+                ranges: vec![la_hamza_first.clone()],
+                color: [12, 34, 56, 220],
+            }],
+        )
+        .unwrap();
+    let extra = &ink.commands[base_frame.commands.len()..];
+    assert!(extra.iter().any(|c| matches!(c, Command::PushPath { .. })));
+    assert!(!extra.iter().any(|c| matches!(c, Command::Box { .. })));
+    assert!(extra.iter().any(|c| matches!(
+        c,
+        Command::GlyphRun {
+            color: [12, 34, 56, _],
+            ..
+        }
+    )));
+    let ids = glyph_ids(&base_frame);
+    assert_eq!(glyph_ids(&ink), [ids.as_slice(), ids.as_slice()].concat());
+    let painted = fl_engine::rasterize(&ink, &snapshot.fonts).unwrap();
+    let before = fl_engine::rasterize(&base_frame, &snapshot.fonts).unwrap();
+    assert_ne!(painted.data(), before.data());
 
     let lam_alef = body.find_ranges("لا");
     assert_eq!(lam_alef.len(), 1);

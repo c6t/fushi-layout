@@ -213,7 +213,7 @@ Rust 端 `View.default_lang: Option<String>` 与协议 1 JSON `view.default_lang
 
 ### 宿主多语种排版增强开关与层叠退回规则
 
-Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-engine` 统一支持四项可选的多语种排版增强开关（均默认为关闭/`None`，零开销且向后兼容）：
+Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-engine` 支持以下四项排版设置。缺省时不注入相应的宿主规则，正文可以使用引擎的语种默认值。
 
 | Rust `View` / 协议 1 JSON | Flutter `FlSettings` | `fl-engine` CLI | 注入的零特指度矩阵规则 |
 |---|---|---|---|
@@ -222,6 +222,8 @@ Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-e
 | `harmonize_fonts: bool` | `harmonizeFonts` | `--harmonize-fonts` | `:where(:root) { -fl-font-harmonize: auto; }` |
 | `punctuation_style: Option<String>` | `punctuationStyle` | `--punctuation-style <normal\|kaiming\|fullwidth>` | `:where(:root) { -fl-punctuation-style: <mode>; }` |
 
+- 协议 1 的 `hanging_punctuation` 缺省或为 null 时，中日韩正文按语言自动启用 `allow-end`。true 启用表中规则，false 在根元素上注入 `none`。Rust 的 `View` 新增 `suppress_hanging_punctuation` 表示显式关闭，两项均为 true 时启用优先。使用完整结构体字面量的调用方请补上新字段或使用 `..View::default()`。
+- Flutter 的 `FlSettings(hangingPunctuation: false)` 会明确发送 false。`copyWith(hangingPunctuation: null)` 恢复按语种选择。兼容原有的布尔读取接口，getter 表示是否强制启用。
 - **默认尊重作者显式 CSS 退回**：上述规则全部以零特指度 `:where(...)` 注入到位于所有作者 `@layer` 与未分层样式表之前的最低优先级宿主矩阵级联层（`fl-matrix`）中。页面作者在 `<style>`、外链样式表、作者 `@layer` 或行内 `style="..."` 中显式声明的任何属性（例如 `p { hanging-punctuation: none; }`、`body { line-grid: match-parent; }` 或 `:root { -fl-punctuation-style: fullwidth; }`）都将按标准 CSS 层叠优先级无条件覆盖宿主默认值。
 - **输入白名单校验**：协议 1 的 `view.punctuation_style` 去除首尾空白后仅接受 `"normal"`、`"kaiming"`、`"fullwidth"`（大小写不敏感归一为小写），空串、纯空白与省略/null 均归一为 `None`；含控制字符或其他任意字符串一律返回 `Error::InvalidView`，杜绝任何 CSS 注入风险。
 - **会话一致性与跨层闭环**：`Session` 的连续视图、原生分页（`native_page` / `Deck`）与交互脚本同步排版（`EngineLayout`）均同步注入 `default_lang` 与 `host_matrix_css`；经 `reflow` 切换任意开关时自动递增修订号并触发重排，`fl_ffi` C ABI 端到端透传上述字段并对非法输入精确返回 `InvalidView`（`18`）。Flutter `FlSettings` 提供全字段 `copyWith`（省略可空字段 `defaultLang` / `punctuationStyle` 保留原值，显式传 `null` 清空）与 11 字段值相等比较（`operator ==` / `hashCode`，按序比对 `pointers`），`FlSpineReader` 据此在值相等的新实例间复用会话并在任意排版开关变化时精确重建重排；`FlSettings.toJson()` 仅在字段非默认/非空时才序列化对应 JSON 键，未开启时消息报文保持不变。
@@ -257,6 +259,8 @@ pointer-events:none 与不可见的盒不进入命中区域。仍逐个检查后
 用户点选高亮遵循 user-select 和 -webkit-user-select。none 禁止点选该文本并从跨越它的高亮中排除相应片段，显式 text 或 auto 可恢复。all 将同组的连续字素作为整体。分开的高亮片段仍算一次点选。链接操作、全文查找、朗读、显式范围高亮和 DOM 偏移不依赖这项选择策略。本机对照见 [CSS 缺口](css-gaps.md)。
 
 ### 阿拉伯语连写与婆罗米系 Akshara 无损覆盖层高亮
+
+Rust 宿主可调用 `Session::ink_highlighted_frame(version, layers)` 获取墨迹着色帧。每层使用原字素几何组成裁剪路径，在原有变换和裁剪下重放已有字形与描边。重叠选区使用非零绕数合并。该方法不改动快照，也不重新整形。矩形背景高亮仍使用下列接口。
 
 `Session::overlay_commands` 与 `Session::highlighted_frame` 直接读取完整整形后生成的字素簇几何矩形并在正文帧之上追加独立高亮图层（`Command::Push` / `Command::Box` / `Command::Pop`），无需改写或拆分 DOM：
 

@@ -81,6 +81,120 @@ impl Session {
         Ok(commands)
     }
 
+    /// 仅给已整形的墨迹着色。保留字体、字形和变换，按视口中的选区路径裁剪；
+    /// 同一层重叠的范围只合成一次。正文帧及其背景、图像、阴影均不重排。
+    pub fn ink_highlighted_frame(
+        &self,
+        version: Version,
+        layers: &[Highlight],
+    ) -> Result<Frame, Error> {
+        use fl_engine::frame::{FillRule, PathVerb};
+        let snapshot = self.snapshot(version)?;
+        let mut frame = snapshot.frame.clone();
+        for layer in layers {
+            let text = match layer.track {
+                Track::Body => &snapshot.text.body,
+                Track::Ruby => &snapshot.text.ruby,
+            };
+            let mut path = Vec::new();
+            for range in &layer.ranges {
+                for r in text.rects(range.clone()).ok_or(Error::InvalidRange)? {
+                    if r.width <= 0. || r.height <= 0. {
+                        continue;
+                    }
+                    path.extend([
+                        PathVerb::Move { to: [r.x, r.y] },
+                        PathVerb::Line {
+                            to: [r.x + r.width, r.y],
+                        },
+                        PathVerb::Line {
+                            to: [r.x + r.width, r.y + r.height],
+                        },
+                        PathVerb::Line {
+                            to: [r.x, r.y + r.height],
+                        },
+                        PathVerb::Close,
+                    ]);
+                }
+            }
+            let [r, g, b, a] = layer.color;
+            if path.is_empty() || a == 0 {
+                continue;
+            }
+            let out = &mut frame.commands;
+            out.push(Command::Push {
+                opacity: f64::from(a) / 255.,
+                clip: None,
+                fold: false,
+                transformed: false,
+            });
+            out.push(Command::PushPath {
+                fill_rule: FillRule::Nonzero,
+                path,
+                antialias: true,
+            });
+            // 空分组直接剔除，不能重播背景滤镜或投影。
+            let mut stack = Vec::new();
+            for command in &snapshot.frame.commands {
+                match command {
+                    Command::Push { .. }
+                    | Command::PushPath { .. }
+                    | Command::PushOutside { .. }
+                    | Command::PushTransform { .. }
+                    | Command::PushShadow { .. }
+                    | Command::PushEffect { .. } => {
+                        stack.push(out.len());
+                        let push = match command {
+                            Command::PushShadow { .. } => Command::Push {
+                                opacity: 1.,
+                                clip: None,
+                                fold: false,
+                                transformed: false,
+                            },
+                            Command::PushEffect { opacity, clip, .. }
+                            | Command::Push { opacity, clip, .. } => Command::Push {
+                                opacity: *opacity,
+                                clip: clip.clone(),
+                                fold: false,
+                                transformed: matches!(
+                                    command,
+                                    Command::Push {
+                                        transformed: true,
+                                        ..
+                                    }
+                                ),
+                            },
+                            _ => command.clone(),
+                        };
+                        out.push(push);
+                    }
+                    Command::Pop => {
+                        if let Some(start) = stack.pop() {
+                            if out.len() == start + 1 {
+                                out.truncate(start);
+                            } else {
+                                out.push(Command::Pop);
+                            }
+                        }
+                    }
+                    Command::GlyphRun { .. } | Command::GlyphStroke { .. } => {
+                        let mut ink = command.clone();
+                        if let Command::GlyphRun { color, source, .. }
+                        | Command::GlyphStroke { color, source, .. } = &mut ink
+                        {
+                            *color = [r, g, b, color[3]];
+                            *source = None;
+                        }
+                        out.push(ink);
+                    }
+                    _ => {}
+                }
+            }
+            out.extend([Command::Pop, Command::Pop]);
+        }
+        Ok(frame)
+    }
+
     /// 对仅支持整帧的宿主，在副本上追加高亮。移除所有高亮即可还原原始帧。
     pub fn highlighted_frame(
         &self,

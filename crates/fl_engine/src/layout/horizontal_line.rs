@@ -1,7 +1,136 @@
 //! 横排行的字形定位与祖先片段。
 use super::*;
 
+enum PieceKind {
+    Text {
+        owner: NodeId,
+        font_family: String,
+        font_size: f64,
+        font_weight: u16,
+        color: [u8; 4],
+        glyphs: Vec<(PositionedGlyph, char)>,
+        /// 与 `glyphs` 同序：每个字形所属的 `line_items` 下标（两端对齐按项分配间距）。
+        glyph_items: Vec<usize>,
+        /// 与 `glyphs` 一一对应：合成小型大写字形的绘制字号（`None` 用 `font_size`）。
+        glyph_sizes: Vec<Option<f64>>,
+        /// 每个字形的 HarfBuzz cluster（`sub.text` 内的字节偏移），供行内截断按簇处理。
+        clusters: Vec<usize>,
+    },
+    Atomic(NodeId, usize),
+    /// 换行项在 `line_items` 中的下标。
+    Break(usize),
+    ListMarker,
+}
+struct PlacedVisualPiece {
+    kind: PieceKind,
+    edges: [f64; 2],
+    /// 本段内按视觉从左到右排列的 `(line_item_idx, advance_width)`。
+    cluster_advances: Vec<(usize, f64)>,
+    total_advance: f64,
+}
+
+struct PreparedLine {
+    relocated: Option<Vec<InlineItem>>,
+    pieces: Vec<(bool, bool, PlacedVisualPiece)>,
+    hyphen: Option<(NodeId, Vec<crate::text::ShapedRun>)>,
+    has_rtl: bool,
+    hung: f64,
+    effective_align: TextAlign,
+    start_x: f64,
+    total_justify_extra: f64,
+    justify_space: Vec<(f64, f64)>,
+    kashida_before: Vec<f64>,
+}
+
 impl<'a> LayoutContext<'a> {
+    /// 普通行与含注音行共用悬挂判定和可扩展正文范围，避免柱外标点改变对齐宽度。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn horizontal_hanging(
+        &self,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+        line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        origin_x: f64,
+        max_width: f64,
+        line_width: f64,
+        is_last_line: bool,
+        has_hyphen: bool,
+        item_advance: impl Fn(usize) -> f64,
+    ) -> (f64, f64, usize, usize) {
+        let hang = container_style.hanging_punctuation;
+        let is_para_start = para
+            .before
+            .iter()
+            .rev()
+            .find(|it| !it.is_space())
+            .is_none_or(InlineItem::is_forced_break);
+        let is_para_end =
+            is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
+        let (hang_start_clear, hang_end_clear) = self.active_hang_clearance.unwrap_or_else(|| {
+            self.compute_hang_clearance(container_id, origin_x, max_width, false)
+        });
+        let mut hang_first = 0.0_f64;
+        let mut hang_first_idx: Option<usize> = None;
+        if hang.first && is_para_start {
+            if let Some(first) = line_items.first() {
+                if first.is_plain_text()
+                    && first
+                        .shaped_text
+                        .chars()
+                        .next()
+                        .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
+                {
+                    let adv = item_advance(0);
+                    if adv > 0.0 && adv <= hang_start_clear + 0.5 {
+                        hang_first = adv;
+                        hang_first_idx = Some(0);
+                    }
+                }
+            }
+        }
+        let mut hang_end = 0.0_f64;
+        let mut hang_end_idx: Option<usize> = None;
+        if (hang.last || hang.force_end || hang.allow_end) && !has_hyphen {
+            if let Some(last_li) = line_items
+                .iter()
+                .rposition(|it| !it.is_forced_break())
+                .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
+            {
+                if let Some(ch) = line_items[last_li].shaped_text.chars().next() {
+                    let width_without_first = (line_width - hang_first).max(0.0);
+                    let should_hang = if is_para_end
+                        && hang.last
+                        && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                            || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
+                    {
+                        true
+                    } else if hang.force_end {
+                        crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                            || crate::text::cjk_spacing::is_hanging_close_punct(ch)
+                    } else {
+                        hang.allow_end
+                            && width_without_first > max_width
+                            && crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
+                    };
+                    if should_hang {
+                        let adv = item_advance(last_li);
+                        if adv > 0.0 && adv <= hang_end_clear + 0.5 {
+                            hang_end = adv;
+                            hang_end_idx = Some(last_li);
+                        }
+                    }
+                }
+            }
+        }
+        (
+            hang_first,
+            hang_end,
+            usize::from(hang_first_idx.is_some()),
+            hang_end_idx.unwrap_or(line_items.len()),
+        )
+    }
+
     /// 显式换行在含注音与普通行使用同一个零宽光标盒，随所在行参与碎片化。
     pub(super) fn place_horizontal_break(
         &mut self,
@@ -44,24 +173,20 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
+    /// 候选行与最终绘制共享双向重排、整形、标点悬挂及 Kashida 分配。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn place_single_line(
-        &mut self,
+    fn prepare_horizontal_line(
+        &self,
         line_items: &[InlineItem],
         para: ParagraphContext<'_>,
-        next_item: Option<&InlineItem>,
         container_id: NodeId,
         container_style: &ComputedStyle,
         origin_x: f64,
-        geom: LineGeom,
         max_width: f64,
         is_last_line: bool,
         trim_start: bool,
         hyphen_owner: Option<NodeId>,
-        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
-        line_frags: &mut client_rects::LineFragments,
-    ) -> (f64, f64) {
+    ) -> PreparedLine {
         // 1–2. UAX #9 双向视觉重排：按视觉段（从左到右）列出各段的行内项。
         let order = self.line_visual_runs(line_items, container_id, container_style);
         // 行内盒的 line-left / line-right 盒边挂到该盒在视觉顺序里最左 / 最右的项上。
@@ -73,34 +198,6 @@ impl<'a> LayoutContext<'a> {
         } = order;
 
         // 3. 按视觉段 × 样式/字体分段并整形，得到每个可见项的前进宽度与字形。
-        enum PieceKind {
-            Text {
-                owner: NodeId,
-                font_family: String,
-                font_size: f64,
-                font_weight: u16,
-                color: [u8; 4],
-                glyphs: Vec<(PositionedGlyph, char)>,
-                /// 与 `glyphs` 同序：每个字形所属的 `line_items` 下标（两端对齐按项分配间距）。
-                glyph_items: Vec<usize>,
-                /// 与 `glyphs` 一一对应：合成小型大写字形的绘制字号（`None` 用 `font_size`）。
-                glyph_sizes: Vec<Option<f64>>,
-                /// 每个字形的 HarfBuzz cluster（`sub.text` 内的字节偏移），供行内截断按簇处理。
-                clusters: Vec<usize>,
-            },
-            Atomic(NodeId, usize),
-            /// 换行项在 `line_items` 中的下标。
-            Break(usize),
-            ListMarker,
-        }
-        struct PlacedVisualPiece {
-            kind: PieceKind,
-            edges: [f64; 2],
-            /// 本段内按视觉从左到右排列的 `(line_item_idx, advance_width)`。
-            cluster_advances: Vec<(usize, f64)>,
-            total_advance: f64,
-        }
-
         let compress_end = self.end_trim(line_items, para, None, max_width, false, trim_start);
         // 制表符前进量随行内位置变化，整行一趟求齐。
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);
@@ -399,15 +496,6 @@ impl<'a> LayoutContext<'a> {
 
         // 4. 悬挂标点视觉定位（CSS Text 4 §9.2 / JLREQ §3.8.2）：段首开标点与行尾句读 / 段末闭标点
         //    不计入版心有效对齐宽度，使正文边缘精确贴齐版心边界。
-        let hang = container_style.hanging_punctuation;
-        let is_para_start = para
-            .before
-            .iter()
-            .rev()
-            .find(|it| !it.is_space())
-            .is_none_or(InlineItem::is_forced_break);
-        let is_para_end =
-            is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
         let item_advance = |target_li: usize| -> f64 {
             pieces
                 .iter()
@@ -419,66 +507,20 @@ impl<'a> LayoutContext<'a> {
                 })
                 .unwrap_or(0.0)
         };
-        let (hang_start_clear, hang_end_clear) = self.active_hang_clearance.unwrap_or_else(|| {
-            self.compute_hang_clearance(container_id, origin_x, max_width, false)
-        });
-        let mut hang_first = 0.0_f64;
-        let mut hang_first_idx: Option<usize> = None;
-        if hang.first && is_para_start {
-            if let Some(first) = line_items.first() {
-                if first.is_plain_text()
-                    && first
-                        .shaped_text
-                        .chars()
-                        .next()
-                        .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
-                {
-                    let adv = item_advance(0);
-                    if adv > 0.0 && adv <= hang_start_clear + 0.5 {
-                        hang_first = adv;
-                        hang_first_idx = Some(0);
-                    }
-                }
-            }
-        }
-        let mut hang_end = 0.0_f64;
-        let mut hang_end_idx: Option<usize> = None;
-        if (hang.last || hang.force_end || hang.allow_end) && hyphen.is_none() {
-            if let Some(last_li) = line_items
-                .iter()
-                .rposition(|it| !it.is_forced_break())
-                .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
-            {
-                if let Some(ch) = line_items[last_li].shaped_text.chars().next() {
-                    let width_without_first = (line_width - hang_first).max(0.0);
-                    let should_hang = if is_para_end
-                        && hang.last
-                        && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
-                            || crate::text::cjk_spacing::is_hanging_stop_or_comma(ch))
-                    {
-                        true
-                    } else if hang.force_end {
-                        crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
-                            || crate::text::cjk_spacing::is_hanging_close_punct(ch)
-                    } else {
-                        hang.allow_end
-                            && width_without_first > max_width
-                            && crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
-                    };
-                    if should_hang {
-                        let adv = item_advance(last_li);
-                        if adv > 0.0 && adv <= hang_end_clear + 0.5 {
-                            hang_end = adv;
-                            hang_end_idx = Some(last_li);
-                        }
-                    }
-                }
-            }
-        }
-        self.last_line_hung_inline = hang_first + hang_end;
+        let (hang_first, hang_end, body_start, body_end) = self.horizontal_hanging(
+            container_id,
+            container_style,
+            line_items,
+            para,
+            origin_x,
+            max_width,
+            line_width,
+            is_last_line,
+            hyphen.is_some(),
+            item_advance,
+        );
+        let hung = hang_first + hang_end;
         let effective_line_width = (line_width - hang_first - hang_end).max(0.0);
-        let body_start = if hang_first_idx == Some(0) { 1 } else { 0 };
-        let body_end = hang_end_idx.unwrap_or(line_items.len());
 
         // 计算水平对齐起始 x 与两端对齐额外词距（支持 `text-align-last` 与 ALREQ Kashida 拉伸）。
         let effective_align = if is_last_line {
@@ -661,10 +703,18 @@ impl<'a> LayoutContext<'a> {
                 &justify_slots,
                 extra,
                 line_items.len(),
+                container_style.font_size,
                 &|li| visual_rank[li],
             )
         };
-        let total_justify_extra = kashida_total + extra;
+        let compression = effective_line_width - max_width;
+        let plan = self.compression_plan(line_items, container_style, compression);
+        let total_justify_extra = if plan.is_some() {
+            -compression
+        } else {
+            kashida_total + extra
+        };
+        let justify_space = plan.unwrap_or(justify_space);
         let aligned_width = effective_line_width + total_justify_extra;
         let visual_hang_left = if container_style.direction == Direction::Rtl {
             hang_end
@@ -679,6 +729,134 @@ impl<'a> LayoutContext<'a> {
             container_style.direction,
         ) - visual_hang_left;
 
+        PreparedLine {
+            relocated,
+            pieces,
+            hyphen,
+            has_rtl,
+            hung,
+            effective_align,
+            start_x,
+            total_justify_extra,
+            justify_space,
+            kashida_before,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn visual_word_gaps(
+        &self,
+        items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        container: NodeId,
+        origin: f64,
+        avail: f64,
+        last: bool,
+        trim: bool,
+        hyphen: Option<NodeId>,
+    ) -> Vec<(f64, f64)> {
+        let plan = self.prepare_horizontal_line(
+            items,
+            para,
+            container,
+            self.style(container),
+            origin,
+            avail,
+            last,
+            trim,
+            hyphen,
+        );
+        let mut x = plan.start_x;
+        let mut gaps = Vec::new();
+        for (_, ends, piece) in plan.pieces {
+            x += piece.edges[0];
+            match piece.kind {
+                PieceKind::Text { owner, .. } => {
+                    let preserve = self.style(owner).white_space == WhiteSpace::PreWrap;
+                    let first = preserve
+                        .then(|| items.iter().position(|it| it.shaped_text != " "))
+                        .flatten();
+                    let last = preserve
+                        .then(|| items.iter().rposition(|it| it.shaped_text != " "))
+                        .flatten();
+                    for (i, adv) in piece.cluster_advances {
+                        if i > 0 && (first == Some(i) || last == Some(i - 1)) {
+                            x = ceil_layout_unit(x);
+                        }
+                        if items[i].is_soft_hyphen() {
+                            continue;
+                        }
+                        let (before, after) = plan.justify_space[i];
+                        let end = x + adv + before + after + plan.kashida_before[i];
+                        if i > 0
+                            && i + 1 < items.len()
+                            && items[i].is_space()
+                            && before + after > 0.
+                            && end > x
+                        {
+                            gaps.push((x, end));
+                        }
+                        x = end;
+                    }
+                    if ends && plan.total_justify_extra != 0. {
+                        x = ceil_layout_unit(x);
+                    }
+                }
+                PieceKind::Atomic(_, i) => {
+                    let (before, after) = plan.justify_space[i];
+                    x += piece.total_advance + before + after;
+                }
+                PieceKind::ListMarker => x += piece.total_advance,
+                PieceKind::Break(_) => {}
+            }
+            x += piece.edges[1];
+        }
+        gaps
+    }
+
+    /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_single_line(
+        &mut self,
+        line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        next_item: Option<&InlineItem>,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+        origin_x: f64,
+        geom: LineGeom,
+        max_width: f64,
+        is_last_line: bool,
+        trim_start: bool,
+        hyphen_owner: Option<NodeId>,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+        line_frags: &mut client_rects::LineFragments,
+    ) -> (f64, f64) {
+        let emphasis_starts = self.emphasis_starts(line_items);
+        let PreparedLine {
+            relocated,
+            pieces,
+            hyphen,
+            has_rtl,
+            hung,
+            effective_align,
+            start_x,
+            total_justify_extra,
+            justify_space,
+            kashida_before,
+        } = self.prepare_horizontal_line(
+            line_items,
+            para,
+            container_id,
+            container_style,
+            origin_x,
+            max_width,
+            is_last_line,
+            trim_start,
+            hyphen_owner,
+        );
+        self.last_line_hung_inline = hung;
+        let line_items = relocated.as_deref().unwrap_or(line_items);
         // CLREQ §2.2.3 专名号 / 书名号防粘连断口预扫描（仅 `Exact` 模式生效）：
         // 记录同行视觉顺序上各文本片段的盒边、首尾空白与装饰层，避免相邻同级行内装饰线粘连。
         struct DecorNeighborInfo {
@@ -1045,7 +1223,9 @@ impl<'a> LayoutContext<'a> {
                     );
                 }
                 let before_mark = self.display_items.len();
-                self.paint_emphasis(it, rect, false);
+                if emphasis_starts.get(li) == Some(&true) {
+                    self.paint_emphasis(it, rect, false);
+                }
                 if self.display_items.len() > before_mark {
                     let offset =
                         self.horizontal_paint_offset(owner, container_id, geom, baseline_y);
@@ -1067,7 +1247,7 @@ impl<'a> LayoutContext<'a> {
             }
             // 在扩展后的片段末端再取整，不能先把原宽度上取整再加小数间距。
             // 同一片段内的字体回退不单独量化。
-            cursor_x = if total_justify_extra > 0.0 {
+            cursor_x = if total_justify_extra != 0.0 {
                 let end = if ends_fragment {
                     ceil_layout_unit(local_x)
                 } else {

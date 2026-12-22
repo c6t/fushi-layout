@@ -132,7 +132,10 @@ impl LayoutContext<'_> {
                 } => {
                     let (rt_under, rtc_side) =
                         self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
-                    let has_over_ann = (rt_elem.is_some() && !rt_under)
+                    let side = self
+                        .inter_character_width(base_items, *rt_elem, rt_items)
+                        .is_some();
+                    let has_over_ann = (!side && rt_elem.is_some() && !rt_under)
                         || rtc_side.is_some_and(|(under_side, _)| !under_side);
                     let has_under_ann = (rt_elem.is_some() && rt_under)
                         || rtc_side.is_some_and(|(under_side, _)| under_side);
@@ -166,7 +169,7 @@ impl LayoutContext<'_> {
                             );
                         }
                     }
-                    if let Some(rt) = rt_elem {
+                    if let Some(rt) = rt_elem.as_ref().filter(|_| !side) {
                         let visible = visible_ruby_text(rt_items);
                         if visible.iter().any(InlineItem::is_plain_text) {
                             let side = if rt_under { &mut under } else { &mut over };
@@ -251,12 +254,16 @@ impl LayoutContext<'_> {
                     ruby_elem,
                     base_items,
                     rt_elem,
+                    rt_items,
                     rtc_elem,
                     ..
                 } => {
                     let (rt_under, rtc_side) =
                         self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
-                    let has_over_ann = (rt_elem.is_some() && !rt_under)
+                    let side = self
+                        .inter_character_width(base_items, *rt_elem, rt_items)
+                        .is_some();
+                    let has_over_ann = (!side && rt_elem.is_some() && !rt_under)
                         || rtc_side.is_some_and(|(under_side, _)| !under_side);
                     let has_under_ann = (rt_elem.is_some() && rt_under)
                         || rtc_side.is_some_and(|(under_side, _)| under_side);
