@@ -265,7 +265,7 @@ impl Endpoint {
         }
         let resized = current.view.width != view.width || current.view.height != view.height;
         self.event(version, false, None, Some(view), |js| {
-            js.fire_viewport(resized)?;
+            js.main().fire_viewport(resized)?;
             Ok(true)
         })
     }
@@ -301,7 +301,7 @@ impl Endpoint {
             return Self::frame(current);
         }
         self.event(version, false, None, None, |js| {
-            js.scroll_to(offset).map(|_| true)
+            js.main().scroll_to(offset).map(|_| true)
         })
     }
 
@@ -319,7 +319,6 @@ impl Endpoint {
             .path
             .to_owned();
         // 只用宿主排版命中的元素下标。页面不能用 JSON 指定选择器或脚本。
-        let selector = selector(&path)?;
         let Scripts::Running(js, _) = &mut self.scripts else {
             return Err(Error::InvalidRequest);
         };
@@ -330,13 +329,24 @@ impl Endpoint {
             .hit_map
             .hit_test(x, y)
             .ok_or(Error::InvalidPoint)?;
-        let dom = &doc.parsed.dom;
+        let embedded = doc.snapshot.layout.hit_map.embedded_hit(x, y);
+        let (context, path, dom, hit) = if let Some(child) = &embedded {
+            (
+                js.target(&child.route).ok_or(Error::InvalidRequest)?,
+                child.path().ok_or(Error::InvalidPoint)?,
+                child.dom,
+                child.node,
+            )
+        } else {
+            (0, path, &doc.parsed.dom, hit)
+        };
+        let selector = selector(&path)?;
         if value.is_some() && field_kind(dom, hit).is_none() {
             return Err(Error::InvalidRequest);
         }
         // 脚本快照经 HTML5 重解析，树形可能变化。元素类型、标识和链接也必须与画面一致。
         let verified = js
-            .main()
+            .window(context)
             .with_dom(|live| {
                 let id = live
                     .query_selector(live.document, &selector)
@@ -355,10 +365,19 @@ impl Endpoint {
         if verified.as_deref() != Some(path.as_str()) {
             return Err(Error::InvalidPoint);
         }
-        self.event(version, value.is_none(), None, None, |js| match value {
-            Some(value) => js.set_value(&selector, &value),
-            None => js.click(&selector),
-        })
+        self.event(
+            version,
+            value.is_none() && context == 0,
+            None,
+            None,
+            |page| {
+                let js = page.window(context);
+                match value {
+                    Some(value) => js.set_value(&selector, &value),
+                    None => js.click(&selector),
+                }
+            },
+        )
     }
 
     fn event(
@@ -367,7 +386,7 @@ impl Endpoint {
         activated: bool,
         advance: Option<u64>,
         target: Option<View>,
-        run: impl FnOnce(&mut ScriptSession) -> Result<bool, String>,
+        run: impl FnOnce(&mut Page) -> Result<bool, String>,
     ) -> Result<Reply, Error> {
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
@@ -392,12 +411,12 @@ impl Endpoint {
         )?;
         js.sync_viewport([view.width, view.height], g.viewport_scroll_range, offset)
             .map_err(failed)?;
-        if !run(js).map_err(failed)? {
+        if !run(&mut page).map_err(failed)? {
             return Err(Error::InvalidRequest);
         }
         if let Some(t) = &mut timeline {
             t.elapsed_ms = advance.unwrap_or(t.elapsed_ms);
-            t.next_ms = js.advance_frame(t.elapsed_ms).map_err(failed)?;
+            t.next_ms = page.main().advance_frame(t.elapsed_ms).map_err(failed)?;
         }
         page.finish().map_err(failed)?;
         let actions = page.main().take_host_actions().map_err(failed)?;

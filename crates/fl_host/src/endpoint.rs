@@ -472,14 +472,18 @@ impl Endpoint {
                 }
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
-                    if matches!(self.scripts, Scripts::Running(..)) {
+                    if let Scripts::Running(page, _) = &self.scripts {
                         let doc = self.session.current(version)?;
-                        if let Some(kind) = s
-                            .layout
-                            .hit_map
-                            .hit_test(x, y)
-                            .and_then(|id| interactive::field_kind(&doc.parsed.dom, id))
-                        {
+                        let map = &s.layout.hit_map;
+                        let field = match map.embedded_hit(x, y) {
+                            Some(child) => page
+                                .target(&child.route)
+                                .and_then(|_| interactive::field_kind(child.dom, child.node)),
+                            None => map
+                                .hit_test(x, y)
+                                .and_then(|id| interactive::field_kind(&doc.parsed.dom, id)),
+                        };
+                        if let Some(kind) = field {
                             result.metadata["field"] = json!(kind);
                         }
                     }

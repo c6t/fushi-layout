@@ -428,6 +428,7 @@ fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
 pub struct HitRegion {
     pub node: crate::dom::NodeId,
     pub rect: Rect,
+    child: Option<std::sync::Arc<(FramePlacement, EmbeddedInput)>>,
     inverse: Projective,
     clips: Vec<(Projective, Rect)>,
 }
@@ -459,9 +460,49 @@ impl HitMap {
         self.regions.push(HitRegion {
             node,
             rect,
+            child: None,
             inverse,
             clips,
         });
+    }
+
+    pub(crate) fn attach_frame(
+        &mut self,
+        node: crate::dom::NodeId,
+        frame: &mut crate::subframe::Subframe,
+    ) {
+        let Some(region) = self.regions.last_mut().filter(|r| r.node == node) else {
+            return;
+        };
+        if let (Some(place), Some(child)) = (frame.placement.get(), frame.input.take()) {
+            region.child = Some(std::sync::Arc::new((place, child)));
+        }
+    }
+
+    /// 按实际绘制的嵌入变换进入子视口，返回树序路径和子文档命中。边框不属于子视口。
+    pub fn embedded_hit(&self, x: f64, y: f64) -> Option<FrameHit<'_>> {
+        let mut map = self;
+        let mut point = [x, y];
+        let mut route = Vec::new();
+        let mut dom = None;
+        loop {
+            let (region, local) = map.region_at(point)?;
+            let next = region
+                .child
+                .as_deref()
+                .and_then(|(placement, input)| Some((placement.local(local)?, input)));
+            let Some((p, input)) = next else {
+                return Some(FrameHit {
+                    route,
+                    dom: dom?,
+                    node: region.node,
+                });
+            };
+            route.push(input.ordinal);
+            point = p;
+            map = &input.map;
+            dom = Some(&input.dom);
+        }
     }
 
     /// 先把新视口坐标映回保留帧，再沿用原来的局部矩阵与裁剪。
@@ -481,6 +522,10 @@ impl HitMap {
 
     /// 视口点命中的最上层源元素。排版生成的内部盒指向所属源元素。
     pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
+        self.region_at([x, y]).map(|(region, _)| region.node)
+    }
+
+    fn region_at(&self, [x, y]: [f64; 2]) -> Option<(&HitRegion, [f64; 2])> {
         self.regions.iter().rev().find_map(|region| {
             let local = unproject(&region.inverse, x, y)?;
             if !contains(&region.rect, local) {
@@ -490,8 +535,76 @@ impl HitMap {
                 .clips
                 .iter()
                 .all(|(inv, clip)| unproject(inv, x, y).is_some_and(|p| contains(clip, p)))
-                .then_some(region.node)
+                .then_some((region, local))
         })
+    }
+}
+
+/// 仅向持有文档的 Rust 宿主返回子文档引用，协议调用者不能指定节点或脚本。
+pub struct FrameHit<'a> {
+    pub route: Vec<usize>,
+    pub dom: &'a crate::dom::DomTree,
+    pub node: crate::dom::NodeId,
+}
+impl FrameHit<'_> {
+    pub fn path(&self) -> Option<String> {
+        crate::script_layout::element_paths(self.dom)
+            .into_iter()
+            .find_map(|(path, id)| (id == self.node).then_some(path))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EmbeddedInput {
+    pub ordinal: usize,
+    pub dom: crate::dom::DomTree,
+    pub map: HitMap,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FramePlacement {
+    inverse: Option<Projective>,
+    viewport: [f64; 2],
+    radii: crate::frame::Radii,
+}
+impl FramePlacement {
+    pub(crate) fn new(
+        [a, b, c, d, x, y]: [f64; 6],
+        viewport: [f64; 2],
+        mut radii: crate::frame::Radii,
+    ) -> Self {
+        let inverse = projective_inverse(&[a, c, x, b, d, y, 0., 0., 1.]);
+        let sx = libm::sqrt(a * a + b * b);
+        let sy = libm::sqrt(c * c + d * d);
+        if sx > 0. && sy > 0. {
+            for r in &mut radii {
+                r[0] /= sx;
+                r[1] /= sy;
+            }
+        }
+        Self {
+            inverse,
+            viewport,
+            radii,
+        }
+    }
+    fn local(&self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
+        let [u, v] = unproject(self.inverse.as_ref()?, x, y)?;
+        let [w, h] = self.viewport;
+        if !(0. ..w).contains(&u) || !(0. ..h).contains(&v) {
+            return None;
+        }
+        for ([dx, dy], [rx, ry]) in [[u, v], [w - u, v], [w - u, h - v], [u, h - v]]
+            .into_iter()
+            .zip(self.radii)
+        {
+            if dx < rx && dy < ry {
+                let (a, b) = (1. - dx / rx, 1. - dy / ry);
+                if a * a + b * b > 1. {
+                    return None;
+                }
+            }
+        }
+        Some([u, v])
     }
 }
 

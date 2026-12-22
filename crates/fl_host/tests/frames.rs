@@ -180,3 +180,87 @@ fn same_font_crosses_the_package_boundary_once_per_tree() {
         assert_eq!(*pkg.0.lock().unwrap(), vec!["a.woff"; n]);
     }
 }
+
+#[test]
+fn activate_targets_painted_child_across_hidden_frames_and_transforms() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let page=call(&mut host,request(r#"<iframe style="display:none" srcdoc="hidden"></iframe><iframe style="border:6px solid red;transform:translateX(32px)" srcdoc="<body style='margin:0'><div style='width:60px;height:35px;background:blue' onclick='parent.note()'></div></body>"></iframe><div id="msg">start</div><script>function note(){document.getElementById('msg').textContent='clicked'}</script>"#)).unwrap();
+    let changed = call(
+        &mut host,
+        json!({"op":"activate","version":version(&page),"x":50,"y":15}),
+    )
+    .unwrap();
+    assert!(
+        changed.metadata["semantics"]
+            .to_string()
+            .contains("clicked"),
+        "{}",
+        changed.metadata["semantics"]
+    );
+    assert!(call(
+        &mut host,
+        json!({"op":"activate","version":version(&page),"x":50,"y":15})
+    )
+    .is_err());
+}
+
+#[test]
+fn child_input_uses_live_field_and_rejects_password_and_opaque_origins() {
+    for (sandbox, kind, allowed) in [
+        ("", "text", true),
+        ("", "password", false),
+        ("sandbox='allow-scripts'", "text", false),
+        ("sandbox='allow-same-origin'", "text", false),
+    ] {
+        let mut host = Endpoint::interactive(Arc::new(Package::default()));
+        let html = format!(
+            r#"<iframe {sandbox} srcdoc="<body style='margin:0'><input type='{kind}' style='width:54px;height:24px' oninput='parent.note(this.value)'></body>"></iframe><div id="msg">before</div><script>function note(s){{document.getElementById('msg').textContent=s}}</script>"#
+        );
+        let page = call(&mut host, request(&html)).unwrap();
+        let hit = call(
+            &mut host,
+            json!({"op":"hit","version":version(&page),"x":12,"y":12}),
+        )
+        .unwrap();
+        assert_eq!(hit.metadata["field"] == "text", allowed, "{sandbox} {kind}");
+        let reply = call(
+            &mut host,
+            json!({"op":"set_value","version":version(&page),"x":12,"y":12,"value":"updated"}),
+        );
+        if allowed {
+            let changed = reply.unwrap();
+            assert!(
+                changed.metadata["semantics"]
+                    .to_string()
+                    .contains("updated"),
+                "{}",
+                changed.metadata["semantics"]
+            );
+        } else {
+            assert!(matches!(reply, Err(Error::InvalidRequest)));
+        }
+    }
+}
+
+#[test]
+fn nested_child_receives_input_only_inside_rounded_content() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let html = r#"<iframe style="border-radius:18px" srcdoc="<body style='margin:0'><iframe style='border:0;width:70px;height:40px' srcdoc='&lt;body style=margin:0&gt;&lt;div style=width:70px;height:40px;background:red onclick=parent.parent.note()&gt;&lt;/div&gt;'></iframe></body>"></iframe><div id="msg">before</div><script>function note(){document.getElementById('msg').textContent='nested'}</script>"#;
+    let page = call(&mut host, request(html)).unwrap();
+    let corner = call(
+        &mut host,
+        json!({"op":"activate","version":version(&page),"x":1,"y":1}),
+    )
+    .unwrap();
+    assert!(!corner.metadata["semantics"].to_string().contains("nested"));
+    let changed = call(
+        &mut host,
+        json!({"op":"activate","version":version(&corner),"x":20,"y":20}),
+    )
+    .unwrap();
+    assert!(
+        changed.metadata["semantics"].to_string().contains("nested"),
+        "{}",
+        changed.metadata["semantics"]
+    );
+}

@@ -26,6 +26,8 @@ struct Context {
     ancestors: Vec<PathBuf>,
     // None 表示来源不可用，不在每个计时器回调后重试读取。
     children: BTreeMap<u64, Option<usize>>,
+    // 由已发布快照的树序映回稳定上下文，隐藏和不可加载的框架仍占序号。
+    published: Vec<Option<usize>>,
 }
 
 pub(super) struct Page {
@@ -63,7 +65,8 @@ impl Page {
                 srcdoc: false,
                 depth: 0,
                 ancestors: key.into_iter().collect(),
-                children: BTreeMap::new(),
+                published: Vec::new(),
+                children: Default::default(),
             }],
             shared: vec![0],
             root: resources.source.clone(),
@@ -76,6 +79,21 @@ impl Page {
 
     pub(super) fn main(&mut self) -> &mut ScriptSession {
         &mut self.contexts[0].js
+    }
+
+    pub(super) fn target(&self, route: &[usize]) -> Option<usize> {
+        let mut i = 0;
+        for &ordinal in route {
+            i = (*self.contexts[i].published.get(ordinal)?)?;
+            let context = &self.contexts[i];
+            if !context.shared || !context.sandbox.scripts {
+                return None;
+            }
+        }
+        Some(i)
+    }
+    pub(super) fn window(&mut self, i: usize) -> &mut ScriptSession {
+        &mut self.contexts[i].js
     }
 
     pub(super) fn load(&mut self) -> Result<(), String> {
@@ -174,7 +192,8 @@ impl Page {
             srcdoc,
             depth,
             ancestors,
-            children: BTreeMap::new(),
+            published: Vec::new(),
+            children: Default::default(),
         });
         if shared {
             self.shared.push(child);
@@ -230,12 +249,15 @@ impl Page {
 
     fn children(&mut self, i: usize, left: &mut usize) -> Result<Vec<Option<SubframeDoc>>, Error> {
         let mut frames = Vec::new();
+        let mut published = Vec::new();
         for el in self.contexts[i]
             .js
             .frame_elements()
             .map_err(super::interactive::failed)?
         {
-            let Some(&Some(child)) = self.contexts[i].children.get(&el.handle) else {
+            let child = self.contexts[i].children.get(&el.handle).copied().flatten();
+            published.push(child);
+            let Some(child) = child else {
                 frames.push(None);
                 continue;
             };
@@ -247,6 +269,7 @@ impl Page {
                 children: self.children(child, left)?,
             }));
         }
+        self.contexts[i].published = published;
         Ok(frames)
     }
 }

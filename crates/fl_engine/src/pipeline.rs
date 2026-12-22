@@ -1122,7 +1122,14 @@ impl<'a> FrameEnv<'a> {
                 }
             }
         }
+        let input = matches!(frames, Frames::Given(_)).then(|| crate::transform3d::EmbeddedInput {
+            ordinal: request.ordinal,
+            dom: styled.dom,
+            map: out.hit_map,
+        });
         Ok(Some(Subframe {
+            input,
+            placement: Default::default(),
             frame,
             fonts: faces,
             legacy,

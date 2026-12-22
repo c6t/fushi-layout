@@ -227,6 +227,8 @@ pub fn lazy_load_deferred(loading: Option<&str>, source: &FrameSource) -> bool {
 #[derive(Clone)]
 pub(crate) struct Subframe {
     pub frame: Frame,
+    pub input: Option<crate::transform3d::EmbeddedInput>,
+    pub placement: std::cell::Cell<Option<crate::transform3d::FramePlacement>>,
     pub fonts: Vec<LoadedFont>,
     /// 子文档的旧显示列表（`--display-list-out` 条目，子文档视口坐标），嵌入时并入父文档。
     pub legacy: Vec<crate::display_list::DisplayItem>,
