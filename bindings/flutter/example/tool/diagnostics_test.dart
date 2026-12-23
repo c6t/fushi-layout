@@ -37,18 +37,66 @@ void main() {
       for (final child in frameFiles)
         ('frame', child): utf8.encode(await source(child))
     };
-    final session = FlSession(await PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        // 孙文档仅有默认字体，不继承父页注册的 @font-face。单独授权锁定的宿主后备。
-        deviceFonts: [FlDeviceFont(File('$dir/$fontKey'))],
-        interactive: true,
-        read: (kind, key, limit) async {
-          final bytes = assets[(kind, key)];
-          return bytes != null && bytes.length <= limit ? bytes : null;
-        }));
+    Future<FlSession> openSession() async =>
+        FlSession(await PreviewTransport.start(
+            executable: Platform.environment['FL_TEST_EXE'] ??
+                '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
+            // 孙文档仅有默认字体，不继承父页注册的 @font-face。单独授权锁定的宿主后备。
+            deviceFonts: [FlDeviceFont(File('$dir/$fontKey'))],
+            interactive: true,
+            read: (kind, key, limit) async {
+              final bytes = assets[(kind, key)];
+              return bytes != null && bytes.length <= limit ? bytes : null;
+            }));
+    final session = await openSession();
     addTearDown(session.close);
     const view = FlSettings(size: ui.Size(360, 640), dpr: 2);
+    // 以同一文件的独立章节排版测量各词首字。用 Chrome 给出的内容盒裁切，
+    // 断行可随排版策略变化，逐字核验的依据不依赖子框架的朗读节点。
+    Future<List<String>> selfLabels(
+        List<dynamic> children, List<String> expected) async {
+      expect(
+          expected, ['loop', 'A road that bends back to the gate it left by.']);
+      final measurement = await openSession();
+      addTearDown(measurement.close);
+      final html = await source('iframe-content-self.html');
+      final labels = <String>[];
+      final boxes = children.where((e) => e['tag'] == 'iframe').toList();
+      expect(boxes, hasLength(2));
+      final words = RegExp('[a-zA-Z]+').allMatches(expected.last).toList();
+      for (final box in boxes) {
+        final rect = box['rect'];
+        // 自引用用例的两侧边框各占 2 CSS px。
+        final size = ui.Size((rect['width'] as num).toDouble() - 4,
+            (rect['height'] as num).toDouble() - 4);
+        final probe = await measurement.loadChapter(
+            html, view.copyWith(size: size),
+            chapter: 'self', units: 1 + words.length);
+        try {
+          final points = await measurement.chapterPoints(
+              probe.version, List.generate(words.length + 1, (i) => i));
+          final viewport = ui.Offset.zero & size;
+          expect(viewport.overlaps(points.first.rect), isTrue);
+          int end = expected.last.length;
+          for (int i = 0; i < words.length; i++) {
+            final point = points[i + 1];
+            expect(point.offset, words[i].start);
+            if (!viewport.overlaps(point.rect)) {
+              if (end == expected.last.length) end = words[i].start;
+            } else {
+              expect(words[i].start, lessThan(end));
+            }
+          }
+          expect(end, greaterThan(0));
+          expect(end < expected.last.length, box == boxes.last);
+          labels.addAll([expected.first, expected.last.substring(0, end)]);
+        } finally {
+          probe.image.dispose();
+        }
+      }
+      return labels;
+    }
+
     for (final name in [
       'iframe-post-message',
       'iframe-post-message-removed',
@@ -65,7 +113,7 @@ void main() {
             as Map<String, dynamic>;
         final body = (tree['root']['children'] as List).last;
         final children = body['children'] as List;
-        final expected = [
+        final expected = <String>[
           for (final p in children)
             if (p['tag'] == 'p')
               [
@@ -92,12 +140,7 @@ void main() {
               '40 / 0 then 10'
             ],
           'iframe-event-handler-attributes' => ['inner load'],
-          // 同一文件允许嵌入一次。末窗高度只够显示说明文字的前两行。
-          'iframe-content-self' => [
-              ...expected,
-              expected.first,
-              'A road that bends back to the gate it left '
-            ],
+          'iframe-content-self' => await selfLabels(children, expected),
           'iframe-post-message-removed' => <String>[],
           _ => fail('未登记的子文档 $name'),
         };
