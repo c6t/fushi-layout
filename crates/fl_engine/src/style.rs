@@ -64,6 +64,8 @@ mod quirks;
 mod quirks_sheet;
 #[path = "quotes.rs"]
 pub(crate) mod quotes;
+#[path = "scroll_style.rs"]
+pub(crate) mod scroll_style;
 #[path = "visibility.rs"]
 mod visibility;
 pub use visibility::{UserSelect, Visibility};
@@ -3371,6 +3373,7 @@ fn apply_declaration(
         || position_style::apply(style, parent, key, val, ctx)
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
+        || scroll_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)

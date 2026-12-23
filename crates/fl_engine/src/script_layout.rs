@@ -800,6 +800,7 @@ fn resolved_style(
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());
     put("overflow-y", oy.to_owned());
+    crate::style::scroll_style::write_cssom(s, &mut put);
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
     const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
     let border_colors = s.border_flat_colors();

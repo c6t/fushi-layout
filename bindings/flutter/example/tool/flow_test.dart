@@ -25,6 +25,96 @@ void main() {
     return (html: head + '<p>word</p>' * n, units: n, entry: null);
   }
 
+  for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+    test('重新排版同屏两章，失败保留原切片，恢复时按活动章的屏上位置补偿 $mode', () async {
+      var extra = 0;
+      var broken = false;
+      final reader = FlFlowReader(
+          spine: FlSpine(const [
+            FlSpineItem('one', 'one.html'),
+            FlSpineItem('two', 'two.html'),
+          ]),
+          settings:
+              FlSettings(size: const Size(160, 160), fontSize: 16, mode: mode),
+          connect: open,
+          load: (item, v) async {
+            if (broken && item.key == 'two') throw StateError('相邻章不可用');
+            final chapter = body(10);
+            final property = mode == 'horizontal-tb' ? 'height' : 'width';
+            return (
+              html: chapter.html.replaceFirst('<body>',
+                  '<body><div style="$property:${item.key == "one" ? extra : 0}px"></div>'),
+              units: chapter.units,
+              entry: null
+            );
+          });
+      addTearDown(reader.close);
+      await reader.open();
+      await reader.scrollBy(160);
+      final near = await reader.scrollBy(103);
+      final position = (await reader.bookmark(near))!;
+      expect(near.slices.length, 2);
+      broken = true;
+      extra = 56;
+      await expectLater(reader.refreshResources(near), throwsStateError);
+      expect(reader.current, same(near));
+      expect((await reader.bookmark(near))!.inset, position.inset);
+      broken = false;
+      final fresh = await reader.refreshResources(near);
+      final saved = (await reader.bookmark(fresh))!;
+      expect(fresh.sequence, near.sequence);
+      expect(fresh.section, near.section);
+      expect(fresh.slices.map((s) => s.section), [0, 1]);
+      expect(fresh.slices.last.start, near.slices.last.start);
+      expect(fresh.offset, near.offset + extra);
+      expect(saved.anchor.toJson(), position.anchor.toJson());
+      expect(saved.inset, position.inset);
+      await expectLater(reader.refreshResources(near), throwsStateError);
+      await expectLater(reader.reading(near), throwsStateError);
+      expect(reader.current, same(fresh));
+    });
+  }
+
+  test('资源刷新不等待旧预取，迟到的邻章不能进入新视口', () async {
+    final gate = Completer<void>();
+    var pendingCount = 0;
+    final reader = FlFlowReader(
+        spine: FlSpine(const [
+          FlSpineItem('one', 'one.html'),
+          FlSpineItem('two', 'two.html')
+        ]),
+        settings: const FlSettings(size: Size(160, 160), fontSize: 16),
+        connect: open,
+        load: (item, v) async {
+          if (item.key == 'two' && ++pendingCount == 1) {
+            await gate.future;
+            return body(1);
+          }
+          return body(10);
+        });
+    addTearDown(reader.close);
+    final old = await reader.open();
+    final pending = reader.prepareNeighbor(true);
+    try {
+      final fresh = await reader
+          .refreshResources(old)
+          .timeout(const Duration(seconds: 5));
+      expect(fresh.atStart, isTrue);
+      expect(fresh.active.raster.image.debugDisposed, isFalse);
+      await reader.prepareNeighbor(true);
+      expect(pendingCount, 2);
+    } finally {
+      gate.complete();
+    }
+    await pending;
+    await reader.scrollBy(160);
+    final moved = await reader.scrollBy(160);
+    expect(moved.section, 1);
+    expect(moved.atEnd, isFalse);
+    expect((await reader.reading(moved)).total, 10);
+    expect(pendingCount, 2);
+  });
+
   test('邻章预取挂起时本章仍可滚动，重复请求只加载一次', () async {
     final gate = Completer<void>();
     int requested = 0;

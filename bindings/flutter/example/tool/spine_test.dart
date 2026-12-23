@@ -40,6 +40,49 @@ FlChapterSource source(FlSpineItem item) {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('双页资源刷新保持焦点、历史和引用，旧画面的通知无效', () async {
+    var joined = false;
+    var broken = false;
+    final reader = FlSpineReader(
+        spine: spine,
+        settings: layout,
+        paired: true,
+        connect: connect,
+        load: (item, _) async {
+          if (broken) throw StateError('资源不可用');
+          final old = source(item);
+          return (
+            html: joined
+                ? old.html.replaceAll('break-before:page', 'break-before:auto')
+                : old.html,
+            units: old.units,
+            entry: old.entry
+          );
+        });
+    addTearDown(reader.close);
+    await reader.show(section: 3);
+    await reader.follow('#二');
+    final here = reader.current!;
+    expect(here.section, 3);
+    expect(reader.canGoBack, isTrue);
+    broken = true;
+    await expectLater(reader.refreshResources(here), throwsStateError);
+    expect(reader.current, same(here));
+    broken = false;
+    joined = true;
+    await reader.refreshResources(here);
+    final updated = reader.current!;
+    expect(updated.section, 3);
+    expect(updated.anchor!.toJson(), here.anchor!.toJson());
+    expect(updated.spread.first.index, 0);
+    expect(reader.canGoBack, isTrue);
+    await expectLater(reader.refreshResources(here), throwsStateError);
+    expect(reader.current, same(updated));
+    await reader.back();
+    expect(reader.canGoBack, isFalse);
+    expect(reader.current!.section, 3);
+  });
+
   test('链接只解码一次并限制在书脊内，重复条目按出现位置区分', () {
     expect(spine.resolve(3, '#二'), (section: 3, fragment: '二'));
     expect(spine.resolve(3, 'one.xhtml#二'), (section: 0, fragment: '二'));

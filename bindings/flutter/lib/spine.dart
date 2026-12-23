@@ -283,6 +283,14 @@ final class FlSpineReader {
         replacement: source);
   }
 
+  /// 重新读取包内图片和字体，保持当前书脊引用、锚点、对开设置及返回历史。
+  Future<void> refreshResources(FlSpineScreen screen) {
+    if (_closed || !identical(screen, _current)) {
+      return Future.error(StateError('章节资源通知已过期'));
+    }
+    return replaceSource(_source);
+  }
+
   Future<void> turn(bool forward) async {
     final c = _current;
     if (c == null) throw StateError('未打开章节');

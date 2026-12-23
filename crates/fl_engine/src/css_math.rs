@@ -26,10 +26,8 @@ pub fn eval_length_px(raw: &str, ctx: LengthContext) -> Option<f64> {
         || lower_prefix.starts_with("max(")
         || lower_prefix.starts_with("clamp(")
     {
-        let mut p = Parser::new(trimmed, ctx);
-        let val = p.parse_func()?;
-        p.skip_ws();
-        if p.pos != p.src.len() || !val.value.is_finite() {
+        let val: MathVal = parse_math(trimmed, ctx)?;
+        if !val.value.is_finite() {
             return None;
         }
         if val.is_length || val.value == 0.0 {
@@ -111,10 +109,118 @@ fn parse_finite(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
+/// 同一份 CSS 数学语法分别用于长度求值和保留相对单位的媒体特性序列化。
+pub(crate) trait MathValue: Sized {
+    fn constant(_name: &str) -> Option<Self> {
+        None
+    }
+    fn literal(number: &str, unit: &str, ctx: LengthContext) -> Option<Self>;
+    fn negate(self) -> Self;
+    fn binary(self, op: u8, rhs: Self) -> Option<Self>;
+    fn comparison(name: &str, args: Vec<Self>) -> Option<Self>;
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MathVal {
     value: f64,
     is_length: bool,
+}
+
+impl MathValue for MathVal {
+    fn literal(number: &str, unit: &str, ctx: LengthContext) -> Option<Self> {
+        let value = if unit.is_empty() {
+            parse_finite(number)?
+        } else {
+            parse_simple_length_px(&format!("{number}{unit}"), ctx)?
+        };
+        Some(Self {
+            value,
+            is_length: !unit.is_empty(),
+        })
+    }
+    fn negate(mut self) -> Self {
+        self.value = -self.value;
+        self
+    }
+
+    fn binary(self, op: u8, rhs: Self) -> Option<Self> {
+        let a = self.value;
+        let b = rhs.value;
+        let len = self.is_length || rhs.is_length;
+        let (value, is_length) = match op {
+            b'+' | b'-' if self.is_length == rhs.is_length || a == 0. || b == 0. => {
+                (if op == b'+' { a + b } else { a - b }, len)
+            }
+            b'*' if !(self.is_length && rhs.is_length) => (a * b, len),
+            b'/' if b != 0. && (self.is_length || !rhs.is_length) => {
+                (a / b, self.is_length && !rhs.is_length)
+            }
+            _ => return None,
+        };
+        value.is_finite().then_some(Self { value, is_length })
+    }
+
+    fn comparison(name: &str, args: Vec<Self>) -> Option<Self> {
+        let value = compare_values(name, &args, |a| a.value)?;
+        Some(Self {
+            value,
+            is_length: args.iter().any(|a| a.is_length),
+        })
+    }
+}
+
+// CSS Values 4 §10.2：clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX))。
+pub(crate) fn compare_values<T>(name: &str, args: &[T], read: impl Fn(&T) -> f64) -> Option<f64> {
+    let mut values = args.iter().map(read);
+    let first = values.next()?;
+    match name {
+        "min" => Some(values.fold(first, f64::min)),
+        "max" => Some(values.fold(first, f64::max)),
+        "clamp" if args.len() == 3 => Some(first.max(values.next()?.min(values.next()?))),
+        _ => None,
+    }
+}
+
+/// CSS Syntax 3 §4.3.13。指数中的 e 后必须跟数字，避免把 em、ex 吞进数字。
+pub(crate) fn number_end(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let begin = i;
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if i == begin {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let exponent = i + 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+        if b.get(exponent).is_some_and(u8::is_ascii_digit) {
+            i = exponent;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+    }
+    Some(i)
+}
+
+pub(crate) fn parse_math<T: MathValue>(source: &str, ctx: LengthContext) -> Option<T> {
+    let mut p = Parser {
+        src: source,
+        bytes: source.as_bytes(),
+        pos: 0,
+        ctx,
+        depth: 0,
+    };
+    let value = p.func()?;
+    p.skip_ws();
+    (p.pos == source.len()).then_some(value)
 }
 
 struct Parser<'a> {
@@ -125,19 +231,9 @@ struct Parser<'a> {
     depth: usize,
 }
 
-impl<'a> Parser<'a> {
-    fn new(src: &'a str, ctx: LengthContext) -> Self {
-        Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-            ctx,
-            depth: 0,
-        }
-    }
-
+impl Parser<'_> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
             self.pos += 1;
         }
     }
@@ -146,248 +242,136 @@ impl<'a> Parser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_func(&mut self) -> Option<MathVal> {
+    fn begin(&mut self) -> Option<()> {
+        if self.peek() != Some(b'(') || self.depth >= 32 {
+            return None;
+        }
+        self.pos += 1;
         self.depth += 1;
-        if self.depth > 32 {
-            return None;
-        }
-        self.skip_ws();
-        let name_start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
-            self.pos += 1;
-        }
-        let name = &self.src[name_start..self.pos];
-        if self.peek() != Some(b'(') {
-            self.depth -= 1;
-            return None;
-        }
-        self.pos += 1; // '('
+        Some(())
+    }
 
-        let res = if name.eq_ignore_ascii_case("calc") {
-            let v = self.parse_sum()?;
-            self.skip_ws();
-            if self.peek() != Some(b')') {
-                None
-            } else {
-                self.pos += 1;
-                Some(v)
-            }
-        } else if name.eq_ignore_ascii_case("min") {
-            let args = self.parse_arg_list()?;
-            if args.is_empty() {
-                None
-            } else {
-                let is_len = args.iter().any(|a| a.is_length);
-                let mut acc = args[0].value;
-                for a in &args[1..] {
-                    acc = acc.min(a.value);
-                }
-                Some(MathVal {
-                    value: acc,
-                    is_length: is_len,
-                })
-            }
-        } else if name.eq_ignore_ascii_case("max") {
-            let args = self.parse_arg_list()?;
-            if args.is_empty() {
-                None
-            } else {
-                let is_len = args.iter().any(|a| a.is_length);
-                let mut acc = args[0].value;
-                for a in &args[1..] {
-                    acc = acc.max(a.value);
-                }
-                Some(MathVal {
-                    value: acc,
-                    is_length: is_len,
-                })
-            }
-        } else if name.eq_ignore_ascii_case("clamp") {
-            let args = self.parse_arg_list()?;
-            if args.len() != 3 {
-                None
-            } else {
-                // CSS Values 4 §10.2：clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX))。
-                let is_len = args.iter().any(|a| a.is_length);
-                let val = args[0].value.max(args[1].value.min(args[2].value));
-                Some(MathVal {
-                    value: val,
-                    is_length: is_len,
-                })
-            }
-        } else {
-            None
-        };
+    fn end(&mut self) -> Option<()> {
+        self.skip_ws();
+        if self.peek() != Some(b')') {
+            return None;
+        }
+        self.pos += 1;
         self.depth -= 1;
-        res
+        Some(())
     }
 
-    fn parse_arg_list(&mut self) -> Option<Vec<MathVal>> {
-        let mut args: Vec<MathVal> = Vec::new();
-        loop {
-            let v = self.parse_sum()?;
-            args.push(v);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b')') => {
-                    self.pos += 1;
-                    return Some(args);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_sum(&mut self) -> Option<MathVal> {
-        let mut lhs = self.parse_product()?;
-        loop {
-            let before_ws = self.pos;
-            self.skip_ws();
-            let had_ws_before = self.pos > before_ws;
-            let op = match self.peek() {
-                Some(b'+') => b'+',
-                Some(b'-') => b'-',
-                _ => break,
-            };
-            // CSS Values 4 §10.8：`+` / `-` 运算符两侧需要空白（或前接 `)`）。
-            let after_op = self.bytes.get(self.pos + 1).copied();
-            if !had_ws_before && after_op.is_none_or(|b| !b.is_ascii_whitespace()) {
-                break;
-            }
+    fn func<T: MathValue>(&mut self) -> Option<T> {
+        let start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_alphabetic()) {
             self.pos += 1;
-            let rhs = self.parse_product()?;
-            let is_len = if lhs.is_length == rhs.is_length {
-                lhs.is_length
-            } else if lhs.value == 0.0 || rhs.value == 0.0 {
-                lhs.is_length || rhs.is_length
-            } else {
-                return None;
-            };
-            let v = if op == b'+' {
-                lhs.value + rhs.value
-            } else {
-                lhs.value - rhs.value
-            };
-            if !v.is_finite() {
-                return None;
-            }
-            lhs = MathVal {
-                value: v,
-                is_length: is_len,
-            };
         }
-        Some(lhs)
-    }
-
-    fn parse_product(&mut self) -> Option<MathVal> {
-        let mut lhs = self.parse_unary()?;
-        loop {
-            self.skip_ws();
-            let op = match self.peek() {
-                Some(b'*') => b'*',
-                Some(b'/') => b'/',
-                _ => break,
-            };
-            self.pos += 1;
-            let rhs = self.parse_unary()?;
-            let (v, is_len) = if op == b'*' {
-                if lhs.is_length && rhs.is_length {
-                    return None;
-                }
-                (lhs.value * rhs.value, lhs.is_length || rhs.is_length)
-            } else {
-                if rhs.value == 0.0 {
-                    return None;
-                }
-                if !lhs.is_length && rhs.is_length {
-                    return None;
-                }
-                (lhs.value / rhs.value, lhs.is_length && !rhs.is_length)
-            };
-            if !v.is_finite() {
-                return None;
-            }
-            lhs = MathVal {
-                value: v,
-                is_length: is_len,
-            };
-        }
-        Some(lhs)
-    }
-
-    fn parse_unary(&mut self) -> Option<MathVal> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(b'-') => {
-                self.pos += 1;
-                let mut v = self.parse_unary()?;
-                v.value = -v.value;
-                Some(v)
-            }
-            _ => self.parse_primary(),
-        }
-    }
-
-    fn parse_primary(&mut self) -> Option<MathVal> {
-        self.skip_ws();
-        let ch = self.peek()?;
-        if ch == b'(' {
-            self.pos += 1;
-            let v = self.parse_sum()?;
-            self.skip_ws();
-            if self.peek() != Some(b')') {
-                return None;
-            }
-            self.pos += 1;
+        let name = self.src[start..self.pos].to_ascii_lowercase();
+        self.begin()?;
+        if name == "calc" {
+            let v = self.sum()?;
+            self.end()?;
             return Some(v);
         }
-        if ch.is_ascii_alphabetic() {
-            return self.parse_func();
-        }
-        // 解析数字及其可选单位（如 `33.6px`、`7vw`、`1.26`、`50%`）。
-        let start = self.pos;
-        let mut seen_dot = false;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_digit() {
-                self.pos += 1;
-            } else if b == b'.' && !seen_dot {
-                seen_dot = true;
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if self.pos == start {
+        if !matches!(name.as_str(), "min" | "max" | "clamp") {
             return None;
         }
-        let num_end = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_alphabetic() || self.bytes[self.pos] == b'%')
+        let mut args = vec![self.sum()?];
+        self.skip_ws();
+        while self.peek() == Some(b',') {
+            self.pos += 1;
+            args.push(self.sum()?);
+            self.skip_ws();
+        }
+        self.end()?;
+        T::comparison(&name, args)
+    }
+
+    fn sum<T: MathValue>(&mut self) -> Option<T> {
+        let mut lhs: T = self.product()?;
+        loop {
+            let start = self.pos;
+            self.skip_ws();
+            let Some(op @ (b'+' | b'-')) = self.peek() else {
+                break;
+            };
+            // CSS Values 4 §10.8，加减号两边都要有空白。product 在非乘除符前归还空白。
+            if self.pos == start
+                || !self
+                    .bytes
+                    .get(self.pos + 1)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                return None;
+            }
+            self.pos += 1;
+            lhs = lhs.binary(op, self.product()?)?;
+        }
+        Some(lhs)
+    }
+
+    fn product<T: MathValue>(&mut self) -> Option<T> {
+        let mut lhs: T = self.primary()?;
+        loop {
+            let start = self.pos;
+            self.skip_ws();
+            let Some(op @ (b'*' | b'/')) = self.peek() else {
+                self.pos = start;
+                break;
+            };
+            self.pos += 1;
+            lhs = lhs.binary(op, self.primary()?)?;
+        }
+        Some(lhs)
+    }
+
+    fn primary<T: MathValue>(&mut self) -> Option<T> {
+        self.skip_ws();
+        if self.peek() == Some(b'(') {
+            self.begin()?;
+            let v = self.sum()?;
+            self.end()?;
+            return Some(v);
+        }
+        let head = self.peek()?;
+        if head.is_ascii_alphabetic()
+            || head == b'-'
+                && self
+                    .bytes
+                    .get(self.pos + 1)
+                    .is_some_and(u8::is_ascii_alphabetic)
+        {
+            let start = self.pos;
+            self.pos += 1;
+            while self.peek().is_some_and(|v| v.is_ascii_alphabetic()) {
+                self.pos += 1;
+            }
+            if self.peek() != Some(b'(') {
+                return T::constant(&self.src[start..self.pos].to_ascii_lowercase());
+            }
+            self.pos = start;
+            return self.func();
+        }
+        let start = self.pos;
+        self.pos += number_end(&self.src[start..])?;
+        let end = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'%')
         {
             self.pos += 1;
         }
-        let token = &self.src[start..self.pos];
-        if self.pos == num_end {
-            let n = parse_finite(token)?;
-            Some(MathVal {
-                value: n,
-                is_length: false,
-            })
+        let number = &self.src[start..end];
+        let v = T::literal(
+            number.trim_start_matches('-'),
+            &self.src[end..self.pos],
+            self.ctx,
+        )?;
+        Some(if number.starts_with('-') {
+            v.negate()
         } else {
-            let px = parse_simple_length_px(token, self.ctx)?;
-            Some(MathVal {
-                value: px,
-                is_length: true,
-            })
-        }
+            v
+        })
     }
 }
 

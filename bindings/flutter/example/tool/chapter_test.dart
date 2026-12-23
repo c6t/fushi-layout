@@ -331,4 +331,61 @@ void main() {
   },
       skip: out == null ? '设置 FL_READER_CASES 后对照 Fushi 导出' : false,
       timeout: const Timeout(Duration(minutes: 5)));
+
+  test('同名插图迟到、撤销和过期通知不能改变视口内的阅读点', () async {
+    var pixels = 0;
+    var reads = 0;
+    final session = FlSession(await PreviewTransport.start(
+        executable: exe,
+        read: (kind, key, limit) async {
+          if (kind == 'font' && key == 'face.woff') {
+            return File('$root/crates/fl_engine/tests/corpus/assets/ahem.woff')
+                .readAsBytes();
+          }
+          if (kind != 'image' || key != 'book/art.svg') return null;
+          reads++;
+          if (pixels == 0) return null;
+          return Uint8List.fromList(utf8.encode(
+              '<svg xmlns="http://www.w3.org/2000/svg" width="$pixels" height="$pixels"><rect width="$pixels" height="$pixels" fill="red"/></svg>'));
+        }));
+    addTearDown(session.close);
+    final original = await session.loadChapter(
+        '''<!doctype html><html data-fl-flow="neutral">
+      <style>@font-face{font-family:A;src:url(../face.woff)}
+      body{margin:0;font-family:A}p{margin:0;line-height:2}</style>
+      <img style="display:block" src="art.svg">${'<p>word</p>' * 48}''',
+        const FlSettings(size: ui.Size(240, 150)),
+        chapter: 'volume/3',
+        units: 48,
+        entry: 'book/chapter.html');
+    addTearDown(original.image.dispose);
+    final old = await session.restoreAnchor(
+        original.version, const FlChapterAnchor('volume/3', 23, 119));
+    addTearDown(old.page.image.dispose);
+    final first = (await session.firstVisibleUnit(old.page))!;
+    pixels = 104;
+    final loaded = await session.refreshChapter(old.page.version);
+    addTearDown(loaded.page.image.dispose);
+    expect(loaded.point!.rect, first.rect);
+    expect(loaded.point!.anchor.toJson(), first.anchor.toJson());
+    expect(loaded.page.offset.dy, greaterThan(old.page.offset.dy));
+    expect(loaded.page.version.document, old.page.version.document);
+    expect(loaded.page.version.revision, old.page.version.revision + 1);
+    final count = reads;
+    expect(count, greaterThan(0));
+    await expectLater(
+        session.refreshChapter(old.page.version), throwsStateError);
+    await expectLater(
+        session.refreshChapter(loaded.page.version,
+            anchor: const FlChapterAnchor('other', 23, 119)),
+        throwsStateError);
+    expect(reads, count);
+    pixels = 0;
+    final removed = await session.refreshChapter(loaded.page.version,
+        anchor: old.point.anchor);
+    addTearDown(removed.page.image.dispose);
+    expect(removed.page.offset, old.page.offset);
+    expect(removed.point!.rect, old.point.rect);
+    expect(removed.point!.anchor.toJson(), old.point.anchor.toJson());
+  });
 }

@@ -174,6 +174,10 @@ enum Request {
         chapter: String,
         norm: u16,
     },
+    RefreshChapter {
+        version: Version,
+        anchor: Option<chapter::Anchor>,
+    },
     RestoreAnchor {
         version: Version,
         anchor: chapter::Anchor,
@@ -377,6 +381,7 @@ impl Endpoint {
                 chapter,
                 norm,
             } => self.restore_progress(version, &chapter, norm),
+            Request::RefreshChapter { version, anchor } => self.refresh_chapter(version, anchor),
             Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
             Request::Load { html, view, entry } => {
                 let view = view.checked()?;

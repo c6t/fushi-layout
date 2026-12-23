@@ -169,6 +169,34 @@ fn progress(host: &mut Endpoint, page: &Reply, norm: u16) -> Result<Reply, Error
 }
 
 #[test]
+fn legacy_right_to_left_bookmark_uses_the_integer_scroll_origin_only_at_the_edge() {
+    for fraction in [0.25, 0.5, 0.5625, 0.984375] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(
+            &format!(
+                "<style>html,body{{writing-mode:vertical-rl}}</style><p style='width:{}px'>one</p><p style='width:40px'>two</p>",
+                500. + fraction,
+            ),
+            2,
+        );
+        req["view"] = settings("vertical-rl", 16);
+        let page = call(&mut host, req).unwrap();
+        let minimum = -300. - fraction;
+        assert_eq!(page.metadata["limits"][0][0], minimum);
+        let target = progress(&mut host, &page, 2500).unwrap();
+        assert_eq!(target.metadata["point"]["unit"], 1);
+        assert_eq!(target.metadata["scroll"], json!([-300., 0.]));
+        // 连续滚动本身不作兼容取整，仍可到达物理末边。
+        let end = call(
+            &mut host,
+            json!({"op":"scroll","version":version(&target),"x":-900.,"y":0.}),
+        )
+        .unwrap();
+        assert_eq!(end.metadata["scroll"], json!([minimum, 0.]));
+    }
+}
+
+#[test]
 fn progress_uses_parent_start_and_skips_hidden_text_only_for_estimates() {
     let mut host = Endpoint::package(Arc::new(Pack));
     let body = "<p>one</p><p hidden>two three</p><p style='padding-top:16px'>four five</p><p hidden>six seven</p><aside style='height:500px'></aside>";
@@ -929,34 +957,6 @@ fn author_vertical_writing_mode_and_short_chapter_floats_stay_unclipped() {
 }
 
 #[test]
-fn legacy_right_to_left_bookmark_uses_the_integer_scroll_origin_only_at_the_edge() {
-    for fraction in [0.25, 0.5, 0.5625, 0.984375] {
-        let mut host = Endpoint::package(Arc::new(Pack));
-        let mut req = chapter(
-            &format!(
-                "<style>html,body{{writing-mode:vertical-rl}}</style><p style='width:{}px'>one</p><p style='width:40px'>two</p>",
-                500. + fraction,
-            ),
-            2,
-        );
-        req["view"] = settings("vertical-rl", 16);
-        let page = call(&mut host, req).unwrap();
-        let minimum = -300. - fraction;
-        assert_eq!(page.metadata["limits"][0][0], minimum);
-        let target = progress(&mut host, &page, 2500).unwrap();
-        assert_eq!(target.metadata["point"]["unit"], 1);
-        assert_eq!(target.metadata["scroll"], json!([-300., 0.]));
-        // 连续滚动本身不作兼容取整，仍可到达物理末边。
-        let end = call(
-            &mut host,
-            json!({"op":"scroll","version":version(&target),"x":-900.,"y":0.}),
-        )
-        .unwrap();
-        assert_eq!(end.metadata["scroll"], json!([minimum, 0.]));
-    }
-}
-
-#[test]
 fn native_pixels_reuse_validates_version_and_resolves_the_requested_anchor() {
     let mut host = Endpoint::package(Arc::new(Pack));
     let load = chapter(&"<p>one two</p>".repeat(40), 80);
@@ -1044,4 +1044,339 @@ fn preview_scroll_only_rasterizes_the_next_exposure_and_never_moves_the_document
             assert!(matches!(call(&mut host, req), Err(Error::Stale)));
         }
     }
+}
+
+fn clipped_chapter(overflow: &str) -> Value {
+    let html = format!(
+        r#"<style>
+        html{{scroll-padding-block:30px}}
+        body{{font-size:16px;line-height:20px}}
+        #box{{width:120px;height:90px;overflow:{overflow};scrollbar-width:none;
+          scroll-padding:10px 4px;border:2px solid}}
+        #mark{{margin-left:330px;width:45px;height:25px;background:red;scroll-margin:3px 2px}}
+    </style><div>first</div><div style="height:300px"></div>
+    <div id=box><div style="height:210px"></div><div id=mark>AB</div>
+    <div style="height:250px;width:620px"></div></div><div style="height:400px">end</div>"#
+    );
+    chapter(&html, 3)
+}
+
+#[test]
+fn progress_and_exact_bookmarks_restore_nested_scroll_and_inline_axis_atomically() {
+    let anchor = json!({"chapter":"v1/3","unit":1,"cp":65});
+    for overflow in ["auto", "hidden", "scroll"] {
+        for legacy in [true, false] {
+            let mut host = Endpoint::package(Arc::new(Pack));
+            let page = call(&mut host, clipped_chapter(overflow)).unwrap();
+            let old = locate(&mut host, &page, 1);
+            assert_eq!(old["rect"]["x"], 332.);
+            assert_eq!(old["rect"]["y"], 534.);
+            let moved = if legacy {
+                progress(&mut host, &page, 2000)
+            } else {
+                restore(&mut host, &page, &anchor)
+            }
+            .unwrap();
+            assert_eq!(moved.metadata["revision"], 1);
+            assert!(matches!(
+                restore(&mut host, &page, &anchor),
+                Err(Error::Stale)
+            ));
+            let point = &moved.metadata["point"];
+            assert_eq!(point["path"], old["path"]);
+            let (x, y, offset) = if legacy {
+                (71., 35., 302.)
+            } else {
+                (54., 67., 292.)
+            };
+            assert_eq!(moved.metadata["scroll"], json!([0., offset]));
+            assert_eq!(point["rect"]["x"], x);
+            assert_eq!(point["rect"]["y"], y);
+            let first = call(
+                &mut host,
+                json!({"op":"first_visible_unit","version":version(&moved)}),
+            )
+            .unwrap();
+            assert_eq!(first.metadata["point"], *point);
+            let hit = call(
+                &mut host,
+                json!({"op":"hit","version":version(&moved),"x":x+5.,"y":y+5.}),
+            )
+            .unwrap();
+            assert_eq!(hit.metadata["anchor"], anchor);
+            let again = restore(&mut host, &moved, &anchor).unwrap();
+            assert_eq!(version(&again), version(&moved));
+            assert_eq!(again.png, moved.png);
+            // 滚走后还原，内层位置和原文偏移保持一致。
+            let home = scroll(&mut host, &again, 0.);
+            let back = if legacy {
+                progress(&mut host, &home, 2000)
+            } else {
+                restore(&mut host, &home, &anchor)
+            }
+            .unwrap();
+            assert_eq!(back.metadata["point"], *point);
+            assert_eq!(back.png, moved.png);
+        }
+    }
+}
+
+#[test]
+fn unreachable_clipped_bookmark_cannot_replace_the_old_snapshot_or_claim_a_visible_point() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let original = call(&mut host, clipped_chapter("clip")).unwrap();
+    let anchor = json!({"chapter":"v1/3","unit":1,"cp":65});
+    assert!(matches!(
+        restore(&mut host, &original, &anchor),
+        Err(Error::InvalidRange)
+    ));
+    let unchanged = scroll(&mut host, &original, 0.);
+    assert_eq!(version(&unchanged), version(&original));
+    assert_eq!(unchanged.png, original.png);
+    // 中间目标在不可滚动的内容区外，旧进度允许选后一个真正可见的段落。
+    let moved = progress(&mut host, &original, 2000).unwrap();
+    assert_eq!(moved.metadata["point"]["unit"], 2);
+    let first = call(
+        &mut host,
+        json!({"op":"first_visible_unit","version":version(&moved)}),
+    )
+    .unwrap();
+    assert_eq!(first.metadata["point"]["unit"], 2);
+}
+
+#[test]
+fn chapter_window_excludes_hidden_text_without_clipping_offscreen_chapters() {
+    for mode in ["hidden", "auto", "clip"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let html = format!(
+            r#"<div style="overflow:{mode};height:20px;scrollbar-width:none">
+            <div style="height:600px"></div><p>outside</p></div>
+            <p>visible</p><div style="height:200px"></div><p>later</p><div style="height:300px"></div>"#
+        );
+        let page = call(&mut host, chapter(&html, 3)).unwrap();
+        let first = window(&mut host, &page).unwrap();
+        assert_eq!(first["point"]["unit"], 1);
+        assert_eq!(first["end"], 2);
+        let visible = call(
+            &mut host,
+            json!({"op":"first_visible_unit","version":version(&page)}),
+        )
+        .unwrap();
+        assert_eq!(visible.metadata["point"]["unit"], 1);
+        let moved = scroll(&mut host, &page, 240.);
+        let next = window(&mut host, &moved).unwrap();
+        assert_eq!(next["read"], 2);
+        assert_eq!(next["point"]["unit"], 2);
+        assert_eq!(next["end"], 3);
+    }
+}
+
+// 同一包键在两次宿主通知之间保持稳定，刷新时可以第一次可用、替换或撤权。
+#[derive(Default)]
+struct Illustration {
+    size: std::sync::atomic::AtomicU32,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Illustration {
+    fn publish(&self, size: u32) {
+        self.size.store(size, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl ResourceProvider for Illustration {
+    fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+        if (kind, key) != (ResourceKind::Image, "book/art.svg") {
+            return Pack.read(kind, key, limit);
+        }
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = self.size.load(std::sync::atomic::Ordering::Relaxed);
+        (n != 0).then(||format!("<svg xmlns='http://www.w3.org/2000/svg' width='{n}' height='{n}'><rect width='{n}' height='{n}' fill='red'/></svg>").into_bytes())
+    }
+}
+
+fn update_images(host: &mut Endpoint, p: &Reply, anchor: Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"refresh_chapter","version":version(p),"anchor":anchor}),
+    )
+}
+
+fn with_art(mode: &str, nested: bool) -> Value {
+    let items = format!(
+        "<img style='display:block' src='art.svg'>{}",
+        "<p>word</p>".repeat(48)
+    );
+    let mut load = if nested {
+        chapter(
+            &format!("<div style='width:200px;height:112px;overflow:auto'>{items}</div>"),
+            48,
+        )
+    } else {
+        chapter(&items, 48)
+    };
+    load["view"] = settings(mode, 16);
+    load
+}
+
+#[test]
+fn refresh_compensates_each_axis_and_invalidates_cached_pages_and_old_requests() {
+    for (mode, axis, sign) in [
+        ("horizontal-tb", 1, 1.),
+        ("vertical-rl", 0, -1.),
+        ("vertical-lr", 0, 1.),
+    ] {
+        let provider = Arc::new(Illustration::default());
+        provider.publish(20);
+        let mut host = Endpoint::package(provider.clone());
+        let page = call(&mut host, with_art(mode, false)).unwrap();
+        let anchor = json!({"chapter":"v1/3","unit":23,"cp":119});
+        let old = restore(&mut host, &page, &anchor).unwrap();
+        let previous = native(&mut host, &old, by_page(0)).unwrap();
+        let reads = provider.reads();
+        provider.publish(104);
+        let updated = update_images(&mut host, &old, anchor.clone()).unwrap();
+        assert!(provider.reads() > reads);
+        assert_eq!(updated.metadata["point"], old.metadata["point"]);
+        assert_eq!(updated.metadata["document"], old.metadata["document"]);
+        assert_eq!(
+            updated.metadata["revision"].as_u64().unwrap(),
+            old.metadata["revision"].as_u64().unwrap() + 1
+        );
+        let shift = updated.metadata["scroll"][axis].as_f64().unwrap()
+            - old.metadata["scroll"][axis].as_f64().unwrap();
+        assert_eq!(shift, sign * 84., "{mode}");
+        let seen = provider.reads();
+        assert!(matches!(
+            update_images(&mut host, &old, anchor),
+            Err(Error::Stale)
+        ));
+        assert_eq!(provider.reads(), seen);
+        let retained = json!({"document":old.metadata["document"],"generation":previous.metadata["page_generation"],"pages":[0]});
+        let cur = call(&mut host,json!({"op":"native_page","version":version(&updated),"target":by_page(0),"retained":retained})).unwrap();
+        assert_ne!(
+            cur.metadata["page_generation"],
+            previous.metadata["page_generation"]
+        );
+        assert!(!cur.png.is_empty());
+        assert_ne!(cur.png, previous.png);
+    }
+}
+
+#[test]
+fn refresh_pins_the_first_visible_word_after_late_load_and_revocation() {
+    for nested in [false, true] {
+        let provider = Arc::new(Illustration::default());
+        let mut host = Endpoint::package(provider.clone());
+        let page = call(&mut host, with_art("horizontal-tb", nested)).unwrap();
+        let old = restore(
+            &mut host,
+            &page,
+            &json!({"chapter":"v1/3","unit":28,"cp":119}),
+        )
+        .unwrap();
+        let first = call(
+            &mut host,
+            json!({"op":"first_visible_unit","version":version(&old)}),
+        )
+        .unwrap();
+        let point = &first.metadata["point"];
+        assert!(point["unit"].is_number());
+        provider.publish(92);
+        let loaded = update_images(&mut host, &old, Value::Null).unwrap();
+        assert_eq!(loaded.metadata["point"], *point);
+        assert_eq!(locate(&mut host, &loaded, 28), old.metadata["point"]);
+        if nested {
+            assert_eq!(loaded.metadata["scroll"], json!([0., 0.]));
+        } else {
+            assert_ne!(loaded.metadata["scroll"], old.metadata["scroll"]);
+        }
+        provider.publish(0);
+        let revoked = update_images(&mut host, &loaded, Value::Null).unwrap();
+        assert_eq!(revoked.metadata["point"], *point);
+        assert_eq!(revoked.metadata["scroll"], old.metadata["scroll"]);
+        assert_eq!(revoked.png, old.png);
+    }
+}
+
+#[test]
+fn refresh_stays_at_origin_and_rejects_wrong_or_hidden_anchors_before_reading() {
+    let provider = Arc::new(Illustration::default());
+    let mut host = Endpoint::package(provider.clone());
+    let old = call(&mut host, with_art("horizontal-tb", false)).unwrap();
+    let seen = provider.reads();
+    provider.publish(98);
+    for anchor in [
+        json!({"chapter":"other","unit":0,"cp":119}),
+        json!({"chapter":"v1/3","unit":0,"cp":65}),
+        json!({"chapter":"v1/3","unit":46,"cp":119}),
+    ] {
+        assert!(matches!(
+            update_images(&mut host, &old, anchor),
+            Err(Error::InvalidRange)
+        ));
+    }
+    assert_eq!(provider.reads(), seen);
+    let fresh = update_images(&mut host, &old, Value::Null).unwrap();
+    assert_eq!(fresh.metadata["scroll"], json!([0., 0.]));
+    assert!(fresh.metadata["point"].is_null());
+    assert_ne!(fresh.png, old.png);
+    provider.publish(0);
+    let removed = update_images(&mut host, &fresh, Value::Null).unwrap();
+    assert_eq!(removed.png, old.png);
+}
+
+#[test]
+fn refresh_rejects_a_newly_hidden_anchor_without_replacing_the_page_deck() {
+    #[derive(Default)]
+    struct Style(std::sync::atomic::AtomicBool);
+    impl ResourceProvider for Style {
+        fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+            if (kind, key) == (ResourceKind::Stylesheet, "book/style.css") {
+                return self
+                    .0
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(|| b"#chosen{display:none}".to_vec());
+            }
+            Pack.read(kind, key, limit)
+        }
+    }
+    let provider = Arc::new(Style::default());
+    let mut host = Endpoint::package(provider.clone());
+    let old = call(
+        &mut host,
+        chapter(
+            "<link rel=stylesheet href='style.css'><p id=chosen>word</p><p>next</p>",
+            2,
+        ),
+    )
+    .unwrap();
+    let page = native(&mut host, &old, by_page(0)).unwrap();
+    let point = locate(&mut host, &old, 0);
+    let anchor = json!({"chapter":"v1/3","unit":0,"cp":119});
+    provider.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(
+        update_images(&mut host, &old, anchor.clone()),
+        Err(Error::InvalidRange)
+    ));
+    let same = native(&mut host, &old, by_page(0)).unwrap();
+    assert_eq!(same.png, page.png);
+    assert_eq!(same.metadata, page.metadata);
+    assert_eq!(locate(&mut host, &old, 0), point);
+    let original = call(&mut host, json!({"op":"frame","version":version(&old)})).unwrap();
+    assert_eq!(original.png, old.png);
+    let other = call(&mut host, chapter("<p>other</p>", 1)).unwrap();
+    assert!(matches!(
+        update_images(&mut host, &old, anchor),
+        Err(Error::Stale)
+    ));
+    call(&mut host, json!({"op":"close"})).unwrap();
+    assert!(matches!(
+        update_images(&mut host, &other, Value::Null),
+        Err(Error::Closed)
+    ));
 }

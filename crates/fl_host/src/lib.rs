@@ -1,6 +1,7 @@
 //! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
 pub mod endpoint;
 pub mod overlay;
+mod reveal;
 pub mod semantics;
 pub mod text;
 use fl_engine::{
@@ -43,6 +44,15 @@ fn allocate_document(counter: &AtomicU64) -> Result<u64, Error> {
 pub struct Version {
     pub document: u64,
     pub revision: u64,
+}
+
+impl Version {
+    fn next(self) -> Result<Self, Error> {
+        Ok(Self {
+            revision: self.revision.checked_add(1).ok_or(Error::Exhausted)?,
+            ..self
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,6 +128,7 @@ pub struct Snapshot {
     pub fonts: FontRegistry,
     pub frame: Frame,
     pub text: text::Model,
+    scroll_context: fl_script::scroll_view::Context,
     scroll_plan: Option<fl_engine::ScrollPlan>,
     layout_revision: u64,
     rasters: fl_engine::RasterCache,
@@ -319,7 +330,8 @@ fn render(
         view.pointers,
     )
     .map_err(Error::Render)?;
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
+        scroll_context: Default::default(),
         layout_revision: version.revision,
         rasters,
         scroll_plan,
@@ -329,7 +341,14 @@ fn render(
         layout,
         fonts,
         frame,
-    })
+    };
+    snapshot.scroll_context = fl_engine::scroll_context::collect(
+        &parsed.dom,
+        &styles,
+        &snapshot.layout,
+        &snapshot.text.paths,
+    );
+    Ok(snapshot)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -517,10 +536,7 @@ impl Session {
         prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.current(version)?;
-        let next = Version {
-            revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
-            ..version
-        };
+        let next = version.next()?;
         let doc = self.document.as_mut().ok_or(Error::Empty)?;
         if let Some(base) = doc.base.as_ref().filter(|_| doc.snapshot.view == view) {
             let old = doc.snapshot.layout.script_geometry.viewport_scroll;

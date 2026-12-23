@@ -19,6 +19,7 @@ mod interrupt;
 pub mod layout_bridge;
 pub mod node_state;
 pub mod runtime;
+pub mod scroll_view;
 pub mod selector;
 pub mod shorthand;
 mod steps;

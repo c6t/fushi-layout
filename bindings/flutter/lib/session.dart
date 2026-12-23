@@ -690,6 +690,47 @@ final class FlSession {
     });
   }
 
+  /// 静态章节资源到达或撤权时调用。显式锚点必须属于旧帧的可见正文。
+  /// 更新成功后原生页、滚动预览和旧帧的位置查询都使用新版本。
+  Future<({FlRaster page, FlChapterPoint? point})> refreshChapter(
+      FlVersion version,
+      {FlChapterAnchor? anchor}) async {
+    FlChapterPoint? point;
+    final page = await _render({
+      'op': 'refresh_chapter',
+      'version': _version(version),
+      if (anchor != null) 'anchor': anchor.toJson(),
+    }, validate: (page, data) {
+      final current = _chapter;
+      if (current == null ||
+          current.document != version.document ||
+          page.version.document != version.document ||
+          page.version.revision != version.revision + 1 ||
+          data['chapter'] != current.key ||
+          data['units'] != current.units ||
+          !data.containsKey('point') ||
+          page.timeline != null ||
+          data.containsKey('action')) {
+        throw const FormatException('刷新结果不是当前章节的新布局');
+      }
+      final raw = data['point'];
+      if (raw == null && anchor == null) return;
+      if (raw case {'unit': int unit} when unit >= 0 && unit < current.units) {
+        final actual = FlChapterPoint._read(current.key, unit, raw);
+        if (actual.rect.overlaps(ui.Offset.zero & page.size) &&
+            (anchor == null ||
+                anchor.chapter == current.key &&
+                    anchor.unit == unit &&
+                    anchor.codePoint == actual.anchor.codePoint)) {
+          point = actual;
+          return;
+        }
+      }
+      throw const FormatException('刷新后的学习单位与原锚点不符');
+    });
+    return (page: page, point: point);
+  }
+
   Future<({FlRaster page, FlChapterPoint point})> restoreAnchor(
       FlVersion version, FlChapterAnchor anchor) async {
     late final FlChapterPoint point;
