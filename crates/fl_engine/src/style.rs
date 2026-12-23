@@ -3117,7 +3117,7 @@ fn load_font_face_rule(
             continue;
         }
         // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
-        if root.is_package() {
+        if let Some(package) = &root.package_fonts {
             let path = resolve_local_path(css_dir, &url);
             if let Some(bytes) = root.bytes(
                 crate::local_resource::ResourceKind::Font,
@@ -3125,7 +3125,7 @@ fn load_font_face_rule(
                 crate::local_resource::MAX_FONT_BYTES,
             ) {
                 if fonts
-                    .load_bytes_with_capabilities(&fam, bytes, &ranges, caps)
+                    .load_package_face(package, &path, &fam, bytes, &ranges, caps)
                     .is_ok()
                 {
                     return;

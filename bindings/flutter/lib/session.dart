@@ -10,6 +10,7 @@ enum FlActionKind { sound, entry, pycmd }
 typedef FlAction = ({FlActionKind kind, String target});
 
 /// 同一会话按到达顺序发送命令，生产端与离线试验共用消息格式。
+/// 含位图的回复可携带 Uint8List 类型的 png。标准流仍可用 Base64 字符串。
 abstract interface class FlTransport {
   Future<Map<String, dynamic>> send(Map<String, dynamic> message);
   Future<void> close();
@@ -77,9 +78,13 @@ final class FlSession {
   final Object _owner = Object();
   Future<void> _tail = Future<void>.value();
   bool _closed = false;
+  int _pending = 0;
   Future<T> _serial<T>(Future<T> Function() run) {
     if (_closed) return Future<T>.error(StateError('会话已关闭'));
-    final Future<T> operation = _tail.then((_) => run());
+    _pending++;
+    final Future<T> operation = _tail.then((_) => run()).whenComplete(() {
+      _pending--;
+    });
     _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return operation;
   }
@@ -102,7 +107,12 @@ final class FlSession {
 
   // 只保留同一份排版的位图。调用者有独立图像句柄，释放显示帧不会提前销毁缓存。
   final int retainedBytes;
-  final Map<ui.Offset, ui.Image> _frames = {};
+  // Offset 表示连续视口，int 表示原生页。两者共享上限和最近使用顺序。
+  final Map<Object, ui.Image> _frames = {};
+  // 预取未被阅读的页优先淘汰。记住最近放弃的页号，避免短距离往返持续解码。
+  final Set<Object> _prepared = {};
+  final Set<int> _unused = {};
+  FlVersion? _scrollable;
   int? _document;
   ({int document, String key, int units, String mode})? _chapter;
   int? _generation;
@@ -113,21 +123,24 @@ final class FlSession {
       image.dispose();
     }
     _frames.clear();
+    _prepared.clear();
+    _unused.clear();
+    _scrollable = null;
     _bytes = 0;
     _generation = null;
     _document = null;
   }
 
-  void _remember(FlRaster page, int? generation) {
+  void _remember(Object key, ui.Image image, int document, int? generation,
+      {Set<Object> visible = const {}}) {
     if (generation == null ||
         generation != _generation ||
-        page.version.document != _document) _clear();
-    final ui.Image image = page.image;
+        document != _document) _clear();
     final int cost = image.width * image.height * 4;
     if (generation == null || cost > retainedBytes) return;
     _generation = generation;
-    _document = page.version.document;
-    void drop(ui.Offset key) {
+    _document = document;
+    void drop(Object key) {
       final ui.Image? old = _frames.remove(key);
       if (old != null) {
         _bytes -= old.width * old.height * 4;
@@ -135,17 +148,30 @@ final class FlSession {
       }
     }
 
-    drop(page.offset);
+    _prepared.remove(key);
+    _unused.remove(key);
+    drop(key);
     while (_frames.isNotEmpty &&
         (_bytes + cost > retainedBytes || _frames.length >= 8)) {
-      drop(_frames.keys.first);
+      final Object oldest = _prepared.firstWhere((k) => !visible.contains(k),
+          orElse: () => _frames.keys.firstWhere((k) => !visible.contains(k)));
+      if (_prepared.remove(oldest) && oldest is int) {
+        _unused.add(oldest);
+        if (_unused.length > 8) _unused.remove(_unused.first);
+      }
+      drop(oldest);
     }
-    _frames[page.offset] = image.clone();
+    if (visible.isNotEmpty) _prepared.add(key);
+    _frames[key] = image.clone();
     _bytes += cost;
   }
 
-  static Future<ui.Image> _decode(String encoded) async {
-    final Uint8List bytes = base64Decode(encoded);
+  static Future<ui.Image> _decode(Object? encoded) async {
+    final bytes = switch (encoded) {
+      Uint8List value => value,
+      String value => base64Decode(value),
+      _ => throw const FormatException('缺少 PNG 位图'),
+    };
     final ui.Codec codec = await ui.instantiateImageCodec(bytes);
     try {
       return (await codec.getNextFrame()).image;
@@ -157,7 +183,7 @@ final class FlSession {
   Future<ui.Image> _compose(
       Map<String, dynamic> data, List<ui.Offset> sources) async {
     final Object? patch = data['reuse'];
-    if (patch == null) return _decode(data['png'] as String);
+    if (patch == null) return _decode(data['png']);
     if (patch
         case {
           'index': int index,
@@ -191,7 +217,7 @@ final class FlSession {
           h != (dy == 0 ? height : dy.abs())) {
         throw const FormatException('视口补片越界');
       }
-      final ui.Image stripe = await _decode(data['png'] as String);
+      final ui.Image stripe = await _decode(data['png']);
       try {
         if (stripe.width != w || stripe.height != h)
           throw const FormatException('补片尺寸不符');
@@ -223,7 +249,7 @@ final class FlSession {
         if (request['op'] == 'scroll' &&
             request['version']['document'] == _document &&
             _generation != null) {
-          sources.addAll(_frames.keys.toList().reversed);
+          sources.addAll(_frames.keys.whereType<ui.Offset>().toList().reversed);
           request['retained'] = {
             'generation': _generation,
             'offsets': [
@@ -237,7 +263,9 @@ final class FlSession {
           final FlRaster page =
               FlRaster.fromFrame(_readVersion(data), image, data);
           validate?.call(page, data);
-          _remember(page, data['generation'] as int?);
+          _remember(page.offset, image, page.version.document,
+              data['generation'] as int?);
+          _scrollable = data['preview_scroll'] == true ? page.version : null;
           if (_chapter?.document != page.version.document) _chapter = null;
           if (request['op'] == 'load_chapter') {
             _chapter = (
@@ -369,23 +397,101 @@ final class FlSession {
         'norm': normCharOffset.clamp(0, 10000)
       });
 
+  /// 只在队列空闲时提前解码同章相邻页。仍由正常翻页请求确认版本和语义。
+  /// 预取失败时返回 false，本次显示不变，下次真正访问仍会重试并上报错误。
+  Future<bool> preparePage(FlNativePage visible, int index,
+      {FlNativePage? companion}) async {
+    if (_closed ||
+        _pending != 0 ||
+        visible._owner != _owner ||
+        visible.version.document != _document ||
+        _generation == null ||
+        index < 0 ||
+        index >= visible.pages) return false;
+    final pages = [visible, if (companion != null) companion];
+    int reserve = 0;
+    for (final page in pages) {
+      final held = _frames[page.index];
+      if (page.version != visible.version ||
+          page._owner != _owner ||
+          held == null ||
+          !held.isCloneOf(page.image)) return false;
+      reserve += held.width * held.height * 4;
+    }
+    if (_frames.containsKey(index)) return true;
+    if (_unused.contains(index)) return false;
+    if (reserve + visible.image.width * visible.image.height * 4 >
+        retainedBytes) return false;
+    try {
+      final next = await _nativePage(
+          visible.version, {'kind': 'page', 'index': index},
+          reserve: reserve, visible: {for (final p in pages) p.index});
+      next.image.dispose();
+      return _frames.containsKey(index);
+    } on Exception {
+      return false;
+    } on StateError {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
   Future<FlNativePage> _nativePage(
-          FlVersion version, Map<String, dynamic> target) =>
+          FlVersion version, Map<String, dynamic> target,
+          {int reserve = 0, Set<int> visible = const {}}) =>
       _serial(() async {
         final c = _chapter;
         if (c == null || c.document != version.document)
           throw StateError('分页需要当前静态章节');
+        // 只有新端点返回过 page_generation，才会保留页并发出复用提示。
+        final held = _frames.keys.whereType<int>().toList();
         final data = await _send({
           'op': 'native_page',
           'version': _version(version),
-          'target': target
+          'target': target,
+          if (held.isNotEmpty && _document == version.document)
+            'retained': {
+              'document': _document,
+              'generation': _generation,
+              'pages': held
+            },
         });
         if (_readVersion(data) != version ||
             data['chapter'] != c.key ||
             data['total'] != c.units) throw StateError('分页版本或章节不一致');
-        final image = await _decode(data['png'] as String);
+        final generation = data['page_generation'];
+        if (generation != null && (generation is! int || generation < 0)) {
+          throw const FormatException('分页缓存代号无效');
+        }
+        final reused = data['reused_page'];
+        final ui.Image image;
+        if (reused == null) {
+          image = await _decode(data['png']);
+        } else {
+          if (reused is! int ||
+              reused != data['page'] ||
+              data['png'] != null ||
+              !held.contains(reused) ||
+              version.document != _document ||
+              generation == null ||
+              generation != _generation) {
+            throw const FormatException('分页复用来源无效');
+          }
+          image = _frames[reused]!.clone();
+        }
         try {
-          return FlNativePage._read(_owner, version, image, data, target);
+          final page = FlNativePage._read(_owner, version, image, data, target);
+          // 命名页可以比当前页大。预取不能挤掉当前对开或替换别代缓存。
+          if (generation is int &&
+              (reserve == 0 ||
+                  (generation == _generation &&
+                      reserve + image.width * image.height * 4 <=
+                          retainedBytes))) {
+            _remember(page.index, image, version.document, generation,
+                visible: visible);
+          }
+          return page;
         } catch (_) {
           image.dispose();
           rethrow;
@@ -828,6 +934,67 @@ final class FlSession {
           throw const FormatException('重排回复的版本、视口或动作无效');
         }
       });
+
+  /// 按最近一次位移外推一帧，只为可平移的静态内容准备补片。
+  /// 版本、命中和语义仍由正式 scrollTo 更新。大幅跳转、跨轴滚动和越界不预取。
+  Future<bool> prepareScroll(FlRaster current, ui.Offset prior) async {
+    final from = current.offset;
+    final delta = from - prior;
+    final to = from + delta;
+    final limits = current.limits;
+    final held = _frames[from];
+    if (_closed ||
+        _pending != 0 ||
+        _scrollable != current.version ||
+        held == null ||
+        !held.isCloneOf(current.image) ||
+        held.width * held.height * 8 > retainedBytes ||
+        delta.dx.abs() > current.size.width / 2 ||
+        delta.dy.abs() > current.size.height / 2 ||
+        (delta.dx == 0) == (delta.dy == 0) ||
+        ![delta.dx, delta.dy, delta.dx * current.dpr, delta.dy * current.dpr]
+            .every((n) => n.isFinite && n == n.round()) ||
+        to.dx < limits.left ||
+        to.dx > limits.right ||
+        to.dy < limits.top ||
+        to.dy > limits.bottom) return false;
+    if (_frames.containsKey(to)) return true;
+    try {
+      return await _serial(() async {
+        final data = await _send({
+          'op': 'preview_scroll',
+          'version': _version(current.version),
+          'x': to.dx,
+          'y': to.dy
+        });
+        if (data['preview'] != true ||
+            _readVersion(data) != current.version ||
+            data['dpr'] != current.dpr ||
+            data['reuse'] == null ||
+            data['png'] == null ||
+            data['scroll'] is! List ||
+            data['scroll'].length != 2 ||
+            data['scroll'][0] != to.dx ||
+            data['scroll'][1] != to.dy) {
+          return false;
+        }
+        final image = await _compose(data, [from]);
+        try {
+          _remember(to, image, current.version.document, _generation,
+              visible: {from});
+          return true;
+        } finally {
+          image.dispose();
+        }
+      });
+    } on Exception {
+      return false;
+    } on StateError {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
 
   Future<FlRaster> scrollTo(FlVersion v, ui.Offset offset) => _render(
       {'op': 'scroll', 'version': _version(v), 'x': offset.dx, 'y': offset.dy});

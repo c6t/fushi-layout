@@ -292,8 +292,10 @@ final class FlFlowReader {
       final view = FlFlowViewport._(
           List.unmodifiable(slices), active, sequence, top, bottom, head.local);
       _current = view;
-      for (final prior in moved.values) {
-        prior.image.dispose();
+      for (final move in moved.entries) {
+        final leaf = move.key;
+        unawaited(leaf.session.prepareScroll(leaf.page, move.value.offset));
+        move.value.image.dispose();
       }
       return view;
     } catch (_) {

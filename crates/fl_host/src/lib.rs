@@ -131,40 +131,42 @@ struct ScrollBase {
 
 impl Snapshot {
     fn scroll_base(&self) -> Option<ScrollBase> {
-        (self.scroll_plan.is_some() && self.layout.script_geometry.viewport_scroll == [0., 0.])
-            .then(|| ScrollBase {
-                layout: self.layout.clone(),
-                frame: self.frame.clone(),
-                text: self.text.clone(),
-            })
+        self.scroll_plan.as_ref().map(|_| ScrollBase {
+            layout: self.layout.clone(),
+            frame: self.frame.clone(),
+            text: self.text.clone(),
+        })
     }
 
-    fn project(
-        &self,
-        base: Option<&ScrollBase>,
-        version: Version,
-        scroll: [f64; 2],
-    ) -> Option<Self> {
-        let (src_layout, src_frame, src_text) = match base {
-            Some(b) => (&b.layout, &b.frame, &b.text),
-            None => (&self.layout, &self.frame, &self.text),
-        };
-        let (layout, frame) = self
-            .scroll_plan
-            .as_ref()?
-            .project(src_layout, src_frame, scroll)?;
-        let [x, y] = src_layout.script_geometry.viewport_scroll;
-        Some(Self {
-            layout,
-            frame,
-            version,
-            text: src_text.translated(x - scroll[0], y - scroll[1]),
-            view: self.view.clone(),
-            fonts: self.fonts.clone(),
-            scroll_plan: self.scroll_plan.clone(),
-            layout_revision: self.layout_revision,
-            rasters: self.rasters.clone(),
-        })
+    fn project(&mut self, base: &ScrollBase, version: Version, scroll: [f64; 2]) -> Option<()> {
+        self.frame = self.scroll_plan.as_ref()?.project_into(
+            &base.layout,
+            &base.frame,
+            scroll,
+            &mut self.layout,
+        )?;
+        let [x, y] = base.layout.script_geometry.viewport_scroll;
+        self.text
+            .position_from(&base.text, x - scroll[0], y - scroll[1]);
+        self.version = version;
+        Some(())
+    }
+}
+
+// 制作补片或回复失败时，客户端仍持有旧版本。回到同一绝对位置，不反向累加偏移。
+struct PendingScroll<'a> {
+    base: &'a ScrollBase,
+    current: &'a mut Snapshot,
+    previous: Option<(Version, [f64; 2])>,
+}
+
+impl Drop for PendingScroll<'_> {
+    fn drop(&mut self) {
+        if let Some((version, scroll)) = self.previous {
+            self.current
+                .project(self.base, version, scroll)
+                .expect("上次已提交的位置必须仍可投影");
+        }
     }
 }
 
@@ -514,37 +516,41 @@ impl Session {
         scroll: [f64; 2],
         prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let doc = self.current(version)?;
+        self.current(version)?;
         let next = Version {
             revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
             ..version
         };
-        let projected = if doc.snapshot.view == view {
-            doc.snapshot.project(doc.base.as_ref(), next, scroll)
-        } else {
-            None
-        };
-        let used_projection = projected.is_some();
-        let snapshot = match projected {
-            Some(snapshot) => snapshot,
-            None => render(
-                &doc.parsed,
-                &doc.root,
-                view,
-                next,
-                scroll,
-                doc.snapshot.rasters.clone(),
-                None,
-            )?,
-        };
+        let doc = self.document.as_mut().ok_or(Error::Empty)?;
+        if let Some(base) = doc.base.as_ref().filter(|_| doc.snapshot.view == view) {
+            let old = doc.snapshot.layout.script_geometry.viewport_scroll;
+            if doc.snapshot.project(base, next, scroll).is_some() {
+                let mut change = PendingScroll {
+                    base,
+                    current: &mut doc.snapshot,
+                    previous: Some((version, old)),
+                };
+                let result = prepare(change.current)?;
+                change.previous = None;
+                self.inputs.clear();
+                return Ok(result);
+            }
+        }
+        let snapshot = render(
+            &doc.parsed,
+            &doc.root,
+            view,
+            next,
+            scroll,
+            doc.snapshot.rasters.clone(),
+            None,
+        )?;
         let reply = prepare(&snapshot)?;
         let active = self.document.as_mut().ok_or(Error::Empty)?;
         if active.snapshot.view != snapshot.view {
             active.pages = None;
         }
-        if !used_projection {
-            active.base = snapshot.scroll_base();
-        }
+        active.base = snapshot.scroll_base();
         active.snapshot = snapshot;
         self.inputs.clear();
         Ok(reply)
@@ -771,6 +777,65 @@ mod tests {
             }
             assert_eq!(fast.png().unwrap(), full.png().unwrap());
         }
+    }
+
+    #[test]
+    fn scroll_failure_restores_the_last_absolute_projection_and_inputs() {
+        let mut session = Session::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus/assets");
+        let html = format!(
+            r#"<!doctype html><style>@font-face{{font-family:T;src:url(ahem.woff)}}body{{margin:0;font:17.125px/1.35 T}}p{{margin:0 3.125px}}</style>{}"#,
+            "<p><a href='entry:x'>abcd</a> <ruby>cd<rt>ef</rt></ruby></p>".repeat(120)
+        );
+        let view = View {
+            width: 230.,
+            height: 170.,
+            dpr: 2.,
+            ..View::default()
+        };
+        let v = session.load(&html, &root, view).unwrap();
+        let v = session.scroll_to(v, [0., 47.]).unwrap();
+        let original = session.snapshot(v).unwrap();
+        assert_eq!(original.layout_revision, 0);
+        assert!(!original.text.body.spans.is_empty());
+        let storage = original.text.body.spans.as_ptr();
+        let tree = original.layout.layout_dump.root.children.as_ptr();
+        let png = original.png().unwrap();
+        let metadata = original.metadata();
+        let dump = original.layout.layout_dump.clone();
+        let hit = original.layout.hit_map.hit_test(15., 19.);
+        let cluster = original.text.body.spans[0].rects.clone();
+        session.enqueue(v, TAP).unwrap();
+        let rejected = session.scroll_with(v, [0., 72.], |next| {
+            assert_eq!(next.layout.script_geometry.viewport_scroll, [0., 72.]);
+            assert_eq!(next.text.body.spans.as_ptr(), storage);
+            assert_eq!(next.layout.layout_dump.root.children.as_ptr(), tree);
+            assert_ne!(next.text.body.spans[0].rects, cluster);
+            Err::<(), _>(Error::Render("模拟编码失败".into()))
+        });
+        assert!(matches!(rejected, Err(Error::Render(_))));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.scroll_with(v, [0., 128.], |_| -> Result<(), Error> {
+                panic!("模拟准备阶段中断")
+            })
+        }));
+        assert!(failed.is_err());
+        assert_eq!(session.next_input(v), Ok(Some(TAP)));
+        let restored = session.snapshot(v).unwrap();
+        assert_eq!(restored.metadata(), metadata);
+        let mut version = v;
+        for i in 0..64 {
+            version = session
+                .scroll_to(version, [0., if i % 2 == 0 { 1653. } else { 47. }])
+                .unwrap();
+        }
+        let current = session.snapshot(version).unwrap();
+        assert_eq!(current.layout_revision, 0);
+        assert_eq!(current.layout.layout_dump, dump);
+        assert_eq!(current.text.body.spans.as_ptr(), storage);
+        assert_eq!(current.text.body.spans[0].rects, cluster);
+        assert_eq!(current.layout.hit_map.hit_test(15., 19.), hit);
+        assert_eq!(current.png().unwrap(), png);
     }
 
     #[test]

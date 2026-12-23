@@ -199,6 +199,7 @@ final class FlSpineReader {
       if (_closed) throw StateError('阅读会话已关闭');
       final spread = await FlSpread.open(session, version, page,
           paired: paired,
+          prefetchForward: share ? page >= old.spread.first.index : !end,
           reverse: reverse ?? (settings.mode == 'vertical-rl' ? true : null));
       return FlSpineScreen._(
           section, session, spread, settings, anchor ?? target?.first?.anchor);

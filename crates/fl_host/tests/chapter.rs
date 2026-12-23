@@ -955,3 +955,93 @@ fn legacy_right_to_left_bookmark_uses_the_integer_scroll_origin_only_at_the_edge
         assert_eq!(end.metadata["scroll"], json!([minimum, 0.]));
     }
 }
+
+#[test]
+fn native_pixels_reuse_validates_version_and_resolves_the_requested_anchor() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let load = chapter(&"<p>one two</p>".repeat(40), 80);
+    let page = call(&mut host, load.clone()).unwrap();
+    let first = native(&mut host, &page, by_page(0)).unwrap();
+    assert!(!first.png.is_empty());
+    let cache = json!({"document":page.metadata["document"],"generation":first.metadata["page_generation"],"pages":[0]});
+    let req = |p: &Reply, target: Value, retained: Value| json!({"op":"native_page","version":version(p),"target":target,"retained":retained});
+    let hit = call(&mut host, req(&page, by_unit(1, 116), cache.clone())).unwrap();
+    assert!(hit.png.is_empty());
+    assert_eq!(hit.metadata["reused_page"], 0);
+    assert_eq!(hit.metadata["selected"]["unit"], 1);
+    assert_eq!(hit.metadata["semantics"], first.metadata["semantics"]);
+    assert!(first.metadata["selected"].is_null());
+    let second = call(&mut host, req(&page, by_page(1), cache.clone())).unwrap();
+    assert!(!second.png.is_empty());
+    assert!(second.metadata.get("reused_page").is_none());
+    let mut over = cache.clone();
+    over["pages"] = json!(vec![0; 9]);
+    let uncached = call(&mut host, req(&page, by_page(0), over)).unwrap();
+    assert_eq!(first.png, uncached.png);
+    let invalid = call(&mut host, req(&page, by_unit(1, 117), cache.clone()));
+    assert!(invalid.is_err());
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&page),"view":settings("vertical-rl",20)}),
+    )
+    .unwrap();
+    assert!(matches!(
+        call(&mut host, req(&page, by_page(0), cache.clone())),
+        Err(Error::Stale)
+    ));
+    let different = call(&mut host, req(&wide, by_page(0), cache.clone())).unwrap();
+    assert_ne!(
+        different.metadata["page_generation"],
+        first.metadata["page_generation"]
+    );
+    assert!(!different.png.is_empty());
+    let new_page = call(&mut host, load).unwrap();
+    let new_first = call(&mut host, req(&new_page, by_page(0), cache)).unwrap();
+    assert_eq!(first.png, new_first.png);
+    assert!(new_first.metadata.get("reused_page").is_none());
+}
+
+#[test]
+fn preview_scroll_only_rasterizes_the_next_exposure_and_never_moves_the_document() {
+    for (mode, axis) in [
+        ("horizontal-tb", [0., 1.]),
+        ("vertical-rl", [-1., 0.]),
+        ("vertical-lr", [1., 0.]),
+    ] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(&"<p>word word</p>".repeat(64), 128);
+        req["view"] = settings(mode, 16);
+        let mut page = call(&mut host, req).unwrap();
+        assert_eq!(page.metadata["preview_scroll"], true, "{mode}");
+        for [x, y] in [[0., 0.], [1., 1.], [0., 0.5], [1e5, 0.], [0., -1e5]] {
+            let bad = json!({"op":"preview_scroll","version":version(&page),"x":x,"y":y});
+            assert!(matches!(call(&mut host, bad), Err(Error::InvalidPoint)));
+        }
+        for distance in [16., 32., 16., 0.] {
+            let from = page.metadata["scroll"].clone();
+            let [x, y] = axis.map(|f| f * distance);
+            let render = json!({"op":"frame","version":version(&page)});
+            let before = call(&mut host, render.clone()).unwrap();
+            let pos = locate(&mut host, &page, 2);
+            let req = json!({"op":"preview_scroll","version":version(&page),"x":x,"y":y});
+            let preview = call(&mut host, req.clone()).unwrap();
+            assert_eq!(version(&preview), version(&page));
+            assert_eq!(preview.metadata["preview"], true);
+            assert_eq!(preview.metadata["scroll"], json!([x, y]));
+            assert!(!preview.png.is_empty());
+            let after = call(&mut host, render).unwrap();
+            assert_eq!(before.png, after.png);
+            assert_eq!(before.metadata, after.metadata);
+            assert_eq!(pos, locate(&mut host, &page, 2));
+            page = call(
+                &mut host,
+                json!({"op":"scroll","version":version(&page),"x":x,"y":y,
+                "retained":{"generation":page.metadata["generation"],"offsets":[from]}}),
+            )
+            .unwrap();
+            assert_eq!(preview.png, page.png);
+            assert_eq!(preview.metadata["reuse"], page.metadata["reuse"]);
+            assert!(matches!(call(&mut host, req), Err(Error::Stale)));
+        }
+    }
+}

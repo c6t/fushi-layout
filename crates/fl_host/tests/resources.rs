@@ -224,3 +224,55 @@ fn cached_rasters_match_direct_paint_after_reflow_and_document_replacement() {
         .unwrap();
     assert!(red != compare(&s, v));
 }
+
+#[test]
+fn live_package_font_reuse_still_requires_a_fresh_grant_on_reflow() {
+    struct Font(Mutex<bool>);
+    impl ResourceProvider for Font {
+        fn read(&self, kind: Kind, key: &str, _: u64) -> Option<Vec<u8>> {
+            assert_eq!((kind, key), (Kind::Font, "font.woff"));
+            (*self.0.lock().unwrap())
+                .then(|| include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+        }
+    }
+    let mut session = Session::default();
+    let provider = Arc::new(Font(Mutex::new(true)));
+    let html="<!doctype html><style>@font-face{font-family:T;src:url(font.woff)}body{font:1rem T}</style>ABC";
+    let version = session
+        .load_package(html, provider.clone(), View::default())
+        .unwrap();
+    let get = |s: &Session, v| {
+        s.snapshot(v)
+            .unwrap()
+            .fonts
+            .get("T")
+            .map(|f| f.data.clone())
+    };
+    let original = get(&session, version).unwrap();
+    let next = session
+        .reflow(
+            version,
+            View {
+                font_size: 18.,
+                ..View::default()
+            },
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&get(&session, next).unwrap(), &original));
+    *provider.0.lock().unwrap() = false;
+    let revoked = session
+        .reflow(
+            next,
+            View {
+                font_size: 20.,
+                ..View::default()
+            },
+        )
+        .unwrap();
+    assert!(get(&session, revoked).is_none());
+    *provider.0.lock().unwrap() = true;
+    let other = session
+        .load_package(html, provider, View::default())
+        .unwrap();
+    assert!(!Arc::ptr_eq(&get(&session, other).unwrap(), &original));
+}

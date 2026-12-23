@@ -2,6 +2,8 @@
 
 基于 [PR #47](https://github.com/hajisensai/fushi-layout/pull/47) 的 `12c4848`，适配 Fushi 的 `ReaderEngineBundle`、`ReaderViewMode`、原生净化接口和事件桥。Fushi 提供输入，验收顺序见 [GOVERNANCE](../../../GOVERNANCE.md)。
 
+本机 Flutter 与 WKWebView 使用同一份原创注音章节。运行要求、设备与计时口径见[阅读器同机对照](../../../docs/reader-device.md)。该诊断独立于下方的 Fushi 接入测试，两者的结果不能相互替代。
+
 ## 运行
 
 依赖 Node 24、Python 3.10+、Chromium 和本仓库两支 release 程序。Fushi 检出应已按自身流程完成依赖、补丁、i18n 和原生库构建。用与该检出匹配的 Flutter 和 Dart SDK 运行。检测到 `fushi/tool/heavy.dart` 时通过它的 `--here` 模式执行定向 Flutter 测试。每次 prepare 使用独立批次号，防止命中另一批输入的测试缓存。较早的检出仍可直接执行 `flutter test --no-pub`。Flutter 可写自身编译缓存，无需把测试文件复制进 Fushi 仓库。

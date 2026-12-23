@@ -15,6 +15,24 @@ use fl_tree::Rect;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// 客户端仍持有的原生页位图。静态页组在视图变化后失效，版本校验始终先于匹配。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetainedPages {
+    document: u64,
+    generation: u64,
+    pages: Vec<usize>,
+}
+
+impl RetainedPages {
+    fn contains(&self, version: Version, generation: u64, page: usize) -> bool {
+        self.document == version.document
+            && self.generation == generation
+            && self.pages.len() <= 8
+            && self.pages.contains(&page)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Target {
@@ -418,7 +436,12 @@ impl Endpoint {
         })
     }
 
-    pub(crate) fn native_page(&mut self, version: Version, target: Target) -> Result<Reply, Error> {
+    pub(crate) fn native_page(
+        &mut self,
+        version: Version,
+        target: Target,
+        retained: Option<RetainedPages>,
+    ) -> Result<Reply, Error> {
         self.session.current(version)?;
         let doc = self.session.document.as_mut().ok_or(Error::Empty)?;
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
@@ -459,12 +482,21 @@ impl Endpoint {
                 json!({"unit":i,"cp":u.cp as u32,"path":path,"node_index":u.node,"offset":u.start,"rect":loc.rect}),
             )
         };
-        let metadata = json!({"document":version.document,"revision":version.revision,"chapter":index.key,
-            "page":n,"pages":deck.ranges.len(),"side":side,"reverse":deck.reverse,"area":area,
+        let generation = doc.snapshot.layout_revision;
+        let mut metadata = json!({"document":version.document,"revision":version.revision,"chapter":index.key,
+            "page_generation":generation,"page":n,"pages":deck.ranges.len(),"side":side,"reverse":deck.reverse,"area":area,
             "viewport":[b.width,b.height],"dpr":dpr,"first":point(range.first)?,"last":point(range.last)?,
             "count":range.count,"total":index.units.len(),"unplaced":deck.unplaced,"ordered":deck.ordered,
             "semantics":crate::semantics::metadata(&deck.text.reading_entries(b.into(),true)),
             "landing":landing,"selected":point(selected)?});
+        // 书签和片段可能落在同一页的不同位置。仅复用像素，选择、落点及语义仍从本次请求取得。
+        if retained.is_some_and(|r| r.contains(version, generation, n)) {
+            metadata["reused_page"] = json!(n);
+            return Ok(Reply {
+                metadata,
+                png: Vec::new(),
+            });
+        }
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
         let png = doc
             .snapshot

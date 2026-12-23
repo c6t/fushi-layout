@@ -264,22 +264,24 @@ pub struct Model {
 }
 
 impl Model {
-    pub(crate) fn translated(&self, dx: f64, dy: f64) -> Self {
-        let mut model = self.clone();
-        let shift = |r: &mut Rect| {
-            r.x += dx;
-            r.y += dy;
+    /// 同一排版只更新几何，保留源路径、学习单位和字素索引。
+    pub(crate) fn position_from(&mut self, base: &Self, dx: f64, dy: f64) {
+        let shift = |r: &mut Rect, origin: &Rect| {
+            r.x = origin.x + dx;
+            r.y = origin.y + dy;
         };
-        for text in [&mut model.body, &mut model.ruby] {
-            for span in &mut text.spans {
-                span.rects.iter_mut().for_each(shift);
+        for (text, source) in [(&mut self.body, &base.body), (&mut self.ruby, &base.ruby)] {
+            for (span, original) in text.spans.iter_mut().zip(&source.spans) {
+                for (r, b) in span.rects.iter_mut().zip(&original.rects) {
+                    shift(r, b);
+                }
             }
         }
-        model.pieces.translate(dx, dy);
-        for entry in &mut model.semantics {
-            shift(&mut entry.bounds);
+        self.pieces.clone_from(&base.pieces);
+        self.pieces.translate(dx, dy);
+        for (entry, original) in self.semantics.iter_mut().zip(&base.semantics) {
+            shift(&mut entry.bounds, &original.bounds);
         }
-        model
     }
 
     pub(crate) fn build(

@@ -262,7 +262,18 @@ impl ScrollPlan {
         frame: &crate::frame::Frame,
         to: [f64; 2],
     ) -> Option<(LayoutOutput, crate::frame::Frame)> {
-        use crate::display_list::DisplayItem;
+        let mut out = source.clone();
+        let moved = self.project_into(source, frame, to, &mut out)?;
+        Some((out, moved))
+    }
+
+    /// 静态滚动预取与正式滚动复用同一相位和边界校验，均从原始帧计算。
+    pub fn project_frame(
+        &self,
+        source: &LayoutOutput,
+        frame: &crate::frame::Frame,
+        to: [f64; 2],
+    ) -> Option<crate::frame::Frame> {
         let geometry = &source.script_geometry;
         let [x, y] = geometry.viewport_scroll;
         let (dx, dy) = (x - to[0], y - to[1]);
@@ -276,69 +287,123 @@ impl ScrollPlan {
         {
             return None;
         }
-        let mut out = source.clone();
         let mut moved = frame.clone();
-        let shift = |r: &mut Rect| {
-            r.x += dx;
-            r.y += dy;
-        };
-        let glyphs = |items: &mut Vec<crate::display_list::PositionedGlyph>| {
-            for g in items {
-                g.x += dx;
-                g.y += dy;
-            }
-        };
         self.translate_frame(&mut moved, dx, dy)?;
-        for item in out.display_list.items.iter_mut().skip(self.canvas) {
-            match item {
-                DisplayItem::FillRect { rect, .. } | DisplayItem::BorderRect { rect, .. } => {
-                    shift(rect)
-                }
-                DisplayItem::GlyphRun {
-                    baseline_y,
-                    glyphs: g,
-                    ..
-                } => {
-                    *baseline_y += dy;
-                    glyphs(g);
-                }
-                DisplayItem::TextDecoration { x, y, .. } => {
-                    *x += dx;
-                    *y += dy;
-                }
-            }
+        Some(moved)
+    }
+
+    /// 在同一份原始布局的副本或上次投影上重写坐标。任何相位或命令校验失败都保留原状态。
+    /// 坐标始终取自 source，避免小数字形在来回滚动时累积舍入误差。
+    pub fn project_into(
+        &self,
+        source: &LayoutOutput,
+        frame: &crate::frame::Frame,
+        to: [f64; 2],
+        out: &mut LayoutOutput,
+    ) -> Option<crate::frame::Frame> {
+        let moved = self.project_frame(source, frame, to)?;
+        let geometry = &source.script_geometry;
+        let [x, y] = geometry.viewport_scroll;
+        let (dx, dy) = (x - to[0], y - to[1]);
+        let dst = &out.display_list.items;
+        let src = &source.display_list.items;
+        if dst.len() != src.len()
+            || dst
+                .iter()
+                .zip(src)
+                .any(|(a, b)| std::mem::discriminant(a) != std::mem::discriminant(b))
+        {
+            return None;
         }
-        let move_rect = |r: &mut fl_tree::Rect| {
-            r.x += dx;
-            r.y += dy;
-        };
-        let mut stack = vec![&mut out.layout_dump.root];
-        while let Some(node) = stack.pop() {
-            if !self.stationary.contains(&node.path) {
-                move_rect(&mut node.rect);
-                node.fragments.iter_mut().for_each(move_rect);
-            }
-            for run in &mut node.texts {
-                for c in &mut run.clusters {
-                    c.rects.iter_mut().for_each(move_rect);
-                }
-            }
-            stack.extend(&mut node.children);
-        }
+        self.position_display(source, out, dx, dy);
+        self.position_tree(&source.layout_dump.root, &mut out.layout_dump.root, dx, dy);
+        out.hit_map.clone_from(&source.hit_map);
         out.hit_map.translate_viewport(dx, dy);
         let g = &mut out.script_geometry;
         g.viewport_scroll = to;
-        for (id, r) in &mut g.layout_rects {
+        for ((id, r), original) in g
+            .layout_rects
+            .iter_mut()
+            .zip(geometry.layout_rects.values())
+        {
             if !self.fixed_ids.contains(id) {
-                shift(r);
+                r.x = original.x + dx;
+                r.y = original.y + dy;
             }
         }
-        for (id, rects) in &mut g.fragments {
+        for ((id, rects), original) in g.fragments.iter_mut().zip(geometry.fragments.values()) {
             if !self.fixed_ids.contains(id) {
-                rects.iter_mut().for_each(shift);
+                for (r, base) in rects.iter_mut().zip(original) {
+                    r.x = base.x + dx;
+                    r.y = base.y + dy;
+                }
             }
         }
-        Some((out, moved))
+        Some(moved)
+    }
+
+    fn position_display(&self, source: &LayoutOutput, out: &mut LayoutOutput, dx: f64, dy: f64) {
+        use crate::display_list::DisplayItem::*;
+        for (item, base) in out
+            .display_list
+            .items
+            .iter_mut()
+            .zip(&source.display_list.items)
+            .skip(self.canvas)
+        {
+            match (item, base) {
+                (FillRect { rect: r, .. }, FillRect { rect: b, .. })
+                | (BorderRect { rect: r, .. }, BorderRect { rect: b, .. }) => {
+                    r.x = b.x + dx;
+                    r.y = b.y + dy;
+                }
+                (
+                    GlyphRun {
+                        baseline_y, glyphs, ..
+                    },
+                    GlyphRun {
+                        baseline_y: y,
+                        glyphs: gs,
+                        ..
+                    },
+                ) => {
+                    *baseline_y = y + dy;
+                    for (g, original) in glyphs.iter_mut().zip(gs) {
+                        g.x = original.x + dx;
+                        g.y = original.y + dy;
+                    }
+                }
+                (TextDecoration { x, y, .. }, TextDecoration { x: u, y: v, .. }) => {
+                    *x = u + dx;
+                    *y = v + dy;
+                }
+                _ => unreachable!("投影副本必须属于同一份排版"),
+            }
+        }
+    }
+
+    fn position_tree(&self, source: &BoxNode, out: &mut BoxNode, dx: f64, dy: f64) {
+        let shift = |r: &mut fl_tree::Rect, b: &fl_tree::Rect| {
+            r.x = b.x + dx;
+            r.y = b.y + dy;
+        };
+        let mut stack = vec![(out, source)];
+        while let Some((node, base)) = stack.pop() {
+            if !self.stationary.contains(&node.path) {
+                shift(&mut node.rect, &base.rect);
+                for (r, b) in node.fragments.iter_mut().zip(&base.fragments) {
+                    shift(r, b);
+                }
+            }
+            for (run, original) in node.texts.iter_mut().zip(&base.texts) {
+                for (c, origin) in run.clusters.iter_mut().zip(&original.clusters) {
+                    for (r, b) in c.rects.iter_mut().zip(&origin.rects) {
+                        shift(r, b);
+                    }
+                }
+            }
+            stack.extend(node.children.iter_mut().zip(&base.children));
+        }
     }
 }
 
