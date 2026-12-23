@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,4 +96,36 @@ test('报告只允许已知类别和整数，不输出正文、错误消息及�
   assert.throws(() => publicSummary({ ...data, category: 'private-label' }));
   assert.throws(() => publicSummary({ ...data, errors: 'private-error' }));
   assert.throws(() => publicSummary({ ...data, documents: -1 }));
+});
+
+
+test('只接受配置的目录写法及其真实目录，不扩大到其他别名或链接条目', t => {
+  const temp = mkdtempSync(join(tmpdir(), 'fl-corpus-alias-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const target = join(temp, 'inputs');
+  const alias = join(temp, 'configured');
+  const other = join(temp, 'unrelated');
+  mkdirSync(target);
+  const type = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(target, alias, type);
+  symlinkSync(target, other, type);
+  const filename = 'proof.local.json';
+  const good = join(target, filename);
+  writeFileSync(good, '{}');
+  const canonical = realpathSync(good);
+  assert.equal(manifestPath(join(alias, filename), alias), canonical);
+  assert.equal(manifestPath(canonical, alias), canonical);
+  assert.throws(() => manifestPath(join(other, filename), alias));
+  assert.throws(() => manifestPath(join(alias, filename), realpathSync(target)));
+  const external = join(temp, 'external.local.json');
+  writeFileSync(external, '{}');
+  assert.throws(() => manifestPath(join(alias, '..', 'external.local.json'), alias));
+  symlinkSync(temp, join(target, 'escape'), type);
+  assert.throws(() => manifestPath(join(alias, 'escape', 'external.local.json'), alias));
+  if (process.platform !== 'win32') {
+    symlinkSync(external, join(target, 'outside.local.json'));
+    symlinkSync(good, join(target, 'inside.local.json'));
+    assert.throws(() => manifestPath(join(alias, 'outside.local.json'), alias));
+    assert.throws(() => manifestPath(join(alias, 'inside.local.json'), alias));
+  }
 });

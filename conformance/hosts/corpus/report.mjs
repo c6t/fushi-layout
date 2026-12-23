@@ -59,14 +59,18 @@ function file(root, name) {
 export function manifestPath(name, configured = process.env.FL_CORPUS_ROOT) {
   const dir = configured ?? resolve(repo, 'conformance/local-dict');
   requireValid(isAbsolute(dir) && typeof name === 'string' && name.endsWith('.local.json'));
-  const root = realpathSync(dir);
+  // macOS 等系统的临时目录可能经由 /var → /private/var。只接受宿主指定的
+  // 根及其规范路径，不跟随清单参数里的任意别名，也不接受嵌套目录或文件链接。
+  const configuredRoot = resolve(dir);
+  const root = realpathSync(configuredRoot);
   const resolved = resolve(name);
-  requireValid(inside(root, resolved));
-  const allowed = readdirSync(root, { withFileTypes: true })
-    .filter(item => item.isFile() && item.name.endsWith('.local.json'))
-    .map(item => resolve(root, item.name));
-  const path = allowed.find(candidate => candidate === resolved);
-  requireValid(path && inside(root, realpathSync(path)));
+  const parent = dirname(resolved);
+  requireValid(parent === configuredRoot || parent === root);
+  const entry = readdirSync(root, { withFileTypes: true }).find(item =>
+    item.isFile() && item.name.endsWith('.local.json') && resolve(parent, item.name) === resolved);
+  requireValid(entry);
+  const path = resolve(root, entry.name);
+  requireValid(inside(root, path) && realpathSync(path) === path);
   return path;
 }
 
