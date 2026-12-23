@@ -274,6 +274,13 @@ final class FlSession {
               units: request['units'] as int,
               mode: request['view']['writing_mode'] as String
             );
+          } else if (request['op'] == 'freeze_chapter') {
+            _chapter = (
+              document: page.version.document,
+              key: data['chapter'] as String,
+              units: data['units'] as int,
+              mode: data['writing_mode'] as String
+            );
           } else if (request['op'] == 'reflow' && _chapter != null) {
             final c = _chapter!;
             _chapter = (
@@ -298,6 +305,37 @@ final class FlSession {
         'view': view.toJson(),
         if (entry != null) 'entry': entry,
       });
+
+  /// 显式把成功显示的交互文档转为新的静态章节。先前的事件、页面版本和定时器随之失效。
+  /// 动态内容的单位数由宿主进程计算；传入 units 时同时核验原有记录。
+  Future<({FlRaster page, int units})> freezeChapter(FlRaster current,
+      {required String chapter, int? units}) async {
+    late final int total;
+    final page = await _render({
+      'op': 'freeze_chapter',
+      'version': _version(current.version),
+      'chapter': chapter,
+      if (units != null) 'units': units,
+    }, validate: (page, data) {
+      final count = data['units'];
+      if (page.version.document == current.version.document ||
+          page.version.revision != 0 ||
+          count is! int ||
+          count < 0 ||
+          (units != null && units != count) ||
+          data['chapter'] != chapter ||
+          !const ['horizontal-tb', 'vertical-lr', 'vertical-rl']
+              .contains(data['writing_mode']) ||
+          page.timeline != null ||
+          data.containsKey('action') ||
+          page.dpr != current.dpr ||
+          page.size != current.size) {
+        throw const FormatException('交互文档未生成有效的静态章节');
+      }
+      total = count;
+    });
+    return (page: page, units: total);
+  }
 
   /// 仅加载静态正文。单位总数与净化后的章节不符时拒绝替换当前帧。
   Future<FlRaster> loadChapter(String html, FlSettings view,
@@ -727,6 +765,57 @@ final class FlSession {
         }
       }
       throw const FormatException('刷新后的学习单位与原锚点不符');
+    });
+    return (page: page, point: point);
+  }
+
+  /// 在连续章节内解析已经解码的 ID、命名锚点或内容 CFI，同时揭示所有可滚动祖先。
+  Future<({FlRaster page, FlFragmentPoint point})> restoreFragment(
+      FlVersion version,
+      {required String chapter,
+      required String fragment}) async {
+    if (fragment.isEmpty) throw ArgumentError('章节片段不能为空');
+    late final FlFragmentPoint point;
+    final page = await _render({
+      'op': 'restore_fragment',
+      'version': _version(version),
+      'chapter': chapter,
+      'fragment': fragment
+    }, validate: (page, data) {
+      final current = _chapter;
+      const error = FormatException('片段回复不属于当前章节或无法显示');
+      if (current == null ||
+          current.key != chapter ||
+          current.document != version.document ||
+          page.version.document != version.document ||
+          (page.version.revision != version.revision &&
+              page.version.revision != version.revision + 1) ||
+          data['chapter'] != chapter ||
+          data.containsKey('action') ||
+          page.timeline != null) throw error;
+      if (data
+          case {
+            'fragment_path': String path,
+            'fragment_rect': {
+              'x': num x,
+              'y': num y,
+              'width': num w,
+              'height': num h
+            }
+          }
+          when path.isNotEmpty &&
+              w > 0 &&
+              h > 0 &&
+              [x, y, w, h, x + w, y + h].every((n) => n.isFinite)) {
+        final rect = ui.Rect.fromLTWH(
+            x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble());
+        final media = FlMediaPosition._read(data, fragment: true);
+        if (!rect.overlaps(ui.Offset.zero & page.size) ||
+            media != null && media.path != path) throw error;
+        point = (path: path, rect: rect, media: media);
+        return;
+      }
+      throw error;
     });
     return (page: page, point: point);
   }
@@ -1250,6 +1339,43 @@ List<FlReadingNode> _readingNodes(Map<String, dynamic> data, ui.Size size) {
   return result;
 }
 
+/// 同次导航的文档路径和可见交集。坐标属于所返回的视口。
+typedef FlFragmentPoint = ({String path, ui.Rect rect, FlMediaPosition? media});
+
+/// EPUB CFI 的时间与空间终点。坐标以原媒体宽高的百分数表示，原点在左上角。
+/// 路径只标识同一文档中的元素。控件读取资源和开始播放仍由宿主授权。
+final class FlMediaPosition {
+  const FlMediaPosition._(this.path, this.seconds, this.percent);
+  final String path;
+  final double? seconds;
+  final ui.Offset? percent;
+
+  static FlMediaPosition? _read(Map<String, dynamic> data,
+      {required bool fragment}) {
+    const error = FormatException('CFI 媒体终点无效');
+    final path = data['media_path'];
+    final time = data['media_seconds'];
+    final at = data['media_percent'];
+    if (path == null && time == null && at == null) return null;
+    if (!fragment ||
+        path is! String ||
+        path.isEmpty ||
+        (time == null && at == null)) throw error;
+    if (time != null && (time is! num || !time.isFinite || time < 0))
+      throw error;
+    ui.Offset? xy;
+    if (at != null) {
+      if (at case [num x, num y]
+          when x >= 0 && x <= 100 && y >= 0 && y <= 100) {
+        xy = ui.Offset(x.toDouble(), y.toDouble());
+      } else {
+        throw error;
+      }
+    }
+    return FlMediaPosition._(path, (time as num?)?.toDouble(), xy);
+  }
+}
+
 /// 原生单页。image 由调用方释放。无正文的页面仍占用页号。
 final class FlNativePage {
   const FlNativePage._(
@@ -1269,7 +1395,9 @@ final class FlNativePage {
       this.first,
       this.last,
       this.selected,
+      this.fragmentPoint,
       this.landing,
+      this.media,
       this.semantics);
   final List<FlReadingNode> semantics;
   final Object _owner;
@@ -1280,8 +1408,9 @@ final class FlNativePage {
   final ui.Rect area;
   final int index, pages, count, unplaced;
   final bool left, reverse, ordered;
-  final FlPagePoint? first, last, selected;
+  final FlPagePoint? first, last, selected, fragmentPoint;
   final FlBookmarkLanding? landing;
+  final FlMediaPosition? media;
 
   static FlNativePage _read(Object owner, FlVersion version, ui.Image image,
       Map<String, dynamic> data, Map<String, dynamic> target) {
@@ -1346,7 +1475,15 @@ final class FlNativePage {
 
     final first = point('first'),
         last = point('last'),
-        selected = point('selected');
+        selected = point('selected'),
+        fragmentPoint =
+            data.containsKey('fragment_point') ? point('fragment_point') : null;
+    if (fragmentPoint != null &&
+        (target['kind'] != 'fragment' ||
+            first == null ||
+            last == null ||
+            fragmentPoint.anchor.unit < first.anchor.unit ||
+            fragmentPoint.anchor.unit > last.anchor.unit)) throw error;
     final landing = switch (data['landing']) {
       'page' || 'fragment' => null,
       'exact' => FlBookmarkLanding.exact,
@@ -1419,7 +1556,9 @@ final class FlNativePage {
         first,
         last,
         selected,
+        fragmentPoint,
         landing,
+        FlMediaPosition._read(data, fragment: target['kind'] == 'fragment'),
         _readingNodes(data, size));
   }
 }

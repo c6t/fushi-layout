@@ -161,8 +161,12 @@ Windows 示例工具栏的「原生分页」打开包含两章正文和一条注
 
 ## 原生跨章导航
 
+书签可用普通片段 ID、命名锚点或 EPUB CFI。解包时记录包内路径和 spine 在 package 元素中的偶数步号，itemref 自身的 ID 可区分重复资源。链接可以是 `#epubcfi(/4/2/1:3)` 或 `../package.opf#epubcfi(/6/4[chapter-ref]!/4/2/1:3)`。向 `follow` 传原始链接，不预先解码。连续阅读调用 `FlFlowReader.follow(view, section, href)`，section 为链接来源。原生分页的 `fragmentPoint` 标明实际学习位置，`media` 提供时间和百分比位置。恢复和重排保留原目标。目标不存在、不可见、越出资源根或章节加载失败时保留当前画面。
+
+脚本默认关闭。只有宿主已批准包内脚本且为这个条目提供交互连接时，才可显式指定 `FlSpineItem.freezeScripts`。加载后按当前主文档 DOM 冻结成新静态章节。宿主也可直接调用 `FlSession.freezeChapter`，用可选的 units 校验冻结后的学习单位数。后续翻页不再次运行脚本。详见[内容定位与文档交接](../../docs/host-api.md#内容定位与文档交接)。
+
 - `spine.dart` 的 FlSpine 按书脊的出现顺序建表。key 是书籍、内容版本和本次引用的稳定组合。resource 是宿主已经解析的包内路径。重复引用共享资源路径，书签用各自不同的 key。普通翻页跳过 linear 为 false 的条目，但目录与书内链接仍可单独打开它。
-- 用 FlSpineReader 统一管理当前屏和一个相邻屏。connect 每次提供独立传输，load 只返回净化后的静态章节、学习单位总数和可选包内 entry。settings 是单页视口。paired 和 reverse 由调用方按阅读偏好和书脊方向决定。调用 show 打开首章、指定条目或书签，turn 顺读或回翻，follow 只解析登记的包内目标，back 返回上一个链接来源。章节导航与重排要串行调用。
+- 用 FlSpineReader 统一管理当前屏和一个相邻屏。connect 每次提供独立传输，load 返回章节、学习单位总数和可选包内 entry。默认只加载净化后的静态章节。settings 是单页视口。paired 和 reverse 由调用方按阅读偏好和书脊方向决定。调用 show 打开首章、指定条目或书签，turn 顺读或回翻，follow 只解析登记的包内目标，back 返回上一个链接来源。章节导航与重排要串行调用。
 - 在章末或章首调用 prepareBoundary 提前准备下一章首屏或上一章末屏。预取失败由调用者处理，前台切换失败时原章和选区仍可用。普通跨章完成后保留来时的边界屏供立即回翻。不同书籍或内容版本使用独立阅读器。current 及其会话与图像的生命周期由阅读器管理，宿主只读并在退出时 await close。
 - [示例](example/lib/page_demo.dart)中的书签和返回历史只保存在内存。这里是章节边界整屏切换，不把两章拼在同一个对开里。未经验证的外部 URL 不交给系统打开。
 

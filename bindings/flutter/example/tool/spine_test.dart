@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter_test/flutter_test.dart';
@@ -40,6 +42,159 @@ FlChapterSource source(FlSpineItem item) {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('主文档只有在宿主和书脊条目都授权后才执行，翻页沿用同代快照', () async {
+    final spine = FlSpine(const [
+      FlSpineItem('static', 'Text/one.xhtml'),
+      FlSpineItem('dynamic', 'Text/one.xhtml',
+          itemrefId: 'go', freezeScripts: true),
+    ]);
+    final root = Directory.current.parent.parent.parent.path;
+    var reads = 0;
+    final reader = FlSpineReader(
+        spine: spine,
+        settings: layout,
+        paired: false,
+        connect: (_) async => PreviewTransport.start(
+            executable: Platform.environment['FL_TEST_EXE'] ??
+                '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
+            interactive: true,
+            read: (kind, key, _) async {
+              if (kind == 'font' && key == 'Text/a.woff') {
+                return File(
+                        '$root/crates/fl_engine/tests/corpus/assets/ahem.woff')
+                    .readAsBytes();
+              }
+              if (kind != 'script' || key != 'Text/add.js') return null;
+              reads++;
+              return Uint8List.fromList(utf8.encode(
+                  "const tag=document.createElement('p');tag.id='added';tag.textContent='last';document.body.appendChild(tag);"));
+            }),
+        load: (item, _) async => (
+              html:
+                  '<!doctype html><style>@font-face{font-family:A;src:url(a.woff)}body{font-family:A}#added{break-before:page}</style><body><p>first</p><script src="add.js"></script>',
+              entry: item.resource,
+              units: item.freezeScripts ? 2 : 1
+            ));
+    addTearDown(reader.close);
+    await reader.show();
+    expect(reads, 0);
+    await expectLater(reader.follow('#added'), throwsStateError);
+    expect(reads, 0);
+    await reader.follow('#epubcfi(/6/4[go]!/4/6[added]/1:0)');
+    expect(reader.current!.section, 1);
+    expect(reader.current!.anchor!.unit, 1);
+    expect(reader.current!.spread.first.index, 1);
+    final count = reads;
+    expect(count, 1);
+    await reader.turn(false);
+    expect(reader.current!.spread.first.index, 0);
+    await reader.follow('#added');
+    expect(reader.current!.spread.first.index, 1);
+    expect(reads, count);
+  });
+  test('包 CFI 按 itemref 区分重复引用、支持更正序号且不越过登记路径', () {
+    final book = FlSpine(const [
+      FlSpineItem('k1', 'Text/one.xhtml', itemrefId: 'r1'),
+      FlSpineItem('k2', 'Text/two.xhtml', itemrefId: 'r!二', linear: false),
+      FlSpineItem('k3', 'Text/one.xhtml', itemrefId: 'r]3'),
+    ], packageDocument: 'EPUB 包.opf', spineId: 'reading', spineStep: 8);
+    const opf = '../EPUB%20包.opf#epubcfi';
+    expect(book.resolve(0, '$opf(/8/6!/4/2/1:1[ab^,cd!])'),
+        (section: 2, fragment: 'epubcfi(/4/2/1:1[ab^,cd!])'));
+    expect(book.resolve(0, '#epubcfi(/8/4[r!二]!/4/4,/1:0,/1:3)'),
+        (section: 1, fragment: 'epubcfi(/4/4,/1:0,/1:3)'));
+    expect(book.resolve(2, '$opf(/6[reading]/2[r^]3]!/4/2)'),
+        (section: 2, fragment: 'epubcfi(/4/2)'));
+    expect(book.resolve(0, '$opf(/8/4[r!二;extra=a,b])'),
+        (section: 1, fragment: null));
+    expect(book.resolve(0, '#epubcfi(/4/2/1:0[,!])'),
+        (section: 0, fragment: 'epubcfi(/4/2/1:0[,!])'));
+    for (final bad in [
+      '$opf(/6/2!/4)',
+      '$opf(/8/1!/4)',
+      '$opf(/8/08!/4)',
+      '$opf(/8/8!/4)',
+      '$opf(/8/2[absent]!/4)',
+      '$opf(/8/2[]!/4)',
+      '$opf(/8/2[r^a]!/4)',
+      '$opf(/8/4[r!二;s=b]!/4)',
+      '$opf(/8/4[;extra=]!/4)',
+      '$opf(/8/2!)',
+      '$opf(/8/2!https://bad)',
+      '../other.opf#epubcfi(/8/2!/4)',
+      '../EPUB%20包.opf#bare',
+    ]) {
+      expect(() => book.resolve(0, bad), throwsFormatException, reason: bad);
+    }
+    expect(
+        () => FlSpine(const [
+              FlSpineItem('k1', 'a', itemrefId: 'x'),
+              FlSpineItem('k2', 'b', itemrefId: 'x'),
+            ]),
+        throwsArgumentError);
+    expect(() => FlSpine(book.items, packageDocument: '../bad'),
+        throwsArgumentError);
+    expect(() => FlSpine(book.items, spineStep: 3), throwsArgumentError);
+  });
+
+  test('同文件不同书脊引用按 CFI 选页，修订后回退仍然解析原媒体片段', () async {
+    final book = FlSpine(const [
+      FlSpineItem('k1', 'Text/one.xhtml', itemrefId: 'first'),
+      FlSpineItem('k2', 'Text/two.xhtml', linear: false, itemrefId: 'note'),
+      FlSpineItem('k3', 'Text/one.xhtml', itemrefId: 'again'),
+    ], packageDocument: 'package.opf');
+    var insert = false;
+    final reader = FlSpineReader(
+        spine: book,
+        settings: layout,
+        paired: false,
+        connect: connect,
+        load: (item, _) async {
+          final src = source(item);
+          if (item.key != 'k3') return src;
+          return (
+            html: src.html +
+                (insert ? '<p>月</p>' : '') +
+                '<p id="media"><video width="120" height="60"></video></p>',
+            units: insert ? 4 : 3,
+            entry: src.entry
+          );
+        });
+    addTearDown(reader.close);
+    await reader.show();
+    await reader.follow('../package.opf#epubcfi(/6/2[again]!/4/4/1:0)');
+    expect(reader.current!.section, 2);
+    expect(reader.current!.spread.first.index, 1);
+    await reader.follow('#epubcfi(/4/8[media]/2~2.5@10:90)');
+    final prior = reader.current!;
+    expect(prior.spread.first.index, 3);
+    expect(prior.media!.seconds, 2.5);
+    expect(prior.media!.percent, const Offset(10, 90));
+    expect(prior.media!.path, isNotEmpty);
+    await expectLater(
+        reader.follow('#epubcfi(/4/8[missing]/2~5)'), throwsStateError);
+    await expectLater(
+        reader.follow('#epubcfi(/6/4[note]!/4/6)'), throwsStateError);
+    expect(reader.current, same(prior));
+    // 仅有一个元素子节点时 /4 是 §3.1.1 允许的章末虚拟位置。
+    await reader.follow('#epubcfi(/6/4[note]!/4/4)');
+    expect(reader.current!.section, 1);
+    insert = true;
+    await reader.back();
+    expect(reader.current!.section, 2);
+    expect(reader.current!.spread.first.index, 4);
+    expect(reader.current!.media!.seconds, 2.5);
+    insert = false;
+    await reader.refreshResources(reader.current!);
+    expect(reader.current!.spread.first.index, 3);
+    expect(reader.current!.media!.percent, const Offset(10, 90));
+    await reader.back();
+    expect(reader.current!.spread.first.index, 1);
+    await reader.back();
+    expect(reader.current!.section, 0);
+    expect(reader.canGoBack, isFalse);
+  });
+
   test('双页资源刷新保持焦点、历史和引用，旧画面的通知无效', () async {
     var joined = false;
     var broken = false;

@@ -1380,3 +1380,595 @@ fn refresh_rejects_a_newly_hidden_anchor_without_replacing_the_page_deck() {
         Err(Error::Closed)
     ));
 }
+
+fn cfi_fragment(host: &mut Endpoint, page: &Reply, id: &str) -> Result<Reply, Error> {
+    native(
+        host,
+        page,
+        json!({"kind":"fragment","chapter":"v1/3","fragment":id}),
+    )
+}
+
+#[test]
+fn cfi_follows_source_text_escaped_assertions_and_real_page_breaks() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let body = "<p>start</p><p style='break-before:page' id='a,b'>abc<!--note-->def<span>ghi</span>  jkl</p><p style='break-before:page'>finish</p>";
+        let mut req = chapter(body, 6);
+        req["view"] = settings(mode, 16);
+        let page = call(&mut host, req).unwrap();
+        for (fragment, n) in [
+            ("epubcfi(/4/2/1)", 0),
+            ("epubcfi(/4/4[a^,b]/1:3[abc,def])", 1),
+            ("epubcfi(/4/2[a^,b]/1:4[d,efg])", 1),
+            ("epubcfi(/4/4/2/1:3[ghi, jkl])", 1),
+            ("epubcfi(/4/4/3:2[,jkl])", 1),
+            ("epubcfi(/4/2/1:2[ghi, jkl])", 1),
+            ("epubcfi(/4/4,/1:2,/3:3)", 1),
+            ("epubcfi(/4,/4/1:3,/6/1:4)", 1),
+            ("epubcfi(/4/6[;s=b])", 1),
+            ("epubcfi(/4/6[;s=a])", 2),
+            ("epubcfi(/4/6/1:0[;s=b])", 1),
+            ("epubcfi(/4/6/1:0[;s=a])", 2),
+            ("epubcfi(/4/4/3:5[;s=b])", 1),
+            ("epubcfi(/4/4/3:5[;s=a])", 2),
+            ("epubcfi(/4/0)", 0),
+            ("epubcfi(/4/8)", 2),
+        ] {
+            let hit = cfi_fragment(&mut host, &page, fragment)
+                .unwrap_or_else(|e| panic!("{fragment} {mode} {e:?}"));
+            assert_eq!(hit.metadata["page"], n, "{fragment} {mode}");
+            assert_eq!(hit.png, native(&mut host, &page, by_page(n)).unwrap().png);
+        }
+    }
+}
+
+#[test]
+fn cfi_rejects_stale_or_ambiguous_claims_and_out_of_bounds_ranges() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter(
+            "<p>aaaa</p><p style='break-before:page' id='next'>more</p><p hidden id=off>not</p>",
+            3,
+        ),
+    )
+    .unwrap();
+    for bad in [
+        "epubcfi()",
+        "epubcfi(/4/2/1:5)",
+        "epubcfi(/4/2/1:5[aa])",
+        "epubcfi(/4/4[missing])",
+        "epubcfi(/4/2/1:2[,absent])",
+        "epubcfi(/4/6[off])",
+        "epubcfi(/4/6/1:2)",
+        "epubcfi(/4/256)",
+        "epubcfi(/4/4:1)",
+        "epubcfi(/4/2/1:2[;s=c])",
+        "epubcfi(/4/02/1:0)",
+        "epubcfi(/4/4[next^a])",
+        "epubcfi(/4,/4/1:1,/2/1:2)",
+        "epubcfi(/4/2/1,:0,:5)",
+        "epubcfi(/4/2/1,:0[;s=b],:2)",
+        "epubcfi(/4/2/1:18446744073709551615)",
+        "epubcfi(/4/2/1@10:10)",
+        "epubcfi(/4/2~0.1)",
+    ] {
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, bad),
+                Err(Error::InvalidRange)
+            ),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        cfi_fragment(&mut host, &page, "epubcfi(/4/4/1,:0,:4)")
+            .unwrap()
+            .metadata["page"],
+        1
+    );
+}
+
+#[test]
+fn cfi_empty_and_boxless_anchors_follow_visible_content_but_hidden_ones_do_not() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host,chapter("<p>first</p><section style='break-before:page'><a name='zero'></a><span id='point'></span><span style='display:contents' id='boxless'><b>last</b></span><span style='visibility:hidden' id='hidden'>secret</span></section>",3)).unwrap();
+    for id in [
+        "zero",
+        "point",
+        "boxless",
+        "epubcfi(/4/4/2)",
+        "epubcfi(/4/4/4/1:0)",
+    ] {
+        assert_eq!(
+            cfi_fragment(&mut host, &page, id)
+                .unwrap_or_else(|e| panic!("{id} {e:?}"))
+                .metadata["page"],
+            1,
+            "{id}"
+        );
+    }
+    assert!(matches!(
+        cfi_fragment(&mut host, &page, "hidden"),
+        Err(Error::InvalidRange)
+    ));
+}
+
+#[test]
+fn cfi_media_and_alt_text_preserve_the_exact_target_on_a_cached_page() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host,chapter("<p>first</p><p style='break-before:page'><img id='i' width='46' height='32' alt='A𠀀B'><video width='120' height='75'></video></p>",1)).unwrap();
+    let alt = cfi_fragment(&mut host, &page, "epubcfi(/4/4/2[i]:3[A𠀀,B])").unwrap();
+    assert_eq!(alt.metadata["page"], 1);
+    let retained = json!({"document":page.metadata["document"],"generation":alt.metadata["page_generation"],"pages":[1]});
+    for (fragment, sec, percent) in [
+        ("epubcfi(/4/4/2@20:80.5)", Value::Null, json!([20.0, 80.5])),
+        ("epubcfi(/4/4/4~0)", json!(0.0), Value::Null),
+        (
+            "epubcfi(/4/4/4~5.125@0:100)",
+            json!(5.125),
+            json!([0.0, 100.0]),
+        ),
+        (
+            "epubcfi(/4/4/4,~1.5@80:20,~1.5@0:30)",
+            json!(1.5),
+            json!([80.0, 20.0]),
+        ),
+        ("epubcfi(/4/4/4~1.5[;vendor=xy,z])", json!(1.5), Value::Null),
+        ("epubcfi(/4/4/2:4)", Value::Null, Value::Null),
+    ] {
+        let hit=call(&mut host,json!({"op":"native_page","version":version(&page),"target":{"kind":"fragment","chapter":"v1/3","fragment":fragment},"retained":retained})).unwrap_or_else(|e|panic!("{fragment} {e:?}"));
+        assert_eq!(hit.metadata["reused_page"], 1, "{fragment}");
+        assert!(hit.png.is_empty());
+        assert_eq!(hit.metadata["media_seconds"], sec);
+        assert_eq!(hit.metadata["media_percent"], percent);
+    }
+    for bad in [
+        "epubcfi(/4/4/2:5)",
+        "epubcfi(/4/4/2@0:100.1)",
+        "epubcfi(/4/4/2@1:0[;s=a])",
+        "epubcfi(/4/4/2~5)",
+        "epubcfi(/4/4/4~1.0)",
+        "epubcfi(/4/4/4:1)",
+        "epubcfi(/4/4/4~0.2@101:0)",
+        "epubcfi(/4/4/4,~5,~4)",
+        "epubcfi(/4/4/4,@0:50,@70:20)",
+        "epubcfi(/4/4,/2@1:2,/4@2:3)",
+    ] {
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, bad),
+                Err(Error::InvalidRange)
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn cfi_duplicate_ids_do_not_guess_and_hidden_empty_descendants_do_not_escape() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<p id='dup'>first</p><p id='dup' style='break-before:page'>last</p><span hidden><a id='no'></a></span><a id='end'></a>",2)).unwrap();
+    assert_eq!(
+        cfi_fragment(&mut host, &page, "dup").unwrap().metadata["page"],
+        0
+    );
+    assert_eq!(
+        cfi_fragment(&mut host, &page, "end").unwrap().metadata["page"],
+        1
+    );
+    for bad in [
+        "epubcfi(/4/8[dup])",
+        "epubcfi(/4/2[dup])",
+        "no",
+        "epubcfi(/4/6/2)",
+        "epubcfi(/4/6/1:0)",
+    ] {
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, bad),
+                Err(Error::InvalidRange)
+            ),
+            "{bad}"
+        );
+    }
+}
+
+fn jump_fragment(host: &mut Endpoint, page: &Reply, name: &str) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"restore_fragment","chapter":"v1/3","version":version(page),"fragment":name}),
+    )
+}
+
+#[test]
+fn cfi_continuous_reveals_all_scrollports_and_rejects_unreachable_or_obsolete_targets() {
+    for overflow in ["hidden", "scroll", "auto", "clip"] {
+        for fragment in ["mark", "epubcfi(/4/6[box]/4[mark]/1:0)"] {
+            let mut host = Endpoint::package(Arc::new(Pack));
+            let page = call(&mut host, clipped_chapter(overflow)).unwrap();
+            let original = locate(&mut host, &page, 1);
+            let moved = jump_fragment(&mut host, &page, fragment);
+            if overflow == "clip" {
+                assert!(matches!(moved, Err(Error::InvalidRange)));
+                assert_eq!(locate(&mut host, &page, 1), original);
+                continue;
+            }
+            let moved = moved.unwrap();
+            assert_eq!(moved.metadata["fragment_path"], original["path"]);
+            assert!(!moved.png.is_empty());
+            let point = locate(&mut host, &moved, 1);
+            let r = &point["rect"];
+            assert!(r["y"].as_f64().is_some_and(|v| (0.0..135.).contains(&v)));
+            assert!(r["x"].as_f64().is_some_and(|v| (0.0..220.).contains(&v)));
+            assert!(matches!(
+                jump_fragment(&mut host, &page, fragment),
+                Err(Error::Stale)
+            ));
+            assert!(matches!(
+                jump_fragment(&mut host, &moved, "epubcfi(/4/6[box]/4[mark]/1:4)"),
+                Err(Error::InvalidRange)
+            ));
+            assert_eq!(locate(&mut host, &moved, 1), point);
+        }
+    }
+}
+
+#[test]
+fn cfi_hidden_contents_and_closed_details_do_not_alias_the_next_paragraph() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<div style='content-visibility:hidden'><i id='locked'></i></div><details><summary>title</summary><i id='secret'></i></details><p>next</p>",2)).unwrap();
+    for name in ["locked", "secret", "epubcfi(/4/2/2)", "epubcfi(/4/4/4)"] {
+        assert!(
+            matches!(
+                jump_fragment(&mut host, &page, name),
+                Err(Error::InvalidRange)
+            ),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, name),
+                Err(Error::InvalidRange)
+            ),
+            "{name}"
+        );
+    }
+    let end = jump_fragment(&mut host, &page, "epubcfi(/4/6/1:0)").unwrap();
+    assert!(end.metadata["fragment_rect"]["width"]
+        .as_f64()
+        .is_some_and(|x| x > 0.));
+}
+
+#[test]
+fn cfi_continuous_percent_spot_reveals_the_named_media_location() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<div style='height:475px'></div><video width='220' height='400'></video><div style='height:200px'></div>",0)).unwrap();
+    let end = jump_fragment(&mut host, &page, "epubcfi(/4/4~100.125@50:80)").unwrap();
+    assert_eq!(end.metadata["fragment_path"], end.metadata["media_path"]);
+    assert_eq!(end.metadata["media_seconds"], 100.125);
+    assert_eq!(end.metadata["media_percent"], json!([50., 80.]));
+    assert!(
+        end.metadata["scroll"][1].as_f64().is_some_and(|y| y > 700.),
+        "{}",
+        end.metadata["scroll"]
+    );
+    assert_eq!(end.metadata["fragment_rect"]["height"], 1.);
+    assert_eq!(end.metadata["fragment_rect"]["y"], 74.5);
+    assert_eq!(end.metadata["fragment_rect"]["x"], 109.5);
+}
+
+#[test]
+fn freeze_chapter_preserves_generated_anchors_adjacent_text_and_nested_links() {
+    let mut host = Endpoint::interactive(Arc::new(Pack));
+    let html = r##"<!doctype html><style>@font-face{font-family:A;src:url(fonts/a.woff)}body{font:16px/2 A;margin:0}p{margin:0}#zone{break-before:page}</style><body><p>start</p><p id="zone"></p><script>
+        const parent=document.getElementById('zone');
+        const outer=document.createElement('a');
+        outer.id='outer';outer.setAttribute('href','#outside');
+        outer.appendChild(document.createTextNode('A'));
+        const inner=document.createElement('a');
+        inner.id='inner';inner.setAttribute('href','#inside');
+        inner.appendChild(document.createTextNode('X'));
+        inner.appendChild(document.createTextNode('Y'));
+        outer.appendChild(inner);
+        parent.appendChild(outer);
+        </script>"##;
+    let live = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":settings("horizontal-tb",16)}),
+    )
+    .unwrap();
+    let freeze = |p: &Reply, n: Option<usize>| json!({"op":"freeze_chapter","version":version(p),"chapter":"v1/3","units":n});
+    assert!(matches!(
+        call(&mut host, freeze(&live, Some(3))),
+        Err(Error::InvalidRange)
+    ));
+    let static_doc = call(&mut host, freeze(&live, None)).unwrap();
+    assert_ne!(static_doc.metadata["document"], live.metadata["document"]);
+    assert_eq!(static_doc.metadata["units"], 4);
+    assert_eq!(static_doc.metadata["revision"], 0);
+    assert_eq!(static_doc.metadata["chapter"], "v1/3");
+    assert!(static_doc.metadata.get("action").is_none());
+    assert!(static_doc.metadata.get("timeline").is_none());
+    assert!(matches!(
+        call(&mut host, freeze(&live, None)),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        call(&mut host, freeze(&static_doc, None)),
+        Err(Error::InvalidRequest)
+    ));
+    let target = cfi_fragment(
+        &mut host,
+        &static_doc,
+        "epubcfi(/4/4[zone]/2[outer]/2[inner]/1:1[X,Y])",
+    )
+    .unwrap();
+    assert_eq!(target.metadata["page"], 1);
+    let exact = &target.metadata["fragment_point"];
+    assert_eq!(exact["node_index"], 1);
+    assert_eq!(exact["unit"], 3);
+    assert_eq!(exact["cp"], 89);
+    let first = pick(&mut host, &static_doc, 1, &center(&target, "first"), None).unwrap();
+    assert_eq!(first.metadata["href"], "#outside");
+    let inside = pick(
+        &mut host,
+        &static_doc,
+        1,
+        &center(&target, "fragment_point"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(inside.metadata["href"], "#inside");
+    assert_eq!(inside.metadata["anchor"]["unit"], 3);
+    let by_name = cfi_fragment(&mut host, &static_doc, "inner").unwrap();
+    assert_eq!(by_name.metadata["fragment_point"]["unit"], 2);
+    assert_eq!(by_name.png, target.png);
+    let fresh = call(
+        &mut host,
+        json!({"op":"refresh_chapter","version":version(&static_doc)}),
+    )
+    .unwrap();
+    assert_eq!(
+        cfi_fragment(&mut host, &fresh, "inner").unwrap().png,
+        target.png
+    );
+}
+
+#[test]
+fn freeze_requires_the_host_to_have_enabled_an_interactive_session() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let p = call(
+        &mut host,
+        chapter(
+            "<p>word</p><script>document.body.innerHTML='other'</script>",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        call(
+            &mut host,
+            json!({"op":"freeze_chapter","version":version(&p),"chapter":"another"})
+        ),
+        Err(Error::InvalidRequest)
+    ));
+    assert_eq!(locate(&mut host, &p, 0)["cp"], 119);
+}
+
+#[test]
+fn cfi_nested_visibility_respects_independent_content_locks() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(concat!(
+        "<div style='visibility:hidden;content-visibility:hidden'><i id='locked' style='visibility:visible'></i></div>",
+        "<div style='visibility:hidden'><span id='shown' style='visibility:visible'>first</span></div>",
+        "<p><span style='content-visibility:hidden'><b id='inline'>next</b></span></p>",
+    ), 2)).unwrap();
+    for name in ["locked", "epubcfi(/4/2/2)"] {
+        assert!(
+            matches!(
+                jump_fragment(&mut host, &page, name),
+                Err(Error::InvalidRange)
+            ),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, name),
+                Err(Error::InvalidRange)
+            ),
+            "{name}"
+        );
+    }
+    let mut current = page;
+    for name in ["shown", "inline", "epubcfi(/4/6/2/2/1:0)"] {
+        assert_eq!(
+            cfi_fragment(&mut host, &current, name).unwrap().metadata["page"],
+            0
+        );
+        current = jump_fragment(&mut host, &current, name).unwrap();
+    }
+}
+
+#[test]
+fn cfi_zero_size_boxes_keep_their_layout_position() {
+    for size in [
+        "width:0;height:0",
+        "width:0;height:19px",
+        "width:42px;height:0",
+    ] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let html = format!("<p>first</p><div style='position:relative;break-before:page;height:60px'><a id='spot' style='position:absolute;top:17px;left:47px;{size}'></a></div><p style='break-before:page'>last</p>");
+        let page = call(&mut host, chapter(&html, 2)).unwrap();
+        let hit = cfi_fragment(&mut host, &page, "spot").unwrap();
+        assert_eq!(hit.metadata["page"], 1, "{size}");
+        let moved = jump_fragment(&mut host, &page, "epubcfi(/4/4/2[spot])").unwrap();
+        let r = &moved.metadata["fragment_rect"];
+        assert_eq!(r["x"], 47.0, "{size} {r}");
+        assert_eq!(r["y"], 49.0, "{size} {r}");
+        assert_eq!(moved.metadata["fragment_path"], "1/1/0");
+    }
+}
+
+#[derive(Default)]
+struct CfiFrames(std::sync::Mutex<Vec<String>>);
+
+impl ResourceProvider for CfiFrames {
+    fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+        if kind != ResourceKind::Frame {
+            return Pack.read(kind, key, limit);
+        }
+        self.0.lock().unwrap().push(key.to_owned());
+        let body = match key {
+            "book/children/one.html" => "<p id='here'>one</p><iframe id='inner' src='../two.html' style='display:block;width:120px;height:50px;border:0'></iframe>",
+            "book/two.html" => "<p id='here'>two</p><video id='movie' width='96' height='28'></video><p id='off' hidden>secret</p>",
+            _ => return None,
+        };
+        Some(format!("<!doctype html><style>@font-face{{font-family:A;src:url({}fonts/a.woff)}}html,body,p{{margin:0;font:12px/16px A}}</style><body>{body}", if key.contains("children/") { "../../" } else { "../" }).into_bytes())
+    }
+}
+
+#[test]
+fn cfi_follows_only_rendered_same_origin_documents_and_orders_nested_ranges() {
+    let provider = Arc::new(CfiFrames::default());
+    let mut host = Endpoint::package(provider.clone());
+    let page=call(&mut host,chapter(concat!(
+        "<p>start</p><div style='break-before:page'>",
+        "<iframe id='one' src='children/one.html' style='width:172px;height:88px;display:block;border:0;margin-left:10px;transform:translate(3px,4px)'></iframe></div>",
+        "<p style='break-before:page'>end</p>"), 2)).unwrap();
+    const TWO: &str = "/4/4/2[one]!/4/4[inner]!/4";
+    let point = format!("epubcfi({TWO}/2[here]/1:1[t,wo])");
+    for fragment in [
+        "epubcfi(/4/4/2!/4/2[here]/1:1[o,ne])",
+        &point,
+        &format!("epubcfi({TWO},/2/1:0,/2/1:3)"),
+        "epubcfi(/4,/4/2!/4/2/1:1,/4/2!/4/4!/4/2/1:2)",
+        "epubcfi(/4,/4/2!/4/4!/4/2/1:2,/6/1:1)",
+    ] {
+        let hit =
+            cfi_fragment(&mut host, &page, fragment).unwrap_or_else(|e| panic!("{fragment} {e:?}"));
+        assert_eq!(hit.metadata["page"], 1, "{fragment}");
+        assert!(hit.metadata["fragment_point"].is_null());
+    }
+    let before = provider.0.lock().unwrap().clone();
+    for fragment in [
+        "epubcfi(/4,/6/1:1,/4/2!/4/4!/4/2/1:2)",
+        "epubcfi(/4/4/2!/4/2/1:2[t,wo])",
+        &format!("epubcfi({TWO}/6[off]/1:1)"),
+        &format!("epubcfi({TWO}/2[absent])"),
+        &format!("epubcfi({TWO}/2!/4)"),
+        &format!("epubcfi({TWO}/2/1!/4)"),
+        &format!("epubcfi({TWO}/4@100.00000000000000001:30)"),
+    ] {
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, fragment),
+                Err(Error::InvalidRange)
+            ),
+            "{fragment}"
+        );
+    }
+    assert_eq!(
+        *provider.0.lock().unwrap(),
+        before,
+        "同代查找不得再次读取子文档"
+    );
+    let moved = jump_fragment(&mut host, &page, &point).unwrap();
+    assert_eq!(moved.metadata["fragment_path"], "1/1/0!1/1!1/0");
+    let r = &moved.metadata["fragment_rect"];
+    assert!(
+        r["x"].as_f64().is_some_and(|x| (24.0..26.0).contains(&x)),
+        "{r}"
+    );
+    assert!(
+        r["y"].as_f64().is_some_and(|y| (51.0..57.0).contains(&y)),
+        "{r}"
+    );
+    let media = jump_fragment(
+        &mut host,
+        &moved,
+        &format!("epubcfi({TWO}/4[movie]~2.5@50:50)"),
+    )
+    .unwrap();
+    assert_eq!(media.metadata["media_seconds"], 2.5);
+    assert_eq!(media.metadata["media_path"], "1/1/0!1/1!1/1");
+    assert_eq!(media.metadata["media_percent"], json!([50., 50.]));
+    assert_eq!(media.metadata["fragment_rect"]["width"], 1.);
+}
+
+#[test]
+fn cfi_cannot_enter_opaque_unloaded_or_hyperlinked_documents() {
+    for tag in [
+        "<iframe sandbox src='two.html'></iframe>",
+        "<iframe srcdoc='<p>no</p>' src='two.html'></iframe>",
+        "<iframe src='missing.html'></iframe>",
+        "<iframe src='https://bad.invalid/two.html'></iframe>",
+        "<iframe src='two.html' hidden></iframe>",
+        "<a href='two.html'></a>",
+        "<iframe src='two.html' style='transform:scale(0)'></iframe>",
+    ] {
+        let provider = Arc::new(CfiFrames::default());
+        let mut host = Endpoint::package(provider.clone());
+        let page = call(&mut host, chapter(&format!("{tag}<p>end</p>"), 1)).unwrap();
+        let before = provider.0.lock().unwrap().clone();
+        let name = "epubcfi(/4/2!/4/2/1:0)";
+        assert!(
+            matches!(
+                jump_fragment(&mut host, &page, name),
+                Err(Error::InvalidRange)
+            ),
+            "{tag}"
+        );
+        assert_eq!(*provider.0.lock().unwrap(), before);
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, name),
+                Err(Error::InvalidRange)
+            ),
+            "{tag}"
+        );
+        assert_eq!(locate(&mut host, &page, 0)["unit"], 0);
+    }
+}
+
+#[test]
+fn cfi_offsets_use_xml_utf16_and_grapheme_coverage_without_rounding() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter(
+            "<p>A𠀀B</p><p style='break-before:page'>xy<!--comment-->z<span>q</span>   r</p>",
+            7,
+        ),
+    )
+    .unwrap();
+    for (location, unit) in [
+        ("/4/2/1:0", 0),
+        ("/4/2/1:1", 1),
+        ("/4/2/1:2", 1),
+        ("/4/2/1:3[A𠀀,B]", 2),
+        ("/4/2/1:3[;s=b]", 1),
+        ("/4/4/1:2[xy,zq r]", 4),
+        ("/4/4/1:2[;s=b]", 3),
+        ("/4/4/2/1:0[xyz,q r]", 5),
+        ("/4/4/3:3[q ,r]", 6),
+        ("/4/4/3:3[xyzq ,r;schema=ext,other]", 6),
+    ] {
+        let hit = cfi_fragment(&mut host, &page, &format!("epubcfi({location})")).unwrap();
+        assert_eq!(
+            hit.metadata["fragment_point"]["unit"], unit,
+            "{location} {:?}",
+            hit.metadata["fragment_point"]
+        );
+    }
+    for bad in ["/4/2/1:5", "/4/4/1:4", "/4/4/2/1:2", "/4/2/1,:3,:2"] {
+        assert!(
+            matches!(
+                cfi_fragment(&mut host, &page, &format!("epubcfi({bad})")),
+                Err(Error::InvalidRange)
+            ),
+            "{bad}"
+        );
+    }
+}

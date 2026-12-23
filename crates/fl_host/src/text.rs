@@ -259,6 +259,7 @@ pub struct Model {
     pub(crate) pieces: crate::semantics::Pieces,
     pub(crate) paths: HashMap<NodeId, String>,
     pub(crate) body_padding: [f64; 4],
+    pub(crate) fragment_states: crate::endpoint::chapter::cfi::States,
     pub(crate) chapter_geometry:
         std::sync::Arc<std::sync::OnceLock<crate::endpoint::chapter::Geometry>>,
 }
@@ -316,6 +317,9 @@ impl Model {
         inherited: Selection,
     ) {
         let style = styles.get(&id);
+        if let Some(s) = style {
+            self.fragment_states.record(id, s);
+        }
         let selection = match style.map(|s| s.user_select) {
             Some(UserSelect::None) => Selection::None,
             Some(UserSelect::All) => {

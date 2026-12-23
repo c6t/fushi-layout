@@ -1,5 +1,8 @@
 //! 静态章节的学习单位索引。与 Fushi reader_engine/study_unit.js 的逐文本节点口径对照。
 //! 索引以源 DOM 为准，重排只重新解析字素矩形。精确定位不能顺延，只有旧进度按可绘制节点兜底。
+pub(crate) mod cfi;
+mod fragment;
+mod freeze;
 pub(crate) mod pages;
 mod refresh;
 use super::{Endpoint, Reply};
@@ -161,7 +164,7 @@ fn unspaced(c: char) -> bool {
 }
 
 impl Index {
-    fn new(dom: &DomTree, key: String, total: usize) -> Result<Self, Error> {
+    fn new(dom: &DomTree, key: String, total: Option<usize>) -> Result<Self, Error> {
         if key.trim().is_empty() || key.len() > 256 {
             return Err(Error::InvalidRequest);
         }
@@ -214,7 +217,7 @@ impl Index {
                 _ => {}
             }
         }
-        if index.units.len() != total {
+        if total.is_some_and(|expected| index.units.len() != expected) {
             return Err(Error::InvalidRange);
         }
         Ok(index)
@@ -256,12 +259,17 @@ impl Index {
     }
 
     pub(super) fn at(&self, model: &crate::text::Model, pos: &Position) -> Option<Value> {
-        let (unit, u) = self.units.iter().enumerate().find(|(_, u)| {
+        let unit = self.unit_at(model, pos)?;
+        let u = &self.units[unit];
+        Some(json!({"chapter":self.key,"unit":unit,"cp":u.cp as u32}))
+    }
+
+    fn unit_at(&self, model: &crate::text::Model, pos: &Position) -> Option<usize> {
+        self.units.iter().position(|u| {
             u.node == pos.node_index
                 && (u.start..u.end).contains(&pos.offset)
                 && model.paths.get(&u.parent) == Some(&pos.path)
-        })?;
-        Some(json!({"chapter":self.key,"unit":unit,"cp":u.cp as u32}))
+        })
     }
 
     fn geometry<'a>(&self, s: &'a Snapshot) -> &'a Geometry {
@@ -365,7 +373,7 @@ impl Endpoint {
             root.dir = super::package_parent(&key)?;
         }
         let parsed = DomTree::parse_document_scripting(html, false);
-        let index = Index::new(&parsed.dom, chapter, units)?;
+        let index = Index::new(&parsed.dom, chapter, Some(units))?;
         let mut reply =
             self.session
                 .load_parsed(parsed, root, Some(index), None, view, Self::frame)?;

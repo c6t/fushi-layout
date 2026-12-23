@@ -251,6 +251,7 @@ pub fn render_host_tree_with_pointers(
         root
     };
     let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.keep_local_frames = true;
     env.pointers = pointers;
     let frames = match children {
         Some(list) => Frames::Given(list),
@@ -452,6 +453,8 @@ struct FrameEnv<'a> {
     axes: &'a Axes<'a>,
     raster: RasterMode,
     hyphenation: HyphenationRegistry,
+    /// 仅宿主还要在帧展示后定位包内的嵌套文档。普通对照转储不保留这份几何。
+    keep_local_frames: bool,
     /// 还能加载的子框架数（[`crate::subframe::MAX_FRAMES`]）。
     frames_left: Cell<usize>,
     /// 本次渲染的本地资源根（[`RenderOptions::resource_root`]，缺省为顶层文档的基准目录）：
@@ -562,12 +565,31 @@ pub fn render_host_pages(
     pointers: crate::style::Pointers,
     page: &PageOptions,
 ) -> Result<HostPages, String> {
+    render_host_pages_with_frames(document, base_dir, opts, axes, root, pointers, page, None)
+}
+
+/// 章节来自交互文档时，子框架和正文同时冻结。已拒绝的框架不能在分页时改按静态地址重新加载。
+#[allow(clippy::too_many_arguments)]
+pub fn render_host_pages_with_frames(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    pointers: crate::style::Pointers,
+    page: &PageOptions,
+    subframes: Option<&[Option<crate::subframe::SubframeDoc>]>,
+) -> Result<HostPages, String> {
     check_matrix(opts, axes)?;
     let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.keep_local_frames = true;
     env.pointers = pointers;
-    let frames = Frames::Static {
-        ancestors: Vec::new(),
-        sandbox: crate::subframe::Sandbox::NONE,
+    let frames = match subframes {
+        Some(list) => Frames::Given(list),
+        None => Frames::Static {
+            ancestors: Vec::new(),
+            sandbox: crate::subframe::Sandbox::NONE,
+        },
     };
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), Some(page))?;
     let (layout, scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
@@ -729,6 +751,7 @@ impl<'a> FrameEnv<'a> {
             raster,
             hyphenation,
             pointers: crate::style::Pointers::file_input(),
+            keep_local_frames: false,
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
             root,
         })
@@ -1091,7 +1114,7 @@ impl<'a> FrameEnv<'a> {
             viewport_height: height,
             ..opts.clone()
         };
-        let (out, styled, scene) = self.layout_document(
+        let (mut out, styled, scene) = self.layout_document(
             document,
             &child_base,
             &child_opts,
@@ -1111,7 +1134,7 @@ impl<'a> FrameEnv<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // 旧显示列表按族键引用字体，嵌入时同样要换成父文档的键。
-        let legacy = out.display_list.items;
+        let legacy = std::mem::take(&mut out.display_list.items);
         let mut legacy_fonts: Vec<(String, LoadedFont)> = Vec::new();
         for item in &legacy {
             if let DisplayItem::GlyphRun { font_family, .. } = item {
@@ -1122,7 +1145,28 @@ impl<'a> FrameEnv<'a> {
                 }
             }
         }
+        // 静态文档只有通过资源根校验的本地文件才会扩充祖先路径。继承后的同源标志
+        // 同时约束所有祖先。交互文档另由脚本宿主逐级核对当前导航版本和访问权限。
+        let retain = match (frames, &child_frames) {
+            (Frames::Given(_), _) => true,
+            (
+                Frames::Static { ancestors, .. },
+                Frames::Static {
+                    ancestors: child,
+                    sandbox,
+                },
+            ) => self.keep_local_frames && sandbox.same_origin && child.len() > ancestors.len(),
+            _ => false,
+        };
+        let input = retain.then_some(crate::export::EmbeddedDocument {
+            ordinal: request.ordinal,
+            dom: styled.dom,
+            layout: out,
+            styles: styled.styles,
+        });
         Ok(Some(Subframe {
+            input,
+            placement: Default::default(),
             frame,
             fonts: faces,
             legacy,

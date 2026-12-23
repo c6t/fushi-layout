@@ -178,6 +178,16 @@ enum Request {
         version: Version,
         anchor: Option<chapter::Anchor>,
     },
+    FreezeChapter {
+        version: Version,
+        chapter: String,
+        units: Option<usize>,
+    },
+    RestoreFragment {
+        version: Version,
+        chapter: String,
+        fragment: String,
+    },
     RestoreAnchor {
         version: Version,
         anchor: chapter::Anchor,
@@ -382,6 +392,16 @@ impl Endpoint {
                 norm,
             } => self.restore_progress(version, &chapter, norm),
             Request::RefreshChapter { version, anchor } => self.refresh_chapter(version, anchor),
+            Request::FreezeChapter {
+                version,
+                chapter,
+                units,
+            } => self.freeze_chapter(version, chapter, units),
+            Request::RestoreFragment {
+                version,
+                chapter,
+                fragment,
+            } => self.restore_fragment(version, &chapter, &fragment),
             Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
             Request::Load { html, view, entry } => {
                 let view = view.checked()?;

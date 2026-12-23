@@ -15,6 +15,49 @@ void main() {
   final root = Directory.current.parent.parent.parent.path;
   final exe = Platform.environment['FL_TEST_EXE'] ??
       '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}';
+  test('宿主确认后冻结动态书签，静态章节仍保留相邻文本边界', () async {
+    final session = FlSession(await PreviewTransport.start(
+        executable: exe,
+        interactive: true,
+        read: (kind, key, _) async {
+          if (kind != 'font' || key != 'a.woff') return null;
+          return File('$root/crates/fl_engine/tests/corpus/assets/ahem.woff')
+              .readAsBytes();
+        }));
+    addTearDown(session.close);
+    const html = '''<!doctype html><style>
+      @font-face{font-family:A;src:url(a.woff)}
+      body{margin:0;font:16px/2 A}p{margin:0}
+      #dest{break-before:page}</style><body><p>start</p>
+      <script>
+      const p=document.createElement('p');p.id='dest';
+      p.appendChild(document.createTextNode("one"));
+      p.appendChild(document.createTextNode("two"));
+      document.body.appendChild(p);
+      </script>''';
+    final live = await session.loadInteractive(
+        html, const FlSettings(size: ui.Size(192, 176)));
+    addTearDown(live.image.dispose);
+    await expectLater(session.freezeChapter(live, chapter: 'dynamic', units: 2),
+        throwsStateError);
+    final doc = await session.freezeChapter(live, chapter: 'dynamic');
+    addTearDown(doc.page.image.dispose);
+    expect(doc.page.version.document, isNot(live.version.document));
+    expect(doc.units, 3);
+    expect(doc.page.timeline, isNull);
+    final target = await session.pageForFragment(doc.page.version,
+        chapter: 'dynamic', fragment: 'epubcfi(/4/6[dest]/1:3[one,two])');
+    addTearDown(target.image.dispose);
+    expect(target.index, 1);
+    expect(target.fragmentPoint!.anchor.unit, 2);
+    expect(target.fragmentPoint!.nodeIndex, 1);
+    await expectLater(
+        session.freezeChapter(doc.page, chapter: 'again'), throwsStateError);
+    final point = await session.restoreFragment(doc.page.version,
+        chapter: 'dynamic', fragment: 'dest');
+    addTearDown(point.page.image.dispose);
+    expect(point.point.rect.overlaps(ui.Offset.zero & doc.page.size), isTrue);
+  });
   test('重复词的点击位置可在新会话、字号和书写方向之间恢复', () async {
     Future<FlSession> open() async => FlSession(await PreviewTransport.start(
         executable: exe,

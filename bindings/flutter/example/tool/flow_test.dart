@@ -26,6 +26,58 @@ void main() {
   }
 
   for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+    test('连续流可跨重复、非线性章节恢复 CFI，地址失效不改变当前视口 $mode', () async {
+      var more = 0;
+      final book = FlSpine(const [
+        FlSpineItem('one', 'one.html', itemrefId: 'first'),
+        FlSpineItem('note', 'note.html', itemrefId: 'note', linear: false),
+        FlSpineItem('again', 'one.html', itemrefId: 'again'),
+      ], packageDocument: 'pub.opf');
+      final reader = FlFlowReader(
+          spine: book,
+          settings:
+              FlSettings(size: const Size(160, 160), fontSize: 16, mode: mode),
+          connect: open,
+          load: (item, v) async {
+            final tail = body(item.linear ? 12 : 1);
+            final before = item.linear ? 8 + more : 0;
+            return (
+              html: tail.html.replaceFirst('<body>',
+                  '<body>${"<p>prev</p>" * before}<a id="spot"></a><p id="dest">goal</p>'),
+              units: tail.units + before + 1,
+              entry: null
+            );
+          });
+      addTearDown(reader.close);
+      final start = await reader.open();
+      final next = await reader.follow(
+          start, 0, 'pub.opf#epubcfi(/6/2[again]!/4/20[dest]/1:2[go,al])');
+      expect(next.section, 2);
+      expect(next.sequence, start.sequence + 1);
+      expect(next.offset, greaterThan(160));
+      expect(next.active.clip.contains(next.target!.rect.center), isTrue);
+      final hit = await reader.tap(next, next.target!.rect.center);
+      expect(hit!.mark.anchor!.unit, 8);
+      await expectLater(reader.follow(start, 0, '#spot'), throwsStateError);
+      await expectLater(reader.follow(next, 2, '#absent'), throwsStateError);
+      await expectLater(reader.follow(next, 2, '#epubcfi(/6/4[note]!/4/44)'),
+          throwsStateError);
+      expect(reader.current, same(next));
+      more = 3;
+      final updated = await reader.refreshResources(next);
+      expect(updated.offset, closeTo(next.offset + 96, 0.01));
+      expect(updated.target!.rect, next.target!.rect);
+      expect(updated.sequence, next.sequence);
+      final note = await reader.follow(
+          updated, 2, '#epubcfi(/6/4[note]!/4/4[dest]/1:0)');
+      expect(note.section, 1);
+      expect(note.target!.rect.overlaps(note.active.clip), isTrue);
+      final before = await reader.follow(note, 1, 'one.html#spot');
+      expect(before.section, 0);
+      expect(before.target!.rect.overlaps(before.active.clip), isTrue);
+      final moved = await reader.scrollBy(40);
+      expect(moved.target, isNull);
+    });
     test('重新排版同屏两章，失败保留原切片，恢复时按活动章的屏上位置补偿 $mode', () async {
       var extra = 0;
       var broken = false;
