@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { checkRun, comparePair, percentiles, report, schedule } from './device.mjs';
+import { buildEnvironment, checkRun, comparePair, main, percentiles, report, schedule } from './device.mjs';
 
 const lock = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8'));
 const font = lock.files.find(font => font.file === 'NotoSansJP.ttf').sha256;
@@ -111,4 +113,91 @@ test('预取不会充当操作本身的传输，空包重载和不连续的累�
   assert.throws(() => checkRun(rows, job), /传输量倒退/);
   rows[3].phases.bytes = 0;
   assert.throws(() => checkRun(rows, job), /重载/);
+});
+
+test('命令行不能用相对跳转、绝对路径、另类编号或额外参数选择文件', () => {
+  const label = 'conformance/out/reader-mac-01';
+  for (const path of ['../outside', '/tmp/private', 'C:\\private', 'file:///outside',
+    './' + label, label + '/../secret', label + '/x', label + '\0', label + '\n',
+    label.replace('01','1'), label.replace('01','00'), label + '1',
+    label.replace('01','1e3'),label.replace('01','9999999999999999999999')]) {
+    for (const action of ['report','run']) assert.throws(() => main([action,path]), /编号/);
+  }
+  assert.throws(() => main(['report',label,'../other']), /无效参数/);
+  assert.throws(() => main(['run',label,'../other']), /无效参数/);
+  assert.throws(() => main(['run',label,'101']), /轮次/);
+});
+
+test('采样目录、元数据和原始样本不跟随链接', { skip: process.platform === 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-trace-'));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const name = join(dir,'device.json');
+  const other = join(dir,'other');
+  const alias = join(dir,'alias');
+  symlinkSync(dir,alias);
+  assert.throws(() => report(alias),/普通目录/);
+  writeFileSync(other,'{}');
+  symlinkSync(other,name);
+  assert.throws(() => report(dir), /类型或大小/);
+  unlinkSync(name);
+  linkSync(other,name);
+  assert.throws(() => report(dir), /类型或大小/);
+  unlinkSync(name);
+  writeFileSync(name,JSON.stringify({
+    rounds:1, macOS:'26.3', chip:'Apple M4', flutter:'3.50.3', dart:'3.14.3',
+    rust:'rustc 1.95.0', arch:'arm64', source:'a'.repeat(40), dirty:false, font,
+  }));
+  symlinkSync(other,join(dir,'1-flutter-light-horizontal-tb.jsonl'));
+  assert.throws(() => report(dir), /类型或大小/);
+  symlinkSync(join(dir,'missing'),join(dir,'failed.json'));
+  assert.throws(() => report(dir), /采样中止/);
+});
+
+test('命令行错误不回显私密参数、文件内容、异常或本机路径', () => {
+  const secret = 'test_private_string_870';
+  const { status, stdout, stderr } = spawnSync(process.execPath,
+    [fileURLToPath(new URL('./device.mjs',import.meta.url)),'report',secret],
+    { encoding:'utf8',env:{ ...process.env, FL_TEST_SECRET:secret } });
+  assert.equal(status,2);
+  assert.equal(stdout,'');
+  assert.ok(stderr.includes('执行失败'));
+  for (const word of [secret,process.cwd(),'Error:','stack']) assert.ok(!stderr.includes(word));
+});
+
+test('构建命令只用绝对工具链和系统搜索路径，不继承凭据及脚本注入变量', () => {
+  const options = {
+    PATH:'./bin:/tmp', BASH_ENV:'x', DYLD_INSERT_LIBRARIES:'y', NODE_OPTIONS:'z',
+    FLUTTER_ROOT:tmpdir(), CARGO_HOME:tmpdir(), GITHUB_TOKEN:'test_private_string_970',
+  };
+  const result = buildEnvironment(options);
+  assert.equal(result.PATH, '/usr/bin:/bin:/usr/sbin:/sbin');
+  assert.equal(result.FL_COMPARE_NODE,process.execPath);
+  assert.equal(result.RUSTC,join(tmpdir(),'bin','rustc'));
+  for (const name of ['BASH_ENV','DYLD_INSERT_LIBRARIES','NODE_OPTIONS','GITHUB_TOKEN']) {
+    assert.ok(!Object.hasOwn(result,name));
+  }
+  for (const name of ['FLUTTER_ROOT','CARGO_HOME']) {
+    assert.throws(() => buildEnvironment({ ...options, [name]:'../local' }), /绝对/);
+  }
+});
+
+test('元数据拒绝附加字段、伪造的摘要和超大样本', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-trace-'));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const input = {
+    rounds:1, macOS:'26.3', chip:'Apple M4', flutter:'3.50.3', dart:'3.14.3',
+    rust:'rustc 1.95.0', arch:'arm64', source:'a'.repeat(40), dirty:false, font,
+  };
+  for (const extra of [{ data:'private' },{source:[input.source]},{ chip:'value\n/path' }]) {
+    writeFileSync(join(dir,'device.json'), JSON.stringify({ ...input,...extra }));
+    assert.throws(() => report(dir), /版本记录/);
+  }
+  writeFileSync(join(dir,'device.json'), Buffer.alloc((2 ** 20) + 1));
+  assert.throws(() => report(dir), /类型或大小/);
+  for (const key of ['html','rgba']) {
+    const rows = sample();
+    const item = key === 'rgba' ? rows[0].check : rows[0];
+    item[key] = [item[key]];
+    assert.throws(() => checkRun(rows,job), /输入或视口|正文帧/);
+  }
 });

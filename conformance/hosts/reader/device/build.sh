@@ -1,26 +1,28 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # 只组装本机采样宿主，临时目录由 device.mjs 创建并清理。
 set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+: "${FLUTTER_ROOT:?}" "${CARGO_HOME:?}" "${FL_COMPARE_NODE:?}"
 root="$(cd "$(dirname "$0")/../../../.." && pwd -P)"
 source_dir="$root/conformance/hosts/reader/device"
 export CI=true FLUTTER_SUPPRESS_ANALYTICS=true
 cd "$root"
-target="$(node -p "require('node:path').resolve(process.env.CARGO_TARGET_DIR || 'target')")"
-cargo build -p fl_ffi --release --locked
+target="$root/target"
+"$CARGO_HOME/bin/cargo" build -p fl_ffi --release --locked --target-dir "$target"
 cd "$1"
 mkdir lib
 cp "$source_dir/main.dart" lib/main.dart
 # 生成路径依赖时按 JSON 转义本机路径，文件不写回仓库。
-node - "$root" >pubspec.yaml <<'NODE'
+"$FL_COMPARE_NODE" - "$root" >pubspec.yaml <<'NODE'
 const path = require('node:path');
 console.log(JSON.stringify({
   name:'fl_compare', publish_to:'none', environment:{sdk:'>=3.5.0 <4.0.0'},
   dependencies:{flutter:{sdk:'flutter'},fushi_layout:{path:path.join(process.argv[2],'bindings/flutter')}}
 }));
 NODE
-flutter pub get --offline
-dart analyze lib
-flutter assemble --output=build/engine -dTargetFile=lib/main.dart -dTargetPlatform=darwin \
+"$FLUTTER_ROOT/bin/flutter" pub get --offline
+"$FLUTTER_ROOT/bin/dart" analyze lib
+"$FLUTTER_ROOT/bin/flutter" assemble --output=build/engine -dTargetFile=lib/main.dart -dTargetPlatform=darwin \
   -dDarwinArchs=arm64 -dBuildMode=release -dTrackWidgetCreation=false -dTreeShakeIcons=false \
   -dDartObfuscation=false -dSplitDebugInfo= -dSdkRoot="$(xcrun --sdk macosx --show-sdk-path)" \
   release_macos_bundle_flutter_assets

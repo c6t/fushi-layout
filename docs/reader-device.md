@@ -4,7 +4,7 @@
 
 ## 复测
 
-需要带 2 倍屏的 Mac、macOS 14 或以上、Xcode 命令行工具、仓库 Rust 工具链、Node、Flutter 的 macOS 发布产物和已缓存的 Dart 依赖。先在仓库根目录执行下列命令，输出目录须是新路径。采样过程中关闭其他跑分任务。
+需要带 2 倍屏的 Mac、macOS 14 或以上、Xcode 命令行工具、仓库 Rust 工具链、Node 24.2 或以上、Flutter 的 macOS 发布产物和已缓存的 Dart 依赖。在仓库根目录执行下列命令。将 `FLUTTER_ROOT` 设为已安装的 Flutter SDK 绝对目录。如果 Cargo 装在用户主目录的 `.cargo` 之外，同时设置 `CARGO_HOME` 的绝对路径。采样过程中关闭其他跑分任务。
 
 ```sh
 node conformance/fonts/fetch_fonts.mjs
@@ -16,7 +16,9 @@ node conformance/hosts/reader/device.mjs run conformance/out/reader-mac-01 4
 node conformance/hosts/reader/device.mjs report conformance/out/reader-mac-01
 ```
 
-临时目录内用发布模式组装 Flutter AOT、Rust 动态库及 Swift 程序，只对临时副本做本机签名。命令记录 Git 提交、工作树是否修改、芯片、操作系统、工具链与字体摘要。每轮 12 个独立进程，奇数轮先 Flutter，偶数轮先 WebKit。每个进程留存一份 JSONL。报告分组列出最近秩 P50、P95、最大值、采样数量及较慢的项目。中止后保留失败标记，不能用同一目录覆盖失败结果。
+命令只接受 `conformance/out/reader-mac-NN` 形式的编号，正整数从 01 起，不足两位补零。采样须使用未占用的编号。复测时把同一轮次组的 `device.json` 和全部 JSONL 放进对应编号目录，文件、目录不得经由链接。工具只读固定计划中的普通文件，拒绝重复链接、超长记录及异常设备字段。若没有报告则独占生成 `report.json`，已有报告必须与复算结果逐字节相同。终端只显示操作进度和固定的成功或失败提示。设备详情保留在本机报告。
+
+构建和采样均只搜索 macOS 系统目录。Node、Cargo、Rust、Flutter、Dart 由当前 Node 进程和指定的工具链根目录定位，不把调用者的搜索路径、凭据或脚本启动选项传给子进程。临时目录内用发布模式组装 Flutter AOT、Rust 动态库及 Swift 程序，只对临时副本做本机签名。命令记录 Git 提交、工作树是否修改、芯片、操作系统、工具链与字体摘要。每轮 12 个独立进程，奇数轮先 Flutter，偶数轮先 WebKit。每个进程留存一份 JSONL。报告分组列出最近秩 P50、P95、最大值、采样数量及较慢的项目。中止后保留失败标记，不能用同一目录覆盖失败结果。
 
 ## 计时和内存
 

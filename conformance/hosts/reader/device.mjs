@@ -2,9 +2,12 @@
 // 只汇总原创样本的计数、时间和内存。单次诊断不能改变正式切换状态。
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  readSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -15,12 +18,10 @@ const lock = JSON.parse(readFileSync(join(assets, 'fonts.json'), 'utf8')).files
 const resolutions = ['horizontal-tb', 'vertical-rl'];
 const themes = ['light', 'dark', 'sepia'];
 const backends = ['flutter', 'webkit'];
-const hex = /^[a-f0-9]{64}$/;
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const fail = reason => { throw new Error(reason); };
-const io = file => JSON.parse(readFileSync(file, 'utf8'));
-const save = (file, data) => writeFileSync(file, JSON.stringify(data, null, 2) + '\n', { flag: 'wx' });
 const lines = text => text.trim().split(/\r?\n/).map(row => JSON.parse(row));
 const font = join(assets, 'files', lock.file);
 
@@ -53,11 +54,11 @@ function checkFrame(row, job, step) {
       row.mode !== job.mode || row.theme !== job.theme || row.backend !== job.backend) {
     fail('操作顺序、目标或平台不符');
   }
-  if (row.font !== lock.sha256 || !hex.test(row.html) || row.dpr !== 2 ||
+  if (row.font !== lock.sha256 || !digest(row.html) || row.dpr !== 2 ||
       row.width !== 440 || row.height !== 620 || row.units !== 1488) fail('输入或视口不符');
   const pixels = row.width * row.height * row.dpr ** 2;
   const check = row.check;
-  if (!hex.test(check?.rgba) || !positive(check.paper) || !positive(check.ink) ||
+  if (!digest(check?.rgba) || !positive(check.paper) || !positive(check.ink) ||
       check.paper <= pixels / 3 || check.ink <= pixels / 100 || check.paper + check.ink > pixels) {
     fail('缺少可核验的正文帧');
   }
@@ -176,19 +177,98 @@ function jobs(rounds) {
   return plan;
 }
 
-export function report(dir) {
-  if (existsSync(join(dir,'failed.json'))) fail('采样中止，禁止使用不完整结果');
-  const run = io(join(dir,'device.json'));
-  if (run.arch !== 'arm64' || run.font !== lock.sha256 || !/^[a-f0-9]{40}$/.test(run.source) ||
-      typeof run.dirty !== 'boolean' || ![run.macOS, run.chip, run.flutter, run.dart, run.rust]
-        .every(v => typeof v === 'string' && v.trim())) fail('设备、字体或版本记录不完整');
+// 采样入口只接受仓库内的编号槽位。文件名来自固定计划，命令行不能指定父目录或文件。
+// 先检查每层目录，再独占创建。已经存在的目录（包括符号链接）不能用于新采样。
+const base = join(root, 'conformance', 'out');
+const meta = 'device.json';
+const aborted = 'failed.json';
+const result = 'report.json';
+const files = new Set([meta, aborted, result, ...jobs(100).map(j => j.file)]);
+const field = /^[a-zA-Z0-9 ._()+-]{1,100}$/;
+const limit = 2 ** 20;
+
+function slot(label) {
+  const id = /^conformance\/out\/reader-mac-([0-9]+)$/.exec(label)?.[1];
+  const number = Number(id);
+  if (!positive(number) || id !== String(number).padStart(2, '0')) fail('采样编号无效');
+  return 'reader-mac-' + String(number).padStart(2, '0');
+}
+
+function directory(path) {
+  if (!lstatSync(path).isDirectory()) fail('采样位置必须是普通目录');
+  return realpathSync(path);
+}
+
+function output(label, create) {
+  const name = slot(label);
+  if (create) mkdirSync(base, { recursive:true, mode:0o700 });
+  if (directory(base) !== base) fail('输出根目录不能经过符号链接');
+  const target = join(base, name);
+  if (create) mkdirSync(target, { mode:0o700 });
+  if (directory(target) !== target) fail('采样路径无效');
+  return target;
+}
+
+function entry(dir, name) {
+  if (!files.has(name) || directory(dir) !== dir) fail('采样文件名或目录无效');
+  return join(dir,name);
+}
+
+function present(dir, name) {
+  return lstatSync(entry(dir,name), { throwIfNoEntry:false }) !== undefined;
+}
+
+function readSample(dir, name) {
+  const file = entry(dir,name);
+  const before = lstatSync(file);
+  if (!before.isFile() || before.nlink !== 1 || before.size > limit) fail('采样文件类型或大小无效');
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino ||
+        stat.nlink !== 1 || stat.size !== before.size) fail('采样文件被替换');
+    const bytes = Buffer.alloc(stat.size + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const n = readSync(fd, bytes, size, bytes.length - size, null);
+      if (!n) break;
+      size += n;
+    }
+    if (size !== stat.size) fail('采样文件长度改变');
+    return bytes.toString('utf8', 0, size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const jsonText = data => JSON.stringify(data,null,2) + '\n';
+function save(dir, name, text) {
+  writeFileSync(entry(dir,name), text, { flag:'wx', mode:0o600 });
+}
+
+// 只让既有的设备字段进入汇总文件。拒绝类型转换和额外内容。
+function metadata(dir) {
+  const data = JSON.parse(readSample(dir,meta));
+  const fields = ['rounds','macOS','chip','flutter','dart','rust','arch','source','dirty','font'];
+  if (Object.keys(data).length !== fields.length || !fields.every(k => Object.hasOwn(data,k)) ||
+      data.arch !== 'arm64' || data.font !== lock.sha256 ||
+      typeof data.source !== 'string' || !/^[a-f0-9]{40}$/.test(data.source) ||
+      typeof data.dirty !== 'boolean' || ![data.macOS,data.chip,data.flutter,data.dart,data.rust]
+        .every(v => typeof v === 'string' && v.trim() && field.test(v))) fail('设备、字体或版本记录不完整');
+  return Object.fromEntries(fields.map(k => [k,data[k]]));
+}
+
+export function report(path) {
+  const dir = directory(path);
+  if (present(dir,aborted)) fail('采样中止，禁止使用不完整结果');
+  const run = metadata(dir);
   const plan = jobs(run.rounds);
   const groups = [];
   for (const mode of resolutions) {
     for (const theme of themes) {
       const files = backend => plan.filter(j => j.backend === backend && j.mode === mode && j.theme === theme)
         .map(j => {
-          const rows = lines(readFileSync(join(dir,j.file),'utf8'));
+          const rows = lines(readSample(dir,j.file));
           checkRun(rows,j);
           return rows;
         });
@@ -199,50 +279,95 @@ export function report(dir) {
   return { device:run, frames:plan.length * schedule().length, groups, failures:0, production:null };
 }
 
-function measure(dir, rounds) {
+// 工具安装位置由本机配置，不能从命令行参数、样本或当前工作目录推导。
+// 不继承调用进程的搜索路径、动态库注入、Shell 启动脚本和凭据变量。
+export function buildEnvironment(options = process.env) {
+  const sdk = options.FLUTTER_ROOT;
+  const cargo = options.CARGO_HOME || join(homedir(), '.cargo');
+  if (!sdk || !isAbsolute(sdk) || !isAbsolute(cargo)) fail('需要 Flutter 和 Rust 工具链的绝对安装路径');
+  const env = {
+    PATH:'/usr/bin:/bin:/usr/sbin:/sbin', HOME:homedir(), LANG:'en_US.UTF-8',
+    FLUTTER_SUPPRESS_ANALYTICS:'true', CI:'true', OS_ACTIVITY_MODE:'disable',
+    FL_COMPARE_NODE:process.execPath, FLUTTER_ROOT:sdk,
+    CARGO_HOME:cargo, RUSTC:join(cargo,'bin','rustc'),
+  };
+  for (const key of ['RUSTUP_HOME','RUSTUP_TOOLCHAIN','PUB_CACHE','DEVELOPER_DIR']) {
+    if (options[key]) env[key] = options[key];
+  }
+  return env;
+}
+
+function versionInfo(rounds,env) {
+  const read = (file, args) => execFileSync(file, args, {
+    cwd:root, env, encoding:'utf8', stdio:'pipe', timeout:60000,
+  }).trim();
+  const flutter = JSON.parse(read(join(env.FLUTTER_ROOT,'bin','flutter'), ['--version','--machine']));
+  return {
+    rounds, macOS:read('/usr/bin/sw_vers',['-productVersion']),
+    chip:read('/usr/sbin/sysctl',['-n','machdep.cpu.brand_string']),
+    flutter:flutter.frameworkVersion, dart:flutter.dartSdkVersion, rust:read(env.RUSTC,['--version']),
+    arch:process.arch, source:read('/usr/bin/git',['rev-parse','HEAD']),
+    dirty:Boolean(read('/usr/bin/git',['status','--porcelain'])), font:lock.sha256,
+  };
+}
+
+function measure(label, rounds) {
   const plan = jobs(rounds);
   if (process.platform !== 'darwin' || process.arch !== 'arm64') fail('采样要求 Apple Silicon Mac');
   if (createHash('sha256').update(readFileSync(font)).digest('hex') !== lock.sha256) fail('请先下载锁定字体');
-  mkdirSync(dir);
-  const env = { ...process.env, FLUTTER_SUPPRESS_ANALYTICS:'true', CI:'true', OS_ACTIVITY_MODE:'disable' };
-  const read = (file, args) => execFileSync(file, args, { cwd:root, env, encoding:'utf8' }).trim();
-  const flutter = JSON.parse(read('flutter', ['--version','--machine']));
-  const info = {
-    rounds, macOS: read('sw_vers',['-productVersion']), chip:read('sysctl',['-n','machdep.cpu.brand_string']),
-    flutter:flutter.frameworkVersion, dart:flutter.dartSdkVersion, rust:read('rustc',['--version']),
-    arch:process.arch, source:read('git',['rev-parse','HEAD']), dirty:Boolean(read('git',['status','--porcelain'])),
-    font:lock.sha256,
-  };
-  save(join(dir,'device.json'), info);
+  const env = buildEnvironment();
+  const dir = output(label,true);
   const tmp = mkdtempSync(join(tmpdir(), 'fl-reader-'));
   try {
-    execFileSync('bash',[join(here, 'device/build.sh'), tmp], { cwd:root, env, stdio:'inherit' });
+    save(dir,meta,jsonText(versionInfo(rounds,env)));
+    execFileSync('/bin/bash',[join(here, 'device/build.sh'), tmp], {
+      cwd:root, env, stdio:'pipe', maxBuffer:8 * limit, timeout:900000,
+    });
     const exe = join(tmp,'FlCompare.app/Contents/MacOS/FlCompare');
     for (const job of plan) {
       console.error('采样',job.file);
       const raw = execFileSync(exe,[job.backend, font, job.theme, job.mode, '30'], {
-        env, cwd:tmp, encoding:'utf8', timeout:210000, maxBuffer:2 ** 20,
+        env, cwd:tmp, stdio:'pipe', encoding:'utf8', timeout:210000, maxBuffer:limit,
       });
-      writeFileSync(join(dir,job.file), raw, { flag:'wx' });
       checkRun(lines(raw),job);
+      save(dir,job.file,raw);
     }
-    save(join(dir,'report.json'), report(dir));
-  } catch (e) {
-    save(join(dir,'failed.json'), { failed:true, reason:'采样中止，禁止使用不完整结果' });
-    throw e;
+    save(dir,result,jsonText(report(dir)));
+  } catch (error) {
+    save(dir,aborted,jsonText({ failed:true, reason:'采样中止，禁止使用不完整结果' }));
+    throw error;
   } finally {
     rmSync(tmp,{ force:true, recursive:true });
   }
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+// 不在终端输出设备、环境、文件内容和异常对象。复测结果写回受限目录，已有结果须逐字节一致。
+function verify(label) {
+  const dir = output(label,false);
+  const text = jsonText(report(dir));
+  if (!present(dir,result)) save(dir,result,text);
+  else if (readSample(dir,result) !== text) fail('复算结果不一致');
+}
+
+export function main(args) {
+  const [command,label,rounds] = args;
+  if (typeof label !== 'string') fail('未指定采样编号');
+  slot(label);
+  if (command === 'run' && (args.length === 2 || args.length === 3 && /^[1-9][0-9]*$/.test(rounds))) {
+    measure(label,Number(rounds ?? 4));
+  } else if (command === 'report' && args.length === 2) {
+    verify(label);
+  } else {
+    fail('无效参数');
+  }
+}
+
+if (import.meta.main) {
   try {
-    const [, , command, dir, rounds] = process.argv;
-    if (command === 'run' && dir) measure(resolve(dir), Number(rounds ?? 4));
-    else if (command === 'report' && dir) console.log(JSON.stringify(report(resolve(dir)), null, 2));
-    else fail('用法 node device.mjs run 新目录 [轮次] 或 node device.mjs report 已有目录');
-  } catch (e) {
-    console.error(e.message);
+    main(process.argv.slice(2));
+    console.log('报告核验通过，汇总保存在采样目录的 report.json。');
+  } catch {
+    console.error('执行失败。请检查采样编号、工具链和输入记录，禁止使用未通过核验的结果。');
     process.exitCode = 2;
   }
 }
