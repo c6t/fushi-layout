@@ -35,7 +35,7 @@ impl<'a> Context<'a> {
         visible: bool,
         out: &mut crate::text::Model,
     ) -> Self {
-        let annotation = self.annotation || node.tag == "rt";
+        let annotation = self.annotation;
         let hidden = self.hidden
             || annotation
             || node.tag == "rp"

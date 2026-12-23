@@ -334,7 +334,7 @@ impl Model {
         dom: &DomTree,
         id: NodeId,
         node: &'a BoxNode,
-        parent: crate::semantics::Context<'a>,
+        mut parent: crate::semantics::Context<'a>,
         styles: &BTreeMap<NodeId, ComputedStyle>,
         inherited: Selection,
     ) {
@@ -368,23 +368,29 @@ impl Model {
         if node.tag == "body" {
             self.body_padding = style.map(|v| v.padding).unwrap_or_default();
         }
-        let paragraph = matches!(
-            node.tag.as_str(),
-            "p" | "div"
-                | "li"
-                | "blockquote"
-                | "section"
-                | "article"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "pre"
-                | "td"
-                | "th"
-        );
+        // 双侧注音的第二轨可直接写在 rtc 内。CSS 生成的 ruby-text 也属于
+        // 注音，不能进入正文语义、阅读偏移或跨轨搜索。
+        let annotation_root = matches!(node.tag.as_str(), "rt" | "rtc")
+            || style.is_some_and(|s| s.display == fl_engine::style::Display::RubyText);
+        parent.annotation |= annotation_root;
+        let paragraph = !parent.annotation
+            && matches!(
+                node.tag.as_str(),
+                "p" | "div"
+                    | "li"
+                    | "blockquote"
+                    | "section"
+                    | "article"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "td"
+                    | "th"
+            );
         if paragraph {
             self.body.finish_paragraph();
         }
@@ -456,7 +462,7 @@ impl Model {
         if paragraph {
             self.body.finish_paragraph();
         }
-        if node.tag == "rt" {
+        if annotation_root {
             self.ruby.finish_paragraph();
         }
     }

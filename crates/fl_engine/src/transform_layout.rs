@@ -274,7 +274,7 @@ impl LayoutContext<'_> {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = ClipStack::default();
         let mut map = HitMap::default();
-        map.directions = self.caret_directions.take();
+        map.directions = self.caret_runs.take().directions;
         map.mirrors = std::mem::take(&mut self.caret_mirrors);
         self.walk_geometry(
             root,

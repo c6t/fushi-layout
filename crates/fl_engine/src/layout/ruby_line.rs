@@ -345,15 +345,25 @@ impl<'a> LayoutContext<'a> {
         bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, Vec<f64>) {
         let mut pen = start;
-        let mut origins = Vec::with_capacity(items.len());
-        for (i, it) in items[..run.advances.len()].iter().enumerate() {
-            // 相邻行内盒可以联合整形（保留字偶距），但 Blink 每个文本项的布局宽度是
-            // `SnappedWidth()`（LayoutUnit 上取整），下一个文本节点从取整后的边缘起排，
-            // 绘制也从这个边缘起笔。
-            if !vertical && i > 0 && items[i - 1].paint_owner() != it.paint_owner() {
+        if let Some(visual) = &run.visual {
+            self.record_caret_runs(items, &visual.order);
+        }
+        let mut fragments = run
+            .visual
+            .as_ref()
+            .map(|_| client_rects::LineFragments::default());
+        let mut origins = vec![0.; run.advances.len()];
+        let mut previous_owner = None;
+        for slot in 0..run.advances.len() {
+            let i = run.slot_item(slot);
+            let it = &items[i];
+            // 沿视觉顺序摆放，字形、DOM 和断点继续用逻辑下标。
+            let owner = it.paint_owner();
+            if !vertical && previous_owner.is_some_and(|last| last != owner) {
                 pen = ceil_layout_unit(pen);
             }
-            origins.push(pen + if i == 0 { run.inset } else { 0.0 });
+            previous_owner = Some(owner);
+            origins[i] = pen + if slot == 0 { run.inset } else { 0. };
             let a = floor_layout_unit(pen);
             pen += run.advances[i];
             let width = ceil_layout_unit(pen) - a;
@@ -375,7 +385,7 @@ impl<'a> LayoutContext<'a> {
                         width,
                         height: metrics.line_height_normal,
                     };
-                    self.record_ruby_ancestors(it.owner_elem, rect, rect, Some(baseline), bounds);
+                    self.ruby_slot(it.owner_elem, rect, Some(baseline), bounds, &mut fragments);
                 }
                 continue;
             }
@@ -407,15 +417,18 @@ impl<'a> LayoutContext<'a> {
             if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                 tc.rects[cluster_idx].push(rect);
             }
-            self.record_ruby_ancestors(
+            self.ruby_slot(
                 it.owner_elem,
-                rect,
                 rect,
                 (!vertical).then_some(baseline),
                 bounds,
+                &mut fragments,
             );
         }
-
+        if let Some(frags) = fragments {
+            self.ruby_fragments
+                .extend(frags.boxes.into_iter().filter(|(_, parts)| parts.len() > 1));
+        }
         for (sub, shaped) in &run.shaped {
             if vertical {
                 self.paint_vertical_run(items, sub, shaped, baseline, start, Some(&origins));

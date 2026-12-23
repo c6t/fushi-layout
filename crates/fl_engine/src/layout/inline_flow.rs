@@ -381,7 +381,7 @@ impl<'a> LayoutContext<'a> {
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
             if has_ruby {
-                for (elem_id, rect) in inline_elem_bounds {
+                for (elem_id, rect) in self.visual_box_parts(inline_elem_bounds) {
                     if elem_id != container_id {
                         fragments.entry(elem_id).or_default().push(rect);
                     }

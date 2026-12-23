@@ -108,6 +108,10 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 `hit.position` 表示命中字素的起点，`hit.caret` 表示靠近的编辑边界。两者需要点在实际片段内。行外点击不能激活链接。横竖排均按最终的 UAX #9 视觉段确定方向，镜像只反转对应的轴。按 [CSS Transforms 1](https://www.w3.org/TR/css-transforms-1/) 将视口点逆映射到文字局部平面后判断前后半边。旋转包围盒的空角、不可逆变换、投影背面及被祖先裁掉的点不可命中。
 
+依照 [CSS Ruby 1 §3.5](https://www.w3.org/TR/css-ruby-1/#bidi) 和 [UAX #9](https://www.unicode.org/reports/tr9/)，在基文、每个注音层及注音旁的普通文本中分别解析视觉段，按段方向整形。排版沿视觉顺序分配空隙，点击、断点与原始选区仍按逻辑下标检索。同一行内盒在重排后可被其他元素分隔，背景、链接和命中各取实际片段。按 [CSS Writing Modes 4](https://www.w3.org/TR/css-writing-modes-4/#propdef-writing-mode) 从下往上行进的 `sideways-lr` 在镜像时记录行内方向，叠加 `scaleY(-1)` 会让两次反转相消。
+
+直接写在 `rtc` 内的内容、`rt` 和计算后的 `display: ruby-text` 进入注音通道。相邻注音层有独立的搜索边界，朗读正文不重复包含注音。运行 `cargo test -p fl_host --test ruby_visual` 可核对两个基础方向、三种书写模式、跨文本节点、带背景的链接及两层注音中每个字素的双侧光标和语义。
+
 显式调用 `Session::caret_at` 或 Flutter `FlSession.caretAt` 可在行外空白查找最近插入点。命令为 `{"op":"caret","version":…,"x":…,"y":…}`。附加从零开始的 `page` 或用 `FlSession.pageCaret` 时，坐标以指定页左上角为原点，仅考虑该页拥有的片段。响应回显版本和页号，`caret` 为可空的 `{path, node_index, offset}`。沿用 [CSSOM View 的文本插入点语义](https://www.w3.org/TR/cssom-view-1/#dom-document-caretpositionfrompoint)。行外吸附规则由本宿主定义，最上层元素限定候选范围，直接命中优先。其余候选先比较到行带的块向距离，再比较行内距离。裁剪、`user-select: none` 和 `all` 沿用选择策略。
 
 高亮及命中共享绘制阶段的变换、圆角溢出裁剪与 [CSS Masking 1 裁剪路径](https://www.w3.org/TR/css-masking-1/#clipping-paths)。`overlay_commands` 可含嵌套的 `PushTransform`、`PushPath` 和带圆角的 `Push`。同层范围合成一次透明度。连续和分页选区保留 `rects` 供定位，需要变换或裁剪时额外返回当前视口内的 `overlay`。Flutter 绘制时使用 `FlTextSelection.path`，不能用视口包围盒替代旋转后的路径。滚动平移时裁剪链随同文字更新。

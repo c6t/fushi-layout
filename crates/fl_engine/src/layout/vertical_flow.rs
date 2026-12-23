@@ -783,7 +783,7 @@ impl<'a> LayoutContext<'a> {
                 self.display_items
                     .record_vertical_column(paint_start, col_y);
             }
-            for (elem_id, rect) in inline_elem_bounds {
+            for (elem_id, rect) in self.visual_box_parts(inline_elem_bounds) {
                 if elem_id != container_id {
                     // 行内方向自下而上时，片段沿列方向镜像（与绘制项的 mirror_inline_axis 同一镜像和）。
                     let rect = if reversed {
