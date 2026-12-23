@@ -89,15 +89,15 @@ impl<'a> LayoutContext<'a> {
         let [pt, pr, pb, pl] = style.padding;
         let [bt, br, bb, bl] = style.border_width;
         let vp = pt + pb + bt + bb;
-        let (content_width, eff_ml, _) =
-            self.resolve_block_width_and_margins(id, &style, containing_width);
+        let (content_width, offset) =
+            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
         // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
         // 弹性 / 网格容器同块容器一样从内容盒中扣除（物理上、右、下、左）。
         let scrollbar = self.scrollbar_strut(id, &style);
         let scrollbar_inline = scrollbar[1] + scrollbar[3];
         let scrollbar_block = scrollbar[0] + scrollbar[2];
         let content_width = (content_width - scrollbar_inline).max(0.);
-        let box_x = avail_x + eff_ml;
+        let box_x = avail_x + offset;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_x = box_x + bl + pl + scrollbar[3];
         let content_y = box_y + bt + pt + scrollbar[0];

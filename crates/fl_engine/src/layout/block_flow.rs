@@ -127,17 +127,12 @@ impl<'a> LayoutContext<'a> {
         if style.writing_mode != WritingMode::HorizontalTb {
             let result =
                 self.layout_orthogonal_vertical_block(id, avail_x, avail_y, &style, is_bfc_root);
-            // 正交子盒在水平方向也须按父级的行内起始边对齐。
-            if !is_bfc_root
-                && self
-                    .dom
-                    .node(id)
-                    .parent
-                    .and_then(|p| self.styles.get(&p))
-                    .is_some_and(|parent| parent.direction == Direction::Rtl)
-            {
+            // 正交子盒按父级行内轴分配外边距（包括竖排的替换元素）。
+            if !is_bfc_root {
                 let r = self.box_rects[&id];
-                let dx = avail_x + containing_width - style.margin[1] - r.width - r.x;
+                let dx = avail_x
+                    + self.horizontal_flow_offset(id, &style, containing_width, r.width)
+                    - r.x;
                 if dx != 0. {
                     self.shift_subtree_x(id, dx);
                 }
@@ -176,8 +171,12 @@ impl<'a> LayoutContext<'a> {
             let (content_w, content_h) = self.replaced_content_size(id, &style, containing_width);
             let border_w = content_w + bl + br + pl + pr;
             let border_h = snap_layout_unit(content_h + vp);
-            let (_, eff_ml, _) = self.resolve_block_width_and_margins(id, &style, containing_width);
-            let box_x = avail_x + eff_ml;
+            let box_x = avail_x
+                + if is_bfc_root {
+                    style.margin[3]
+                } else {
+                    self.horizontal_flow_offset(id, &style, containing_width, border_w)
+                };
             let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
             let rect = Rect {
                 x: snap_layout_unit(box_x),
@@ -230,31 +229,14 @@ impl<'a> LayoutContext<'a> {
         }
         // aspect-ratio：width 为 auto 时可由确定高度反推，或被转移的 min/max 约束。
         self.aspect_resolve_block_width(id, &mut style, containing_width);
-        let (content_width, eff_ml, eff_mr) =
-            self.resolve_block_width_and_margins(id, &style, containing_width);
+        let (content_width, offset) =
+            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
         let border_width = content_width + bl + br + pl + pr;
         // 滚动条与 scrollbar-gutter 占用边框与内边距之间的空间，从内容盒中扣除。
         let scrollbar = self.scrollbar_strut(id, &style);
         let content_width = (content_width - scrollbar[1] - scrollbar[3]).max(0.);
 
-        // RTL 容器里没有 auto 外边距的块盒过度约束时忽略行内结束侧（左）外边距，盒子贴行内起始
-        // 侧（右）摆放（CSS 2.1 §10.3.3；Blink `ResolveInlineMargins`）。这对显式宽度与
-        // fit-content（表单控件不拉伸、max-width 收缩）都成立；拉伸的 auto 宽度结果与靠左相同。
-        let parent_dir = self
-            .dom
-            .node(id)
-            .parent
-            .and_then(|p| self.styles.get(&p))
-            .map_or(style.direction, |s| s.direction);
-        let box_x = if !is_bfc_root
-            && parent_dir == Direction::Rtl
-            && !style.margin_auto[1]
-            && !style.margin_auto[3]
-        {
-            avail_x + (containing_width - border_width - eff_mr)
-        } else {
-            avail_x + eff_ml
-        };
+        let box_x = avail_x + offset;
 
         // 表格单元格自身的块布局不看 CSS 块尺寸属性（Blink `ComputeMinimumRowBlockSize`：
         // 「Cell's block layout ignores CSS block size properties」；测量时约束空间的

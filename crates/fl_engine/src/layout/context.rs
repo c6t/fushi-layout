@@ -721,28 +721,70 @@ impl<'a> LayoutContext<'a> {
         h.max(0.0)
     }
 
-    /// 按 CSS 2.1 §10.3.3 与 §10.4 求块盒内容区宽度，并返回解析后的左右外边距（处理 `margin: auto`）。
-    pub(super) fn resolve_block_width_and_margins(
+    /// CSS 2.2 §10.3.3–4：按最终边框盒分配行内轴外边距，不能把替换元素的 auto 当作拉伸。
+    /// 两侧均为定值或剩余空间不足时，按包含块方向贴行内起始边。
+    pub(super) fn flow_inline_offset(
+        style: &ComputedStyle,
+        [first, last]: [usize; 2],
+        containing: f64,
+        border: f64,
+        rtl: bool,
+    ) -> f64 {
+        let before = style.resolved_margin(first, containing);
+        let after = style.resolved_margin(last, containing);
+        let free = containing - border - before - after;
+        if free > 0. {
+            match (style.margin_auto[first], style.margin_auto[last]) {
+                (true, true) => return free / 2.,
+                (true, false) => return free,
+                (false, true) => return before,
+                _ => {}
+            }
+        }
+        if rtl {
+            containing - border - after
+        } else {
+            before
+        }
+    }
+
+    pub(super) fn horizontal_flow_offset(
         &self,
         id: NodeId,
         style: &ComputedStyle,
         containing: f64,
-    ) -> (f64, f64, f64) {
+        border: f64,
+    ) -> f64 {
+        let parent = self
+            .dom
+            .node(id)
+            .parent
+            .and_then(|p| self.styles.get(&p))
+            .unwrap_or(style);
+        Self::flow_inline_offset(
+            style,
+            [3, 1],
+            containing,
+            border,
+            parent.direction == Direction::Rtl,
+        )
+    }
+
+    /// 按 CSS 2.1 §10.3.3 与 §10.4 求块盒内容区宽度，并按包含块方向定位。
+    pub(super) fn block_width_and_offset(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        containing: f64,
+        is_bfc_root: bool,
+    ) -> (f64, f64) {
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         if let Some(&w) = self.width_override.get(&id) {
-            return (w, style.margin[3], style.margin[1]);
+            return (w, style.margin[3]);
         }
-        let ml = if style.margin_auto[3] {
-            0.0
-        } else {
-            style.margin[3]
-        };
-        let mr = if style.margin_auto[1] {
-            0.0
-        } else {
-            style.margin[1]
-        };
+        let ml = style.resolved_margin(3, containing);
+        let mr = style.resolved_margin(1, containing);
         let intrinsic = self.size_intrinsic.get(&id).copied();
         let raw_w = match self.resolve_length_raw(style.width, Some(containing)) {
             Some(v) => Self::to_content_size(v, hp, style.box_sizing),
@@ -759,19 +801,12 @@ impl<'a> LayoutContext<'a> {
         let content_w = self.clamp_content_width_with(raw_w, style, containing, hp, intrinsic);
         let border_w = content_w + hp;
 
-        // CSS 2.1 §10.3.3：宽度确定（或被 max-width 收缩）后，左右 `margin: auto` 平分剩余空间。
-        let (eff_ml, eff_mr) = if style.margin_auto[3] || style.margin_auto[1] {
-            let rem = (containing - border_w - ml - mr).max(0.0);
-            match (style.margin_auto[3], style.margin_auto[1]) {
-                (true, true) => (rem / 2.0, rem / 2.0),
-                (true, false) => (rem, mr),
-                (false, true) => (ml, rem),
-                (false, false) => (ml, mr),
-            }
+        let offset = if is_bfc_root {
+            Self::flow_inline_offset(style, [3, 1], containing, border_w, false)
         } else {
-            (ml, mr)
+            self.horizontal_flow_offset(id, style, containing, border_w)
         };
-        (content_w, eff_ml, eff_mr)
+        (content_w, offset)
     }
 
     /// CSS Transforms 1 §2：可变换元素是块级盒与原子行内级盒。非原子行内盒（非替换元素的

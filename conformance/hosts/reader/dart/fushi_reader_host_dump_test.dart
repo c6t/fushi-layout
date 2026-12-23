@@ -23,6 +23,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/epub/epub_spread_map.dart';
 import 'package:fushi/src/reader/reader_engine_bundle.dart';
 import 'package:fushi/src/reader/font_vertical_baseline_flag.dart';
 import 'package:fushi/src/reader/reader_content_styles.dart';
@@ -36,8 +37,11 @@ import 'package:fushi/src/webview/webview_event_bridge.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:fushi_engine/epub/epub_book.dart';
 import 'package:fushi_engine/epub/epub_parser.dart';
+import 'package:fushi_engine/models/content_language.dart'
+    show resolveContentLanguage;
 import 'package:fushi_engine/stats/study_char_count.dart'
     show studyCharClassOf, StudyCharClass;
+import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 
 /// 与 webview.part.dart `_buildSanitizedChapterHtmlBytes` 的 hideUntilReady 逐字相同。
@@ -109,6 +113,24 @@ Future<ReaderSettings> _settingsFor(
     await s.setViewMode(ReaderViewMode.fromStored(prof.viewMode!));
   s.enterBookLayout(book, book.originalLayout);
   return s;
+}
+
+// 连续模式主对照不执行安装脚本。按 install.js 中 __fushiApplyReaderMargins
+// 的同一套设置和逻辑视口结算四边；否则静态页面会误用回退的 vw/vh 小数。
+// 在已有样式表写入，避免插入额外节点、改变书签路径。
+String _viewportCss(ReaderSettings s, _Profile prof) {
+  if (!prof.staticPage) return '';
+  int pixels(double size, double value) =>
+      value.isFinite ? (size * value.clamp(0, 50) / 100).round() : 0;
+  return ':root{'
+      '--reader-margin-top:${pixels(prof.height, s.marginTop)}px;'
+      '--reader-margin-bottom:${pixels(prof.height, s.marginBottom)}px;'
+      '--reader-margin-left:${pixels(prof.width, s.marginLeft)}px;'
+      '--reader-margin-right:${pixels(prof.width, s.marginRight)}px;'
+      '--chrome-top-inset:${prof.topInset}px;'
+      '--chrome-bottom-inset:${prof.bottomInset}px;'
+      '--chrome-left-inset:0px;--chrome-right-inset:0px;'
+      '--fushi-continuous-height:${prof.height}px;}';
 }
 
 String _engineConfigBoot(ReaderSettings s, _Profile prof) {
@@ -191,6 +213,46 @@ Future<void> _rewriteResources(String extractDir) async {
   }
 }
 
+// 真实阅读器通过包 URL 加载跨目录插图。本地副本从插图原章节解析一次，
+// 校验解包边界后再按吸收它的正文页生成相对 URL。保留内嵌图片，禁用远程来源。
+String? _imageSource(EpubBook book, int owner, int target, String src) {
+  final uri = Uri.tryParse(src.trim());
+  if (uri == null || src.trim().isEmpty || uri.hasAuthority) return null;
+  if (uri.hasScheme) {
+    return uri.scheme == 'data' &&
+            src.trim().toLowerCase().startsWith('data:image/')
+        ? src.trim()
+        : null;
+  }
+  final root = book.extractRoot;
+  if (root == null) return null;
+  final href = resolveImageHref(book.chapters[owner].href, src);
+  final image = root.resolve(href);
+  final page = book.rootFilePath(book.chapters[target].href);
+  if (image == null || page == null) return null;
+  final relative = p.posix.relative(
+    root.relativeHref(image),
+    from: p.posix.dirname(root.relativeHref(page)),
+  );
+  return Uri(pathSegments: relative.split('/')).toString();
+}
+
+String _mergedImages(EpubBook book, int target, EpubSpreadMap map) {
+  final figures = StringBuffer();
+  for (final owner in map.mergedImagesForChapter(target)) {
+    for (final src in book.chapterImageSrcs(owner)) {
+      final url = _imageSource(book, owner, target, src);
+      if (url == null) continue;
+      figures.write(
+        '<div class="fushi-merged-image">'
+        '<img src="${htmlEscape.convert(url)}" class="block-img"/>'
+        '</div>',
+      );
+    }
+  }
+  return figures.toString();
+}
+
 // 原生章节计数与脚本存档位置必须使用同一把尺。只将抽样单位的首码点写到本地批次。
 Map<String, Object> _studyProbe(EpubBook book, int index, int limit) {
   final int total = book.chapterCharacterCount(index);
@@ -253,8 +315,11 @@ void main() {
         jb['epub']! as String,
         extractDir,
       );
+      // 测试库使用空白用户设置，未知语言保持未指定。
+      final language = resolveContentLanguage(metadata: book.language);
       await _rewriteResources(extractDir);
       if (book.chapters.isEmpty) fail('未提取到任何章节');
+      final spreads = <(String, String, bool), EpubSpreadMap>{};
       final List<int> picks = _sampleIndices(book.chapters.length, samples);
       final List<Map<String, Object?>> chaptersOut = <Map<String, Object?>>[];
       for (final int index in picks) {
@@ -265,6 +330,9 @@ void main() {
         if (!p.isWithin(extractDir, chapterPath)) fail('章节路径超出解包目录');
         final Uint8List raw = File(chapterPath).readAsBytesSync();
         final Map<String, Object?> served = <String, Object?>{};
+        // 只读取浏览器会继承的语言，不重新序列化，保留原始节点路径和字节。
+        String? rootLang;
+        final langs = <String>{};
         for (final _Profile prof in profiles) {
           final FushiDatabase db = FushiDatabase.forTesting(
             NativeDatabase.memory(),
@@ -282,18 +350,36 @@ void main() {
             final String css = ReaderContentStyles.css(
               settings: s,
               themeOverride: prof.theme ?? s.theme,
-              contentLanguage: book.language,
+              contentLanguage: language,
               spreadLayout: spread,
+            );
+            final map = spreads.putIfAbsent(
+              (s.spreadMode, s.spreadDirection, s.mergeImagePages),
+              () => EpubSpreadMap.build(
+                book: book,
+                spreadMode: s.spreadMode,
+                spreadDirection: s.spreadDirection,
+                mergeImagePages: s.mergeImagePages,
+              ),
             );
             final Uint8List html = ReaderResourceSanitizer.buildChapterHtml(
               raw,
-              // 插图并入正文（merge-image）需要 spread map；本阶段不还原，记录在报告里。
-              mergedImagesHtml: '',
+              contentLanguage: language,
+              mergedImagesHtml: _mergedImages(book, index, map),
               headStart: prof.staticPage ? '' : _kCloak,
               headEnd:
                   '${ReaderPaginationScripts.readerViewportMetaTag}\n'
-                  '<style id="fushi-reader-style">\n$css\n</style>',
+                  '<style id="fushi-reader-style">\n$css\n${_viewportCss(s, prof)}\n</style>',
             ).bytes;
+            if (served.isEmpty) {
+              final doc = html_parser.parse(utf8.decode(html));
+              rootLang = doc.documentElement?.attributes['lang'];
+              for (final element in doc.querySelectorAll(
+                'body [lang], body[lang]',
+              )) {
+                langs.add(element.attributes['lang']!);
+              }
+            }
             final String servedPath = p.join(
               p.dirname(chapterPath),
               '${p.basenameWithoutExtension(chapterPath)}.fl-$index-${prof.id}.html',
@@ -319,6 +405,7 @@ void main() {
               'viewMode': s.viewMode.storedName,
               'spreadColumns': spread.columns,
               'verticalSpread': spread.verticalSpread,
+              'mergedImageChapters': map.mergedImagesForChapter(index),
             };
           } finally {
             debugDefaultTargetPlatformOverride = null;
@@ -328,6 +415,9 @@ void main() {
         chaptersOut.add(<String, Object?>{
           'index': index,
           'linear': ch.linear,
+          'imageOnly': book.isImageOnlyChapter(index),
+          'rootLang': rootLang,
+          'contentLangs': langs.toList(),
           if (studySamples > 0) 'study': _studyProbe(book, index, studySamples),
           'path': chapterPath,
           'served': served,

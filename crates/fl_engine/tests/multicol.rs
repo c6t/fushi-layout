@@ -548,3 +548,38 @@ fn vertical_inline_boxes_follow_their_own_lines_across_columns() {
         (0., 0., 40., 90.)
     );
 }
+
+#[test]
+fn three_line_paragraph_moves_intact_when_a_class_a_break_exists() {
+    // CSS Fragmentation 3 §4.4 规则 3。前一块后有合法断点，剩余 29.5px 虽能放下
+    // 两行，却不能给下一栏留下两行。只有显式降为 widows:1 才允许 2+1。
+    for (widows, expected) in [
+        (2, [(50., 0.), (50., 10.), (50., 20.)]),
+        (1, [(0., 10.5), (0., 20.5), (50., 0.)]),
+    ] {
+        let section = ahem_columns(
+            &format!("column-fill:auto;height:40px;orphans:2;widows:{widows}"),
+            "<div style='height:10.5px'></div><p>XXXXXXXXXXXX</p>",
+        );
+        let paragraph = &section.children[1];
+        let clusters = &paragraph.texts[0].clusters;
+        for (line, (x, y)) in expected.into_iter().enumerate() {
+            let rect = clusters[line * 4].rects[0];
+            assert_eq!(
+                (rect.x, rect.y),
+                (x, y),
+                "widows={widows}，第 {} 行",
+                line + 1
+            );
+        }
+        if widows == 2 {
+            assert!(paragraph.fragments.is_empty());
+            assert_eq!(
+                (paragraph.rect.x, paragraph.rect.y, paragraph.rect.height),
+                (50., 0., 30.)
+            );
+        } else {
+            assert_eq!(paragraph.fragments.len(), 2);
+        }
+    }
+}

@@ -8,7 +8,7 @@
 //
 // 正确性以规范 > Chromium 为准；Fushi 只提供真实输入（设置、原生 sanitize、注入样式）。
 // 主对照（primary）是连续模式静态页：不跑阅读器脚本；只做不改结构的输入整理（static_page.mjs：
-// 标准模式、大图 class）。分页参考组（paged-reference）按阅读器装配顺序注入脚本后定格，不计入通过率。
+// 标准模式、复现视口外边距）。分页参考组（paged-reference）按阅读器装配顺序注入脚本后定格，不计入通过率。
 //
 // 用法（仓库根目录）：
 //   node conformance/hosts/reader/host.mjs prepare --codehibiki <codehibiki 检出> [--out <目录>]
@@ -55,15 +55,15 @@ import {
 import { waitEmulatedMetrics, Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
-  supplementalFamilies,
+  completeLockStack,
   lockCssFiles,
   lockHtml,
-  lockStack,
+  languageRules,
   lockedFontFaces,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
-import { anchorExpression, compareStudy, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
+import { anchorExpression, compareStudy, validImageChapter, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
@@ -428,17 +428,19 @@ function prepare(argv) {
   if (manifest.books.length !== books.length) throw new Error('EPUB 导出数量不符');
   const staticIds = new Set(profiles.filter((p) => p.staticPage).map((p) => p.id));
   for (const book of manifest.books) {
-    const extractDir = join(runRoot, 'books', book.id);
-    const stack = [...lockStack(book.language), ...supplementalFamilies];
+    const extractDir = bookDirectory(out, basename(runRoot), book.id);
+    const stack = completeLockStack(book.language);
     const cssFiles = listFiles(extractDir, /\.css$/i);
     const servedFiles = book.chapters.flatMap((c) => Object.values(c.served).map((s) => s.file));
     // 字体锁定：书样式表就地改写；每份 served 章节改写 <style> / style 属性并追加锁定 @font-face。
     const embedded = collectEmbedded(cssFiles, servedFiles);
     lockCssFiles(cssFiles, stack, embedded);
     for (const c of book.chapters) {
+      const chapterStack = completeLockStack(c.rootLang ?? book.language);
+      const overrides = languageRules(c.contentLangs);
       for (const [pid, sv] of Object.entries(c.served)) {
         const faces = lockedFontFaces(fontsDir, extractDir, dirname(sv.file));
-        let html = lockHtml(readFileSync(sv.file, 'utf8'), embedded, stack, faces);
+        let html = lockHtml(readFileSync(sv.file, 'utf8'), embedded, chapterStack, faces + '\n' + overrides);
         // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
         c.sourceMode ??= htmlDocumentMode(html);
         if (staticIds.has(pid)) {
@@ -585,8 +587,8 @@ export function referenceProblems(s) {
 /**
  * 打开一个页面并完成一次渲染；返回 L1 根节点与附加信息。
  * @param {any} cdp
- * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, offsets?: number[], initialOnly?: boolean }} job
- * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[], study?: any }>}
+ * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, imageOnly?: boolean, offsets?: number[], initialOnly?: boolean }} job
+ * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[], decoded: number, study?: any }>}
  */
 async function renderPage(cdp, job) {
   const p = job.profile;
@@ -660,6 +662,16 @@ async function renderPage(cdp, job) {
     const fontErrors = await cdp.send('Runtime.evaluate', { expression: FONT_ERRORS_JS, awaitPromise: true, returnByValue: true }, sid);
     if (fontErrors.exceptionDetails || !Array.isArray(fontErrors.result?.value)) throw new Error('无法确认字体状态');
     const unlocked = await unlockedFonts(cdp, sid);
+    let decoded = 0;
+    if (job.imageOnly) {
+      const imgs = await cdp.send('Runtime.evaluate', {
+        expression: `[...document.images].every(i => i.complete && i.naturalWidth > 0 && i.naturalHeight > 0 &&
+          i.getBoundingClientRect().width > 0 && i.getBoundingClientRect().height > 0) ? document.images.length : 0`,
+        returnByValue: true,
+      }, sid);
+      if (imgs.exceptionDetails) throw new Error('无法确认章节图片解码状态');
+      decoded = imgs.result?.value ?? 0;
+    }
     let study;
     if (job.offsets) {
       const reply = await cdp.send('Runtime.evaluate', {
@@ -675,6 +687,7 @@ async function renderPage(cdp, job) {
     const errs = await cdp.send('Runtime.evaluate', { expression: 'window.__flErrors || []', returnByValue: true }, sid);
     return {
       root: JSON.parse(tree),
+      decoded,
       study,
       features,
       frozen,
@@ -861,7 +874,7 @@ async function render(argv) {
             if (p.staticPage && ref.compatMode !== 'CSS1Compat') problems.push('non-standard-mode');
             if (live && !live.restored) problems.push('restore-incomplete');
             if (live?.errors.length || ref.errors.length) problems.push('page-error');
-            const diag = buildDiag(pageFile, j.profile, join(out, manifest.run, 'books', j.book));
+            const diag = buildDiag(pageFile, j.profile, bookDirectory(out, manifest.run, j.book));
             if (diag) {
               const d = await renderPage(cdp, {
                 url: pathToFileURL(diag.file).href,
@@ -1058,16 +1071,33 @@ export function isEngineError(r) {
 }
 
 /**
+ * 只授予引擎当前批次单本书的解包目录，不让路径穿越或目录链接把根指向别处。
+ * @param {string} out
+ * @param {string} runId
+ * @param {string} bookId
+ * @returns {string}
+ */
+export function bookDirectory(out, runId, bookId) {
+  if (!/^run-[a-z0-9]{6}$/i.test(runId) || !/^b[0-9]{2,}$/.test(bookId)) {
+    throw new Error('书籍批次或编号无效');
+  }
+  const expected = join(realpathSync(out), runId, 'books', bookId);
+  const actual = realpathSync(expected);
+  if (relative(expected, actual) !== '' || !statSync(actual).isDirectory()) throw new Error('书籍资源目录无效');
+  return actual;
+}
+
+/**
  * 引擎渲染 [input]，与参考端 L1（[refName].json）比对并按机制归类。
  * @param {{ engineBin: string, differ: string, hyphen: string | undefined, glyphMetrics: string }} tools
  * @param {import('./profiles.mjs').Profile} p
- * @param {{ caseId: string, input: string, dir: string, refName: string, featuresName: string, fontFaceConfirmed: boolean }} c
+ * @param {{ caseId: string, input: string, bookRoot: string, dir: string, refName: string, featuresName: string, fontFaceConfirmed: boolean }} c
  * @returns {Record<string, unknown>}
  */
 function engineVsReference(tools, p, c) {
   const actual = join(c.dir, `engine.${c.refName}.json`);
   const args = [
-    c.input, '--case-id', c.caseId, '--viewport', `${p.width}x${p.height}`, '--dpr', String(p.dpr),
+    c.input, '--resource-root', c.bookRoot, '--local-images', '--case-id', c.caseId, '--viewport', `${p.width}x${p.height}`, '--dpr', String(p.dpr),
     '--font-size', '16', '--line-height', 'normal', '--matrix-injection', 'none',
     '--glyph-metrics', tools.glyphMetrics, '--out', actual,
   ];
@@ -1119,6 +1149,7 @@ function baseline(argv) {
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   let n = 0;
   for (const b of manifest.books) {
+    const bookRoot = bookDirectory(out, manifest.run, b.id);
     for (const c of b.chapters) {
       for (const pid of Object.keys(c.served)) {
         const p = profiles.get(pid);
@@ -1147,6 +1178,7 @@ function baseline(argv) {
             ? engineVsReference(tools, p, {
                 caseId: info.caseId,
                 input: info.diagFile,
+                bookRoot,
                 dir,
                 refName: 'diag',
                 featuresName: 'diag.features',
@@ -1156,6 +1188,7 @@ function baseline(argv) {
         res.strict = engineVsReference(tools, p, {
           caseId: info.caseId,
           input: info.pageFile,
+          bookRoot,
           dir,
           refName: 'frozen',
           featuresName: 'features',
@@ -1503,7 +1536,7 @@ async function anchors(argv) {
       return;
     }
     for (const p of manifest.profiles) {
-      const row = { cases: 0, restored: 0, valid: 0, samples: 0, js: 0, engine: 0, visits: 0, passed: 0 };
+      const row = { imageCases: 0, imagePassed: 0, cases: 0, restored: 0, valid: 0, samples: 0, js: 0, engine: 0, visits: 0, passed: 0 };
       report.byProfile[p.id] = row;
       for (const book of manifest.books) for (const chapter of book.chapters) {
         const served = chapter.served[p.id];
@@ -1518,11 +1551,23 @@ async function anchors(argv) {
         }
         const dump = readJson(join(dir, 'engine.frozen.json'));
         if (dump.meta.case_id !== id || dump.meta.variant !== variantId(p)) throw new Error('引擎转储与组合不对应');
+        const imageOnly = chapter.imageOnly === true && chapter.study.total === 0;
         const live = await renderPage(cdp, {
           url: pathToFileURL(served.file).href, profile: p,
           inject: { engine: served.engine, boot: served.boot }, timeout: 30000,
-          freeze: false, features: false, offsets: chapter.study.anchors.map(/** @param {number[]} pair */ pair => pair[0]),
+          freeze: false, features: false, imageOnly,
+          offsets: imageOnly ? undefined : chapter.study.anchors.map(/** @param {number[]} pair */ pair => pair[0]),
         });
+        if (imageOnly) {
+          // 不制造文本命中。这里要求同一批次的严格几何对照，以及实际阅读器的恢复、解码和非空图片盒。
+          row.imageCases++;
+          const pass = live.restored && !live.problems.length && !live.errors.length &&
+            base.strict.pass === true && validImageChapter(chapter, live.decoded, dump.root);
+          writeJson(join(dir, 'image-map.json'), { caseId: id, version: info.version, pass, decoded: live.decoded });
+          if (pass) row.imagePassed++;
+          else ok = false;
+          continue;
+        }
         const result = compareStudy(chapter.study, live.study, dump.root, manifest.studySamples);
         row.cases++;
         row.samples += result.samples;

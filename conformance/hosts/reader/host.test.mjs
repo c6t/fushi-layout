@@ -1,6 +1,6 @@
 // host.mjs / static_page.mjs 中不依赖 Chromium、flutter 与引擎的逻辑的单测（node --test，只用内置模块）。
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,7 @@ import {
   assertSafeOut,
   allPrimaryPassed,
   assertSameRender,
+  bookDirectory,
   bucket,
   buildDiag,
   buildSummary,
@@ -285,5 +286,22 @@ test('只将外部样式表的诊断副本写入当前解包目录', () => {
     assert.equal(existsSync(join(dir, 'unrelated.fl-diag.phone-horizontal.css')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('引擎的图片权限仅授予当前批次的单本书目录', () => {
+  const out = mkdtempSync(join(tmpdir(), 'fl-reader-books-'));
+  try {
+    const books = join(out, 'run-abc123', 'books');
+    const book = join(books, 'b01');
+    mkdirSync(book, { recursive: true });
+    assert.equal(bookDirectory(out, 'run-abc123', 'b01'), realpathSync(book));
+    assert.throws(() => bookDirectory(out, 'run-abc123', '..'));
+    assert.throws(() => bookDirectory(out, 'run-abc123', 'b01/../b01'));
+    assert.throws(() => bookDirectory(out, '../run-abc123', 'b01'));
+    symlinkSync(book, join(books, 'b02'), 'junction');
+    assert.throws(() => bookDirectory(out, 'run-abc123', 'b02'));
+  } finally {
+    rmSync(out, { recursive: true, force: true });
   }
 });

@@ -1121,17 +1121,17 @@ impl<'a> LayoutContext<'a> {
             self_end,
         );
         let resolved_w = explicit_w.unwrap_or(natural_w);
-        if rtl {
-            // 竖排 RTL 的行内起点在下方：子块贴住内容区底边。
-            for &(child, _, _) in &placed {
-                let rect = self.box_rects[&child];
-                let dy = content_y + content_height
-                    - rect.height
-                    - self.style(child).resolved_margin(2, content_height)
-                    - rect.y;
-                if dy.abs() > 1e-6 {
-                    self.shift_subtree_y(child, dy);
-                }
+        // 正常流子盒已完成尺寸计算。按父级的行内轴结算外边距，浮动和绝对定位另行定位。
+        for &(child, _, _) in &placed {
+            let style = self.style(child);
+            if !rtl && !style.margin_auto[0] && !style.margin_auto[2] {
+                continue;
+            }
+            let rect = self.box_rects[&child];
+            let offset = Self::flow_inline_offset(style, [0, 2], content_height, rect.height, rtl);
+            let dy = content_y + offset - rect.y;
+            if dy.abs() > 1e-6 {
+                self.shift_subtree_y(child, dy);
             }
         }
         self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);

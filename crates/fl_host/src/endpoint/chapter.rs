@@ -588,7 +588,13 @@ impl Endpoint {
             let r = &parent.rect;
             if r.width > 0. && r.height > 0. {
                 match effective_writing_mode(s) {
-                    "vertical-rl" => target[0] += r.x + r.width - s.view.width,
+                    "vertical-rl" => {
+                        // 旧阅读器用 scrollIntoView 从右侧原点滚到段首。负向末边的
+                        // 最小可达量是整数 CSS 像素，不能从四舍五入的 scrollWidth 反推。
+                        // 只限制旧进度的落点，精确锚点和连续滚动仍可用完整的亚像素范围。
+                        let min_x = s.layout.script_geometry.viewport_scroll_range[0][0];
+                        target[0] = (target[0] + r.x + r.width - s.view.width).max(min_x.ceil());
+                    }
                     "vertical-lr" => target[0] += r.x,
                     _ => target[1] += r.y,
                 }

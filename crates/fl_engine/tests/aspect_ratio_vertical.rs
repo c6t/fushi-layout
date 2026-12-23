@@ -168,3 +168,98 @@ fn orthogonal_items_convert_the_ratio_between_logical_axes() {
     // 竖排块流里的横排盒：高度确定时宽度由比例换算。
     size(&dump, "1/2/0", (60., 30.));
 }
+
+/// CSS 2.2 §10.3.4：先按替换尺寸及 min/max 确定边框盒，再分配行内轴的外边距。
+/// 四种外边距按物理起止给定，方向只影响过约束的情形。数据与 Chrome 实测分别核对。
+#[test]
+fn block_replaced_auto_margins_use_the_final_inline_size() {
+    let svg =
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'/%3E";
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let horizontal = mode == "horizontal-tb";
+        let (before, after) = if horizontal {
+            ("left", "right")
+        } else {
+            ("top", "bottom")
+        };
+        for dir in ["ltr", "rtl"] {
+            for (size, w, h) in [
+                ("", 46., 26.),
+                ("max-width:20px", 26., 16.),
+                ("width:444px", 450., 228.),
+                ("width:50%", 106., 56.),
+                ("height:40px", 86., 46.),
+            ] {
+                let inline = if horizontal { w } else { h };
+                let free = 200. - inline;
+                let positions = if free < 0. {
+                    if dir == "ltr" {
+                        [0., 0., 6., 6.]
+                    } else {
+                        [free, free - 12., free, free - 12.]
+                    }
+                } else {
+                    [
+                        free / 2.,
+                        free - 12.,
+                        6.,
+                        if dir == "ltr" { 6. } else { free - 12. },
+                    ]
+                };
+                for ((start, end), pos) in [
+                    ("auto", "auto"),
+                    ("auto", "12px"),
+                    ("6px", "auto"),
+                    ("6px", "12px"),
+                ]
+                .into_iter()
+                .zip(positions)
+                {
+                    let html = format!(
+                        r#"<div style="width:200px;height:200px;writing-mode:{mode};direction:{dir}"><img src="{svg}" style="display:block;padding:2px;border:1px solid;margin-{before}:{start};margin-{after}:{end};{size}"></div>"#
+                    );
+                    let dump = render(&html);
+                    let parent = node(&dump, "1/0").rect;
+                    let r = node(&dump, "1/0/0").rect;
+                    let actual = if horizontal {
+                        r.x - parent.x
+                    } else {
+                        r.y - parent.y
+                    };
+                    assert_eq!((actual, r.width, r.height), (pos, w, h), "{html}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_margins_follow_the_containing_blocks_inline_axis() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let horizontal = mode == "horizontal-tb";
+        for child_mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+            for dir in ["ltr", "rtl"] {
+                let page = format!(
+                    r#"<div style="width:200px;height:200px;writing-mode:{mode};direction:{dir}"><section style="writing-mode:{child_mode};width:40px;height:20px;margin:auto"><div style="width:10px;height:8px"></div></section></div>"#
+                );
+                let dump = render(&page);
+                let outer = node(&dump, "1/0").rect;
+                let r = node(&dump, "1/0/0").rect;
+                let inset = if horizontal {
+                    r.x - outer.x
+                } else {
+                    r.y - outer.y
+                };
+                assert_eq!(inset, if horizontal { 80. } else { 90. }, "{page}");
+                let child = node(&dump, "1/0/0/0").rect;
+                assert!(
+                    child.x >= r.x
+                        && child.y >= r.y
+                        && child.x + child.width <= r.x + r.width
+                        && child.y + child.height <= r.y + r.height,
+                    "{page}"
+                );
+            }
+        }
+    }
+}
