@@ -346,6 +346,7 @@ struct LayoutContext<'a> {
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'a context::BoxRelations,
     fonts: &'a FontRegistry,
     face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
@@ -903,6 +904,7 @@ fn layout_scene_pass(
     let mixed = page.and_then(|_| page_anon::expand(dom, styles));
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
+        boxes: &context::BoxRelations::new(dom, styles),
         resources,
         dom,
         styles,
@@ -966,6 +968,7 @@ pub(super) struct RunEnv<'e> {
     resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'e context::BoxRelations,
     fonts: &'e FontRegistry,
     hyphenation: &'e HyphenationRegistry,
     cfg: &'e LayoutConfig,

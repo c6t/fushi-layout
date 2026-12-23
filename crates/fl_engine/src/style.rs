@@ -1795,6 +1795,51 @@ pub struct StyleEngine {
     pub(crate) verified_dirs: std::collections::HashSet<PathBuf>,
 }
 
+/// CSS Display 3 §2.8、附录 B。无盒化只适用于可以把内容交给父盒排版的元素。
+/// 外层 SVG 由 HTML 排版上下文作为替换元素处理，内部图形仍由 SVG 布局。
+fn contents_display(dom: &DomTree, id: NodeId, is_root: bool) -> Display {
+    let tag = dom.tag_name(id);
+    if matches!(
+        tag,
+        Some(
+            "br" | "wbr"
+                | "meter"
+                | "progress"
+                | "canvas"
+                | "embed"
+                | "object"
+                | "audio"
+                | "iframe"
+                | "img"
+                | "video"
+                | "frame"
+                | "frameset"
+                | "input"
+                | "textarea"
+                | "select"
+        )
+    ) || tag == Some("svg") && (is_root || !in_svg_tree(dom, id))
+    {
+        Display::None
+    } else if is_root {
+        Display::Block
+    } else {
+        Display::Contents
+    }
+}
+
+fn in_svg_tree(dom: &DomTree, id: NodeId) -> bool {
+    let mut current = dom.node(id).parent;
+    while let Some(parent) = current {
+        match dom.tag_name(parent) {
+            Some("svg") => return true,
+            Some("foreignobject" | "foreignObject" | "desc" | "title") => return false,
+            _ => current = dom.node(parent).parent,
+        }
+    }
+    false
+}
+
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
 ///
 /// `adopted` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后；
@@ -2857,6 +2902,9 @@ impl StyleEngine {
             }
         }
 
+        if style.display == Display::Contents && pseudo.is_none() {
+            style.display = contents_display(dom, id, is_root);
+        }
         style.finish_box_values(parent_style);
         // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
         forms::adjust(&mut style);

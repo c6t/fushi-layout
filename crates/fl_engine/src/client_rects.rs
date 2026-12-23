@@ -219,8 +219,10 @@ impl LayoutContext<'_> {
     pub(super) fn inline_chain(&self, mut owner: NodeId, container: NodeId) -> Vec<NodeId> {
         let mut chain = Vec::new();
         while owner != container {
-            chain.push(owner);
-            let Some(parent) = self.dom.node(owner).parent else {
+            if self.style(owner).display != Display::Contents {
+                chain.push(owner);
+            }
+            let Some(parent) = self.box_parent(owner) else {
                 break;
             };
             owner = parent;

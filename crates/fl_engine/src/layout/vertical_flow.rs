@@ -124,7 +124,7 @@ impl<'a> LayoutContext<'a> {
                 let (o, u) = text_em_extent(self.style(cur));
                 nat_over = nat_over.max(o);
                 nat_under = nat_under.max(u);
-                let Some(p) = self.dom.node(cur).parent else {
+                let Some(p) = self.box_parent(cur) else {
                     break;
                 };
                 cur = p;

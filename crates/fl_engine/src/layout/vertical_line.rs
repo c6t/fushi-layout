@@ -515,7 +515,9 @@ impl<'a> LayoutContext<'a> {
         col_text_x: f64,
         col_box_w: f64,
     ) {
-        record_inline_bound(bounds, owner, rect);
+        if self.style(owner).display != Display::Contents {
+            record_inline_bound(bounds, owner, rect);
+        }
         let mut cur = self.dom.node(owner).parent;
         while let Some(elem) = cur {
             let Some(style) = self.styles.get(&elem) else {
@@ -1085,7 +1087,9 @@ impl<'a> LayoutContext<'a> {
         // 从文本段的父元素到声明纵中横的元素，每层行内盒都包含这个组合盒。
         let mut owner = *elem_id;
         loop {
-            record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            if self.style(owner).display != Display::Contents {
+                record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            }
             if owner == *root {
                 break;
             }

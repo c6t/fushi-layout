@@ -1638,6 +1638,10 @@ impl<'a> LayoutContext<'a> {
                 break;
             }
             let style = self.style(e);
+            if style.display == Display::Contents {
+                cur = self.box_parent(e);
+                continue;
+            }
             let m = self.resolve_font_metrics(style);
             let has_left = edges.iter().any(|edge| edge.elem == e && edge.side == 3);
             let has_right = edges.iter().any(|edge| edge.elem == e && edge.side == 1);
@@ -1669,7 +1673,7 @@ impl<'a> LayoutContext<'a> {
                     && style.background_color[3] == 0
                     && !has_left
                     && !has_right
-                    && !self.dom.node(e).children.iter().any(|id| {
+                    && !self.box_children(e).iter().any(|id| {
                         self.styles.get(id).is_some_and(|child| {
                             child.display == Display::Inline
                                 && (child.margin[1] != 0. || child.margin[3] != 0.)
@@ -1688,7 +1692,7 @@ impl<'a> LayoutContext<'a> {
             if has_right {
                 x1 += style.margin[1];
             }
-            cur = self.dom.node(e).parent;
+            cur = self.box_parent(e);
         }
     }
 

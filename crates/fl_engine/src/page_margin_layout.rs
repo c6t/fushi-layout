@@ -113,6 +113,7 @@ pub(super) fn paint_margin_boxes(
     let first = &pages[0].page_box;
     // 页边距盒在独立的小文档里排版（根为 1 号匿名块），其余输入与文档排版相同。
     let margin_env = RunEnv {
+        boxes: &super::context::BoxRelations::new(&dom, &styles),
         dom: &dom,
         styles: &styles,
         root: 1,

@@ -266,7 +266,7 @@ impl LayoutContext<'_> {
                         if boxes.insert(cur) {
                             ext.unite(self.vertical_box_height(self.style(cur), baseline));
                         }
-                        match self.dom.node(cur).parent {
+                        match self.box_parent(cur) {
                             Some(p) => cur = p,
                             None => break,
                         }

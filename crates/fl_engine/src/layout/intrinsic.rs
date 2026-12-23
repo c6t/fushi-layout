@@ -141,10 +141,14 @@ impl<'a> LayoutContext<'a> {
     ) -> f64 {
         let mut shift = 0.;
         while owner != container {
-            let Some(parent) = self.dom.node(owner).parent else {
+            let Some(parent) = self.box_parent(owner) else {
                 break;
             };
             let style = self.style(owner);
+            if style.display == Display::Contents {
+                owner = parent;
+                continue;
+            }
             // bottom 对齐的是行框底部，不是父字体的墨迹底部。先合并普通基线，
             // 完成行高计算后再用该行的实际 descent 定位字形与祖先片段。
             if style.align_bottom {
@@ -243,7 +247,7 @@ impl<'a> LayoutContext<'a> {
                 metrics.descent -= shift;
                 ext.unite(metrics);
             }
-            cur = self.dom.node(e).parent;
+            cur = self.box_parent(e);
         }
     }
 
@@ -285,7 +289,7 @@ impl<'a> LayoutContext<'a> {
                         }
                         // 原子盒随所在行内盒的基线偏移（Blink 在父盒 `ApplyBaselineShift` 时
                         // 把子片段一并移动），按偏移后的位置计入行盒。
-                        let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                        let owner = self.box_parent(*elem_id).unwrap_or(container_id);
                         let shift = self.inline_shift(owner, container_id, None);
                         ext.unite(VExtent {
                             ascent: a.baseline + shift,

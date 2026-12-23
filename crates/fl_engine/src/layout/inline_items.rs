@@ -350,25 +350,24 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 NodeKind::Text(text) => {
-                    // 被流内块中断的文字在外层匿名块里参与断行，字体和语言仍来自原来的行内父盒。
-                    if !vertical {
-                        if let Some(parent) = self.dom.node(child).parent.filter(|&p| {
-                            p != elem_id
-                                && self
-                                    .styles
-                                    .get(&p)
-                                    .is_some_and(|s| s.display == Display::Inline)
-                        }) {
-                            self.collect_inline_children_raw(
-                                parent,
-                                &[child],
-                                false,
-                                items,
-                                buf,
-                                prev_was_space,
-                            );
-                            continue;
-                        }
+                    // 盒树展平不能改变直接文本的计算样式。匿名块里的文字仍使用
+                    // 原行内父盒；无盒祖先的文字在两种书写方向都需要恢复其继承来源。
+                    if let Some(parent) = self.dom.node(child).parent.filter(|&p| {
+                        p != elem_id
+                            && self.styles.get(&p).is_some_and(|s| {
+                                s.display == Display::Contents
+                                    || !vertical && s.display == Display::Inline
+                            })
+                    }) {
+                        self.collect_inline_children_raw(
+                            parent,
+                            &[child],
+                            vertical,
+                            items,
+                            buf,
+                            prev_was_space,
+                        );
+                        continue;
                     }
                     let boundaries = (text_transform == TextTransform::Capitalize).then(|| {
                         let previous = match items.last().map(|item| &item.payload) {

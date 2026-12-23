@@ -686,7 +686,7 @@ impl<'a> LayoutContext<'a> {
                         descent: (d - shift).max(0.0),
                     });
                 }
-                cur = self.dom.node(e).parent;
+                cur = self.box_parent(e);
             }
         };
         for it in line_items {
@@ -731,7 +731,7 @@ impl<'a> LayoutContext<'a> {
                         } else if st.align_bottom {
                             bottom_height = bottom_height.max(a.margin_height);
                         } else {
-                            let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                            let owner = self.box_parent(*elem_id).unwrap_or(container_id);
                             let shift = self.inline_shift(owner, container_id, None);
                             ext.unite(VExtent {
                                 ascent: (a.baseline + shift).max(0.0),
