@@ -119,6 +119,11 @@ pub trait LayoutProvider: Send + Sync + Debug {
     /// 求值环境（视口、设备像素比、`prefers-color-scheme`、`forced-colors` 等）必须与 [`Self::layout`]
     /// 样式级联用的是同一份。
     fn match_media(&self, query: &str) -> bool;
+
+    /// CSSOM 的媒体查询列表文本。旧的自定义布局提供者没有 CSS 解析器时保持原值。
+    fn media_text(&self, query: &str) -> String {
+        query.to_owned()
+    }
 }
 
 /// 节点在主文档里的元素路径（`fl-tree/2` 口径）；不是元素或未连入主文档时为 `None`。

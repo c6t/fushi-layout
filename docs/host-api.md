@@ -193,7 +193,7 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 
 ### 主文档脚本的同步排版
 
-交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`，并通过 `with_pointers`、`with_default_lang` 与 `with_host_matrix_css` 将当前视图的指针环境、文档级默认语种回退（`default_lang`）与零特指度宿主排版矩阵层（`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）同步注入同步排版的 `DomTree`。`getComputedStyle` 已解析样式表同步序列化 `text-autospace`、`text-spacing-trim`、`ruby-overhang`、`line-snap`、`line-grid`、`hanging-punctuation`、`-fl-font-harmonize` 与 `-fl-punctuation-style`，确保主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时与最终渲染帧零漂移，且作者显式 CSS 仍按标准层叠优先覆盖。每条交互命令执行脚本前更新布局提供者并清空旧几何；重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。子窗口尚无独立的同步布局提供者。
+交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`，并通过 `with_pointers`、`with_default_lang` 与 `with_host_matrix_css` 将当前视图的指针环境、文档级默认语种回退（`default_lang`）与零特指度宿主排版矩阵层（`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）同步注入同步排版的 `DomTree`。`getComputedStyle` 已解析样式表同步序列化 `text-autospace`、`text-spacing-trim`、`ruby-overhang`、`line-snap`、`line-grid`、`hanging-punctuation`、`-fl-font-harmonize` 与 `-fl-punctuation-style`，确保主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时与最终渲染帧零漂移，且作者显式 CSS 仍按标准层叠优先覆盖。每条交互命令执行脚本前更新布局提供者并清空旧几何；重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。同源交互子窗口通过 `EngineLayout::package_child` 建立独立的资源基址、视口和几何缓存。主文档的默认语种和宿主矩阵样式不会泄漏到子窗口。
 
 ### 脚本快照中的文本节点边界
 
@@ -234,7 +234,11 @@ Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-e
 
 ### 视口变化
 
-`reflow` 校验版本和视图。相同设置返回原帧，不增加修订号。主文档启用交互脚本时，CSS 宽高改变会先派发窗口 resize。脚本能立即读取新布局。再按创建顺序派发匹配状态已改变的 MediaQueryList 的 change。支持 onchange、addListener、removeListener 和事件监听器。只改变 DPR 时不派发 resize，分辨率查询跨过阈值时仍派发 change。查询字符串沿用传入的值，尚未按浏览器方式规范化。
+`reflow` 校验版本和视图。相同设置返回原帧，不增加修订号。主文档启用交互脚本时，CSS 宽高改变会先派发窗口 resize。脚本能立即读取新布局。再按创建顺序派发匹配状态已改变的 MediaQueryList 的 change。支持 onchange、addListener、removeListener 和事件监听器。只改变 DPR 时不派发 resize，分辨率查询跨过阈值时仍派发 change。`MediaQueryList.media` 和事件的 `media` 返回同一份 [CSSOM 序列化](https://drafts.csswg.org/cssom/#serialize-a-media-query-list)。原始查询单独保留，不能用已舍入的字符串重新判断阈值。
+
+媒体查询与样式级联共用 [Media Queries 4 条件语法](https://www.w3.org/TR/mediaqueries-4/#mq-syntax)。非法项逐项输出 `not all`，未知条件保留原文并按三值逻辑求值。比较视口尺寸和宽高比时，开区间直接比较，闭区间与等值采用参考端的一个 LayoutUnit 边界。宽高比按交叉乘积判断，数学函数作为第一个无量纲值时先按整数上下文处理，分母按非负数处理。这与参考端[解析顺序](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/css/media_query_exp.cc)和[媒体特性比较](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/css/media_query_evaluator.cc)一致，正文度量和容器查询不使用这条边界规则。
+
+设置 `FL_CHROME` 后运行 `cargo test --release --locked -p fl_host --test viewport -- --include-ignored`。对照脚本读取当前浏览器的指针能力，逐项检查 [原始查询](../crates/fl_host/tests/media_queries.json) 的序列化和匹配结果。另测修改对象属性、监听器回收、跨阈值重排及事件顺序。
 
 事件期间不授予用户激活。回调改写的内容与新视图一起发布，成功后同一文档修订号增加一次。监听器报错时保留上一帧和旧版本，停用已变更的脚本会话。实时模式沿用已推进的时间，返回新的下一次采样期限。改变书写方向时重置视口滚动，其他重排保留偏移并按新范围夹取。静态文档仍复用解析结果。
 

@@ -290,6 +290,12 @@ pub struct ScriptConfig {
     pub shim_padding: usize,
 }
 
+impl ScriptConfig {
+    fn media_environment(&self) -> bool {
+        self.live_viewport || self.layout_provider.is_some()
+    }
+}
+
 impl Default for ScriptConfig {
     fn default() -> Self {
         Self {
@@ -1895,9 +1901,12 @@ fn compact_shim_js(src: &str) -> String {
     out
 }
 
-fn compact_dom_shim() -> &'static str {
-    static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    COMPACT.get_or_init(|| compact_shim_js(DOM_SHIM_JS))
+fn compact_dom_shim(config: &ScriptConfig) -> &'static str {
+    static PLAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static MEDIA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let enabled = config.media_environment();
+    let source = if enabled { &MEDIA } else { &PLAIN };
+    source.get_or_init(|| media_query_shim(&compact_shim_js(DOM_SHIM_JS), enabled))
 }
 
 fn compact_anim_shim() -> &'static str {
@@ -1908,8 +1917,8 @@ fn compact_anim_shim() -> &'static str {
 /// DOM 垫片源码。测试构建可以在垫片里注入只含注释与空白的填充（[`ScriptConfig::shim_padding`]），
 /// 验证页面可观察的 GC 时机与垫片源码文本无关；产品构建复用压缩后的 [`DOM_SHIM_JS`]。
 #[cfg(not(test))]
-fn dom_shim_source(_config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
-    std::borrow::Cow::Borrowed(compact_dom_shim())
+fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(compact_dom_shim(config))
 }
 
 /// 见上。填充插在三处：外层闭包里 `return (` 之后（只在外层闭包之内，安装完即随外层闭包释放）、
@@ -1919,7 +1928,7 @@ fn dom_shim_source(_config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
 fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
     let n = config.shim_padding;
     if n == 0 {
-        return std::borrow::Cow::Borrowed(compact_dom_shim());
+        return std::borrow::Cow::Borrowed(compact_dom_shim(config));
     }
     let pad = format!("\n/* {} */\n{}\n", "x".repeat(n), " \n".repeat(n / 16 + 1));
     let ret = DOM_SHIM_JS
@@ -1942,7 +1951,7 @@ fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
     out.push_str(&DOM_SHIM_JS[inner..body_end]);
     out.push_str(&pad);
     out.push_str(&DOM_SHIM_JS[body_end..]);
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(media_query_shim(&out, config.media_environment()))
 }
 
 fn worker_main(
@@ -3656,6 +3665,27 @@ fn unit_or_dom_error<'js, T>(ctx: &Ctx<'js>, r: Result<T, DomError>) -> JsResult
     }
 }
 
+// 有媒体环境时，私有字段分别保存原始查询与 CSSOM 文本。没有布局提供者且
+// 不跟踪视口的独立脚本没有可求值的媒体环境，沿用无桥接的初始化和内存计费。
+fn media_query_shim(source: &str, enabled: bool) -> String {
+    if enabled {
+        source
+            .replace("/* HOST_QUERY_FIELDS */", "#source; #media;")
+            .replace("/* HOST_QUERY_INIT */", "this.#source = media; this.#media = native.serializeMedia(media);")
+            .replace("/* HOST_QUERY_TEXT */", "this.#media")
+            .replace("/* HOST_QUERY_SOURCE */", "this.#source")
+            .replace("/* HOST_QUERY_ARGUMENT */", "if (!arguments.length || typeof query === 'symbol') throw new NativeTypeError('Invalid media query');")
+    } else {
+        source
+            .replace(
+                "/* HOST_QUERY_INIT */",
+                "defineMethod(this, '_media', media);",
+            )
+            .replace("/* HOST_QUERY_TEXT */", "this._media")
+            .replace("/* HOST_QUERY_SOURCE */", "this._media")
+    }
+}
+
 /// 求值垫片得到初始化函数，以 (globalThis, 私有原生桥, 选项) 调用，取回宿主入口。
 fn install_shim<'js>(
     ctx: &Ctx<'js>,
@@ -3670,7 +3700,10 @@ fn install_shim<'js>(
         source = std::borrow::Cow::Owned(
             source
                 .replace("/* HOST_VIEWPORT */", include_str!("viewport_shim.js"))
-                .replace("/* HOST_QUERY */", "observeQuery(this, media);")
+                .replace(
+                    "/* HOST_QUERY */",
+                    "observeQuery(this, this.#source, this.#media);",
+                )
                 .replace(
                     "/* HOST_REMOVE_EMPTY */",
                     r#"

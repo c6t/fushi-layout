@@ -152,7 +152,7 @@ impl<L> Cond<L> {
 /// `None` 为语法错误（整条条件失效）。
 pub(super) type LeafParser<'a, L> = dyn FnMut(&str) -> Option<Option<L>> + 'a;
 
-const MAX_DEPTH: usize = 32;
+pub(super) const MAX_DEPTH: usize = 32;
 
 /// 解析 `<condition>`（已按顶层空白切成记号）：`not X` | `X [and X]*` | `X [or X]*`。
 /// `allow_or` 为假时不接受 `or`（`<media-condition-without-or>`）。
@@ -210,6 +210,7 @@ fn in_parens<L>(token: &str, leaf: &mut LeafParser<'_, L>, depth: usize) -> Opti
         // 括号里又是条件：`((a) and (b))`、`(not (a))`。
         let first_ws = split_top_level_ws(t);
         let looks_nested = t.starts_with('(')
+            || first_ws.first().is_some_and(|t| is_function_token(t))
             || first_ws
                 .first()
                 .is_some_and(|w| w.eq_ignore_ascii_case("not") && first_ws.len() == 2);
@@ -241,10 +242,32 @@ pub(super) fn is_function_token(token: &str) -> bool {
         return false;
     };
     open > 0
-        && token[..open]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && find_matching_paren(&token[open + 1..]) == Some(token.len() - open - 2)
+        && function_name(&token[..open])
+        && &token[..open] != "-"
+        && paren_inner(&token[open..]).is_some()
+}
+
+// 媒体查询词法层已将转义的数字和标点写成六位十六进制。
+// 这里仅验证函数名，不把转义后的分隔符当作语法。
+fn function_name(token: &str) -> bool {
+    if !token.contains('\\') {
+        return is_ident(token);
+    }
+    let mut name = String::new();
+    let mut rest = token;
+    while let Some((before, after)) = rest.split_once('\\') {
+        name.push_str(before);
+        let Some(code) = after.get(..6) else {
+            return false;
+        };
+        if !code.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        name.push('_');
+        rest = &after[6..];
+    }
+    name.push_str(rest);
+    is_ident(&name)
 }
 
 /// 取函数记号的名字与参数：`style(--x: 1)` → `("style", "--x: 1")`。
@@ -346,7 +369,7 @@ pub(super) fn parse_feature(inner: &str) -> Option<Feature> {
 }
 
 /// 按顶层的 `<` `<=` `>` `>=` `=` 切开，比较符单独成段。
-fn split_range(s: &str) -> Vec<&str> {
+pub(super) fn split_range(s: &str) -> Vec<&str> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut depth = 0usize;

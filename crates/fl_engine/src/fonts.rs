@@ -362,6 +362,22 @@ pub struct FontMetrics {
     pub typo_descent: f64,
 }
 
+impl FontMetrics {
+    /// 没有可用字面时的初始度量。CSS Values 4 §6.1.1 的媒体单位使用同一套回退。
+    pub(crate) fn fallback(font_size: f64) -> Self {
+        let asc = (font_size * 0.8).round();
+        let desc = (font_size * 0.2).round();
+        Self {
+            ascent: asc,
+            descent: desc,
+            line_gap: 0.0,
+            line_height_normal: (font_size * 1.2).round(),
+            typo_ascent: asc,
+            typo_descent: desc,
+        }
+    }
+}
+
 /// 字素簇用变体选择符显式要求的呈现方式（UTS #51 §4：VS15 文本呈现、VS16 emoji 呈现）。
 ///
 /// 对齐 Blink 带变体选择符的回退优先级（`kEmojiTextWithVS` / `kEmojiEmojiWithVS`）：
@@ -964,16 +980,7 @@ impl LoadedFont {
                 typo_d,
             })
         }) else {
-            let asc = (font_size * 0.8).round();
-            let desc = (font_size * 0.2).round();
-            return FontMetrics {
-                ascent: asc,
-                descent: desc,
-                line_gap: 0.0,
-                line_height_normal: (font_size * 1.2).round(),
-                typo_ascent: asc,
-                typo_descent: desc,
-            };
+            return FontMetrics::fallback(font_size);
         };
 
         let size = cached_font_size(font_size);

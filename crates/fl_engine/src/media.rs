@@ -10,12 +10,15 @@
 //! 只用 `Emulation.setDeviceMetricsOverride` 设视口与 DPR，不调 `setEmulatedMedia`）一致，
 //! 见 [`MediaEnv::reference`]。
 
+#[path = "media_text.rs"]
+mod text;
+
 use super::query_cond::{
-    compare_discrete, compare_range, function_parts, paren_inner, parse_feature, parse_ratio,
-    parse_tokens, Cond, Feature, Kleene,
+    compare_discrete, compare_range, function_parts, paren_inner, parse_feature, parse_tokens,
+    Cond, Feature, Kleene,
 };
 use super::{split_top_level, split_top_level_ws};
-use crate::css_math::{eval_length_px, LengthContext};
+use crate::css_math::LengthContext;
 
 /// 宿主上报的指针精度和悬停能力。第一项为主指针，其余参与 any-pointer 与 any-hover。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -217,18 +220,15 @@ pub struct MediaQueryList {
 
 impl MediaQueryList {
     pub fn parse(text: &str) -> Self {
-        let t = text.trim();
-        if t.is_empty() {
-            return MediaQueryList {
-                queries: Vec::new(),
-            };
-        }
+        let source = text::Source::new(text);
         MediaQueryList {
-            queries: split_top_level(t, b',')
-                .into_iter()
-                .map(parse_query)
-                .collect(),
+            queries: source.queries().map(parse_query).collect(),
         }
+    }
+
+    /// CSSOM 的媒体查询列表序列化，保留子句顺序和未识别条件。
+    pub(crate) fn serialize(text: &str, env: &MediaEnv) -> String {
+        text::serialize(text, env)
     }
 
     pub fn matches(&self, env: &MediaEnv) -> bool {
@@ -249,10 +249,10 @@ fn media_leaf(token: &str) -> Option<Option<Feature>> {
 }
 
 fn parse_query(text: &str) -> Option<MediaQuery> {
-    let tokens = split_top_level_ws(text.trim());
+    let tokens = split_top_level_ws(text.trim_ascii());
     let first = *tokens.first()?;
-    if first.starts_with('(')
-        || first.eq_ignore_ascii_case("not") && tokens.get(1).is_some_and(|t| t.starts_with('('))
+    if text::group(first)
+        || first.eq_ignore_ascii_case("not") && tokens.get(1).is_some_and(|t| text::group(t))
     {
         let cond = parse_tokens(&tokens, true, &mut media_leaf, 0)?;
         return Some(MediaQuery {
@@ -267,11 +267,10 @@ fn parse_query(text: &str) -> Option<MediaQuery> {
         negated = first.eq_ignore_ascii_case("not");
         rest = &rest[1..];
     }
-    let ty = *rest.first()?;
-    if !super::query_cond::is_ident(ty)
-        || ["not", "and", "or", "only", "layer"]
-            .iter()
-            .any(|k| ty.eq_ignore_ascii_case(k))
+    let ty = text::media_type(rest.first()?)?;
+    if ["not", "and", "or", "only", "layer"]
+        .iter()
+        .any(|k| ty.eq_ignore_ascii_case(k))
     {
         return None;
     }
@@ -285,7 +284,7 @@ fn parse_query(text: &str) -> Option<MediaQuery> {
     };
     Some(MediaQuery {
         negated,
-        media_type: Some(ty.to_ascii_lowercase()),
+        media_type: Some(ty),
         condition,
     })
 }
@@ -306,76 +305,43 @@ fn eval_query(q: &MediaQuery, env: &MediaEnv) -> bool {
     v.is_true()
 }
 
-/// 解析分辨率为 dppx。
-fn parse_resolution(v: &str) -> Option<f64> {
-    let v = v.trim().to_ascii_lowercase();
-    let (num, factor) = if let Some(n) = v.strip_suffix("dppx") {
-        (n, 1.)
-    } else if let Some(n) = v.strip_suffix("dpcm") {
-        (n, 2.54 / 96.)
-    } else if let Some(n) = v.strip_suffix("dpi") {
-        (n, 1. / 96.)
-    } else {
-        (v.strip_suffix('x')?, 1.)
-    };
-    num.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite() && *n >= 0.)
-        .map(|n| n * factor)
-}
-
-/// 非负整数（`color`、`monochrome` 等）。
-fn parse_integer(v: &str) -> Option<f64> {
-    let v = v.trim();
-    let digits = v.strip_prefix('+').unwrap_or(v);
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| digits.parse::<f64>().ok())
-        .flatten()
-}
-
-/// `0` / `1` 布尔整数特性（`grid`、`-webkit-transform-3d`）。
-fn parse_bool_integer(v: &str) -> Option<f64> {
-    parse_integer(v).filter(|n| *n == 0. || *n == 1.)
-}
-
 fn eval_feature(f: &Feature, env: &MediaEnv) -> Kleene {
     let ctx = env.length_ctx();
-    let mut length = |v: &str| eval_length_px(v, ctx);
-    let ratio_of = |w: f64, h: f64| if h == 0. { f64::INFINITY } else { w / h };
+    let mut integer = |v: &str| text::value::integer(v, ctx);
+    let mut scalar = |v: &str| text::value::feature_number(v, ctx);
+    let length = |actual| text::value::compare_length(f, actual, ctx);
+    let ratio = |w, h| text::value::compare_ratio(f, w, h, ctx);
     match f.name.as_str() {
-        "width" => compare_range(env.width, f, &mut length),
-        "height" => compare_range(env.height, f, &mut length),
-        "device-width" => compare_range(env.device_width, f, &mut length),
-        "device-height" => compare_range(env.device_height, f, &mut length),
-        "aspect-ratio" => compare_range(ratio_of(env.width, env.height), f, &mut parse_ratio),
-        "device-aspect-ratio" => compare_range(
-            ratio_of(env.device_width, env.device_height),
-            f,
-            &mut parse_ratio,
-        ),
-        "resolution" => compare_range(env.device_pixel_ratio, f, &mut parse_resolution),
+        "width" => length(env.width),
+        "height" => length(env.height),
+        "device-width" => length(env.device_width),
+        "device-height" => length(env.device_height),
+        "aspect-ratio" => ratio(env.width, env.height),
+        "device-aspect-ratio" => ratio(env.device_width, env.device_height),
+        "resolution" => compare_range(env.device_pixel_ratio, f, &mut |v| {
+            text::value::resolution(v, ctx)
+        }),
         // 旧前缀：只接受 min-/max- 或等值，值是不带单位的数。
         "-webkit-device-pixel-ratio" => {
             if f.range_syntax {
                 return Kleene::Unknown;
             }
-            compare_range(env.device_pixel_ratio, f, &mut |v: &str| {
-                v.trim().parse::<f64>().ok().filter(|n| n.is_finite())
-            })
+            compare_range(env.device_pixel_ratio, f, &mut scalar)
         }
-        "color" => compare_range(f64::from(env.color_bits), f, &mut parse_integer),
-        "color-index" => compare_range(0., f, &mut parse_integer),
-        "monochrome" => compare_range(f64::from(env.monochrome_bits), f, &mut parse_integer),
+        "color" => compare_range(f64::from(env.color_bits), f, &mut integer),
+        "color-index" => compare_range(0., f, &mut integer),
+        "monochrome" => compare_range(f64::from(env.monochrome_bits), f, &mut integer),
         "horizontal-viewport-segments" | "vertical-viewport-segments" => {
-            compare_range(1., f, &mut parse_integer)
+            compare_range(1., f, &mut integer)
         }
         "grid" | "-webkit-transform-3d" => {
             if f.prefixed || f.range_syntax {
                 return Kleene::Unknown;
             }
             let actual = if f.name == "grid" { 0. } else { 1. };
-            compare_range(actual, f, &mut parse_bool_integer)
+            compare_range(actual, f, &mut |v| {
+                scalar(v).filter(|n| *n == 0. || *n == 1.)
+            })
         }
         "orientation" => {
             let cur = if env.height >= env.width {
@@ -598,5 +564,141 @@ mod tests {
         assert!(!m("(prefers-reduced-motion)"));
         assert!(m("(dynamic-range: standard)"));
         assert!(!m("(forced-colors)"));
+    }
+
+    #[test]
+    fn cssom_serialization_preserves_invalid_entries_and_unknown_tokens() {
+        for (raw, expected) in [
+            (" /*x*/ ", ""),
+            (
+                "only SCREEN AND (max-WIDTH:00300.0Px)",
+                "only screen and (max-width: 300px)",
+            ),
+            (
+                "all and (1.5<ASPECT-RATIO<=16/9)",
+                "(1.5 / 1 < aspect-ratio <= 16 / 9)",
+            ),
+            (
+                r"s\63 reen/**/and/**/(\77 idth: +1e2PX",
+                "screen and (width: 100px)",
+            ),
+            ("(color)or (min-width:0.0)", "(color) or (min-width: 0)"),
+            ("(color)or(hover),,PRINT", "not all, not all, print"),
+            (
+                "(width: 1 px), (MAX-width: 2em)",
+                "(width: 1 px), (max-width: 2em)",
+            ),
+            (
+                "not (unknown: Foo), foo( ABC /*c*/ )",
+                "not (unknown: Foo), foo( ABC /*c*/ )",
+            ),
+            (r"(f\6f o:  中 文),（bad）", r"(f\6f o:  中 文), （bad）"),
+            (
+                "not ((color) OR (HEIGHT >1.00dVh))",
+                "not ((color) or (height > 1dvh))",
+            ),
+            ("all and not (COLOR)", "not (color)"),
+            ("(width: 1e-7px)", "(width: 1e-07px)"),
+            ("(width: 1000000px)", "(width: 1e+06px)"),
+        ] {
+            assert_eq!(MediaQueryList::serialize(raw, &env()), expected, "{raw}");
+            assert_eq!(
+                MediaQueryList::serialize(expected, &env()),
+                expected,
+                "{expected}"
+            );
+            assert_eq!(m(raw), m(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn media_calculations_keep_relative_units_until_evaluation() {
+        for (input, output) in [
+            ("calc(5em + 10px + 5em)", "calc(10em + 10px)"),
+            ("calc(1in + 5pt)", "calc(102.667px)"),
+            ("calc(100vw - 1em)", "calc(-1em + 100vw)"),
+            ("min(1in, 15px)", "calc(15px)"),
+            ("clamp(5px,10em,20px)", "clamp(5px, 10em, 20px)"),
+            ("calc((3px + 2px) * 1e1 / 2)", "calc(25px)"),
+        ] {
+            let raw = format!("(WIDTH:{input})");
+            let expected = format!("(width: {output})");
+            for width in [200., 800., 900.] {
+                assert_eq!(
+                    MediaQueryList::serialize(&raw, &MediaEnv::reference(width, 600., 1.)),
+                    expected
+                );
+            }
+        }
+        assert!(m("(width: calc(50dvw + 25em))"));
+        assert!(m("(width: 100vi) and (height: 100vb)"));
+        assert!(m("(width: calc(100ch)) and (min-height:1Q)"));
+        let fallback = crate::fonts::FontMetrics::fallback(16.);
+        let e = MediaEnv::reference(fallback.ascent, fallback.line_height_normal, 1.);
+        assert!(MediaQueryList::parse("(width: 1cap) and (height: 1rlh)").matches(&e));
+        for bad in [
+            "4 px",
+            "20%",
+            "calc(10px+1px)",
+            "calc(10px +3px)",
+            "calc(0 + 2px)",
+        ] {
+            let raw = format!("not (WIDTH:{bad})");
+            assert_eq!(MediaQueryList::serialize(&raw, &env()), raw);
+            assert!(!m(&raw));
+        }
+    }
+
+    #[test]
+    fn media_token_boundaries_follow_css_syntax() {
+        for (raw, expected, active) in [
+            ("(color)\\61 nd (width)", "(color) and (width)", true),
+            (r"(width:8\30 0px)", r"(width:8\30 0px)", false),
+            (r"screen, {x,y}, print", "screen, not all, print", true),
+            (r"\31 name(a, b", r"\31 name(a, b", false),
+            ("(unknown: 词/*", "(unknown: 词/*", false),
+            ("(width: 800px", "(width: 800px)", true),
+            ("scr\0een", "scr�een", false),
+            ("(f: (abc", "(f: (abc", false),
+            ("(foo: \"abc\\", "(foo: \"abc\\", false),
+            ("screen\\\n", "not all", false),
+        ] {
+            assert_eq!(MediaQueryList::serialize(raw, &env()), expected, "{raw:?}");
+            assert_eq!(m(raw), active, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn media_measurements_keep_strict_bounds_and_do_not_reparse_display_text() {
+        assert!(m("(width: 800.015625px) and (width < 800.015625px)"));
+        assert!(!m("(width: 800.015626px)"));
+        assert!(m("(width > 799.99999px)"));
+        assert!(m("(aspect-ratio: 1.5 / 1.125)"));
+        assert!(m("(aspect-ratio: calc(1.5) / calc(1.5))"));
+        assert!(m("(aspect-ratio > calc(4 / 3))"));
+        assert!(m("(aspect-ratio < calc(8 / 3) / 2)"));
+        assert!(m("(aspect-ratio < 0 / 0) and (aspect-ratio < 2 / 0)"));
+        for (raw, text) in [
+            ("(aspect-ratio:0/calc(0))", "(aspect-ratio: 1 / 0)"),
+            ("(aspect-ratio:2/0)", "(aspect-ratio: 2 / 0)"),
+            (
+                "(aspect-ratio:4/calc(1 - 1))",
+                "(aspect-ratio: 4 / calc(0))",
+            ),
+        ] {
+            assert_eq!(MediaQueryList::serialize(raw, &env()), text);
+        }
+    }
+
+    #[test]
+    fn nested_functions_keep_three_valued_logic_and_bound_recursion() {
+        assert!(m("(future(x) or (width))"));
+        assert!(!m("not future(x)"));
+        assert!(!m("not (future(x) and (color))"));
+        let deep = format!("(width:calc({}1px{}))", "(".repeat(8192), ")".repeat(8192));
+        assert!(!m(&deep));
+        assert_eq!(MediaQueryList::serialize(&deep, &env()), deep);
+        let signs = format!("(width:calc({}1px))", "+".repeat(8192));
+        assert!(!m(&signs));
     }
 }

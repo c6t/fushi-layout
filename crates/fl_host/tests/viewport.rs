@@ -391,3 +391,80 @@ fn interactive_publish_refreshes_scroll_base_for_subsequent_projection() {
         "滚动投影帧像素必须与变更后 DOM 的静态滚动帧一致"
     );
 }
+
+#[test]
+fn media_text_and_change_use_the_same_private_query_without_rounding_the_threshold() {
+    let html = r#"<!doctype html><style>
+        @font-face{font-family:A;src:url(a.woff)}
+        body{font:8px/12px A;margin:0}
+        </style><body><div id=log></div><script>
+        const log=document.getElementById('log');
+        // 300.015626 正好落在闭区间容差以外；开区间用 299.99999 测舍入反解析。
+        const query=matchMedia('  ALL and (MIN-WIDTH:00300.015626pX)  ');
+        if(!matchMedia('(width > 299.99999px)').matches) throw new Error('precision');
+        Object.defineProperty(query, '_media', {value: 'screen'});
+        log.textContent = query.media + '/' + Number(query.matches);
+        let failed = 0;
+        const get=Object.getOwnPropertyDescriptor(MediaQueryList.prototype,'media').get;
+        for(const f of [()=>get.call({}),()=>matchMedia(),()=>matchMedia(Symbol())]){
+          try{ f(); }catch(e){ if(e instanceof TypeError)failed++; }
+        }
+        log.textContent+='/' + failed;
+        Object.defineProperty(query, 'media', {value: 'print'});
+        query.onchange=e=>{log.textContent+='|'+e.media+'/'+Number(e.matches)+'/'+Number(query.matches);};
+        </script>"#;
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let first = load(&mut host, "load_interactive", html);
+    let text = "(min-width: 300.016px)";
+    assert_eq!(label(&first), format!("{text}/0/3"));
+    let wide = resize(&mut host, &first, [301, 200, 1]).unwrap();
+    assert_eq!(label(&wide), format!("{text}/0/3|{text}/1/1"));
+    let back = resize(&mut host, &wide, [300, 200, 1]).unwrap();
+    assert_eq!(label(&back), format!("{text}/0/3|{text}/1/1|{text}/0/0"));
+}
+
+#[test]
+#[ignore = "需提供 FL_CHROME 和 Node"]
+fn chrome_media_query_text_and_matches() {
+    let queries: Vec<String> = serde_json::from_str(include_str!("media_queries.json")).unwrap();
+    assert!(queries.len() >= 176);
+    let output = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media_text.mjs"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reference: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = reference["results"].as_array().unwrap();
+    assert_eq!(queries.len(), expected.len());
+    let mut view = settings([800, 600, 1]);
+    view["pointers"] = reference["pointers"].clone();
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    for (items, rows) in queries.chunks(6).zip(expected.chunks(6)) {
+        let queries = serde_json::to_string(items).unwrap().replace("</", "<\\/");
+        // 语义节点会折叠可断空白。编码后逐个查询比对，连未识别条件内的空白也不能丢。
+        let html = format!(
+            r#"<!doctype html><meta charset=utf-8><style>
+            @font-face{{font-family:A;src:url(a.woff)}}
+            body{{font:6px/9px A;margin:0;overflow-wrap:anywhere}}
+            </style><body><div id=log></div><script>
+            document.getElementById('log').textContent={queries}.map(q=>{{
+                const list=matchMedia(q);
+                return encodeURIComponent(JSON.stringify([list.media,list.matches]));
+            }}).join('|')</script>"#
+        );
+        let page = call(
+            &mut host,
+            json!({"op":"load_interactive","html":html,"view":view}),
+        )
+        .unwrap();
+        let values: Vec<_> = label(&page).split('|').collect();
+        assert_eq!(values.len(), rows.len());
+        for ((value, row), query) in values.into_iter().zip(rows).zip(items) {
+            assert_eq!(value, row.as_str().unwrap(), "{query:?}");
+        }
+    }
+}

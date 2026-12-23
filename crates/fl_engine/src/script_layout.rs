@@ -234,6 +234,13 @@ impl LayoutProvider for EngineLayout {
         Some(Arc::new(next))
     }
 
+    fn media_text(&self, query: &str) -> String {
+        crate::style::media::MediaQueryList::serialize(
+            query,
+            &crate::pipeline::script_media_env(&self.opts).with_pointers(self.pointers),
+        )
+    }
+
     /// `matchMedia`：与样式级联同一份媒体查询实现（`style::media`）与同一个环境
     /// （[`crate::pipeline::script_media_env`]）。
     fn match_media(&self, query: &str) -> bool {

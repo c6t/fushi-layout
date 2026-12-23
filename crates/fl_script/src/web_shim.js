@@ -1115,18 +1115,19 @@ function installWebApis(api) {
   // matchMedia：媒体查询求值交给排版引擎（style::media，全仓唯一的一份实现；环境与样式级联同一个
   // MediaEnv），经原生桥 matchMedia 调布局提供者（layout_bridge.rs 的 LayoutProvider::match_media）。
   class MediaQueryList extends EventTarget {
+    /* HOST_QUERY_FIELDS */
     constructor(token, media) {
       super();
       if (token !== recordToken) throw new NativeTypeError('Illegal constructor');
-      defineMethod(this, '_media', media);
+      /* HOST_QUERY_INIT */
       this.onchange = null;
       /* HOST_QUERY */
     }
     get media() {
-      return this._media;
+      return /* HOST_QUERY_TEXT */;
     }
     get matches() {
-      return native.matchMedia(this._media);
+      return native.matchMedia(/* HOST_QUERY_SOURCE */);
     }
     addListener(fn) {
       this.addEventListener('change', fn);
@@ -1136,6 +1137,7 @@ function installWebApis(api) {
     }
   }
   defineGlobal('matchMedia', function matchMedia(query) {
+    /* HOST_QUERY_ARGUMENT */
     return new MediaQueryList(recordToken, str(query));
   });
 

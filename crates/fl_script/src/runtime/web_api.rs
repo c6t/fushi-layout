@@ -49,8 +49,12 @@ pub(super) fn extend_bridge<'js>(
         ("setViewportScroll", native_set_viewport_scroll),
         ("specifiedValue", native_specified_value),
         ("matchMedia", native_match_media),
+        ("serializeMedia", native_serialize_media),
     ];
     for &(name, f) in functions {
+        if name == "serializeMedia" && !shared.state.borrow().config.media_environment() {
+            continue;
+        }
         if name == "pixelRatio" && !shared.state.borrow().config.live_viewport {
             continue;
         }
@@ -421,6 +425,19 @@ fn native_set_viewport_scroll<'js>(
     let y = arg_num(ctx, args, 1)?;
     with_inner(ctx, sh, |inner| inner.dom.set_viewport_scroll([x, y]))?;
     Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 序列化不读取视口，也不触发子文档同步。匹配时仍使用未经舍入的原始查询。
+fn native_serialize_media<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let query = arg_str(ctx, args, 0)?;
+    let provider = with_inner(ctx, sh, |inner| inner.config.layout_provider.clone())?;
+    let text = provider.map(|p| p.media_text(&query)).unwrap_or(query);
+    js_string(ctx, &text)
 }
 
 /// `matchMedia(query)`：媒体查询列表是否命中（`MediaQueryList.matches`）。求值交给布局提供者
