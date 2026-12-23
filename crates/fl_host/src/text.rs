@@ -1,4 +1,7 @@
 //! 在布局转储与源 DOM 间建立文本映射。宿主偏移与 DOM Range 一样按 UTF-16 计数。
+#[path = "nearest.rs"]
+mod nearest;
+
 use crate::{Error, Session, Version};
 use fl_engine::dom::{DomTree, NodeId, NodeKind};
 use fl_engine::style::{ComputedStyle, Direction, TextCombineUpright, UserSelect, Visibility};
@@ -41,6 +44,23 @@ struct Axis {
 }
 
 impl Span {
+    pub(crate) fn fragment(&self, i: usize) -> fl_engine::transform3d::CaretFragment {
+        let r = &self.rects[i];
+        fl_engine::transform3d::CaretFragment {
+            node: self.axis.node,
+            offset: self.source.offset,
+            fragment: i,
+            viewport: fl_engine::fragments::Rect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            },
+            vertical: self.axis.vertical,
+            reversed: self.axis.reversed,
+        }
+    }
+
     pub(crate) fn half_leading(&self, rect: &Rect) -> f64 {
         let size = if self.axis.vertical {
             rect.width
@@ -234,6 +254,15 @@ impl Text {
     }
 
     pub fn rects(&self, range: Range<usize>) -> Option<Vec<Rect>> {
+        Some(
+            self.spans_in(range)?
+                .iter()
+                .flat_map(|s| s.rects.iter().cloned())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn spans_in(&self, range: Range<usize>) -> Option<&[Span]> {
         if range.start > range.end
             || [range.start, range.end]
                 .iter()
@@ -242,13 +271,8 @@ impl Text {
             return None;
         }
         let start = self.spans.partition_point(|s| s.range.end <= range.start);
-        Some(
-            self.spans[start..]
-                .iter()
-                .take_while(|s| s.range.start < range.end)
-                .flat_map(|s| s.rects.iter().cloned())
-                .collect(),
-        )
+        let end = self.spans.partition_point(|s| s.range.start < range.end);
+        self.spans.get(start..end)
     }
 }
 
@@ -517,20 +541,8 @@ impl Model {
                     if page.is_some_and(|b| !page_owns(b, r)) {
                         return None;
                     }
-                    let target = fl_engine::transform3d::CaretFragment {
-                        node: s.axis.node,
-                        offset: s.source.offset,
-                        fragment: i,
-                        viewport: fl_engine::fragments::Rect {
-                            x: r.x,
-                            y: r.y,
-                            width: r.width,
-                            height: r.height,
-                        },
-                        vertical: s.axis.vertical,
-                        reversed: s.axis.reversed,
-                    };
-                    map.caret_after(target, [x, y]).map(|after| (s, after))
+                    map.caret_after(s.fragment(i), [x, y])
+                        .map(|after| (s, after))
                 })
             });
         if let Some((s, after)) = span {

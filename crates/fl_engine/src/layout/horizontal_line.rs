@@ -64,7 +64,6 @@ impl<'a> LayoutContext<'a> {
     ) -> (f64, f64) {
         // 1–2. UAX #9 双向视觉重排：按视觉段（从左到右）列出各段的行内项。
         let order = self.line_visual_runs(line_items, container_id, container_style);
-        self.record_caret_runs(line_items, &order);
         // 行内盒的 line-left / line-right 盒边挂到该盒在视觉顺序里最左 / 最右的项上。
         let relocated = self.edges_at_visual_extremes(line_items, &order, container_id);
         let line_items: &[InlineItem] = relocated.as_deref().unwrap_or(line_items);

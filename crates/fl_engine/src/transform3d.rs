@@ -423,6 +423,9 @@ fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
 }
 
+#[path = "text_geometry.rs"]
+mod text_geometry;
+
 /// 一个可命中的盒：局部（变换前）边框盒、局部到视口的逆矩阵，以及所有祖先裁剪。
 #[derive(Debug, Clone)]
 pub struct HitRegion {
@@ -437,8 +440,10 @@ pub struct HitRegion {
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     regions: Vec<HitRegion>,
+    pub(crate) mirrors: std::collections::BTreeMap<crate::dom::NodeId, [bool; 2]>,
     pub(crate) directions: std::collections::BTreeMap<(crate::dom::NodeId, u32), bool>,
     text_planes: std::collections::BTreeMap<crate::dom::NodeId, TextPlane>,
+    masks: text_geometry::Masks,
 }
 
 #[derive(Debug, Clone)]
@@ -484,39 +489,12 @@ impl HitMap {
     /// 给定源文本节点、UTF-16 字素起点和片段序号，在局部平面判断点击的是哪一半。
     /// 普通文本复用视口矩形。不可逆变换和只命中包围盒空角的点均无结果。
     pub fn caret_after(&self, target: CaretFragment, point: [f64; 2]) -> Option<bool> {
-        let CaretFragment {
-            node,
-            offset,
-            fragment,
-            viewport,
-            vertical,
-            reversed,
-        } = target;
-        if !contains(&viewport, point) {
+        if !contains(&target.viewport, point) || !self.masks.contains(target.node, point) {
             return None;
         }
-        let (rect, [x, y]) = if let Some(plane) = self.text_planes.get(&node) {
-            let local = unproject(plane.inverse.as_ref()?, point[0], point[1])?;
-            let rect = *plane.fragments.get(&offset)?.get(fragment)?;
-            if !contains(&rect, local) {
-                return None;
-            }
-            (rect, local)
-        } else {
-            (viewport, point)
-        };
-        let far = if vertical {
-            y >= rect.y + rect.height / 2.
-        } else {
-            x >= rect.x + rect.width / 2.
-        };
-        Some(
-            far != self
-                .directions
-                .get(&(node, offset))
-                .copied()
-                .unwrap_or(reversed),
-        )
+        let rect = self.text_rect(target)?;
+        let local = self.text_point(target.node, point)?;
+        contains(&rect, local).then(|| self.after(target, rect, local))
     }
 
     /// `to_viewport` 把局部平面映射到视口；`clips` 是祖先 `overflow` 裁剪（各自的局部到视口矩阵与内边距盒）。
@@ -546,6 +524,7 @@ impl HitMap {
     /// 先把新视口坐标映回保留帧，再沿用原来的局部矩阵与裁剪。
     pub(crate) fn translate_viewport(&mut self, dx: f64, dy: f64) {
         let back = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
+        self.masks.translate(dx, dy);
         for plane in self.text_planes.values_mut() {
             if let Some(inv) = &mut plane.inverse {
                 *inv = projective_mul(inv, &back);
@@ -567,7 +546,7 @@ impl HitMap {
     pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
         self.regions.iter().rev().find_map(|region| {
             let local = unproject(&region.inverse, x, y)?;
-            if !contains(&region.rect, local) {
+            if !contains(&region.rect, local) || !self.masks.contains(region.node, [x, y]) {
                 return None;
             }
             region

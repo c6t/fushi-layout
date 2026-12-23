@@ -519,13 +519,13 @@ impl<'a> LayoutContext<'a> {
             let max_height = (max_height - indent).max(0.);
             // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
             let visual = self.line_visual_runs(col_items, container_id, &container_style);
-            self.record_caret_runs(col_items, &visual);
             let relocated = self.place_vertical_edges_visually(
                 col_items,
                 &visual,
                 container_id,
                 vertical_pass_sides(&container_style)[0],
             );
+            self.record_caret_runs(col_items, &visual);
             let col_items = relocated.as_ref();
             // 竖排同样两端对齐与悬挂标点：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
             // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。

@@ -54,7 +54,9 @@ impl<'a> LayoutContext<'a> {
             collapse_log: None,
             oof_static: BTreeMap::new(),
             ruby_base_depth: 0,
-            caret_directions: BTreeMap::new(),
+            caret_mirrors: Default::default(),
+            caret_directions: Default::default(),
+            placing_horizontal_line: false,
             cluster_caret_end: BTreeMap::new(),
             vertical_caret_start: BTreeMap::new(),
             horizontal_annotation_space: Default::default(),
@@ -938,6 +940,12 @@ impl<'a> LayoutContext<'a> {
                         ty + paint_delta[1],
                     );
                     if let Some(tc) = self.text_clusters.get_mut(&c) {
+                        // 只累计实际摊平到字素矩形的变换。一般变换已在逆投影中处理。
+                        if sx < 0. || sy < 0. {
+                            let flip = self.caret_mirrors.entry(c).or_default();
+                            flip[0] ^= sx < 0.;
+                            flip[1] ^= sy < 0.;
+                        }
                         for rect_list in &mut tc.rects {
                             for r in rect_list {
                                 apply_affine_to_rect(r, sx, sy, tx, ty);

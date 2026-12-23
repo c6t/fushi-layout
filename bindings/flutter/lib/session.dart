@@ -292,6 +292,42 @@ final class FlSession {
         }
       });
 
+  /// 查最近的编辑边界。点击链接和表单仍须使用精确命中，行外文字不能触发动作。
+  Future<FlDomPosition?> caretAt(FlVersion version, ui.Offset point) =>
+      _caret(version, point, null);
+
+  /// 坐标相对于指定页的左上角，查找始终限定在该页。
+  Future<FlDomPosition?> pageCaret(FlNativePage page, ui.Offset point) {
+    if (page._owner != _owner) throw StateError('分页不属于当前会话');
+    return _caret(page.version, point, page.index);
+  }
+
+  Future<FlDomPosition?> _caret(
+          FlVersion version, ui.Offset point, int? page) =>
+      _serial(() async {
+        if (!point.isFinite) throw ArgumentError('光标坐标不是有限数');
+        final data = await _send({
+          'op': 'caret',
+          'version': _version(version),
+          if (page != null) 'page': page,
+          'x': point.dx,
+          'y': point.dy
+        });
+        if (_readVersion(data) != version || data['page'] != page)
+          throw StateError('光标回复与视图不符');
+        if (!data.containsKey('caret')) throw const FormatException('缺少光标');
+        return switch (data['caret']) {
+          null => null,
+          {'path': String path, 'node_index': int node, 'offset': int offset}
+              when node >= 0 &&
+                  node <= 0xffffffff &&
+                  offset >= 0 &&
+                  offset <= 0xffffffff =>
+            (path: path, nodeIndex: node, offset: offset),
+          _ => throw const FormatException('光标端点无效'),
+        };
+      });
+
   /// 单击返回光标、学习单位和句子。链接与图片地址仅作数据。
   Future<FlPagePick> pickPage(FlNativePage page, ui.Offset point) {
     if (!(ui.Offset.zero & page.size).contains(point))
@@ -880,11 +916,23 @@ typedef FlPageSelection = FlTextSelection;
 /// 范围按本次排版的 UTF-16 正文或注音偏移计数，可能因不可选内容而分段。
 final class FlTextSelection {
   const FlTextSelection._(
-      this.text, this.ruby, this.backward, this.ranges, this.rects);
+      this.text, this.ruby, this.backward, this.ranges, this.rects, this._path);
   final String text;
   final bool ruby, backward;
   final List<({int start, int end})> ranges;
   final List<ui.Rect> rects;
+  final ui.Path? _path;
+
+  /// rects 只适合定位，实际着色需要使用经过变换和祖先裁剪的路径。
+  ui.Path get path {
+    if (_path != null) return ui.Path.from(_path);
+    final p = ui.Path();
+    for (final rect in rects) {
+      p.addRect(rect);
+    }
+    return p;
+  }
+
   static FlTextSelection _read(Object? value, ui.Size size) {
     const error = FormatException('选区回复无效');
     if (value
@@ -928,8 +976,17 @@ final class FlTextSelection {
           throw error;
         }
       }
+      ui.Path? path;
+      if (value.containsKey('overlay')) {
+        final overlay = value['overlay'];
+        if (overlay is! List) throw error;
+        path = ui.Path.combine(
+            ui.PathOperation.intersect,
+            FlOverlay.selectionPath(overlay),
+            ui.Path()..addRect(ui.Offset.zero & size));
+      }
       return FlTextSelection._(text, ruby, backward, List.unmodifiable(ranges),
-          List.unmodifiable(rects));
+          List.unmodifiable(rects), path);
     }
     throw error;
   }

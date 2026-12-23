@@ -14,6 +14,7 @@
 | snapshot(version) | 只读借用同次排版的几何、滚动范围、字体和 fl-display 帧 | 拒绝空会话、跨窗口、旧版本和已关闭请求，借用期间不能销毁 |
 | enqueue / next_input | 按序接收或取出点击与滚动量 | 非有限坐标、队列超过 256 项返回错误。仅接收输入，视口移动通过 scroll_to 显式提交 |
 | hit(version, x, y) | 沿现有 HitMap 取变换和裁剪后的最上层元素、链接、图片及字素起点 | 视口外返回空，非有限输入报错，不自动导航 |
+| caret_at(version, x, y) | 在当前视口查找可选择的文字插入点，返回 DOM 路径、节点编号和 UTF-16 偏移 | 视口外或无可用文字返回空。非有限坐标、过期版本报错。查询不触发点击或导航 |
 | snapshot.text | 基文和注音分别映射到 UTF-16 字素起点，可取范围矩形、Unicode 句界和 HTML 语义段落 | 省略无矩形字素，br 用合成换行。已核对浏览器插入点与跨栏样例，混合双向文字已覆盖横竖排、跨节点与数字嵌入 |
 | overlay_commands / highlighted_frame | 按每层 UTF-16 范围、正文或注音通道及 RGBA 生成独立高亮或完整帧；支持阿拉伯语连写词/合字子簇与婆罗米系 Akshara 无损叠加 | 字素或 Akshara 内偏移、越界与过期版本整批拒绝。同层共享透明度，不拆散 DOM 节点、不改变正文 `GlyphRun`，移除后原文档和原帧不变 |
 | close | 释放文档、资源及队列 | 可重复关闭，关闭后禁止复用 |
@@ -28,7 +29,7 @@
 
 - `chapter_points` 按版本和 offsets 查询 1 至 64 个学习单位。返回章节键、序号、首码点、DOM 路径、文本节点序号、节点内 UTF-16 偏移、正文首字素范围和视口 CSS 矩形。批内任一位置不可用即失败。普通 load 不建立该索引。
 - `reading_window` 接收当前 version，按单栏连续阅读方向返回同一帧的 chapter、total、read、end、at_end 和可空 point。read 按视口首边之前完全通过的学习单位计数，跨行单词到末字母才计入。end 使用相同的判据和视口末边。物理章末（距边界不超过 1 CSS px）把两者置为总数。point 另按正文内边距加 2 CSS px 的行框探点选取，章末仍保留实际重开位置。仅当 point 非空且序号小于 end 时提供半开区间。纯媒体章无文字点，只有物理章末可以视为完成。
-- 学习单位与字素几何按快照惰性关联，平移投影复用，重排后重建。对正文顺序沿块轴推进的文档，首末边查询在缓存建立后采用二分。行框以指定行高和字形框的非负半行距估算，未实现任意位置的浏览器最近光标搜索。浮动、重叠、嵌套滚动和混合书写方向需另验。
+- 学习单位与字素几何按快照惰性关联，平移投影复用，重排后重建。对正文顺序沿块轴推进的文档，首末边查询在缓存建立后采用二分。学习单位定位的行框以指定行高和字形框的非负半行距估算。任意坐标的编辑光标另走下文的 `caret` 查询。
 - `first_visible_unit` 接收当前 version，返回同版本、章节键和可空 point，不改变画面。按正文 DOM 顺序查找首字素的首个非空矩形中心在视口内的第一个学习单位。无可用正文时返回 null，不能将其写成偏移零。该查询不计算遮挡、嵌套裁剪或系统工具栏，也不保证与浏览器视口角点的光标采样完全相同。
 - `hit` 命中学习单位时附带 anchor，包含 chapter、unit、cp。点击词内字母也指向该词的首码点。偏移从零起，勿把学习单位与 DOM 偏移、朗读匹配偏移混用。定位记录含阅读信息，不记录整份回复。
 - `restore_anchor` 校验当前版本、章节键、学习单位与首码点。按当前布局把目标移入视口，受实际滚动范围限制。只有字素矩形与视口相交并成功绘制才发布新帧。已在视口内时可保留修订号。此检查不判定浮层遮挡或内部滚动容器。请只保存定位记录，重新打开后使用新帧版本。
@@ -105,7 +106,13 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 令 `FL_CHROME` 指向安装的 chrome-headless-shell，在仓库根目录运行 `node conformance/fonts/fetch_fonts.mjs` 和 `cargo test -p fl_host --test browser_caret -- --ignored`。普通单测不启动浏览器，须另跑这条命令。Windows Chrome for Testing 158、DirectWrite，横排、日文竖排 ruby 基文与注音、跨栏四组共 27 个字素矩形和 54 个文内插入点通过。每个字素在行进方向 20% 和 80% 处各取一次 `caretPositionFromPoint`，按 DOM 路径和 UTF-16 偏移比对，范围取 `Range.getClientRects`，矩形沿用 1/64 CSS px。真实字体加载来自同一份锁定 CSS。
 
-`hit.position` 表示命中字素的起点，`hit.caret` 表示靠近的编辑边界。后者沿用横排和竖排最终视觉段的 UAX #9 方向，没有独立视觉段时使用级联方向。一般变换下先将视口点逆映射到字素的局部片段，在局部行内轴判断前后半边，排除旋转包围盒的空角。行外空白处仍不吸附到最近光标。高亮沿用视口矩形，尚未恢复祖先任意裁剪路径。不得据此宣称阅读器选区或最终画面完成验收。
+`hit.position` 表示命中字素的起点，`hit.caret` 表示靠近的编辑边界。两者需要点在实际片段内。行外点击不能激活链接。横竖排均按最终的 UAX #9 视觉段确定方向，镜像只反转对应的轴。按 [CSS Transforms 1](https://www.w3.org/TR/css-transforms-1/) 将视口点逆映射到文字局部平面后判断前后半边。旋转包围盒的空角、不可逆变换、投影背面及被祖先裁掉的点不可命中。
+
+显式调用 `Session::caret_at` 或 Flutter `FlSession.caretAt` 可在行外空白查找最近插入点。命令为 `{"op":"caret","version":…,"x":…,"y":…}`。附加从零开始的 `page` 或用 `FlSession.pageCaret` 时，坐标以指定页左上角为原点，仅考虑该页拥有的片段。响应回显版本和页号，`caret` 为可空的 `{path, node_index, offset}`。沿用 [CSSOM View 的文本插入点语义](https://www.w3.org/TR/cssom-view-1/#dom-document-caretpositionfrompoint)。行外吸附规则由本宿主定义，最上层元素限定候选范围，直接命中优先。其余候选先比较到行带的块向距离，再比较行内距离。裁剪、`user-select: none` 和 `all` 沿用选择策略。
+
+高亮及命中共享绘制阶段的变换、圆角溢出裁剪与 [CSS Masking 1 裁剪路径](https://www.w3.org/TR/css-masking-1/#clipping-paths)。`overlay_commands` 可含嵌套的 `PushTransform`、`PushPath` 和带圆角的 `Push`。同层范围合成一次透明度。连续和分页选区保留 `rects` 供定位，需要变换或裁剪时额外返回当前视口内的 `overlay`。Flutter 绘制时使用 `FlTextSelection.path`，不能用视口包围盒替代旋转后的路径。滚动平移时裁剪链随同文字更新。
+
+可在根目录运行 `cargo test -p fl_host --test text_planes`，逐点核对命中与合成后的像素。构建 `cargo build --release -p fl_host --example fl_view_host`，在 `bindings/flutter` 运行 `flutter test test/highlight_test.dart`，再在其 `example` 目录运行 `flutter test tool/visual_caret_test.dart` 可核对分页、连续阅读和 DPR 2 下的路径。
 
 ## 安全 Rust 命令层与桌面试验
 

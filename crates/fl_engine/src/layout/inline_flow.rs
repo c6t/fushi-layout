@@ -347,7 +347,8 @@ impl<'a> LayoutContext<'a> {
                 edges
             } else {
                 self.last_line_hung_inline = 0.0;
-                self.place_single_line(
+                let saved = std::mem::replace(&mut self.placing_horizontal_line, true);
+                let edges = self.place_single_line(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
                         .with_tab_origin(tab_origin),
@@ -362,7 +363,9 @@ impl<'a> LayoutContext<'a> {
                     line.hyphen_owner,
                     &mut inline_elem_bounds,
                     &mut line_frags,
-                )
+                );
+                self.placing_horizontal_line = saved;
+                edges
             };
             if let Some(saved) = saved_overlay {
                 self.lines.overlay = saved;

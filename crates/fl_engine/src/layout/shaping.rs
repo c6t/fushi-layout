@@ -1079,7 +1079,11 @@ impl<'a> LayoutContext<'a> {
                 });
             }
         }
-        LineVisualOrder { runs, has_rtl }
+        let order = LineVisualOrder { runs, has_rtl };
+        if self.placing_horizontal_line {
+            self.record_caret_runs(line_items, &order);
+        }
+        order
     }
 
     /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：

@@ -72,6 +72,21 @@ fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
 }
 
 impl Deck {
+    pub(crate) fn caret_at(
+        &self,
+        page: usize,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<crate::text::Position>, Error> {
+        let b = self
+            .book
+            .pages()
+            .get(page)
+            .ok_or(Error::InvalidRange)?
+            .page_box;
+        self.text.nearest(&self.hits, b.into(), [x, y], true)
+    }
+
     fn build(doc: &Document, index: &Index) -> Result<Self, Error> {
         let s = &doc.snapshot;
         let (opts, axes) = s.view.layout_options(s.version.document);
@@ -353,6 +368,7 @@ impl Endpoint {
                             metadata["anchor"] = json!(index.at(&deck.text, pos));
                         }
                         metadata["selection"] = super::selection(
+                            &deck.hits,
                             text,
                             &ranges,
                             b.into(),

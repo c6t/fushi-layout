@@ -648,6 +648,7 @@ impl Endpoint {
 
 // 只投影请求页或视口的可见交集。文本按正文顺序返回一次，不能把未选中间隙复制进来。
 fn selection(
+    map: &fl_engine::transform3d::HitMap,
     text: &crate::text::Text,
     ranges: &[std::ops::Range<usize>],
     b: fl_tree::Rect,
@@ -659,6 +660,7 @@ fn selection(
         return Err(Error::Exhausted);
     }
     let mut value = String::new();
+    let mut needs_overlay = false;
     let mut rects = Vec::new();
     let mut offsets = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -676,7 +678,7 @@ fn selection(
         value.push_str(part);
         offsets.push([range.start, range.end]);
         for span in &text.spans[lo..hi] {
-            for r in &span.rects {
+            for (i, r) in span.rects.iter().enumerate() {
                 if paged && !crate::text::page_owns(b, r) {
                     continue;
                 }
@@ -688,6 +690,7 @@ fn selection(
                     if rects.len() >= 8192 {
                         return Err(Error::Exhausted);
                     }
+                    needs_overlay |= map.needs_text_groups(span.fragment(i).node);
                     rects.push(fl_tree::Rect {
                         x,
                         y,
@@ -698,7 +701,22 @@ fn selection(
             }
         }
     }
-    Ok(json!({"text":value,"ruby":ruby,"backward":backward,"ranges":offsets,"rects":rects}))
+    let mut result =
+        json!({"text":value,"ruby":ruby,"backward":backward,"ranges":offsets,"rects":rects});
+    // rects 保留定位语义。只为当前可见范围附加路径，不把跨章选区的屏外部分写入回复。
+    if needs_overlay {
+        use crate::overlay::{layer_commands, Scope};
+        let scope = if paged { Scope::Page } else { Scope::Window };
+        result["overlay"] = json!(layer_commands(
+            map,
+            text,
+            ranges,
+            b,
+            scope,
+            [241, 177, 37, 92]
+        )?);
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -762,6 +780,7 @@ impl Endpoint {
             Value::Null
         } else {
             selection(
+                &snap.layout.hit_map,
                 text,
                 &ranges,
                 viewport,

@@ -237,6 +237,8 @@ impl<'a> LayoutContext<'a> {
     ) {
         self.display_items.mirror_y_from(paint_start, sum);
         for (node, lens) in before {
+            // 按实际镜像记录行进方向。后续 CSS 变换若再次翻转 y 轴，两次翻转相消。
+            self.caret_mirrors.entry(*node).or_default()[1] = true;
             if let Some(tc) = self.text_clusters.get_mut(node) {
                 for (rects, &keep) in tc.rects.iter_mut().zip(lens.iter()) {
                     for r in rects.iter_mut().skip(keep) {

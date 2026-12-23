@@ -232,6 +232,12 @@ enum Request {
         x: f64,
         y: f64,
     },
+    Caret {
+        version: Version,
+        page: Option<usize>,
+        x: f64,
+        y: f64,
+    },
     Hit {
         version: Version,
         x: f64,
@@ -426,6 +432,29 @@ impl Endpoint {
                 } else {
                     self.session.reflow_with(version, view, Self::frame)
                 }
+            }
+            Request::Caret {
+                version,
+                page,
+                x,
+                y,
+            } => {
+                let pos = match page {
+                    None => self.session.caret_at(version, x, y)?,
+                    Some(n) => self
+                        .session
+                        .current(version)?
+                        .pages
+                        .as_ref()
+                        .ok_or(Error::InvalidRequest)?
+                        .caret_at(n, x, y)?,
+                };
+                let caret =
+                    pos.map(|p| json!({"path":p.path,"node_index":p.node_index,"offset":p.offset}));
+                Ok(Reply {
+                    metadata: json!({"document":version.document,"revision":version.revision,"page":page,"caret":caret}),
+                    png: Vec::new(),
+                })
             }
             Request::Scroll {
                 version,
