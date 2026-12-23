@@ -938,6 +938,7 @@ function installWebApis(api) {
   // 虚拟时钟里「下一帧」是最早到期的 rAF 回调（dom_shim.js 的 invokeTimer 在触发 rAF 回调前调用
   // runScrollSteps）；没有待触发的 rAF 时，由 16 ms 后的一次帧任务派发（与 rAF 的帧间隔一致）。
   // 派发前先取出整张列表：监听器里再滚动，事件留到再下一帧。
+  /* HOST_STATIC_SCROLL */
   const pendingScrollTargets = list();
   let scrollFrameTimer = 0;
   const shimSetTimeout = global.setTimeout;
@@ -994,6 +995,7 @@ function installWebApis(api) {
     queueScrollEvent(documentNode);
   }
 
+  /* HOST_END_STATIC_SCROLL */
   // Blink Document::scrollingElement：标准模式为根元素；怪异模式为 body（body 自身可滚动时为 null）。
   function scrollingElementOf(doc) {
     if (doc !== documentNode) return doc.documentElement;
@@ -1036,6 +1038,7 @@ function installWebApis(api) {
     const n = +v;
     return numberIsFinite(n) ? n : 0;
   }
+  /* HOST_STATIC_SCROLL */
   function scrollArgs(x, y, nargs) {
     // 一个参数时按 ScrollToOptions 字典转换（undefined / null 是空字典），两个参数时是坐标对。
     if (nargs === 0 || (nargs === 1 && (x === undefined || x === null))) {
@@ -1069,6 +1072,7 @@ function installWebApis(api) {
     thisId(this);
   });
 
+  /* HOST_END_STATIC_SCROLL */
   // 视口：尺寸取布局提供者的视口，滚动位置取引擎夹取后的视口滚动（window.scrollX / scrollY）。
   defineAccessor(global, 'innerWidth', () => viewport()[0], undefined);
   defineAccessor(global, 'innerHeight', () => viewport()[1], undefined);
@@ -1086,6 +1090,7 @@ function installWebApis(api) {
   // 设备像素比取宿主给出的渲染设备像素比（Chromium：deviceScaleFactor × 页面缩放，参考端不缩放）。
   defineGlobal('devicePixelRatio', devicePixelRatio);
   /* HOST_VIEWPORT */
+  /* HOST_STATIC_SCROLL */
   function windowScrollTo(x, y) {
     const a = scrollArgs(x, y, arguments.length);
     if (a.left === undefined && a.top === undefined) return;
@@ -1103,6 +1108,7 @@ function installWebApis(api) {
       a.top === undefined ? undefined : vs.scroll[1] + a.top,
     );
   });
+  /* HOST_END_STATIC_SCROLL */
   defineGlobal('screen', {
     get width() { return viewport()[0]; },
     get height() { return viewport()[1]; },

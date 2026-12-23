@@ -593,6 +593,14 @@ impl Endpoint {
                     _ => target[1] += r.y,
                 }
             }
+            // 旧阅读器按整数 CSS 像素计算负向最左端。只处理进度跳转的视口边界，
+            // 精确锚点、内部滚动口、普通滚动和中途停靠都保留亚像素位置。
+            if effective_writing_mode(s) == "vertical-rl"
+                && target[0] != s.layout.script_geometry.viewport_scroll[0]
+            {
+                let [min, max] = s.layout.script_geometry.viewport_scroll_range[0];
+                target[0] = target[0].max(min.ceil().min(max));
+            }
         }
         self.session.scroll_with(version, target, |next| {
             let point = unit.map(|i| index.point(next, i)).transpose()?;

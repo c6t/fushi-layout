@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8">
+<style>
+@font-face {font-family:A;src:url(a.woff)}
+html {scroll-padding:24px 0;scrollbar-width:none}
+body {margin:0;font:10px/20px A}
+#box {width:120px;height:100px;border:2px solid;overflow:auto;scrollbar-width:none;
+  scroll-padding:10% 6px;scroll-padding-inline-start:calc(4px + 5%);writing-mode:MODE;direction:DIR}
+#content {position:relative;width:540px;height:470px}
+#mark {position:absolute;left:274px;top:224px;width:44px;height:24px;background:red;
+  scroll-margin:2px 4px;scroll-margin-block-start:6px}
+#log {position:fixed;left:0;top:0;z-index:2}
+</style>
+<body><div id="log">-</div><div style="height:320px"></div>
+<div id="box"><div id="content"><div id="mark"></div></div></div>
+<div style="height:400px"></div>
+<script>
+const box=document.getElementById('box'),mark=document.getElementById('mark');
+const result=mark.scrollIntoView(OPTIONS);
+const r=mark.getBoundingClientRect();
+document.getElementById('log').textContent=[box.scrollLeft,box.scrollTop,scrollX,scrollY,r.x,r.y,r.width,r.height].join('|');
+</script>

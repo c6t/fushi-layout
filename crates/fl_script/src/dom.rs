@@ -722,8 +722,6 @@ impl ScriptDom {
         if self.check_id(root).is_err() || self.nodes[root].parent.is_some() {
             return;
         }
-        // 即使脚本仍持有节点，替换 innerHTML / textContent 也销毁其中的嵌套浏览上下文。
-        self.forget_detached_state(root);
         let mut ids = Vec::new();
         let mut stack = vec![root];
         let mut poll = Poller::new();
@@ -1265,13 +1263,7 @@ impl ScriptDom {
                         0,
                     )?;
                 }
-                let old = std::mem::take(&mut self.nodes[id].children);
-                for &c in &old {
-                    self.nodes[c].parent = None;
-                }
-                for c in old {
-                    self.release_if_unreachable(c);
-                }
+                self.drop_children(id);
                 if !value.is_empty() {
                     let tid = self.create_text(value)?;
                     self.insert_raw(id, tid, None);
@@ -1280,6 +1272,14 @@ impl ScriptDom {
             NodeKind::Document => {}
         }
         Ok(())
+    }
+
+    /// 替换全部子节点的提交阶段。保持线性代价，并使持有脚本引用的旧子树也丢弃滚动状态。
+    fn drop_children(&mut self, id: NodeId) {
+        for child in std::mem::take(&mut self.nodes[id].children) {
+            self.detach(child);
+            self.release_if_unreachable(child);
+        }
     }
 
     /// 子树若可回收（无已暴露节点、无 `<script>`），回收能腾出的 `(节点数, 字符串字节数)`；否则 `(0, 0)`。
@@ -1336,13 +1336,7 @@ impl ScriptDom {
         }) {
             return Err(DomError::DepthLimit(self.limits.max_depth));
         }
-        let old = std::mem::take(&mut self.nodes[id].children);
-        for &c in &old {
-            self.nodes[c].parent = None;
-        }
-        for c in old {
-            self.release_if_unreachable(c);
-        }
+        self.drop_children(id);
         for &c in &parsed {
             self.insert_raw(id, c, None);
         }

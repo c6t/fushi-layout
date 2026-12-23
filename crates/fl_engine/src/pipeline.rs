@@ -483,7 +483,7 @@ struct Styled {
 pub(crate) fn layout_for_script(
     document: ParsedDocument,
     base_dir: &Path,
-    frames: Option<&mut std::collections::HashMap<String, [f64; 2]>>,
+    feedback: crate::script_layout::script_scroll::Feedback<'_>,
     opts: &RenderOptions,
     axes: &Axes<'_>,
     package: Option<&crate::local_resource::ResourceRoot>,
@@ -495,10 +495,11 @@ pub(crate) fn layout_for_script(
         None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
     };
     env.pointers = pointers;
-    if let Some(frames) = frames {
+    if let Some(frames) = feedback.frames {
         env.frame_sizes = crate::script_layout::frame_sizes(&document.dom, frames);
     }
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
+    crate::script_layout::script_scroll::capture(feedback.rules, &styled.dom, &styled.styles);
     let computed = styled.styles.clone();
     let (output, _scene, _) =
         env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;

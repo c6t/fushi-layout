@@ -1909,6 +1909,28 @@ fn compact_dom_shim(config: &ScriptConfig) -> &'static str {
     source.get_or_init(|| media_query_shim(&compact_shim_js(DOM_SHIM_JS), enabled))
 }
 
+/// 无布局提供者时保留原有的近似几何与轻量滚动入口，保持其可观察的 GC 时机与内存配额。
+/// 有布局的会话只装入完整的滚动入口，不同时保留两组函数与计时器。
+fn scroll_api_shim(source: &str) -> String {
+    let mut rest = source;
+    let mut out = String::with_capacity(source.len());
+    let mut installed = false;
+    while let Some((before, tail)) = rest.split_once("/* HOST_STATIC_SCROLL */") {
+        let (_, after) = tail
+            .split_once("/* HOST_END_STATIC_SCROLL */")
+            .expect("滚动入口边界成对");
+        out.push_str(before);
+        if !installed {
+            out.push_str(include_str!("scroll_api.js"));
+            out.push_str(include_str!("reveal_shim.js"));
+            installed = true;
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn compact_anim_shim() -> &'static str {
     static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     COMPACT.get_or_init(|| compact_shim_js(ANIM_SHIM_JS))
@@ -3744,6 +3766,14 @@ fn install_shim<'js>(
           };
         "#,
         ));
+    }
+    // 包宿主在窗口创建后、执行第一条脚本前绑定布局提供者。
+    let enable_reveal = {
+        let inner = shared.state.borrow();
+        inner.config.live_viewport || inner.config.layout_provider.is_some()
+    };
+    if enable_reveal {
+        source = std::borrow::Cow::Owned(scroll_api_shim(&source));
     }
     let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
     drop(source);

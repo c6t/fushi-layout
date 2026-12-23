@@ -94,6 +94,14 @@ pub struct LayoutSnapshot {
 /// 在会话的工作线程里同步调用，期间不经过 QuickJS 轮询点：实现应当只做有界的排版工作。
 /// 结果必须只由参数与构造时给定的环境决定（全平台逐字节一致），不得读真实时间或宿主环境。
 pub trait LayoutProvider: Send + Sync + Debug {
+    /// 解析滚动内边距中的长度百分比。提供者可在滚动口确定后求值含百分比的数学式。
+    fn scroll_length(&self, value: &str, basis: f64, _em: f64, _root_fs: f64) -> Option<f64> {
+        if let Some(percent) = value.strip_suffix('%') {
+            return Some(percent.parse::<f64>().ok()? * basis / 100.);
+        }
+        value.strip_suffix("px")?.parse().ok()
+    }
+
     /// 排版一份完整文档。`html` 与渲染快照同一形式（`anim::document_with_marker`）：
     /// 序列化的文档，脚本侧有仍有效果的动画时 `<head>` 末尾带 `<meta name="fushi-layout-animations">`
     /// 标记（当前虚拟时间与各动画的当前时间）。实现须在样式重算时把这些动画效果算进计算样式
@@ -108,6 +116,15 @@ pub trait LayoutProvider: Send + Sync + Debug {
         _frames: &mut HashMap<String, [f64; 2]>,
     ) -> Result<LayoutSnapshot, String> {
         self.layout(html)
+    }
+
+    /// 与子窗口尺寸、元素几何一起交付同一代滚动上下文。仅有几何的外部实现可以保留默认方法。
+    fn layout_with_scroll(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<(LayoutSnapshot, Option<crate::scroll_view::Context>), String> {
+        self.layout_with_frames(html, frames).map(|s| (s, None))
     }
 
     /// 保持同一资源权限和环境，按嵌入视口重建样式及媒体查询提供者。
@@ -187,6 +204,7 @@ pub(crate) struct LayoutCache {
     html: Option<String>,
     snapshot: Option<LayoutSnapshot>,
     pub(crate) frames: HashMap<String, [f64; 2]>,
+    pub(crate) scroll: Option<crate::scroll_view::Context>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
     /// 当前任务的标识（工作线程每处理一个宿主请求加一的单调序号）与本任务里已排版的次数。
@@ -196,6 +214,11 @@ pub(crate) struct LayoutCache {
 }
 
 impl LayoutCache {
+    pub(crate) fn current_at(&self, epoch: u64, animations: &str) -> Option<&LayoutSnapshot> {
+        self.current()
+            .filter(|_| self.epoch == Some(epoch) && self.animations == animations)
+    }
+
     /// 确保缓存是 `epoch` 代、动画状态为 `animations` 的布局：两者都没变直接复用；变了先序列化
     /// （带动画标记，与渲染快照同一形式），快照与上次相同也复用，否则同步调用提供者重排
     /// （受每任务 `max_layouts` 次的上限约束）。
@@ -233,8 +256,10 @@ impl LayoutCache {
         self.epoch = Some(epoch);
         animations.clone_into(&mut self.animations);
         self.frames.clear();
-        match provider.layout_with_frames(&html, &mut self.frames) {
-            Ok(snapshot) => {
+        self.scroll = None;
+        match provider.layout_with_scroll(&html, &mut self.frames) {
+            Ok((snapshot, scroll)) => {
+                self.scroll = scroll;
                 self.snapshot = Some(snapshot);
                 self.last_error = None;
             }
@@ -299,6 +324,8 @@ pub(crate) struct GeometryReply {
     pub scroll_offset: [f64; 2],
     /// 滚动位置的取值区间（见 [`ElementLayout::scroll_range`]）。
     pub scroll_range: [[f64; 2]; 2],
+    /// 当前滚动口的 scroll-behavior 计算值是否为 smooth。
+    pub smooth: bool,
     /// 是否由引擎排版得出（`false` 为无提供者时的近似）。
     pub exact: bool,
 }
@@ -336,6 +363,7 @@ pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply
         scroll_offset: dom.scroll_offset(id),
         // 近似几何的内容恰好填满盒子，没有可滚动的溢出。
         scroll_range: [[0.0; 2]; 2],
+        smooth: style.get("scroll-behavior").is_some_and(|v| v == "smooth"),
         exact: false,
     }
 }
@@ -379,6 +407,10 @@ pub(crate) fn geometry_from_snapshot(
             overflow,
             scroll_offset: e.scroll_offset,
             scroll_range: e.scroll_range,
+            smooth: e
+                .style
+                .get("scroll-behavior")
+                .is_some_and(|v| v == "smooth"),
             exact: true,
         },
         _ => GeometryReply {
@@ -395,6 +427,8 @@ pub(crate) fn geometry_from_snapshot(
 /// 交给垫片的视口滚动状态（JSON）：`window.scrollX` / `scrollY` 与 `window.scrollTo` 的夹取区间。
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct ViewportScrollReply {
+    /// 视口取根元素的 scroll-behavior。body 的该属性不传播。
+    pub smooth: bool,
     /// 当前滚动位置：有引擎时取引擎夹取后的值，否则取记录值。
     pub scroll: [f64; 2],
     /// 取值区间（无提供者时使用宿主最近同步的范围，默认全为 0）。
@@ -409,10 +443,16 @@ pub(crate) fn viewport_scroll_reply(
 ) -> ViewportScrollReply {
     match snapshot {
         Some(s) => ViewportScrollReply {
+            smooth: s
+                .elements
+                .get("")
+                .and_then(|e| e.style.get("scroll-behavior"))
+                .is_some_and(|v| v == "smooth"),
             scroll: s.viewport_scroll,
             range: s.viewport_scroll_range,
         },
         None => ViewportScrollReply {
+            smooth: false,
             scroll: dom.viewport_scroll(),
             range: fallback_range,
         },

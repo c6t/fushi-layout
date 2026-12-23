@@ -39,6 +39,9 @@ pub(crate) const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
 /// 记住最近这么多份文档的布局（布局是 HTML 的纯函数；交互步骤每步都从头重放脚本，
 /// 前面步骤的中间状态会反复出现）。
 const MEMO_ENTRIES: usize = 32;
+#[path = "script_scroll.rs"]
+pub(crate) mod script_scroll;
+use script_scroll::{Feedback, Measured};
 
 /// 以给定矩阵参数排版的布局提供者（矩阵轴与渲染相同，见 [`EngineLayout::with_axes`]）。
 #[derive(Debug, Clone)]
@@ -58,7 +61,7 @@ pub struct EngineLayout {
     srcdoc: bool,
     default_lang: Option<String>,
     host_matrix_css: Option<String>,
-    memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
+    memo: Arc<Mutex<Vec<(String, Measured)>>>,
 }
 
 impl EngineLayout {
@@ -135,7 +138,19 @@ impl EngineLayout {
         &self,
         html: &str,
         frames: Option<&mut HashMap<String, [f64; 2]>>,
-    ) -> Result<LayoutSnapshot, String> {
+    ) -> Result<Measured, String> {
+        let mut rules = BTreeMap::new();
+        let snapshot = self.snapshot_with(
+            html,
+            Feedback {
+                frames,
+                rules: &mut rules,
+            },
+        )?;
+        Ok(script_scroll::resolve(snapshot, rules))
+    }
+
+    fn snapshot_with(&self, html: &str, feedback: Feedback<'_>) -> Result<LayoutSnapshot, String> {
         if self.package.is_some() && html.len() > 4 * 1024 * 1024 {
             return Err("同步排版文档超限".into());
         }
@@ -163,7 +178,7 @@ impl EngineLayout {
             layout_for_script(
                 document,
                 &self.base_dir,
-                frames,
+                feedback,
                 &self.opts,
                 &axes,
                 self.package.as_ref(),
@@ -192,11 +207,15 @@ impl EngineLayout {
     }
 }
 
-impl LayoutProvider for EngineLayout {
-    fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
+impl EngineLayout {
+    fn measured(
+        &self,
+        html: &str,
+        frames: Option<&mut HashMap<String, [f64; 2]>>,
+    ) -> Result<Measured, String> {
         if self.package.is_some() {
             // 宿主会话只保留脚本桥的最近一次快照，避免积累 32 份动态页面。
-            return self.compute(html, None);
+            return self.compute(html, frames);
         }
         if let Ok(memo) = self.memo.lock() {
             if let Some((_, hit)) = memo.iter().find(|(k, _)| k == html) {
@@ -212,17 +231,27 @@ impl LayoutProvider for EngineLayout {
         }
         Ok(snapshot)
     }
+}
 
+impl LayoutProvider for EngineLayout {
+    fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
+        self.measured(html, None).map(|(s, _)| s)
+    }
     fn layout_with_frames(
         &self,
         html: &str,
         frames: &mut HashMap<String, [f64; 2]>,
     ) -> Result<LayoutSnapshot, String> {
-        if self.package.is_some() {
-            self.compute(html, Some(frames))
-        } else {
-            self.layout(html)
-        }
+        self.measured(html, Some(frames)).map(|(s, _)| s)
+    }
+
+    fn layout_with_scroll(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<(LayoutSnapshot, Option<fl_script::scroll_view::Context>), String> {
+        self.measured(html, Some(frames))
+            .map(|(s, context)| (s, Some(context)))
     }
 
     fn resized(&self, [width, height]: [f64; 2]) -> Option<Arc<dyn LayoutProvider>> {
@@ -878,6 +907,7 @@ fn resolved_style(
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());
     put("overflow-y", oy.to_owned());
+    crate::style::scroll_style::write_cssom(s, &mut put);
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
     const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
     let border_colors = s.border_flat_colors();

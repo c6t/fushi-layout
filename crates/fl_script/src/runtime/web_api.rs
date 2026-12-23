@@ -126,7 +126,7 @@ fn owner_size(sh: &Shared) -> Option<[f64; 2]> {
         |_, _| (),
     );
     let cache = parent.layout_cache.borrow();
-    cache.current()?;
+    cache.current_at(u64::MAX, &animations)?;
     Some(cache.frames.get(&path).copied().unwrap_or_default())
 }
 
@@ -196,6 +196,90 @@ fn with_layout<R>(
     f(cache.current(), &inner.dom)
 }
 
+#[derive(serde::Serialize)]
+struct ScrollStep {
+    handle: Option<crate::dom::NodeHandle>,
+    from: [f64; 2],
+    to: [f64; 2],
+    smooth: bool,
+}
+
+#[path = "scroll_fallback.rs"]
+mod scroll_fallback;
+
+fn scroll_steps(
+    s: &LayoutSnapshot,
+    scroll: Option<&crate::scroll_view::Context>,
+    dom: &ScriptDom,
+    id: NodeId,
+    provider: &dyn crate::LayoutProvider,
+    options: crate::scroll_view::Options,
+) -> Option<Vec<ScrollStep>> {
+    let path = crate::layout_bridge::element_path(dom, id)?;
+    let target = s.elements.get(&path).filter(|t| t.has_box)?;
+    let plan = if let Some(context) = scroll {
+        context.script_plan(&path, target, options)
+    } else {
+        let body = dom
+            .body()
+            .and_then(|b| crate::layout_bridge::element_path(dom, b));
+        scroll_fallback::for_script(s, provider, &path, body.as_deref(), options)?
+    };
+    let smooth = |key: &str| {
+        s.elements
+            .get(key)?
+            .style
+            .get("scroll-behavior")
+            .map(|v| v == "smooth")
+    };
+    let mut steps = Vec::new();
+    let mut node = id;
+    let mut ancestor = path.as_str();
+    for (key, to) in plan.elements {
+        // 只从原始目标沿真实祖先链解析。页面不能传入一组任意句柄作为操作对象。
+        while ancestor != key {
+            if ancestor.is_empty() {
+                return None;
+            }
+            ancestor = ancestor.rsplit_once('/').map_or("", |p| p.0);
+            node = dom.node(node)?.parent?;
+        }
+        steps.push(ScrollStep {
+            handle: Some(dom.handle_of(node)),
+            from: s.elements.get(&key)?.scroll_offset,
+            to,
+            smooth: smooth(&key).unwrap_or(false),
+        });
+    }
+    if let Some(to) = plan.viewport {
+        steps.push(ScrollStep {
+            handle: None,
+            from: s.viewport_scroll,
+            to,
+            smooth: smooth("").unwrap_or(false),
+        });
+    }
+    Some(steps)
+}
+
+fn scroll_options<'js>(
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+) -> JsResult<crate::scroll_view::Options> {
+    use crate::scroll_view::{Align, Options};
+    let align = |s: &str| match s {
+        "start" => Align::Start,
+        "end" => Align::End,
+        "center" => Align::Center,
+        _ => Align::Nearest,
+    };
+    Ok(Options {
+        block: align(&arg_str(ctx, args, 3)?),
+        inline: align(&arg_str(ctx, args, 4)?),
+        nearest_only: arg_str(ctx, args, 5)? == "nearest",
+    })
+}
+
 /// `layoutGeometryJson(handle, epoch, animations)`：元素的完整几何（border box、片段、边框、滚动尺寸、
 /// 视口、`position` / `display`），供 `getBoundingClientRect` / `offset*` / `client*` / `scroll*`。
 fn native_layout_geometry_json<'js>(
@@ -207,6 +291,25 @@ fn native_layout_geometry_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let animations = arg_animations(args, 2);
+    // 带 CSSOM 对齐参数时，在同一份同步几何和同一任务预算内计算整条滚动链。
+    // 若预算用尽留下的是上一代布局，拒绝把旧节点位置写入新树。
+    if args.len() == 6 {
+        let options = scroll_options(ctx, args)?;
+        let steps = with_node(ctx, sh, h, |inner, id| {
+            with_layout(inner, &sh.guard, cache, (epoch, &animations), |_, _| ());
+            let cached = cache.borrow();
+            let snapshot = cached.current_at(epoch, &animations)?;
+            scroll_steps(
+                snapshot,
+                cached.scroll.as_ref(),
+                &inner.dom,
+                id,
+                inner.config.layout_provider.as_deref()?,
+                options,
+            )
+        })?;
+        return json_value(ctx, &steps.unwrap_or_default(), "[]");
+    }
     let reply = with_node(ctx, sh, h, |inner, id| {
         with_layout(
             inner,
@@ -219,6 +322,10 @@ fn native_layout_geometry_json<'js>(
             },
         )
     })?;
+    // 只读几何允许沿用最近一次结果，但写位置前需要本代布局。
+    if args.len() == 4 && cache.borrow().current_at(epoch, &animations).is_none() {
+        return js_string(ctx, "null");
+    }
     json_value(ctx, &reply, "{}")
 }
 
@@ -381,12 +488,23 @@ fn native_set_scroll_offset<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
+    // 私有桥的两参数形式只标记动画的起止，不写位置。四参数形式由动画逐帧调用。
+    // DOM 摘除会连同偏移一起清除标记，阻止旧动画写回重建的滚动口。
+    if let [_, flag] = args {
+        let running = flag.as_bool() == Some(true);
+        with_node(ctx, sh, h, |inner, id| inner.dom.track_scroll(id, running))?;
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
     let x = arg_num(ctx, args, 1)?;
     let y = arg_num(ctx, args, 2)?;
-    with_node(ctx, sh, h, |inner, id| {
-        inner.dom.set_scroll_offset(id, [x, y])
+    let ok = with_node(ctx, sh, h, |inner, id| {
+        if args.len() == 4 {
+            return inner.dom.step_scroll(id, [x, y]);
+        }
+        inner.dom.set_scroll_offset(id, [x, y]);
+        true
     })?;
-    Ok(Value::new_undefined(ctx.clone()))
+    Ok(Value::new_bool(ctx.clone(), ok))
 }
 
 /// `viewportScrollJson(epoch, animations)`：视口滚动状态 `{scroll: [x, y], range: [[x_min, x_max], [y_min, y_max]]}`
@@ -409,6 +527,12 @@ fn native_viewport_scroll_json<'js>(
             |snapshot, dom| viewport_scroll_reply(snapshot, dom, range),
         )
     })?;
+    if args.len() == 3
+        && cache.borrow().current_at(epoch, &animations).is_none()
+        && sh.state.borrow().config.layout_provider.is_some()
+    {
+        return js_string(ctx, "null");
+    }
     json_value(ctx, &reply, "{\"scroll\":[0,0],\"range\":[[0,0],[0,0]]}")
 }
 

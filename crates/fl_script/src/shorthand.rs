@@ -24,7 +24,19 @@ const BORDER_STYLES: [&str; 10] = [
 const CURRENT_COLOR: &str = "currentcolor";
 
 /// 本模块能序列化的简写名（Blink `shorthands` 里词典脚本常读的那些）。
-const SHORTHANDS: [&str; 23] = [
+const SCROLL_AXES: [&str; 4] = [
+    "scroll-padding-block",
+    "scroll-padding-inline",
+    "scroll-margin-block",
+    "scroll-margin-inline",
+];
+const SHORTHANDS: [&str; 29] = [
+    "scroll-margin",
+    "scroll-padding",
+    SCROLL_AXES[0],
+    SCROLL_AXES[1],
+    SCROLL_AXES[2],
+    SCROLL_AXES[3],
     "margin",
     "padding",
     "inset",
@@ -85,7 +97,13 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
         return;
     }
     let expanded = match name {
-        "margin" | "padding" => expand_quad(value, |i| format!("{name}-{}", SIDES[i]), length),
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" => {
+            expand_quad(value, |i| format!("{name}-{}", SIDES[i]), length)
+        }
+        key if SCROLL_AXES.contains(&key) => {
+            expand_pair(value, &format!("{key}-start"), &format!("{key}-end"))
+                .map(|pairs| pairs.into_iter().map(|(k, v)| (k, length(&v))).collect())
+        }
         "inset" => expand_quad(value, |i| SIDES[i].to_owned(), length),
         "border-width" => expand_quad(
             value,
@@ -138,6 +156,8 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
 
 /// 补齐简写涉及的长属性的初始值（已有值的不动）。边框样式为 `none` / `hidden` 时宽度计算为 0。
 pub fn add_initial_longhands(map: &mut BTreeMap<String, String>) {
+    map.entry("scroll-behavior".into())
+        .or_insert_with(|| "auto".into());
     for short in SHORTHANDS {
         let Some(longs) = longhands_of(short) else {
             continue;
@@ -195,11 +215,22 @@ pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
                 get(&format!("border-{s}-color"))?
             ))
         };
-        if let Some(v) = quad(&|i| format!("margin-{}", SIDES[i])) {
-            out.push(("margin", v));
+        for key in ["margin", "padding", "scroll-margin", "scroll-padding"] {
+            if let Some(v) = quad(&|i| format!("{key}-{}", SIDES[i])) {
+                out.push((key, v));
+            }
         }
-        if let Some(v) = quad(&|i| format!("padding-{}", SIDES[i])) {
-            out.push(("padding", v));
+        for key in SCROLL_AXES {
+            if let (Some(a), Some(b)) = (get(&format!("{key}-start")), get(&format!("{key}-end"))) {
+                out.push((
+                    key,
+                    if a == b {
+                        a.to_owned()
+                    } else {
+                        format!("{a} {b}")
+                    },
+                ));
+            }
         }
         if let Some(v) = quad(&|i| SIDES[i].to_owned()) {
             out.push(("inset", v));
@@ -472,7 +503,10 @@ fn longhands_of(name: &str) -> Option<Vec<String>> {
     let sides =
         |f: &dyn Fn(&str) -> String| -> Vec<String> { SIDES.iter().map(|s| f(s)).collect() };
     Some(match name {
-        "margin" | "padding" => sides(&|s| format!("{name}-{s}")),
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" => {
+            sides(&|s| format!("{name}-{s}"))
+        }
+        key if SCROLL_AXES.contains(&key) => vec![format!("{key}-start"), format!("{key}-end")],
         "inset" => sides(&|s| s.to_owned()),
         "border-width" => sides(&|s| format!("border-{s}-width")),
         "border-style" => sides(&|s| format!("border-{s}-style")),
@@ -539,7 +573,14 @@ fn longhands_of(name: &str) -> Option<Vec<String>> {
 
 /// 长属性的初始计算值（`font-family` 由引擎给出，这里不猜）。
 fn initial_value(name: &str) -> Option<&'static str> {
-    if name.starts_with("margin-") || name.starts_with("padding-") || name.ends_with("-radius") {
+    if name.starts_with("scroll-padding-") || name == "scroll-behavior" {
+        return Some("auto");
+    }
+    if name.starts_with("scroll-margin-")
+        || name.starts_with("margin-")
+        || name.starts_with("padding-")
+        || name.ends_with("-radius")
+    {
         return Some("0px");
     }
     if SIDES.contains(&name) {
@@ -1439,7 +1480,12 @@ fn normalize_longhand(name: &str, value: &str) -> String {
             .collect();
         return layers.join(", ");
     }
-    if name.starts_with("margin-") || name.starts_with("padding-") || name.ends_with("-radius") {
+    if name.starts_with("scroll-margin-")
+        || name.starts_with("scroll-padding-")
+        || name.starts_with("margin-")
+        || name.starts_with("padding-")
+        || name.ends_with("-radius")
+    {
         return length(value);
     }
     if name == "background-image" || name == "list-style-image" || name == "border-image-source" {

@@ -173,6 +173,24 @@ impl ScriptDom {
         }
     }
 
+    /// 平滑滚动沿用滚动口的偏移记录，即使起点为零也保留到动画结束。
+    /// 节点只要摘下过，该滚动口记录就会被销毁，旧动画下一帧不能恢复已失效的位置。
+    pub(crate) fn track_scroll(&mut self, id: NodeId, running: bool) {
+        if running {
+            self.scroll_offsets.entry(id).or_default();
+        } else if self.scroll_offset(id) == [0.; 2] {
+            self.scroll_offsets.remove(&id);
+        }
+    }
+
+    pub(crate) fn step_scroll(&mut self, id: NodeId, offset: [f64; 2]) -> bool {
+        let Some(current) = self.scroll_offsets.get_mut(&id) else {
+            return false;
+        };
+        *current = offset.map(|v| if v.is_finite() { v } else { 0. });
+        true
+    }
+
     /// 视口当前的滚动位置（没有记录时为 0）。
     pub fn viewport_scroll(&self) -> [f64; 2] {
         self.scroll_offsets
@@ -224,7 +242,7 @@ impl ScriptDom {
     /// 序列化时在元素开始标签里追加的滚动偏移属性（只给连入主文档、偏移非零的元素）。
     pub(crate) fn scroll_offset_attr(&self, id: NodeId) -> Option<String> {
         let [x, y] = self.scroll_offsets.get(&id).copied()?;
-        if !self.is_connected(id) {
+        if [x, y] == [0.; 2] || !self.is_connected(id) {
             return None;
         }
         Some(format!("{} {}", css_number(x), css_number(y)))

@@ -926,3 +926,35 @@ fn device_pixel_ratio_comes_from_the_host() {
         assert_eq!(read(bad), "1,number");
     }
 }
+
+#[test]
+fn scroll_writes_cannot_reuse_a_previous_layout_after_the_sync_limit() {
+    let config = ScriptConfig {
+        max_sync_layouts: 1,
+        ..Default::default()
+    };
+    let (mut s, calls) = layout_session_with(GEOMETRY_DOC, config);
+    eval(
+        &mut s,
+        r#"
+        var box=document.getElementById('bar'), item=document.getElementById('s');
+        box.getBoundingClientRect();
+        box.setAttribute('data-wide','1');
+        item.scrollIntoView();
+        window.scrollTo(0,75);
+        box.scrollTop=20;
+        'finished'
+    "#,
+    );
+    let html = s.serialize_html().unwrap();
+    assert!(!html.contains(viewport_attr()), "{html}");
+    assert!(!html.contains(scroll_attr()), "{html}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 下一次宿主调用重新获得布局预算，外部几何提供者仍可按旧接口实现。
+    eval(&mut s, "item.scrollIntoView();'ok'");
+    assert!(s
+        .serialize_html()
+        .unwrap()
+        .contains(&format!("{}=\"0 52\"", viewport_attr())));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

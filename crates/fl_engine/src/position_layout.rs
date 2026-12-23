@@ -90,14 +90,7 @@ impl LayoutContext<'_> {
 
     /// Blink `ComputeIsFixedContainer`：根元素上的 filter / backdrop-filter 不建立包含块。
     fn is_fixed_container(&self, id: NodeId, style: &ComputedStyle) -> bool {
-        if self.dom.document_element() == Some(id) {
-            let mut s = style.clone();
-            s.overflow_ext.filter = false;
-            s.overflow_ext.backdrop_filter = false;
-            s.color_filters.clear();
-            return s.contains_fixed();
-        }
-        style.contains_fixed()
+        style.contains_fixed_at(self.dom.document_element() == Some(id))
     }
 
     fn content_box(&self, id: NodeId) -> Rect {

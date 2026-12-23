@@ -51,6 +51,7 @@ pub mod pixel_snap;
 mod rotated_surface;
 pub mod ruby;
 pub mod script_layout;
+pub mod scroll_context;
 pub mod style;
 pub mod subframe;
 pub mod text;
