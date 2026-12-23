@@ -1,11 +1,11 @@
 //! 词典脚本的同步布局提供者：实现 [`fl_script::LayoutProvider`]，让脚本读到的几何与计算样式
 //! 来自本引擎的真实排版（CSSOM View 的「读几何前先同步布局」）。
 //!
-//! 每次布局：按渲染同一套矩阵参数（视口、字号、注入方式）排一遍版，取 `fl-tree/2` 转储里的
+//! 每次布局：按渲染同一套矩阵参数（视口、字号、注入方式）排一遍版，直接取原生片段里的
 //! border box、引擎的脚本几何补充（行内盒逐行片段、夹取后的滚动偏移，[`ScriptGeometry`]）；
 //! 边框宽度与 `getComputedStyle` 的已解析长属性直接取排版时那次层叠的计算样式（简写由
-//! `fl_script::shorthand` 从长属性拼出），不另外层叠。结果按元素路径（`fl_tree::BoxNode::path`
-//! 口径）交给 `fl_script`，与脚本 DOM 的节点一一对应。
+//! `fl_script::shorthand` 从长属性拼出），不另外层叠。结果按源 DOM 的元素路径
+//! 交给 `fl_script`，与脚本 DOM 的节点一一对应。
 //!
 //! 计算样式与 [`ScriptGeometry`] 都以排版所用、已做矩阵注入的同一棵 DOM 为准，所以几何的键
 //! （源 DOM 节点）可以直接按元素路径查到。
@@ -17,11 +17,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use fl_script::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
-use fl_tree::BoxNode;
 
 use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::export::ScriptGeometry;
-use crate::fragments::Rect;
+use crate::fragments::{FragmentTree, Rect};
 use crate::glyph_metrics::{self, GlyphMetricsBackend};
 use crate::pipeline::{layout_for_script, Axes};
 use crate::style::{
@@ -128,7 +127,7 @@ impl EngineLayout {
             theme: &self.theme,
             scale: self.scale,
         };
-        let (output, styled_dom, styles) = glyph_metrics::with_backend(self.glyph_metrics, || {
+        glyph_metrics::with_backend(self.glyph_metrics, || {
             layout_for_script(
                 document,
                 &self.base_dir,
@@ -137,25 +136,6 @@ impl EngineLayout {
                 self.package.as_ref(),
                 self.pointers,
             )
-        })?;
-        let paths = element_paths(&styled_dom);
-        let mut elements = HashMap::new();
-        collect(
-            &output.layout_dump.root,
-            &Inputs {
-                paths: &paths,
-                styles: &styles,
-                dom: &styled_dom,
-                geometry: &output.script_geometry,
-            },
-            (true, false),
-            &mut elements,
-        );
-        Ok(LayoutSnapshot {
-            viewport: [self.opts.viewport_width, self.opts.viewport_height],
-            elements,
-            viewport_scroll: output.script_geometry.viewport_scroll,
-            viewport_scroll_range: output.script_geometry.viewport_scroll_range,
         })
     }
 }
@@ -234,7 +214,7 @@ fn client_rect_f32(r: &LayoutRect) -> LayoutRect {
     }
 }
 
-fn rect(r: &fl_tree::Rect) -> LayoutRect {
+fn rect(r: &Rect) -> LayoutRect {
     LayoutRect {
         x: r.x,
         y: r.y,
@@ -243,61 +223,53 @@ fn rect(r: &fl_tree::Rect) -> LayoutRect {
     }
 }
 
-/// 一个盒子及其后代（未被裁剪的部分）覆盖到的最右 / 最下边（可滚动溢出的来源）。
-fn overflow_extent(
-    node: &BoxNode,
-    paths: &HashMap<String, NodeId>,
-    styles: &BTreeMap<NodeId, ComputedStyle>,
-) -> (f64, f64) {
-    let r = &node.rect;
-    let mut right = r.x + r.width;
-    let mut bottom = r.y + r.height;
-    let clips = paths
-        .get(&node.path)
-        .and_then(|id| styles.get(id))
-        .is_some_and(|s| s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible);
-    if !clips {
-        let (cr, cb) = content_extent(node, paths, styles);
-        right = right.max(cr);
-        bottom = bottom.max(cb);
-    }
-    (right, bottom)
-}
-
-/// 子盒子与直接文本的覆盖范围（不含自身边框盒）。
-fn content_extent(
-    node: &BoxNode,
-    paths: &HashMap<String, NodeId>,
-    styles: &BTreeMap<NodeId, ComputedStyle>,
-) -> (f64, f64) {
-    let mut right = f64::NEG_INFINITY;
-    let mut bottom = f64::NEG_INFINITY;
-    for run in &node.texts {
-        for cluster in &run.clusters {
-            for r in &cluster.rects {
-                right = right.max(r.x + r.width);
-                bottom = bottom.max(r.y + r.height);
-            }
-        }
-    }
-    for child in &node.children {
-        // 没有盒子的后代（display: none）转储为零矩形，不计入溢出。
-        if child.rect.width == 0.0 && child.rect.height == 0.0 && child.children.is_empty() {
-            continue;
-        }
-        let (cr, cb) = overflow_extent(child, paths, styles);
-        right = right.max(cr);
-        bottom = bottom.max(cb);
-    }
-    (right, bottom)
-}
-
-/// [`collect`] 的只读输入。
 struct Inputs<'a> {
-    paths: &'a HashMap<String, NodeId>,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
-    dom: &'a DomTree,
+    tree: &'a FragmentTree<'a>,
     geometry: &'a ScriptGeometry,
+    boxes: &'a crate::layout::UsedBoxes,
+}
+
+pub(crate) fn snapshot(
+    native: &crate::layout::NativeLayout<'_>,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    viewport: [f64; 2],
+) -> LayoutSnapshot {
+    let mut elements = HashMap::with_capacity(styles.len());
+    let geometry = &native.script_geometry;
+    let inp = Inputs {
+        styles,
+        tree: &native.tree,
+        geometry,
+        boxes: &native.boxes,
+    };
+    collect(
+        native.tree.root,
+        String::new(),
+        &inp,
+        (true, false),
+        &mut elements,
+    );
+    LayoutSnapshot {
+        viewport,
+        elements,
+        viewport_scroll: geometry.viewport_scroll,
+        viewport_scroll_range: geometry.viewport_scroll_range,
+    }
+}
+
+/// 从源 DOM 取已解析内外边距；只有百分比实际改变计算值时才复制样式。
+fn used_style<'a>(inp: &'a Inputs<'_>, id: NodeId) -> Option<std::borrow::Cow<'a, ComputedStyle>> {
+    let style = inp.styles.get(&id)?;
+    let mut used = std::borrow::Cow::Borrowed(style);
+    if let Some(&(padding, margin)) = inp.boxes.insets.get(&id) {
+        if style.padding != padding || style.margin != margin {
+            let s = used.to_mut();
+            s.padding = padding;
+            s.margin = margin;
+        }
+    }
+    Some(used)
 }
 
 /// 元素自身带视觉变换（`transform` 列表、独立变换属性或旋转表面）。
@@ -307,49 +279,51 @@ fn has_visual_transform(s: &ComputedStyle) -> bool {
         || s.transform3d().is_some_and(|t| t.has_transform())
 }
 
-/// `(ancestors_rendered, in_transform)`：祖先都生成盒子；祖先（含自身之上）有视觉变换。
+/// 每个子树只访问一次。向下传可见性和变换，向上返回未裁剪的右、下边缘。
 fn collect(
-    node: &BoxNode,
+    id: NodeId,
+    path: String,
     inp: &Inputs<'_>,
     (ancestors_rendered, ancestors_transformed): (bool, bool),
     out: &mut HashMap<String, ElementLayout>,
-) {
-    let id = inp.paths.get(&node.path).copied();
-    let style = id.and_then(|id| inp.styles.get(&id));
+) -> (f64, f64) {
+    let style = used_style(inp, id);
+    let style = style.as_deref();
     let rendered = ancestors_rendered && style.is_some_and(|s| s.display != Display::None);
     let has_box = rendered && style.is_some_and(|s| s.display != Display::Contents);
     let border = style.map_or([0.0; 4], |s| s.border_width);
-    let client_box = rect(&node.rect);
+    let client_box = inp.tree.box_rects.get(&id).map(rect).unwrap_or_default();
     // 变换子树里的元素：offset* / client* / 已解析的 width、height 取变换前的布局盒
-    // （ScriptGeometry::layout_rects）；getBoundingClientRect 仍取转储里变换后的包围盒。
+    // （ScriptGeometry::layout_rects）；getBoundingClientRect 取原生片段里变换后的包围盒。
     let transformed = ancestors_transformed || style.is_some_and(has_visual_transform);
-    let layout_box = id
+    let layout_box = inp
+        .geometry
+        .layout_rects
+        .get(&id)
         .filter(|_| transformed && has_box)
-        .and_then(|id| inp.geometry.layout_rects.get(&id))
-        .map(|r| LayoutRect {
-            x: r.x,
-            y: r.y,
-            width: r.width,
-            height: r.height,
-        });
+        .map(rect);
     let border_box = layout_box.unwrap_or(client_box);
     let padding_w = (border_box.width - border[1] - border[3]).max(0.0);
     let padding_h = (border_box.height - border[0] - border[2]).max(0.0);
-    let (cr, cb) = content_extent(node, inp.paths, inp.styles);
+    let (cr, cb) = content_extent(id, &path, inp, (rendered, transformed), out);
     let origin_x = client_box.x + border[3];
     let origin_y = client_box.y + border[0];
     // 引擎已把被滚动的后代平移 (−x, −y)：可滚动溢出按未滚动的位置算，要把偏移加回来。
-    let scroll_offset = id
-        .and_then(|id| inp.geometry.scroll_offsets.get(&id))
+    let scroll_offset = inp
+        .geometry
+        .scroll_offsets
+        .get(&id)
         .copied()
         .unwrap_or([0.0, 0.0]);
     // 滚动容器的取值区间与可滚动溢出尺寸由引擎按滚动原点算好（scroll_offset.rs）：与夹取同一口径
     // （含末端内边距、RTL / 竖排向负方向的溢出、滚动条与稳定槽）。
-    let scroll_range = id
-        .and_then(|id| inp.geometry.scroll_ranges.get(&id))
+    let scroll_range = inp
+        .geometry
+        .scroll_ranges
+        .get(&id)
         .copied()
         .filter(|_| has_box);
-    let scroll_size = match id.and_then(|id| inp.geometry.scroll_sizes.get(&id)) {
+    let scroll_size = match inp.geometry.scroll_sizes.get(&id) {
         Some(&size) if scroll_range.is_some() => size,
         _ if has_box && scroll_range.is_none() => [
             padding_w.max(cr - origin_x + scroll_offset[0]),
@@ -357,26 +331,17 @@ fn collect(
         ],
         _ => [0.0, 0.0],
     };
-    let fragments = match id.and_then(|id| inp.geometry.fragments.get(&id)) {
-        Some(parts) if has_box && parts.len() > 1 => parts
-            .iter()
-            .map(|r| {
-                client_rect_f32(&LayoutRect {
-                    x: r.x,
-                    y: r.y,
-                    width: r.width,
-                    height: r.height,
-                })
-            })
-            .collect(),
+    let fragments = match inp.geometry.fragments.get(&id) {
+        Some(parts) if has_box && parts.len() > 1 => {
+            parts.iter().map(|r| client_rect_f32(&rect(r))).collect()
+        }
         _ => Vec::new(),
     };
-    let style_map = match (style, id) {
-        (Some(s), Some(id)) => resolved_style(s, inp.dom, id, has_box.then_some(&border_box)),
-        _ => BTreeMap::new(),
-    };
+    let style_map = style
+        .map(|s| resolved_style(s, inp.tree.dom, id, has_box.then_some(&border_box)))
+        .unwrap_or_default();
     out.insert(
-        node.path.clone(),
+        path,
         ElementLayout {
             has_box,
             border_box: if has_box {
@@ -391,16 +356,74 @@ fn collect(
             style: style_map,
             scroll_offset: if has_box { scroll_offset } else { [0.0, 0.0] },
             scroll_range: scroll_range.unwrap_or_default(),
-            scrollbar: id
-                .and_then(|id| inp.geometry.scrollbars.get(&id))
+            scrollbar: inp
+                .geometry
+                .scrollbars
+                .get(&id)
                 .copied()
                 .filter(|_| has_box)
                 .unwrap_or_default(),
         },
     );
-    for child in &node.children {
-        collect(child, inp, (rendered, transformed), out);
+    if !rendered {
+        return (f64::NEG_INFINITY, f64::NEG_INFINITY);
     }
+    if !has_box {
+        return (cr, cb);
+    }
+    let right = client_box.x + client_box.width;
+    let bottom = client_box.y + client_box.height;
+    (
+        if style.is_some_and(|s| s.overflow_x != Overflow::Visible) {
+            right
+        } else {
+            right.max(cr)
+        },
+        if style.is_some_and(|s| s.overflow_y != Overflow::Visible) {
+            bottom
+        } else {
+            bottom.max(cb)
+        },
+    )
+}
+
+/// 只统计直接文本和子元素返回的溢出。矩阵标记不占路径下标。
+fn content_extent(
+    id: NodeId,
+    path: &str,
+    inp: &Inputs<'_>,
+    state: (bool, bool),
+    out: &mut HashMap<String, ElementLayout>,
+) -> (f64, f64) {
+    let dom = inp.tree.dom;
+    let (mut right, mut bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut index = 0;
+    for &child in &dom.node(id).children {
+        match &dom.node(child).kind {
+            NodeKind::Text(_) => {
+                let Some(text) = inp.tree.text_clusters.get(&child) else {
+                    continue;
+                };
+                for r in text.rects.iter().flatten() {
+                    right = right.max(r.x + r.width);
+                    bottom = bottom.max(r.y + r.height);
+                }
+            }
+            NodeKind::Element { .. } if dom.attr(child, MATRIX_LAYER_MARKER).is_none() => {
+                let next = if path.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{path}/{index}")
+                };
+                index += 1;
+                let (cr, cb) = collect(child, next, inp, state, out);
+                right = right.max(cr);
+                bottom = bottom.max(cb);
+            }
+            _ => {}
+        }
+    }
+    (right, bottom)
 }
 
 /// CSS 数值序列化（Blink `String::Number`：至多 6 位有效数字，去掉末尾的 0）。不用超越函数。

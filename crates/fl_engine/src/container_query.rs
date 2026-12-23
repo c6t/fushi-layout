@@ -22,9 +22,9 @@ use super::query_cond::{
     compare_range, function_parts, paren_inner, parse_feature, parse_ratio, parse_tokens, Cond,
     Feature, Kleene,
 };
-use super::{split_top_level_ws, ComputedStyle, Display};
+use super::{split_top_level_ws, ComputedStyle};
 use crate::css_math::{eval_length_px, LengthContext};
-use crate::dom::{DomTree, NodeId, NodeKind};
+use crate::dom::NodeId;
 
 /// `container-type`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -323,10 +323,7 @@ impl<'a> CascadeContainers<'a> {
             names: style.container.names.clone(),
             horizontal: !style.writing_mode.is_vertical(),
             font_size: style.font_size,
-            size_capable: !matches!(
-                style.display,
-                Display::None | Display::Contents | Display::Inline
-            ),
+            size_capable: style.eligible_for_size_containment(),
             custom_props: style.custom_props.clone(),
         });
         true
@@ -540,58 +537,6 @@ fn replace_units(value: &str, factor: impl Fn(&str) -> Option<f64>) -> String {
     }
     out.push_str(&value[start..]);
     out
-}
-
-/// 从排版结果量出全部尺寸容器的内容盒尺寸。转储路径与 [`crate::export`] 相同：只数元素子节点，
-/// 跳过矩阵层序标记元素。
-pub(crate) fn measure(
-    dom: &DomTree,
-    styles: &BTreeMap<NodeId, ComputedStyle>,
-    root: &fl_tree::BoxNode,
-) -> ContainerSizes {
-    let mut out = ContainerSizes::new();
-    if let Some(id) = dom.document_element() {
-        walk(dom, styles, id, root, &mut out);
-    }
-    out
-}
-
-fn walk(
-    dom: &DomTree,
-    styles: &BTreeMap<NodeId, ComputedStyle>,
-    id: NodeId,
-    node: &fl_tree::BoxNode,
-    out: &mut ContainerSizes,
-) {
-    if let Some(s) = styles.get(&id) {
-        if s.container.kind != ContainerKind::Normal && s.display != Display::None {
-            let w = node.rect.width
-                - s.border_width[1]
-                - s.border_width[3]
-                - s.padding[1]
-                - s.padding[3];
-            let h = node.rect.height
-                - s.border_width[0]
-                - s.border_width[2]
-                - s.padding[0]
-                - s.padding[2];
-            out.insert(id, (w.max(0.), h.max(0.)));
-        }
-    }
-    let mut boxes = node.children.iter();
-    for &child in &dom.node(id).children {
-        if !matches!(dom.node(child).kind, NodeKind::Element { .. })
-            || dom
-                .attr(child, crate::script_layout::MATRIX_LAYER_MARKER)
-                .is_some()
-        {
-            continue;
-        }
-        let Some(b) = boxes.next() else {
-            return;
-        };
-        walk(dom, styles, child, b, out);
-    }
 }
 
 #[cfg(test)]

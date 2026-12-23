@@ -760,8 +760,9 @@ pub(crate) fn layout_scene(
         embed,
         None,
         None,
+        &[],
     )
-    .map(|(output, scene, _)| (output, scene))
+    .map(|(output, scene, _)| (output.export(cfg), scene))
 }
 
 #[derive(Clone, Copy)]
@@ -771,10 +772,27 @@ pub(crate) struct ImageResources<'a> {
     pub pointers: crate::style::Pointers,
 }
 
+/// 只保留本轮布局使用的物理内外边距和查询尺寸。它们都不属于对照格式。
+#[derive(Default)]
+pub(crate) struct UsedBoxes {
+    pub insets: BTreeMap<NodeId, ([f64; 4], [f64; 4])>,
+    pub containers: crate::style::ContainerSizes,
+}
+
+/// 连续与分页排版共享的原生结果。脚本、容器查询直接读取源节点及其片段，
+/// 只有请求对照树的最终输出才导出字符串路径与字素簇。
+pub(crate) struct NativeLayout<'a> {
+    pub display_list: DisplayList,
+    pub tree: FragmentTree<'a>,
+    pub hit_map: crate::transform3d::HitMap,
+    pub script_geometry: ScriptGeometry,
+    pub boxes: UsedBoxes,
+}
+
 /// 同 [`layout_scene`]；给出 `page` 时按原生分页排版（视口即页面区域），并返回各页信息。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_scene_paged(
-    source_dom: &DomTree,
+pub(crate) fn layout_scene_paged<'a>(
+    source_dom: &'a DomTree,
     source_styles: &BTreeMap<NodeId, ComputedStyle>,
     fonts: &FontRegistry,
     hyphenation: &HyphenationRegistry,
@@ -785,7 +803,8 @@ pub(crate) fn layout_scene_paged(
     ) -> Result<Option<crate::subframe::Subframe>, String>,
     page: Option<&crate::paged::PageModel>,
     resources: Option<ImageResources<'_>>,
-) -> Result<(LayoutOutput, Scene, Vec<crate::paged::Page>), String> {
+    containers: &[NodeId],
+) -> Result<(NativeLayout<'a>, Scene, Vec<crate::paged::Page>), String> {
     // 子框架按（树序下标, 视口）缓存：多遍排版中视口不变的 iframe 只排一次，
     // 不重复消耗框架预算（`subframe::MAX_FRAMES`）。
     let mut frames: BTreeMap<(usize, [u64; 2]), Option<crate::subframe::Subframe>> =
@@ -814,13 +833,10 @@ pub(crate) fn layout_scene_paged(
             &mut cached_embed,
             page,
             resources,
+            containers,
         )
     })
 }
-
-/// 「排版 → 观察 → 重排」外层循环的迭代上限。各观察者的累积状态单调增长，正常在此之前
-/// 收敛；达到上限时采用最后一遍的结果（安全阀，防止观察结果来回振荡）。
-const MAX_LAYOUT_PASSES: usize = 16;
 
 /// 单遍排版的跨遍输入：由此前各遍的观察结果累积而成，首遍为默认值。
 #[derive(Debug, Default, Clone)]
@@ -851,21 +867,18 @@ impl PassObservers {
     }
 }
 
-/// 唯一的多遍排版驱动：反复调用单遍排版 `pass`，直到观察结果不再改变输入或达到
-/// [`MAX_LAYOUT_PASSES`]。新的「排版后观察、再重排」机制（分页重排、`@container` 多轮等）
-/// 只需在 [`PassInputs`] / [`PassObservations`] / [`PassObservers`] 上各加一项。
+/// 只在有新节点解锁时重排。一次排版的 DOM 有限，解锁集合严格增长，
+/// 所以最多重排可解锁元素的总数次，不会截断深层的 content-visibility。
 fn settle_layout<T>(
     mut pass: impl FnMut(&PassInputs) -> Result<(T, PassObservations), String>,
 ) -> Result<T, String> {
     let mut inputs = PassInputs::default();
     let mut observers = PassObservers::default();
-    let mut passes = 1;
     loop {
         let (out, observed) = pass(&inputs)?;
-        if passes >= MAX_LAYOUT_PASSES || !observers.absorb(observed, &mut inputs) {
+        if !observers.absorb(observed, &mut inputs) {
             return Ok(out);
         }
-        passes += 1;
     }
 }
 
@@ -876,8 +889,8 @@ pub(super) type Embed<'f> = dyn FnMut(crate::subframe::FrameRequest<'_>) -> Resu
 /// 单遍完整排版。`inputs` 为此前各遍观察结果累积出的输入；返回值附带本遍的观察结果。
 /// 给出 `page` 时按原生分页逐段排版（`page_reflow.rs`），否则排版一次。
 #[allow(clippy::too_many_arguments)]
-fn layout_scene_pass(
-    source_dom: &DomTree,
+fn layout_scene_pass<'a>(
+    source_dom: &'a DomTree,
     source_styles: &BTreeMap<NodeId, ComputedStyle>,
     fonts: &FontRegistry,
     hyphenation: &HyphenationRegistry,
@@ -887,7 +900,8 @@ fn layout_scene_pass(
     embed: &mut Embed<'_>,
     page: Option<&crate::paged::PageModel>,
     resources: Option<ImageResources<'_>>,
-) -> Result<page_reflow::PagedPass, String> {
+    containers: &[NodeId],
+) -> Result<page_reflow::PagedPass<'a>, String> {
     let root_id = source_dom
         .document_element()
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
@@ -904,6 +918,7 @@ fn layout_scene_pass(
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
         resources,
+        containers,
         dom,
         styles,
         fonts,
@@ -936,21 +951,19 @@ fn layout_scene_pass(
         height: run.doc_size.1,
         items: std::mem::take(&mut scene.legacy),
     };
-    let layout_dump = export::dump(
-        cfg,
-        FragmentTree {
-            dom: source_dom,
-            root: root_id,
-            box_rects: run.box_rects,
-            box_fragments: run.fragments,
-            text_clusters: run.text_clusters,
-        },
-    );
+    let tree = FragmentTree {
+        dom: source_dom,
+        root: root_id,
+        box_rects: run.box_rects,
+        box_fragments: run.fragments,
+        text_clusters: run.text_clusters,
+    };
     Ok((
         (
-            LayoutOutput {
+            NativeLayout {
                 display_list,
-                layout_dump,
+                tree,
+                boxes: run.boxes,
                 hit_map: run.hit_map,
                 script_geometry: run.script_geometry,
             },
@@ -963,6 +976,7 @@ fn layout_scene_pass(
 
 /// 一次排版的共同输入。
 pub(super) struct RunEnv<'e> {
+    containers: &'e [NodeId],
     resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
@@ -990,9 +1004,40 @@ pub(super) struct RunOutput {
     paged: Option<column_layout::PagedFragments>,
     hit_map: crate::transform3d::HitMap,
     script_geometry: export::ScriptGeometry,
+    boxes: UsedBoxes,
     observations: PassObservations,
     /// 续排窗口截掉了块流末尾的兄弟（本次排版没有排到文档末尾）。
     cut: bool,
+}
+
+impl LayoutContext<'_> {
+    fn measure_missing_containers(
+        &self,
+        ids: &[NodeId],
+        containers: &mut crate::style::ContainerSizes,
+    ) {
+        for &id in ids {
+            if let std::collections::btree_map::Entry::Vacant(slot) = containers.entry(id) {
+                if let Some(size) = self.query_box(id) {
+                    slot.insert(size);
+                }
+            }
+        }
+    }
+
+    /// CSS Conditional 5 §6、CSS Transforms 1 §1：测未变换、未分片的内容盒。
+    /// 百分比内边距已经由包含块解析，滚动条与双边稳定槽均从可用内容尺寸扣除。
+    fn query_box(&self, id: NodeId) -> Option<(f64, f64)> {
+        let rect = self.box_rects.get(&id)?;
+        let style = self.style(id);
+        let pad = self.resolved_padding(id);
+        let bars = self.scrollbar_strut(id, style);
+        let inset = |i: usize| style.border_width[i] + pad[i] + bars[i];
+        Some((
+            (rect.width - inset(1) - inset(3)).max(0.),
+            (rect.height - inset(0) - inset(2)).max(0.),
+        ))
+    }
 }
 
 /// 按视口 `viewport` 排版整份文档。分页时（`env` 之外另给 `model`）碎片化到页，`resume` 给出时
@@ -1050,6 +1095,9 @@ fn layout_run(
     };
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
+    // 流内盒在分片前取值，避免把多列（多页）片段的包围盒当作容器。
+    let mut containers = crate::style::ContainerSizes::new();
+    ctx.measure_missing_containers(env.containers, &mut containers);
     ctx.seal_reflow();
     ctx.fragment_columns();
     let fragments = match paged {
@@ -1061,6 +1109,8 @@ fn layout_run(
     };
     ctx.resolve_split_inlines();
     ctx.position_descendants(root_id);
+    // 绝对定位等脱流盒在定位后才有布局尺寸。
+    ctx.measure_missing_containers(env.containers, &mut containers);
     if let Some(f) = &fragments {
         // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在参照页的坐标里
         // 完成（其余各页相对参照页的平移已在碎片化时施加），最后整体平移一次。
@@ -1169,6 +1219,10 @@ fn layout_run(
         paged: fragments,
         hit_map,
         script_geometry,
+        boxes: UsedBoxes {
+            insets: ctx.resolved_insets,
+            containers,
+        },
         observations,
     }))
 }

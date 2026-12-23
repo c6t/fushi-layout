@@ -52,8 +52,9 @@
 use super::column_layout::{PagedFragments, Resume, ResumeAt};
 use super::{
     export, layout_run, page_margin_layout, union_rect, BlockResult, Display, DisplayList, Embed,
-    FlowEntry, FragmentTree, InlineItem, LayoutConfig, LayoutContext, LayoutOutput, NodeId,
-    NodeKind, PassObservations, Rect, RunEnv, RunOutput, Scene, TextNodeClusters, WritingMode,
+    FlowEntry, FragmentTree, InlineItem, LayoutConfig, LayoutContext, NativeLayout, NodeId,
+    NodeKind, PassObservations, Rect, RunEnv, RunOutput, Scene, TextNodeClusters, UsedBoxes,
+    WritingMode,
 };
 use crate::display_list::DisplayItem;
 use crate::frame::Clip;
@@ -541,7 +542,7 @@ fn inline_size(page: &Page, vertical: bool) -> f64 {
 }
 
 /// 一遍排版结果（分页时含各页）与本遍的观察结果（见 `layout::settle_layout`）。
-pub(super) type PagedPass = ((LayoutOutput, Scene, Vec<Page>), PassObservations);
+pub(super) type PagedPass<'a> = ((NativeLayout<'a>, Scene, Vec<Page>), PassObservations);
 
 /// 记号所在的节点。
 fn token_node(at: ResumeAt) -> NodeId {
@@ -664,13 +665,13 @@ impl Runner<'_, '_, '_> {
 }
 
 /// 原生分页：逐段排版、碎片化并拼接，最后绘制页边距盒并导出。
-pub(super) fn layout_pages(
+pub(super) fn layout_pages<'a>(
     env: &RunEnv<'_>,
-    source_dom: &crate::dom::DomTree,
+    source_dom: &'a crate::dom::DomTree,
     cfg: &LayoutConfig,
     model: &PageModel,
     embed: &mut Embed<'_>,
-) -> Result<PagedPass, String> {
+) -> Result<PagedPass<'a>, String> {
     let mut runner = Runner {
         env,
         model,
@@ -742,6 +743,7 @@ pub(super) fn layout_pages(
         doc_size,
         hit_map,
         script_geometry,
+        boxes,
         observations,
     } = stitch(env, segments);
 
@@ -752,21 +754,19 @@ pub(super) fn layout_pages(
         height: doc_size.1,
         items: std::mem::take(&mut scene.legacy),
     };
-    let layout_dump = export::dump(
-        cfg,
-        FragmentTree {
-            dom: source_dom,
-            root: env.root,
-            box_rects,
-            box_fragments,
-            text_clusters,
-        },
-    );
+    let tree = FragmentTree {
+        dom: source_dom,
+        root: env.root,
+        box_rects,
+        box_fragments,
+        text_clusters,
+    };
     Ok((
         (
-            LayoutOutput {
+            NativeLayout {
                 display_list,
-                layout_dump,
+                boxes,
+                tree,
                 hit_map,
                 script_geometry,
             },
@@ -788,6 +788,7 @@ struct Stitched {
     doc_size: (f64, f64),
     hit_map: crate::transform3d::HitMap,
     script_geometry: export::ScriptGeometry,
+    boxes: UsedBoxes,
     observations: PassObservations,
 }
 
@@ -819,6 +820,28 @@ fn item_x(item: &DisplayItem) -> Option<f64> {
     }
 }
 
+fn stitch_clusters(segments: &mut [Segment], spans: &[Span]) -> BTreeMap<NodeId, TextNodeClusters> {
+    // 字素簇：逐簇取各段落在本段区间里的矩形（按段序拼接）。
+    let mut text_clusters = std::mem::take(&mut segments[0].run.text_clusters);
+    for clusters in text_clusters.values_mut() {
+        for rects in clusters.rects.iter_mut() {
+            rects.retain(|&r| spans[0].contains_rect(r));
+        }
+    }
+    for (segment, span) in segments.iter().zip(spans).skip(1) {
+        for (id, other) in &segment.run.text_clusters {
+            let Some(clusters) = text_clusters.get_mut(id) else {
+                continue;
+            };
+            for (rects, more) in clusters.rects.iter_mut().zip(&other.rects) {
+                rects.extend(more.iter().copied().filter(|&r| span.contains_rect(r)));
+            }
+        }
+    }
+
+    text_clusters
+}
+
 fn stitch(env: &RunEnv<'_>, segments: Vec<Segment>) -> Stitched {
     if segments.len() == 1 {
         let segment = segments.into_iter().next().expect("恰有一段");
@@ -833,6 +856,7 @@ fn stitch(env: &RunEnv<'_>, segments: Vec<Segment>) -> Stitched {
             doc_size: run.doc_size,
             hit_map: run.hit_map,
             script_geometry: run.script_geometry,
+            boxes: run.boxes,
             observations: run.observations,
         };
     }
@@ -912,29 +936,14 @@ fn stitch(env: &RunEnv<'_>, segments: Vec<Segment>) -> Stitched {
         }
     }
 
-    // 字素簇：逐簇取各段落在本段区间里的矩形（按段序拼接）。
     let mut segments = segments;
-    let mut text_clusters = std::mem::take(&mut segments[0].run.text_clusters);
-    for clusters in text_clusters.values_mut() {
-        for rects in clusters.rects.iter_mut() {
-            rects.retain(|&r| spans[0].contains_rect(r));
-        }
-    }
-    for (segment, span) in segments.iter().zip(&spans).skip(1) {
-        for (id, other) in &segment.run.text_clusters {
-            let Some(clusters) = text_clusters.get_mut(id) else {
-                continue;
-            };
-            for (rects, more) in clusters.rects.iter_mut().zip(&other.rects) {
-                rects.extend(more.iter().copied().filter(|&r| span.contains_rect(r)));
-            }
-        }
-    }
+    let text_clusters = stitch_clusters(&mut segments, &spans);
 
     // 绘制：每段的命令包进裁剪到本段区间的图层；旧显示列表按项的代表 x 取舍。
     let doc_size = segments[0].run.doc_size;
     let hit_map = std::mem::take(&mut segments[0].run.hit_map);
     let script_geometry = std::mem::take(&mut segments[0].run.script_geometry);
+    let boxes = std::mem::take(&mut segments[0].run.boxes);
     let observations = std::mem::take(&mut segments[0].run.observations);
     let mut scene = Scene::new(env.dpr, env.mode);
     for (segment, span) in segments.into_iter().zip(spans) {
@@ -963,6 +972,7 @@ fn stitch(env: &RunEnv<'_>, segments: Vec<Segment>) -> Stitched {
         doc_size,
         hit_map,
         script_geometry,
+        boxes,
         observations,
     }
 }

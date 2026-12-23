@@ -72,7 +72,18 @@ impl From<fl_tree::Rect> for Rect {
     }
 }
 
-pub(crate) fn dump(cfg: &LayoutConfig, mut tree: FragmentTree<'_>) -> LayoutDump {
+impl crate::layout::NativeLayout<'_> {
+    pub(crate) fn export(self, cfg: &LayoutConfig) -> LayoutOutput {
+        LayoutOutput {
+            display_list: self.display_list,
+            layout_dump: dump(cfg, self.tree),
+            hit_map: self.hit_map,
+            script_geometry: self.script_geometry,
+        }
+    }
+}
+
+fn dump(cfg: &LayoutConfig, mut tree: FragmentTree<'_>) -> LayoutDump {
     let root = tree.root;
     LayoutDump {
         schema: SCHEMA.to_owned(),

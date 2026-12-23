@@ -155,7 +155,6 @@ mod query_cond;
 mod sheet_items;
 #[path = "stylesheet.rs"]
 mod stylesheet;
-pub(crate) use container_query::measure as measure_containers;
 use fl_selectors::tree::Tree;
 use fl_selectors::Complex;
 use generated::Pseudo;

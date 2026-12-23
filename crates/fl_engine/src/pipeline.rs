@@ -7,11 +7,11 @@ use crate::{
     fonts::{FontRegistry, LoadedFont},
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
-    layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
+    layout::{layout_scene_paged, LayoutConfig, LayoutOutput, NativeLayout},
     paged::{Page, PageModel, PageOptions, PagedOutput},
     style::{
-        load_document_styles_in, measure_containers, AdoptedSheet, ComputedStyle, ContainerSizes,
-        MatrixInjection, StyleEngine,
+        load_document_styles_in, AdoptedSheet, ComputedStyle, ContainerSizes, MatrixInjection,
+        StyleEngine,
     },
     RenderOptions,
 };
@@ -485,7 +485,7 @@ pub(crate) fn layout_for_script(
     axes: &Axes<'_>,
     package: Option<&crate::local_resource::ResourceRoot>,
     pointers: crate::style::Pointers,
-) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
+) -> Result<fl_script::LayoutSnapshot, String> {
     check_matrix(opts, axes)?;
     let mut env = match package {
         Some(root) => FrameEnv::with_root(axes, RasterMode::Portable, opts, root.clone())?,
@@ -494,9 +494,34 @@ pub(crate) fn layout_for_script(
     env.pointers = pointers;
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
-    let (output, _scene, _) =
-        env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
-    Ok((output, styled.dom, computed))
+    let cfg = env.layout_config(opts, styled.viewport, styled.mode);
+    let (native, _, _) =
+        env.layout_native(&mut styled, base_dir, opts, &Frames::Given(&[]), &cfg)?;
+    Ok(crate::script_layout::snapshot(
+        &native,
+        &computed,
+        [opts.viewport_width, opts.viewport_height],
+    ))
+}
+
+/// 包括第一轮尚未建立容器的元素。只沿 DOM 子树走一次，避免递归栈深等于文档深度。
+fn element_depth(dom: &DomTree) -> usize {
+    let Some(root) = dom.document_element() else {
+        return 0;
+    };
+    let mut stack = vec![(root, 1)];
+    let mut depth = 0;
+    while let Some((id, level)) = stack.pop() {
+        depth = depth.max(level);
+        stack.extend(
+            dom.node(id)
+                .children
+                .iter()
+                .filter(|&&id| dom.tag_name(id).is_some())
+                .map(|&id| (id, level + 1)),
+        );
+    }
+    depth
 }
 
 /// 脚本 `matchMedia` 的媒体查询环境：与 [`layout_for_script`] 的样式级联同一份——级联不分页，视口取
@@ -859,10 +884,10 @@ impl<'a> FrameEnv<'a> {
         Ok(styled)
     }
 
-    /// 容器查询与容器单位（css-conditional-5 §2、§6）要用容器的排版尺寸：排版一遍，量出各容器
-    /// 内容盒，带着尺寸重新级联，直到尺寸不再变化。尺寸包含让容器尺寸只取决于祖先，每轮至少确定
-    /// 一层嵌套容器。轮数上限与脚本结算的静止轮数共用 [`fl_script::REST_MAX_ROUNDS`]，达到上限时
-    /// 以最后一轮的样式为准。
+    /// CSS Conditional 5 §6：只有祖先尺寸才能决定后代的样式。每轮至少稳定
+    /// 一层祖先，再用一轮确认不动点。取真实 DOM 高度（包括动态建立的容器也
+    /// 不会超过它），不借用脚本的轮数限制。若包含关系损坏，明确报错，避免
+    /// 发布未稳定的样式。未被查询的块轴改变也可在末轮反映到比较中。
     ///
     /// 量尺寸的各遍不嵌入子框架：iframe 的尺寸只由父文档的样式决定，子文档内容不影响容器尺寸，
     /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
@@ -873,11 +898,23 @@ impl<'a> FrameEnv<'a> {
         styled: &mut Styled,
         opts: &RenderOptions,
     ) -> Result<(), String> {
+        if !engine.container_dependent() {
+            return Ok(());
+        }
         let env = engine.media_env(styled.viewport[0], styled.viewport[1]);
         let mut sizes = ContainerSizes::new();
-        for _ in 0..fl_script::REST_MAX_ROUNDS {
-            if !engine.container_dependent() {
-                break;
+        let depth = element_depth(&styled.dom);
+        for _ in 0..=depth {
+            let ids: Vec<_> = styled
+                .styles
+                .iter()
+                .filter_map(|(&id, style)| {
+                    (style.container_inline_size && style.eligible_for_size_containment())
+                        .then_some(id)
+                })
+                .collect();
+            if ids.is_empty() && sizes.is_empty() {
+                return Ok(());
             }
             let mut bound = styled.styles.clone();
             crate::fonts::font_match::bind_styles(&mut bound, &mut styled.fonts);
@@ -896,16 +933,19 @@ impl<'a> FrameEnv<'a> {
                     dir: base_dir,
                     pointers: self.pointers,
                 }),
+                &ids,
             )?;
-            let measured =
-                measure_containers(&styled.dom, &styled.styles, &output.layout_dump.root);
+            let measured = output.boxes.containers;
             if measured == sizes {
-                break;
+                return Ok(());
             }
             sizes = measured;
             styled.styles = engine.compute_tree_with_env(&styled.dom, &env, &sizes);
+            if !engine.container_dependent() {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(format!("容器尺寸未在文档的 {depth} 层祖先依赖内收敛"))
     }
 
     /// 排版参数：排版视口与文档模式随文档，其余取渲染参数与矩阵轴。
@@ -934,19 +974,29 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         frames: &Frames<'_>,
     ) -> Result<(LayoutOutput, Scene, Vec<Page>), String> {
+        let cfg = self.layout_config(opts, styled.viewport, styled.mode);
+        let (native, scene, pages) = self.layout_native(styled, base_dir, opts, frames, &cfg)?;
+        Ok((native.export(&cfg), scene, pages))
+    }
+
+    fn layout_native<'doc>(
+        &self,
+        styled: &'doc mut Styled,
+        base_dir: &Path,
+        opts: &RenderOptions,
+        frames: &Frames<'_>,
+        cfg: &LayoutConfig,
+    ) -> Result<(NativeLayout<'doc>, Scene, Vec<Page>), String> {
         let Styled {
             dom,
             styles,
             fonts: font_registry,
-            mode,
-            viewport,
             page_model,
+            ..
         } = styled;
-        let mode = *mode;
         // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
         // 子文档有自己的注册表，在各自的样式上绑定。
         crate::fonts::font_match::bind_styles(styles, font_registry);
-        let cfg = self.layout_config(opts, *viewport, mode);
         let (output, mut scene, pages) = {
             let registry = &*font_registry;
             let mut embed = |request: FrameRequest<'_>| {
@@ -957,7 +1007,7 @@ impl<'a> FrameEnv<'a> {
                 styles,
                 registry,
                 &self.hyphenation,
-                &cfg,
+                cfg,
                 self.raster,
                 &mut embed,
                 page_model.as_ref(),
@@ -966,6 +1016,7 @@ impl<'a> FrameEnv<'a> {
                     dir: base_dir,
                     pointers: self.pointers,
                 }),
+                &[],
             )?
         };
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
