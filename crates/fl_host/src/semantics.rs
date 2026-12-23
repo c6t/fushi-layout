@@ -58,9 +58,9 @@ impl<'a> Context<'a> {
         };
         let child = crate::text::Model::with_context(
             &view.document.dom,
-            &view.document.root,
+            &view.document.layout.layout_dump.root,
             &view.document.styles,
-            Context::for_frames(&view.document.map, allowed),
+            Context::for_frames(&view.document.layout.hit_map, allowed),
         );
         for (entry, parts) in child.semantics.iter().zip(child.pieces.groups.iter()) {
             let key = format!("{path}/::document/{}", entry.path);

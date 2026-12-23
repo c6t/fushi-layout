@@ -504,7 +504,7 @@ impl HitMap {
             };
             route.push(input.ordinal);
             point = p;
-            map = &input.map;
+            map = &input.layout.hit_map;
             dom = Some(&input.dom);
         }
     }

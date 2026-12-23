@@ -26,8 +26,8 @@ pub struct LayoutOutput {
 pub struct EmbeddedDocument {
     pub ordinal: usize,
     pub dom: crate::dom::DomTree,
-    pub map: crate::transform3d::HitMap,
-    pub root: BoxNode,
+    /// 变换、裁剪和滚动范围均来自同一帧。旧绘制条目已移入父文档，避免重复持有。
+    pub layout: LayoutOutput,
     pub styles: std::collections::BTreeMap<crate::dom::NodeId, crate::style::ComputedStyle>,
 }
 
