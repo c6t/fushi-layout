@@ -225,3 +225,41 @@ JLREQ 追込按标点、中西间距、西文词距三组保存可压缩边界�
 对于无借宽且仅有普通汉字邻文的单柱，先在主导轨上放松其他轨的约束，再逐轨验证各片非空、容量和尾部。非可加的分数字宽由实测轨道逐片复核。可还原的解达到了下界。验证不通过时重新联合求解。一般柱按每个合法基文位置一个节点建图，不为两条注音的切分位置预建直积。各节点仍可能保留不止一个不可互相替代的可达集。
 
 `rendered_tracks_share_states_with_neighbours_and_variable_widths` 使用锁定字体执行真实布局。对 80 字首行变字号与缩进、250 字浮动夹引号、250 字 32 px 窄栏三组输入逐一组合横竖排与三种断行模式，分别约束主轨放松图和联合图节点数，并检查各轮保留路径的峰值。另测两组各 250 字的三轨注音由汉字隔开的情况。测试中的路径数量上限只用于回归断言，生产求解器没有相应的截断。
+
+### #238 修订后的验证范围
+
+下列数据只对应本分支的 `fl_engine`（`377ec39`）。后续宿主修改不改变该引擎的输入、参考页或输出。历史轮次保留，用于追踪差异原因。
+
+- Rust 1.95 发布模式通过工作区 1,761 项测试。另设 `FL_BROWSER_DIAGNOSTIC=1`、`FL_GLYPH_METRICS=exact`，提供 Chrome 159、参考转储、断字词典、测试引擎及目标 glibc 的 tanh 样本，补跑的 63 项默认忽略测试全部通过。浏览器诊断允许记录差异，原始对照计数仍然保留。
+- 用主线和修订版的转储、上述诊断日志复跑 `verify_paragraph_boxes.mjs`，核对 390 组，盒矩形变化 110 组，原审查集内 65 组。当前新增 L1 为 192 组，当前归档为 305 组。原始 191 和 307 组仍能按 CSV 中的历史列独立提取。
+- [#237](https://github.com/hajisensai/fushi-layout/pull/237) 的两处正交流参考页补丁在独立目录验证。单独运行时自绘 WPT 为 97/99，带该补丁为 99/99。本分支不改参考页。正式基线的同步和重跑取决于该 PR 的处理结果。
+- [性能记录](performance.md#238-全段断行复测) 分列本机、Windows 虚拟机、长段及带前后邻字的注音。各项剩余增量单列，未修改验收门槛。
+
+#### 逐平台复核
+
+每路运行 76 个 V1 和 3 个 V2 测试。V4 含 615 个用例、三种视图、两组后端及交互步骤。各路完成 3,858 次渲染，失败 0 次。秒数只说明验证命令的运行时间，不能作为设备性能对照。
+
+| 环境 | 架构 | V1 | V2 | V4 比对文件 | 渲染耗时（秒） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| macOS | arm64 | 76/76 | 3/3 | 11,574 | 23.8 |
+| Linux 虚拟机 | aarch64 | 76/76 | 3/3 | 11,574 | 33.1 |
+| Linux 容器 | x86_64 | 76/76 | 3/3 | 11,574 | 384.7 |
+| Linux 容器 | i686 | 76/76 | 3/3 | 11,574 | 818.7 |
+| Windows 11 ARM 虚拟机，GNU | x86_64 | 76/76 | 3/3 | 11,574 | 303.0 |
+| Windows 11 ARM 虚拟机，GNU | i686 | 76/76 | 3/3 | 11,574 | 534.8 |
+| Android 模拟器 | arm64 | 76/76 | 3/3 | 11,574 | 93.5 |
+| Android 模拟器 | x86_64 | 76/76 | 3/3 | 11,574 | 3682.2 |
+
+各路转储与 macOS 逐文件比对，另以 `compare-manifests` 同时核对 8 份清单。清单 SHA-256 均为 `4afe50be4b36780547b56dc37887db704e8d23c39556e3ec7adb30a3be81d50c`。Windows GNU 与模拟器只覆盖表中环境。Windows MSVC x86_64、i686、MSVC Skia 和仓库必需检查仍需维护者批准正式 CI。真机上的六类产品验收另行记录。
+
+每个平台准备锁定字体和发布程序后，用独立目录保存输出。以下以 macOS 为例。对其他平台改用相应的二进制和唯一目录名。保留两份转储可用 `compare` 直接比较，全部清单收齐后再运行最后一行。
+
+```sh
+cargo build --locked --release -p fl_engine --bin fl-engine -p fl_conformance --bin fl-conformance
+cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark
+script=crates/fl_engine/scripts/determinism_dump.mjs
+out=conformance/out/review238b-matrix
+node "$script" dump --out "$out/rev-macos-arm64"
+node "$script" manifest "$out/rev-macos-arm64" "$out/rev-macos-arm64.json"
+node "$script" compare-manifests "$out"/rev-*.json
+```

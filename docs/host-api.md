@@ -263,7 +263,7 @@ pointer-events:none 与不可见的盒不进入命中区域。仍逐个检查后
 
 Rust 宿主可调用 `Session::ink_highlighted_frame(version, layers)` 获取墨迹着色帧。每层使用原字素几何组成裁剪路径，在原有变换和裁剪下重放已有字形与描边。重叠选区使用非零绕数合并。该方法不改动快照，也不重新整形。矩形背景高亮仍使用下列接口。
 
-`Session::overlay_commands` 与 `Session::highlighted_frame` 直接读取完整整形后生成的字素簇几何矩形并在正文帧之上追加独立高亮图层（`Command::Push` / `Command::Box` / `Command::Pop`），无需改写或拆分 DOM：
+`Session::overlay_commands` 与 `Session::highlighted_frame` 直接读取完整整形后生成的字素簇几何矩形并在正文帧之上追加独立的高亮图层。普通矩形使用 `Command::Box`，绘制端须保留随附的变换和裁剪分组。高亮无需改写或拆分 DOM。
 
 - **阿拉伯语连写词与合字子簇**：对阿拉伯语词中连写字母以及 `لا` / `لإ` 等强制合字的前后两个逻辑字符，覆盖层按各自逻辑 UTF-16 区间分别生成独立不重合的正宽度选区矩形；`highlighted_frame` 中的正文字形绘制命令（`GlyphRun`）与原始 `snapshot.frame` 完全一致，绝不破坏阿拉伯语连写形态（`init` / `medi` / `fina`）。
 - **婆罗米系正字法音节簇（Akshara）**：天城文等婆罗米系复合音节（如 `क्ष`、`त्रि`）作为不可拆分的原子字素簇整块高亮；传入落入 Akshara 内部的 UTF-16 偏移时返回 `Error::InvalidRange`。

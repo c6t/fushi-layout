@@ -88,53 +88,17 @@ impl Session {
         version: Version,
         layers: &[Highlight],
     ) -> Result<Frame, Error> {
-        use fl_engine::frame::{FillRule, PathVerb};
         let snapshot = self.snapshot(version)?;
         let mut frame = snapshot.frame.clone();
         for layer in layers {
-            let text = match layer.track {
-                Track::Body => &snapshot.text.body,
-                Track::Ruby => &snapshot.text.ruby,
-            };
-            let mut path = Vec::new();
-            for range in &layer.ranges {
-                for r in text.rects(range.clone()).ok_or(Error::InvalidRange)? {
-                    if r.width <= 0. || r.height <= 0. {
-                        continue;
-                    }
-                    path.extend([
-                        PathVerb::Move { to: [r.x, r.y] },
-                        PathVerb::Line {
-                            to: [r.x + r.width, r.y],
-                        },
-                        PathVerb::Line {
-                            to: [r.x + r.width, r.y + r.height],
-                        },
-                        PathVerb::Line {
-                            to: [r.x, r.y + r.height],
-                        },
-                        PathVerb::Close,
-                    ]);
-                }
-            }
-            let [r, g, b, a] = layer.color;
-            if path.is_empty() || a == 0 {
-                continue;
-            }
-            let out = &mut frame.commands;
-            out.push(Command::Push {
-                opacity: f64::from(a) / 255.,
-                clip: None,
-                fold: false,
-                transformed: false,
-            });
-            out.push(Command::PushPath {
-                fill_rule: FillRule::Nonzero,
-                path,
-                antialias: true,
-            });
-            replay_ink(&snapshot.frame.commands, out, [r, g, b]);
-            out.extend([Command::Pop, Command::Pop]);
+            let groups = self.overlay_commands(version, std::slice::from_ref(layer))?;
+            let [r, g, b, _] = layer.color;
+            ink_layer(
+                groups,
+                &snapshot.frame.commands,
+                &mut frame.commands,
+                [r, g, b],
+            );
         }
         Ok(frame)
     }
@@ -150,6 +114,80 @@ impl Session {
         frame.commands.extend(extra);
         Ok(frame)
     }
+}
+
+// 覆盖层的方框在各自的局部平面内。原帧已经包含其完整变换，必须先在
+// 该平面上建立裁剪，再用逆矩阵回到视口重放，避免旋转两次或误染包围盒空角。
+fn ink_layer(groups: Vec<Command>, original: &[Command], out: &mut Vec<Command>, color: [u8; 3]) {
+    use fl_engine::transform3d::{projective_mul, PROJECTIVE_IDENTITY};
+    let mut current = PROJECTIVE_IDENTITY;
+    let mut stack = Vec::new();
+    let mut path = Vec::new();
+    for group in groups {
+        if let Command::Box { rect, .. } = group {
+            append_rect(&mut path, rect);
+            continue;
+        }
+        if !path.is_empty() {
+            ink_slice(std::mem::take(&mut path), current, original, out, color);
+        }
+        if matches!(group, Command::Pop) {
+            current = stack.pop().expect("覆盖层的分组总是配对");
+        } else {
+            stack.push(current);
+            if let Command::PushTransform { matrix, .. } = &group {
+                current = projective_mul(&current, matrix);
+            }
+        }
+        out.push(group);
+    }
+    debug_assert!(stack.is_empty() && path.is_empty());
+}
+
+fn append_rect(path: &mut Vec<fl_engine::frame::PathVerb>, r: Rect) {
+    use fl_engine::frame::PathVerb;
+    if r.width > 0. && r.height > 0. {
+        let (right, bottom) = (r.x + r.width, r.y + r.height);
+        path.extend([
+            PathVerb::Move { to: [r.x, r.y] },
+            PathVerb::Line { to: [right, r.y] },
+            PathVerb::Line {
+                to: [right, bottom],
+            },
+            PathVerb::Line { to: [r.x, bottom] },
+            PathVerb::Close,
+        ]);
+    }
+}
+
+fn ink_slice(
+    path: Vec<fl_engine::frame::PathVerb>,
+    matrix: fl_engine::transform3d::Projective,
+    original: &[Command],
+    out: &mut Vec<Command>,
+    color: [u8; 3],
+) {
+    use fl_engine::transform3d::{projective_inverse, projective_is_identity};
+    let Some(inverse) = projective_inverse(&matrix) else {
+        return;
+    };
+    let transformed = !projective_is_identity(&inverse);
+    out.push(Command::PushPath {
+        fill_rule: fl_engine::frame::FillRule::Nonzero,
+        path,
+        antialias: true,
+    });
+    if transformed {
+        out.push(Command::PushTransform {
+            matrix: inverse,
+            layer: false,
+        });
+    }
+    replay_ink(original, out, color);
+    if transformed {
+        out.push(Command::Pop);
+    }
+    out.push(Command::Pop);
 }
 
 fn replay_ink(commands: &[Command], out: &mut Vec<Command>, [r, g, b]: [u8; 3]) {
@@ -208,6 +246,90 @@ fn replay_ink(commands: &[Command], out: &mut Vec<Command>, [r, g, b]: [u8; 3]) 
                 out.push(ink);
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::View;
+    use std::path::Path;
+
+    #[test]
+    fn ink_uses_local_quads_and_clipping_before_replaying_the_original_frame() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus/assets");
+        let mut s = Session::default();
+        let html = r#"<!doctype html><html data-fl-flow="neutral"><style>
+        @font-face{font-family:T;src:url(ahem.woff)}
+        body{margin:0;font:40px/1 T;color:black}
+        div{position:absolute;left:80px;top:80px}</style><div>XY</div>"#;
+        let version = s
+            .load(
+                html,
+                &root,
+                View {
+                    width: 200.,
+                    height: 160.,
+                    ..View::default()
+                },
+            )
+            .unwrap();
+        let snap = s.snapshot(version).unwrap();
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: 40.,
+            height: 40.,
+        };
+        let marker = Command::Box {
+            rect,
+            radii: [[0.; 2]; 4],
+            widths: None,
+            color: [255, 0, 0, 255],
+            bleed: None,
+            transformed: true,
+            source: None,
+        };
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        for (width, center_red) in [(40., 128), (20., 0)] {
+            let groups = vec![
+                Command::PushTransform {
+                    matrix: [k, -k, 100., k, k, 100. - 40. * k, 0., 0., 1.],
+                    layer: false,
+                },
+                Command::Push {
+                    opacity: 128. / 255.,
+                    clip: Some(Clip {
+                        rect: Rect { width, ..rect },
+                        radii: [[0.; 2]; 4],
+                        transform: None,
+                    }),
+                    fold: false,
+                    transformed: true,
+                },
+                marker.clone(),
+                marker.clone(),
+                Command::Pop,
+                Command::Pop,
+            ];
+            let mut frame = snap.frame.clone();
+            ink_layer(
+                groups,
+                &snap.frame.commands,
+                &mut frame.commands,
+                [255, 0, 0],
+            );
+            let pixels = fl_engine::rasterize(&frame, &snap.fonts).unwrap();
+            // 两个重叠范围只合成一次。局部平面的右半可裁去，外接矩形空角始终保留原墨色。
+            for (x, y, red) in [(94, 94, 128), (111, 101, center_red), (123, 82, 0)] {
+                let p = pixels.pixel(x, y).unwrap();
+                assert_eq!(
+                    [p.red(), p.green(), p.blue()],
+                    [red, 0, 0],
+                    "({x},{y}), {width}"
+                );
+            }
         }
     }
 }
