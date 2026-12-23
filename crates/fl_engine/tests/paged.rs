@@ -587,3 +587,41 @@ fn changing_page_width_resumes_each_ruby_track_at_its_selected_cluster() {
         }
     }
 }
+
+#[test]
+fn resumed_ruby_uses_original_offsets_after_first_line_full_width_conversion() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    if !fonts.join("files/NotoSansJP.ttf").exists() {
+        return;
+    }
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>@page{size:60px 48px;margin:0}@page:left{size:90px 48px}
+    body,p{margin:0;font:20px/44px var(--fl-font-japanese);orphans:1;widows:1;word-break:break-all}
+    rt,rtc{font-size:10px}p::first-line{text-transform:full-width}</style>
+    <body><p><ruby>abcdefghij<rt>あいうえおかきくけこさしすせそたちつてと</rt><rtc>いろはにほへとちりぬるをわかよたれそつね</rtc></ruby></p></body>"#;
+    let result = render_html_paged(html, &fonts, &options(), &PageOptions::new()).unwrap();
+    let ruby = &result.output.layout_dump.root.children[1].children[0].children[0];
+    assert!(result.pages.len() >= 3);
+    for (track, n) in [(ruby, 10), (&ruby.children[0], 20), (&ruby.children[1], 20)] {
+        let cs = &track.texts[0].clusters;
+        assert_eq!(cs.len(), n);
+        assert!(cs.iter().all(|c| c.rects.len() == 1));
+        for c in cs {
+            let r = c.rects[0];
+            let owners = result
+                .pages
+                .iter()
+                .filter(|p| {
+                    let b = p.page_box;
+                    (b.x..b.x + b.width).contains(&(r.x + r.width / 2.))
+                        && (b.y..b.y + b.height).contains(&(r.y + r.height / 2.))
+                })
+                .count();
+            assert_eq!(owners, 1, "{c:?}");
+        }
+    }
+    let cs = &ruby.texts[0].clusters;
+    assert_eq!(cs[0].text, "a");
+    assert_eq!(cs[0].rects[0].width, 20.);
+    assert!(cs[9].rects[0].width < 20.);
+}

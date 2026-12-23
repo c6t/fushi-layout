@@ -159,6 +159,103 @@ pub(super) fn line_start_trim_feature(text: &str, axis_vertical: bool) -> Option
     Some(Feature::new(tag, 1, 0..ch.len_utf8()))
 }
 
+/// 压缩机会存左右两项之间的边界号。试排可只核算容量，落字时才分配位移数组。
+/// 分组内沿用从左到右的加法顺序，避免长段前缀相减的舍入改变临界断点。
+#[derive(Default)]
+pub(super) struct CompressionIndex {
+    letters: Vec<usize>,
+    groups: [Vec<Gap>; 3],
+}
+
+struct Gap {
+    boundary: usize,
+    before: bool,
+    capacity: f64,
+}
+
+impl CompressionIndex {
+    pub(super) fn enabled(style: &ComputedStyle, need: f64) -> bool {
+        need > 0.
+            && need.is_finite()
+            && style.text_align == crate::style::TextAlign::Justify
+            && style.text_justify != TextJustify::None
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+    }
+
+    pub(super) fn fits(&self, start: usize, end: usize, need: f64) -> bool {
+        self.distribute(start, end, need, None)
+    }
+
+    fn distribute(
+        &self,
+        start: usize,
+        end: usize,
+        need: f64,
+        mut offsets: Option<&mut [(f64, f64)]>,
+    ) -> bool {
+        let first = self.letters.partition_point(|&i| i < start);
+        if end <= start + 1 || self.letters.get(first).is_none_or(|&i| i >= end) {
+            return false;
+        }
+        let mut left = need;
+        for (k, group) in self.groups.iter().enumerate() {
+            // 西文空格要求前一个字母也在本行，跨过行首的机会不能计入。
+            let lo = group.partition_point(|g| g.boundary <= start + usize::from(k == 2));
+            let rest = &group[lo..];
+            let line = &rest[..rest.partition_point(|g| g.boundary < end)];
+            let capacity = line.iter().map(|g| g.capacity).sum::<f64>();
+            if capacity <= 0. {
+                continue;
+            }
+            let ratio = (left / capacity).min(1.);
+            if let Some(out) = offsets.as_deref_mut() {
+                for gap in line {
+                    let right = gap.boundary - start;
+                    let slot = if gap.before {
+                        &mut out[right].0
+                    } else {
+                        &mut out[right - 1].1
+                    };
+                    *slot -= gap.capacity * ratio;
+                }
+            }
+            left -= capacity * ratio;
+            if left <= 1e-8 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build(ctx: &LayoutContext<'_>, items: &[InlineItem]) -> Self {
+        use cjk_spacing::JlreqCharClass::*;
+        let mut data = Self::default();
+        for (i, item) in items.iter().enumerate() {
+            if item.shaped_text.chars().any(|c| {
+                matches!(
+                    cjk_spacing::jlreq_char_class(c),
+                    Cl15Hiragana | Cl16Katakana | Cl19Ideograph
+                )
+            }) {
+                data.letters.push(i);
+            }
+        }
+        if data.letters.is_empty() {
+            return data;
+        }
+        for i in 1..items.len() {
+            if let Some((tier, before, capacity)) = ctx.compression_gap(items, i - 1) {
+                data.groups[tier].push(Gap {
+                    boundary: i,
+                    before,
+                    capacity,
+                });
+            }
+        }
+        data
+    }
+}
+
 impl LayoutContext<'_> {
     /// 一行（列）从 `items[line_start]` 开始时，行首开标点是否按 `text-spacing-trim` 挤压。
     ///
@@ -356,143 +453,87 @@ impl LayoutContext<'_> {
         cjk_spacing::apply_autospace(shaped, &offsets, spacing, axis_vertical, rtl);
     }
 
-    fn allocate_compression(
-        groups: [Vec<(usize, bool, f64)>; 3],
-        len: usize,
-        need: f64,
-    ) -> Option<Vec<(f64, f64)>> {
-        let mut out = vec![(0., 0.); len];
-        let mut left = need;
-        for group in groups {
-            let capacity = group.iter().map(|g| g.2).sum::<f64>();
-            if capacity <= 0. {
-                continue;
-            }
-            let ratio = (left / capacity).min(1.);
-            for (i, before, cap) in group {
-                if before {
-                    out[i].0 -= cap * ratio;
-                } else {
-                    out[i].1 -= cap * ratio;
-                }
-            }
-            left -= capacity * ratio;
-            if left <= 1e-8 {
-                return Some(out);
-            }
-        }
-        None
-    }
-
-    /// JLREQ 追込。断行与绘制共用同一组真实可压缩边界，不从字形本身借宽。
-    /// 返回完整的行内调整量；容量不足时不提交任何负间距。
+    /// JLREQ 追込。边界容量与实际绘制采用相同的标点、中西间距、词距顺序。
     pub(super) fn compression_plan(
         &self,
         items: &[InlineItem],
         style: &ComputedStyle,
         need: f64,
     ) -> Option<Vec<(f64, f64)>> {
-        use cjk_spacing::JlreqCharClass::*;
-        if need <= 0.
-            || !need.is_finite()
-            || style.text_align != crate::style::TextAlign::Justify
-            || style.text_justify == TextJustify::None
-            || crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
-            || !items.iter().any(|it| {
-                it.shaped_text.chars().any(|c| {
-                    matches!(
-                        cjk_spacing::jlreq_char_class(c),
-                        Cl15Hiragana | Cl16Katakana | Cl19Ideograph
-                    )
-                })
-            })
-        {
+        if !CompressionIndex::enabled(style, need) {
             return None;
         }
-        let mut groups: [Vec<(usize, bool, f64)>; 3] = Default::default();
-        for (i, pair) in items.windows(2).enumerate() {
-            let (a, b) = (&pair[0], &pair[1]);
-            if !a.is_plain_text()
-                || !b.is_plain_text()
-                || !a.edges.is_empty()
-                || !b.edges.is_empty()
-            {
-                continue;
-            }
-            let (sa, sb) = (self.style(a.owner_elem), self.style(b.owner_elem));
-            if sa.text_justify == TextJustify::None || sb.text_justify == TextJustify::None {
-                continue;
-            }
-            let Some(l) = a.shaped_text.chars().next_back() else {
-                continue;
-            };
-            let Some(r) = b.shaped_text.chars().next() else {
-                continue;
-            };
-            let (lc, rc) = (
-                cjk_spacing::jlreq_char_class(l),
-                cjk_spacing::jlreq_char_class(r),
-            );
-            let letter = |c| {
-                matches!(
-                    c,
-                    Cl15Hiragana
-                        | Cl16Katakana
-                        | Cl19Ideograph
-                        | Cl11SmallKana
-                        | Cl10ProlongedSound
-                )
-            };
-            // 连续标点已在整形阶段挤压，不能重复扣减。全身制与 space-all 保持原状。
-            if should_trim_adjacent_for_style(sa)
-                && sa.punctuation_style == PunctuationStyle::Normal
-                && matches!(
-                    l,
-                    '。' | '、' | '，' | '．' | '」' | '』' | '）' | '】' | '》' | '・'
-                )
-                && letter(rc)
-            {
-                groups[0].push((
-                    i,
-                    false,
-                    sa.font_size * if l == '・' { 0.125 } else { 0.25 },
-                ));
-            } else if should_trim_adjacent_for_style(sb)
-                && sb.punctuation_style == PunctuationStyle::Normal
-                && letter(lc)
-                && matches!(r, '「' | '『' | '（' | '【' | '《' | '・')
-            {
-                groups[0].push((
-                    i + 1,
-                    true,
-                    sb.font_size * if r == '・' { 0.125 } else { 0.25 },
-                ));
-            } else if sa.text_autospace == TextAutospace::Normal
-                && sb.text_autospace == TextAutospace::Normal
-                && cjk_spacing::autospace_boundary(
-                    &a.shaped_text,
-                    &b.shaped_text,
-                    cjk_spacing::is_macrolanguage_chinese(
-                        self.autospace_lang(a.owner_elem).as_deref(),
-                    ),
-                )
-            {
-                groups[1].push((i, false, self.autospace_inline_size(sa) / 3.));
-            } else if l == ' '
-                && i > 0
-                && r.is_ascii_alphanumeric()
-                && items[i - 1]
-                    .shaped_text
-                    .ends_with(|c: char| c.is_ascii_alphanumeric())
-            {
-                groups[2].push((
-                    i,
-                    false,
-                    (sa.font_size / 12. + sa.word_spacing.min(0.)).max(0.),
-                ));
-            }
+        let data = CompressionIndex::build(self, items);
+        if data.letters.is_empty() {
+            return None;
         }
-        Self::allocate_compression(groups, items.len(), need)
+        let mut out = vec![(0., 0.); items.len()];
+        data.distribute(0, items.len(), need, Some(&mut out))
+            .then_some(out)
+    }
+
+    pub(super) fn compression_index(&self, items: &[InlineItem]) -> CompressionIndex {
+        CompressionIndex::build(self, items)
+    }
+
+    fn compression_gap(&self, items: &[InlineItem], i: usize) -> Option<(usize, bool, f64)> {
+        use cjk_spacing::JlreqCharClass::*;
+        let (a, b) = (&items[i], &items[i + 1]);
+        if !a.is_plain_text() || !b.is_plain_text() || !a.edges.is_empty() || !b.edges.is_empty() {
+            return None;
+        }
+        let (sa, sb) = (self.style(a.owner_elem), self.style(b.owner_elem));
+        if sa.text_justify == TextJustify::None || sb.text_justify == TextJustify::None {
+            return None;
+        }
+        let l = a.shaped_text.chars().next_back()?;
+        let r = b.shaped_text.chars().next()?;
+        let letter = |c| {
+            matches!(
+                cjk_spacing::jlreq_char_class(c),
+                Cl15Hiragana | Cl16Katakana | Cl19Ideograph | Cl11SmallKana | Cl10ProlongedSound
+            )
+        };
+        let punct = |style: &ComputedStyle| {
+            should_trim_adjacent_for_style(style)
+                && style.punctuation_style == PunctuationStyle::Normal
+        };
+        let cap = |fs: f64, c| fs * if c == '・' { 0.125 } else { 0.25 };
+        // 连续标点已在整形阶段挤压，不能重复扣减。全身制与 space-all 保持原状。
+        if matches!(
+            l,
+            '。' | '、' | '，' | '．' | '」' | '』' | '）' | '】' | '》' | '・'
+        ) && letter(r)
+            && punct(sa)
+        {
+            return Some((0, false, cap(sa.font_size, l)));
+        }
+        if matches!(r, '「' | '『' | '（' | '【' | '《' | '・') && letter(l) && punct(sb) {
+            return Some((0, true, cap(sb.font_size, r)));
+        }
+        if sa.text_autospace == TextAutospace::Normal
+            && sb.text_autospace == TextAutospace::Normal
+            && cjk_spacing::autospace_boundary(
+                &a.shaped_text,
+                &b.shaped_text,
+                cjk_spacing::is_macrolanguage_chinese(self.autospace_lang(a.owner_elem).as_deref()),
+            )
+        {
+            return Some((1, false, self.autospace_inline_size(sa) / 3.));
+        }
+        let space = l == ' '
+            && i > 0
+            && r.is_ascii_alphanumeric()
+            && items[i - 1]
+                .shaped_text
+                .ends_with(|c: char| c.is_ascii_alphanumeric());
+        space.then(|| {
+            (
+                2,
+                false,
+                (sa.font_size / 12. + sa.word_spacing.min(0.)).max(0.),
+            )
+        })
     }
 
     /// JLREQ 附录 A 的复合类别取决于排版单元及相邻内容，不能由码点唯一决定。
@@ -768,6 +809,53 @@ mod tests {
     use super::*;
     use crate::glyph_metrics::{with_backend, GlyphMetricsBackend};
     use crate::text::cjk_spacing::JustifyPriority;
+
+    #[test]
+    fn compression_respects_both_line_edges_and_uses_the_same_priority_when_painting() {
+        // 第 2 项是汉字。边界 2 的标点压在右项之前，边界 3 的中西间距
+        // 压在左项之后。边界 6 要求第 4 项的字母也在本行内。
+        let gap = |boundary, before, capacity| Gap {
+            boundary,
+            before,
+            capacity,
+        };
+        let index = CompressionIndex {
+            letters: vec![2, 7],
+            groups: [
+                vec![gap(2, true, 4.)],
+                vec![gap(3, false, 1.5)],
+                vec![gap(6, false, 1.)],
+            ],
+        };
+        for start in 0..8 {
+            for end in start + 1..=8 {
+                let mut capacity = 0.;
+                if start <= 2 && end > 2 || end > 7 {
+                    if start < 2 && end > 2 {
+                        capacity += 4.;
+                    }
+                    if start < 3 && end > 3 {
+                        capacity += 1.5;
+                    }
+                    if start < 5 && end > 6 {
+                        capacity += 1.;
+                    }
+                }
+                assert!(!index.fits(start, end, capacity + 1. / 64.));
+                if capacity == 0. {
+                    continue;
+                }
+                assert!(index.fits(start, end, capacity));
+                let mut offsets = vec![(0., 0.); end - start];
+                assert!(index.distribute(start, end, capacity, Some(&mut offsets)));
+                assert_eq!(offsets.iter().map(|&(a, b)| a + b).sum::<f64>(), -capacity);
+            }
+        }
+        let mut offsets = [(0., 0.); 7];
+        assert!(index.distribute(1, 8, 5., Some(&mut offsets)));
+        assert_eq!(offsets[1], (-4., -1.));
+        assert_eq!(offsets[4], (0., 0.));
+    }
 
     #[test]
     fn hyphen_opportunity_counts_but_is_never_consumed() {

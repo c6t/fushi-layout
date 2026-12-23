@@ -461,6 +461,9 @@ impl StyleEngine {
         };
         let first_line = match first_line {
             Some(mut line) => {
+                // CSS Pseudo §2.1.3：后代自定义属性仍从普通父元素继承。
+                // 首行自身已经完成 var() 求值，不能再让它改变子树盒结构。
+                line.custom_props.clone_from(&style.custom_props);
                 // 块自身的 ::before / ::after 在首行上以首行样式为继承来源（expand 取用）。
                 for kind in [Pseudo::Before, Pseudo::After] {
                     if style.pseudo_entry(kind).is_some() {

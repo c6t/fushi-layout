@@ -55,7 +55,7 @@ impl<'a> LayoutContext<'a> {
         children: &[NodeId],
         (mut origin_x, origin_y, mut max_width): (f64, f64, f64),
         marker_width: Option<f64>,
-        first_line: Option<inline_lines::FirstLine>,
+        mut first_line: Option<inline_lines::FirstLine>,
         letter: Option<f64>,
     ) -> InlineResult {
         // 只属于这一层行内内容；须在原子行内盒等嵌套排版之前取走。
@@ -66,7 +66,13 @@ impl<'a> LayoutContext<'a> {
             buf: logical_buf,
             mut collapsed,
             anchors: mut float_anchors,
-        } = self.collect_line_items(container_id, children, marker_width);
+        } = self.collect_paragraph(
+            container_id,
+            children,
+            marker_width,
+            false,
+            first_line.as_mut(),
+        );
         if items.is_empty() {
             // 没有行盒：段内浮动都是前导浮动，放在本段的起点（Blink `PositionLeadingFloats`）。
             for &(f, _) in &float_anchors {
@@ -147,7 +153,6 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        let mut first_line = first_line;
         let letter_overlay = letter.map(|_| {
             container_style.text_indent = crate::style::LengthPercentage::Px(0.);
             if let Some(c) = first_line
@@ -167,26 +172,10 @@ impl<'a> LayoutContext<'a> {
             .replace(self.compute_hang_clearance(container_id, origin_x, max_width, false));
 
         self.measure_atomics(&items, max_width);
-        // 段内带浮动时首行样式不另行断行（段内浮动要随行重放，见 floats.rs）。
-        let mut first_line = first_line.filter(|_| float_anchors.is_empty());
-        // 首行样式：首行用首行样式重新收集、整形并断行，其余各行从首行断点续断
-        // （inline_lines.rs）；逐行可用区间同样取本 BFC 的排除区。
-        let planned = first_line.take().and_then(|line| {
-            self.plan_first_line(
-                container_id,
-                children,
-                marker_width,
-                (&items, &logical_buf, &collapsed),
-                (origin_x, lines_y, max_width),
-                line,
-            )
-        });
-        let (lines, slots) = if let Some(plan) = planned {
-            items = plan.collected.items;
-            collapsed = plan.collected.collapsed;
-            first_line = Some(plan.first_line);
-            (plan.lines, plan.slots)
-        } else if max_width.is_finite()
+        if let Some(line) = &first_line {
+            self.measure_opening_boxes(&items, line, max_width);
+        }
+        let (lines, slots) = if max_width.is_finite()
             && (!float_anchors.is_empty()
                 || self
                     .exclusions
@@ -204,22 +193,25 @@ impl<'a> LayoutContext<'a> {
                 marker_width,
                 anonymous_after_sibling,
                 &float_anchors,
+                first_line.as_ref(),
             )
         } else {
-            let lines = self.wrap_inline_lines(
-                container_id,
-                &mut items,
-                &logical_buf,
-                max_width,
-                false,
-                &mut collapsed,
-                None,
-            );
+            let lines = self.with_first_line(first_line.as_ref(), |ctx| {
+                ctx.wrap_inline_lines(
+                    container_id,
+                    &mut items,
+                    &logical_buf,
+                    max_width,
+                    false,
+                    &mut collapsed,
+                    None,
+                )
+            });
             (lines, Vec::new())
         };
 
         // 1. 逐行求行盒高度与基线。
-        let (geoms, y, annot_end) = self.line_geoms(
+        let (mut geoms, mut y, annot_end) = self.line_geoms(
             container_id,
             &container_style,
             &lines,
@@ -227,9 +219,28 @@ impl<'a> LayoutContext<'a> {
             lines_y,
             marker_width,
             anonymous_after_sibling,
-            &slots,
             first_line.as_ref(),
         );
+        let targets = self.align_lines_to_columns(&container_style, &geoms, y, &slots);
+        let mut d = 0.0_f64;
+        for (i, g) in geoms.iter_mut().enumerate() {
+            if let Some(&Some(start)) = targets.get(i) {
+                d = d.max(start - g.top);
+            }
+            d += slots.get(i).map_or(0., |s| s.skip);
+            if d != 0. {
+                g.top += d;
+                g.bottom += d;
+                g.baseline += d;
+                if let Some(b) = &mut g.over_rt_baseline {
+                    *b += d;
+                }
+                if let Some(b) = &mut g.under_rt_baseline {
+                    *b += d;
+                }
+            }
+        }
+        y += d;
         self.horizontal_annotation_end = annot_end;
 
         // 2. 逐行排版，再为跨行尾随折叠空格定位下一行首逻辑字符的光标位置（支持混排 bidi）。
@@ -441,6 +452,8 @@ impl<'a> LayoutContext<'a> {
         // 与下一行首个逻辑字素簇的逻辑起点各产出零宽矩形。
         if !track.is_empty() {
             track.push((y - origin_y, self.display_items.len()));
+            self.tracks
+                .record_float_gaps(container_id, &slots, lines.len());
             self.tracks.record_leads(
                 container_id,
                 &mut track,
@@ -711,7 +724,7 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 InlinePayload::Atomic { elem_id } => {
-                    if let Some(a) = self.atomic_boxes.get(elem_id) {
+                    if let Some(a) = self.line_atomic(elem_id) {
                         let st = self.style(*elem_id);
                         if st.align_top {
                             top_height = top_height.max(a.margin_height);
@@ -738,7 +751,7 @@ impl<'a> LayoutContext<'a> {
         ext
     }
 
-    /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。`slots` 非空时各行先按浮动排除区下移。
+    /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。先保留自然坐标，换栏和浮动避让在定位时依次计入。
     /// `first_line` 为首行样式时首行按首行样式求行高（支柱也取首行样式）。
     /// 返回各行几何、末行之后的块向位置与留给后继兄弟的注解空白。
     #[allow(clippy::too_many_arguments)]
@@ -751,7 +764,6 @@ impl<'a> LayoutContext<'a> {
         origin_y: f64,
         marker_width: Option<f64>,
         anonymous_after_sibling: bool,
-        slots: &[floats::LineSlot],
         first_line: Option<&inline_lines::FirstLine>,
     ) -> (Vec<LineGeom>, f64, f64) {
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
@@ -759,9 +771,9 @@ impl<'a> LayoutContext<'a> {
             container,
             lines,
             items,
-            false,
-            false,
+            None,
             anonymous_after_sibling,
+            first_line,
         );
         let snap_mode = container_style.line_snap;
         let grid_step = if snap_mode != crate::style::LineSnap::None {
@@ -775,8 +787,6 @@ impl<'a> LayoutContext<'a> {
         let mut prev_snap_under_leading: f64 = 0.0;
         let mut last_snap_under_excess: f64 = 0.0;
         for (idx, line) in lines.iter().enumerate() {
-            // 被浮动挤到下方的行整体下移（见 floats.rs）。
-            y += slots.get(idx).map_or(0., |s| s.skip);
             let mut gap_before = if snap_enabled {
                 0.0
             } else {
@@ -966,23 +976,6 @@ impl<'a> LayoutContext<'a> {
         } else {
             y += annotations[lines.len()].gap_before;
         }
-        // 栏坐标排版：越过栏底的行移到下一栏的栏顶（见 floats.rs）。
-        let tops: Vec<f64> = geoms.iter().map(|g| g.top).collect();
-        let push = self.align_lines_to_columns(container_style, &tops, y);
-        for (g, &d) in geoms.iter_mut().zip(&push) {
-            if d != 0. {
-                g.top += d;
-                g.bottom += d;
-                g.baseline += d;
-                if let Some(b) = &mut g.over_rt_baseline {
-                    *b += d;
-                }
-                if let Some(b) = &mut g.under_rt_baseline {
-                    *b += d;
-                }
-            }
-        }
-        y += push.last().copied().unwrap_or(0.);
         (geoms, y, if snap_enabled { 0.0 } else { annot_end })
     }
 

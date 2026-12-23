@@ -1,16 +1,22 @@
 //! 出版模式下的全段断行。节点是合法断点，边是一条按实际行首、行尾重新测量的行。
 //! 同一断点可能以不同的连续断字数、词距分布、浮动区行号到达，只有后续约束相同才能合并。
 
+mod bands;
+mod column;
+mod opening;
 use super::{
     cjk_spacing_layout, line_indent, trim_trailing_spaces, BTreeMap, BTreeSet, BreakProbe,
     CollapsedMark, Direction, Hyphens, InlineItem, InlinePayload, LayoutContext, LineInfo, NodeId,
     OverflowWrap, ParagraphContext, TextAlign, WhiteSpace,
 };
 use crate::style::{HyphenateLimitLast, LineBreak, TextWrapStyle, WordBreak};
+use bands::{Progress, Sets};
+use column::{Limits, Planner, Transition};
 
 #[derive(Clone, Copy, Default)]
 struct Path {
     prev: (usize, usize),
+    progress: Progress,
     lines: usize,
     ladder: usize,
     gaps: usize,
@@ -19,6 +25,7 @@ struct Path {
     eojeol_splits: usize,
     isolated_tail: usize,
     cost: f64,
+    drift: f64,
 }
 
 impl Path {
@@ -31,6 +38,7 @@ impl Path {
                 p.isolated_tail,
                 if balance { p.lines } else { 0 },
                 p.cost,
+                p.drift,
             )
         };
         key(self) < key(other)
@@ -60,11 +68,23 @@ type Point = (usize, Option<NodeId>, Option<RubyCut>);
 type GapRow = Vec<(f64, f64)>;
 
 struct Graph {
+    opening: Option<opening::Opening>,
+    measured: Option<column::MeasuredAxis>,
+    planner: Planner,
     points: Vec<Point>,
     emergency: BTreeSet<usize>,
     korean: Vec<(usize, usize)>,
     orphan: usize,
     nonmonotone: bool,
+}
+
+/// 试排只提供强制区间、所有合法软断点和可复用的整形数据。
+pub(super) struct BreakPlan<'a> {
+    pub width: f64,
+    pub vertical: bool,
+    pub lines: &'a [LineInfo],
+    pub paragraphs: Vec<std::ops::Range<usize>>,
+    pub probe: &'a BreakProbe,
 }
 
 #[derive(Clone, Copy)]
@@ -79,6 +99,8 @@ struct Paragraph<'a> {
     hyphen_cost: f64,
     slots: usize,
     base: usize,
+    /// 试排只提示是否值得先核验两行路径的理论下界。
+    check_pair: bool,
     positions: Option<&'a super::breaking::ParagraphShapeData>,
 }
 
@@ -87,18 +109,22 @@ enum Split {
     Skip,
     Cost(f64),
 }
+type Arrival = (usize, usize, usize, [usize; 2]);
 struct Search {
+    sets: Sets,
+    guide: bool,
+    goal: Option<Path>,
     paths: Vec<Vec<Path>>,
+    arrivals: Vec<BTreeMap<Arrival, usize>>,
     gaps: Vec<Vec<GapRow>>,
-    blocked: bool,
-    retry_ladder: bool,
     overflow_bound: Option<f64>,
 }
 
+type EdgeKey = (usize, usize, Option<[usize; 3]>, Option<[usize; 3]>);
 #[derive(Default)]
 struct MeasureCache {
-    widths: BTreeMap<(usize, usize, Option<[usize; 3]>), f64>,
-    gaps: BTreeMap<(usize, usize), usize>,
+    widths: BTreeMap<EdgeKey, f64>,
+    gaps: BTreeMap<EdgeKey, usize>,
 }
 #[derive(Clone, Copy)]
 struct Origin<'a> {
@@ -113,6 +139,90 @@ struct Origin<'a> {
     shared: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    node: Origin<'a>,
+    k: usize,
+    path: Path,
+    origin: f64,
+    avail: f64,
+    j: usize,
+    split_cost: f64,
+    forced: bool,
+    seen_word: bool,
+    leading_shy: bool,
+    hyphen: Option<NodeId>,
+    terminal: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Measured<'a> {
+    row: Row<'a>,
+    edge: Fragment,
+    slice: &'a [InlineItem],
+    natural: f64,
+    used: f64,
+    fits: bool,
+}
+
+#[derive(Default)]
+struct Scan {
+    leading_shy: bool,
+    seen_word: bool,
+    found_fit: bool,
+}
+
+impl Scan {
+    fn record(&mut self, result: Split, word: bool) -> bool {
+        match result {
+            Split::Stop => return true,
+            Split::Skip => {}
+            Split::Cost(v) => {
+                self.found_fit |= v == 0.;
+                self.seen_word |= word;
+            }
+        }
+        false
+    }
+}
+
+impl Search {
+    /// 已经到达终点的路径是上界。每个后继至少还要支付一行的固定费用。
+    fn range(&self, para: Paragraph<'_>, path: Path) -> Option<bool> {
+        let Some(best) = self.paths.last()?.first().or(self.goal.as_ref()) else {
+            return Some(false);
+        };
+        let lower = Path {
+            lines: path.lines + 1,
+            cost: path.cost + 4. * para.scale,
+            ..path
+        };
+        if best.better(lower, para.balance) {
+            return None;
+        }
+        let two = Path {
+            lines: lower.lines + 1,
+            cost: lower.cost + 4. * para.scale,
+            ..lower
+        };
+        Some(best.overflow == 0. && best.better(two, para.balance))
+    }
+
+    fn limits(&self, row: Row<'_>, width: f64) -> Limits {
+        let fit = row.avail + 1. / 64.;
+        let capacity = match self.overflow_bound {
+            Some(bound) => fit + (bound - row.path.overflow).max(0.).sqrt(),
+            None if row.seen_word && self.guide => fit,
+            _ => f64::INFINITY,
+        };
+        Limits {
+            guide: self.guide,
+            capacity,
+            monotone: row.avail <= width,
+        }
+    }
+}
+
 /// 最坏的相邻行白带由与自身完全重合的词距给出。
 fn river_ceiling(mut path: Path, rows: &[GapRow]) -> Path {
     if path.gaps != 0 {
@@ -123,23 +233,45 @@ fn river_ceiling(mut path: Path, rows: &[GapRow]) -> Path {
 }
 
 fn prune_paths(
+    sets: &Sets,
     paths: &mut Vec<Path>,
     incoming: &[GapRow],
     slot: impl Fn(&Path) -> usize,
     balance: bool,
 ) {
     if paths.len() > 1 {
-        paths.sort_by_key(|p| (slot(p), p.gaps, p.ladder));
+        paths.sort_by_key(|p| (slot(p), p.gaps, p.progress.ends, p.ladder));
         let mut best: Option<Path> = None;
         paths.retain(|p| {
-            if best
-                .is_some_and(|b| slot(&b) == slot(p) && b.gaps == p.gaps && !p.better(b, balance))
-            {
+            if best.is_some_and(|b| {
+                slot(&b) == slot(p)
+                    && b.gaps == p.gaps
+                    && b.progress.ends == p.progress.ends
+                    && !p.better(b, balance)
+            }) {
                 return false;
             }
             best = Some(*p);
             true
         });
+    }
+    if paths.len() > 1 && paths[0].progress.ends != [0; 2] {
+        // 同一行号和白带下，较便宜的超集可以接上子集的任意后缀。
+        let mut frontier: Vec<Path> = Vec::new();
+        for p in paths.drain(..) {
+            let covers = |a: Path, b: Path| {
+                slot(&a) == slot(&b)
+                    && a.ladder <= b.ladder
+                    && a.gaps == b.gaps
+                    && !b.better(a, balance)
+                    && sets.covers(a.progress.ends, b.progress.ends)
+            };
+            if !frontier.iter().any(|&a| covers(a, p)) {
+                frontier.retain(|&a| !covers(p, a));
+                frontier.push(p);
+            }
+        }
+        *paths = frontier;
     }
     if paths.len() > 1 && paths.iter().any(|p| p.gaps != 0) {
         // 后继的空白互不重叠，每个前行区间的交集平方和至多为
@@ -147,31 +279,37 @@ fn prune_paths(
         let mut upper = BTreeMap::<_, Path>::new();
         for p in paths.iter() {
             let bound = river_ceiling(*p, incoming);
-            let best = upper.entry((slot(p), p.ladder)).or_insert(bound);
+            let best = upper
+                .entry((slot(p), p.ladder, p.progress.ends))
+                .or_insert(bound);
             if bound.better(*best, balance) {
                 *best = bound;
             }
         }
-        paths.retain(|p| !upper[&(slot(p), p.ladder)].better(*p, balance));
+        paths.retain(|p| !upper[&(slot(p), p.ladder, p.progress.ends)].better(*p, balance));
     }
 }
 fn insert_path(
     paths: &mut Vec<Path>,
+    arrivals: &mut BTreeMap<Arrival, usize>,
     next: Path,
     terminal: bool,
     slot: impl Fn(&Path) -> usize,
     balance: bool,
 ) {
-    // 最后一个浮动区之后，各行的可用宽度和制表位原点相同。
-    // 段尾没有后继，所有行号与断字状态竞争同一个终点。
-    let key = |p: &Path| {
-        if terminal {
-            (0, 0, 0)
-        } else {
-            (slot(p), p.gaps, p.ladder)
-        }
+    // 仅柱内存在大量不同的可达集。普通正文直接扫描少数几条路径。
+    let key = |p: &Path| (slot(p), p.gaps, p.ladder, p.progress.ends);
+    let index = if terminal {
+        0
+    } else if next.progress.ends != [0; 2] {
+        *arrivals.entry(key(&next)).or_insert(paths.len())
+    } else {
+        paths
+            .iter()
+            .position(|p| key(p) == key(&next))
+            .unwrap_or(paths.len())
     };
-    if let Some(old) = paths.iter_mut().find(|p| key(p) == key(&next)) {
+    if let Some(old) = paths.get_mut(index) {
         if next.better(*old, balance) {
             *old = next;
         }
@@ -180,18 +318,16 @@ fn insert_path(
     }
 }
 impl Paragraph<'_> {
-    #[allow(clippy::too_many_arguments)]
-    fn edge_cost(
-        self,
-        graph: &Graph,
-        i: usize,
-        j: usize,
-        path: Path,
-        split_cost: f64,
-        waste: f64,
-        avail: f64,
-        used: f64,
-    ) -> f64 {
+    fn edge_cost(self, graph: &Graph, row: Row<'_>, waste: f64, used: f64) -> f64 {
+        let Row {
+            node,
+            path,
+            j,
+            split_cost,
+            avail,
+            ..
+        } = row;
+        let i = node.i;
         let Self {
             items,
             scale,
@@ -203,23 +339,14 @@ impl Paragraph<'_> {
         let first = points[0].0;
         let last = points.len() - 1;
         let orphan = graph.orphan;
-        let (_, prev_hyphen, from) = points[i];
-        let (_, hyphen, until) = points[j];
+        let (_, prev_hyphen, _) = points[i];
+        let (_, hyphen, _) = points[j];
         let slack = (avail - used).max(0.);
-        let matched_tracks = from.or(until).is_some_and(|p| {
-            p.additive
-                || p.linear
-                || (p.full[0] == p.full[1] && (p.full[2] == 0. || p.full[2] == p.full[0]))
-        });
-        let mut cost = path.cost
-            + split_cost
-            + 4. * scale
-            + if balance || matched_tracks {
-                2. * avail * waste
-            } else {
-                0.
-            };
-        if balance || j != last {
+        let mut cost = path.cost + split_cost + 4. * scale + 2. * self.width * waste;
+        // 末行只有一个断开的柱尾，且其中一条分词读音只剩最后
+        // 一个词时，按普通行计算余白。整柱与连续假名仍免收末行余白。
+        let single_word = j == last && graph.planner.is_last_word(node.start, node.from);
+        if balance || j != last || single_word {
             cost += slack * slack;
         }
         if hyphen.is_some() {
@@ -262,10 +389,7 @@ impl Fragment {
             until,
         } = self;
         let cut = from.or(until)?;
-        if !cut.linear
-            || cut.first_style
-            || (from.is_some() && until.is_some() && start != boundary)
-        {
+        if !cut.linear || (from.is_some() && until.is_some() && start != boundary) {
             return None;
         }
         let diff = |k: usize| {
@@ -296,12 +420,23 @@ impl Fragment {
         Some(para.positions?.candidate_width(lo, hi, para.vertical)? + width)
     }
 
+    fn waste(self) -> f64 {
+        // 可加柱只收相对主轨的超出量。一般柱已逐片支付实际外包宽度。
+        let from = self.from.filter(|c| c.linear);
+        let until = self.until.filter(|c| c.linear);
+        if self.start == self.boundary {
+            RubyCut::waste(from, until)
+        } else {
+            RubyCut::waste(from, None) + RubyCut::waste(None, until)
+        }
+    }
+
     fn slice<'a>(
         self,
         items: &'a [InlineItem],
         fast: bool,
         pieces: &'a mut Vec<InlineItem>,
-    ) -> (&'a [InlineItem], f64) {
+    ) -> &'a [InlineItem] {
         let Self {
             start,
             fit,
@@ -310,15 +445,12 @@ impl Fragment {
             until,
         } = self;
         let original = &items[start..fit];
-        if from.is_none() && until.is_none() {
-            return (original, 0.);
-        }
-        if fast {
-            return (original, RubyCut::waste(from, until));
+        if fast || (from.is_none() && until.is_none()) {
+            return original;
         }
         if start == boundary {
             pieces.push(ruby_fragment(&items[start], from, until));
-            return (pieces, RubyCut::waste(from, until));
+            return pieces;
         }
         for (off, it) in original.iter().enumerate() {
             if off == 0 && from.is_some() {
@@ -329,10 +461,7 @@ impl Fragment {
                 pieces.push(it.clone());
             }
         }
-        (
-            pieces,
-            RubyCut::waste(from, None) + RubyCut::waste(None, until),
-        )
+        pieces
     }
 }
 impl LayoutContext<'_> {
@@ -344,7 +473,21 @@ impl LayoutContext<'_> {
             && self.item_allows_wrap(it)
             && st.overflow_wrap != OverflowWrap::Normal
     }
-    /// 一根可加柱与普通汉字相邻时，没有借宽、词距、断字或双向重排。
+    /// 轨道宽度费按整栏宽度计价。负缩进或负的克隆边可能让实际
+    /// 可用宽度超过整栏，此时加宽反而能降价，须保留全部宽度事件。
+    fn fixed_capacity(&self, para: Paragraph<'_>, at: usize) -> bool {
+        let indent = line_indent(self.style(para.container), para.width, para.base == 0);
+        self.lines.continuation.is_none()
+            && indent >= 0.
+            && (para.vertical || self.cloned_start_size(para.container, para.items, at) >= 0.)
+            && self
+                .line_slots
+                .iter()
+                .flatten()
+                .all(|s| s.width <= para.width)
+    }
+
+    /// 单柱与普通汉字相邻时，没有借宽、词距、断字或双向重排。
     /// 先在最长轨上放松其余轨的非空约束，再检查最优路径能否逐轨实现。
     fn project_column(&self, para: Paragraph<'_>, first: usize, end: usize) -> Option<Projection> {
         if self.lines.continuation.is_some() || self.line_slots.is_some() {
@@ -355,12 +498,17 @@ impl LayoutContext<'_> {
             if matches!(it.payload, InlinePayload::RubyColumn { .. }) && column.is_none() {
                 column = Some(first + i);
             } else if !it.is_plain_text()
+                || !it.edges.is_empty()
+                || self.style(it.owner_elem).letter_spacing < 0.
                 || !it.shaped_text.chars().all(|ch| matches!(ch, '一'..='鿿'))
             {
                 return None;
             }
         }
         let at = column?;
+        if !self.fixed_capacity(para, at) {
+            return None;
+        }
         let positions = para.positions?;
         for i in first..at {
             positions.candidate_width(i, at, para.vertical)?;
@@ -370,10 +518,16 @@ impl LayoutContext<'_> {
         }
         let tracks = self.ruby_tracks(&para.items[at], para.vertical)?;
         let driver = RubyCut::principal(tracks.full);
-        if !tracks.independent || driver == 0 {
+        if driver == 0 {
             return None;
         }
+        let measured = if tracks.independent {
+            None
+        } else {
+            Some(column::MeasuredAxis::new(self, para, at, driver, &tracks)?)
+        };
         Some(Projection {
+            measured,
             at,
             tracks: tracks.cuts,
             full: tracks.full,
@@ -382,6 +536,11 @@ impl LayoutContext<'_> {
     }
 
     fn ruby_tracks(&self, item: &InlineItem, vertical: bool) -> Option<RubyTracks> {
+        self.ruby_data(item, vertical)
+            .filter(RubyTracks::splittable)
+    }
+
+    fn ruby_data(&self, item: &InlineItem, vertical: bool) -> Option<RubyTracks> {
         let InlinePayload::RubyColumn {
             ruby_elem,
             base_items,
@@ -409,10 +568,8 @@ impl LayoutContext<'_> {
             || (vec![(0, 0.)], 0., true),
             |id| self.track_cuts(item, vertical, rtc_items, id, false),
         );
-        if base.is_empty() || ann.is_empty() || other.is_empty() {
-            return None;
-        }
         Some(RubyTracks {
+            opening: None,
             cuts: [base, ann, other],
             full: [b, a, c],
             independent: bs && rs && cs && item.edges.is_empty(),
@@ -427,37 +584,31 @@ impl LayoutContext<'_> {
         probe: &BreakProbe,
         bounds: Option<&[usize]>,
     ) -> (Graph, Vec<Vec<Path>>) {
-        if let Some(projected) = self.project_column(para, first, end) {
+        if let Some(mut projected) = self.project_column(para, first, end) {
             let mut graph = self.break_graph(para, first, end, probe, bounds, Some(&projected));
-            let paths = self.solve_graph(para, &graph);
-            if projected.restore(&mut graph, &paths) {
+            graph.measured = projected.measured.take();
+            let paths = self.solve_graph(para, &mut graph);
+            if projected.restore(self, para, &mut graph, &paths) {
                 return (graph, paths);
             }
         }
-        let graph = self.break_graph(para, first, end, probe, bounds, None);
-        let paths = self.solve_graph(para, &graph);
+        let mut graph = self.break_graph(para, first, end, probe, bounds, None);
+        let paths = self.solve_graph(para, &mut graph);
         (graph, paths)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn break_graph(
+    fn paragraph_breaks(
         &self,
         para: Paragraph<'_>,
         first: usize,
         end: usize,
         probe: &BreakProbe,
         bounds: Option<&[usize]>,
-        projection: Option<&Projection>,
-    ) -> Graph {
+    ) -> (BTreeMap<usize, Option<NodeId>>, BTreeSet<usize>) {
         let Paragraph {
             container,
             items,
             text,
-            width,
-            vertical,
-            scale,
-            balance,
-            base,
             ..
         } = para;
         let loose = self.style(container).line_break == LineBreak::Loose;
@@ -490,6 +641,23 @@ impl LayoutContext<'_> {
             }
         }
         points.insert(end, None);
+        (points, emergency)
+    }
+
+    fn break_graph(
+        &mut self,
+        para: Paragraph<'_>,
+        first: usize,
+        end: usize,
+        probe: &BreakProbe,
+        bounds: Option<&[usize]>,
+        projection: Option<&Projection>,
+    ) -> Graph {
+        let Paragraph {
+            items, vertical, ..
+        } = para;
+        let (points, emergency) = self.paragraph_breaks(para, first, end, probe, bounds);
+        let opening = self.opening_breaks(para, first, end, &points);
         // 可折叠尾空格不产生独立的空白行。强制换行符归属于前面的内容。
         let content_end = trim_trailing_spaces(
             items,
@@ -498,24 +666,37 @@ impl LayoutContext<'_> {
         );
         // 普通边界排在该项的柱内边界之前，同柱各轨按逻辑偏移拓扑排序。
         let mut nodes = Vec::new();
-        for at in first..=end {
-            if (at == first || at == end || at < content_end) && points.contains_key(&at) {
-                nodes.push((at, points[&at], None));
+        let mut planner = Planner::default();
+        for (at, item) in items.iter().enumerate().take(end).skip(first) {
+            if at == first || at < content_end {
+                if let Some(&owner) = points.get(&at) {
+                    nodes.push((at, owner, None));
+                }
+                if let Some(first) = &opening {
+                    first.append(at, &mut nodes);
+                }
             }
             if let Some(p) = projection.filter(|p| p.at == at) {
                 p.append(&mut nodes);
             } else if at < content_end {
-                self.ruby_points(
-                    &items[at],
-                    vertical,
-                    first + 1 == end && self.lines.continuation.is_none(),
-                    (self.line_slots.is_none()
-                        && line_indent(self.style(container), width, base == 0) == 0.)
-                        .then_some((width, 4. * scale, balance)),
-                    |cut| nodes.push((at, None, Some(cut))),
-                );
+                if let Some(tracks) = self.graph_tracks(item, at, vertical) {
+                    let needs_all_widths = !self.fixed_capacity(para, at);
+                    if !compact_column(&tracks, needs_all_widths, |cut| {
+                        nodes.push((at, None, Some(cut)))
+                    }) {
+                        planner.add(
+                            at,
+                            item,
+                            tracks,
+                            &mut nodes,
+                            !points.contains_key(&(at + 1)),
+                            !para.balance && at + 1 == content_end,
+                        );
+                    }
+                }
             }
         }
+        nodes.push((end, None, None));
         let points = nodes;
         let penalties = self.eojeol_penalties(&items[first..end]);
         let korean: Vec<_> = points
@@ -541,6 +722,9 @@ impl LayoutContext<'_> {
                 || matches!(item.payload, InlinePayload::Atomic { .. })
         });
         Graph {
+            measured: None,
+            opening,
+            planner,
             points,
             emergency,
             korean,
@@ -582,46 +766,135 @@ impl LayoutContext<'_> {
             out[base].trim_start = part[0].trim_start;
         }
     }
-    fn solve_graph(&mut self, para: Paragraph<'_>, graph: &Graph) -> Vec<Vec<Path>> {
-        let points = &graph.points;
-        let last = points.len() - 1;
-        // 注音分轨和连续断字上限都会约束后继可用的断点。首轮先排能放下的边；
-        // 若仍有溢出，允许把一部分超宽移到更早一行。首轮溢出平方和
-        // 是可行上界，后继只会增加这个量。
-        let mut blocked_by_ladder = false;
+    /// 展开全部首行后，每条非终点路径至少再付一行。按同一比较键选取
+    /// 最低下界，用正常的终点出边验证。只有恰好达到它才能结束求解。
+    /// 未达到时清除试探的终点，继续按拓扑序考察全部行数。
+    fn reaches_lower_bound(&self, para: Paragraph<'_>, graph: &Graph, search: &mut Search) -> bool {
+        let last = graph.points.len() - 1;
+        if !para.check_pair
+            || para.balance
+            || !graph.planner.columns.is_empty()
+            || search.goal.is_some()
+            || !search.paths[last].is_empty()
+            || search.overflow_bound.is_some()
+        {
+            return false;
+        }
+        let mut winner = None;
+        for (i, rows) in search.paths.iter().enumerate().take(last).skip(1) {
+            for &p in rows {
+                let bound = Path {
+                    lines: p.lines + 1,
+                    cost: p.cost + 4. * para.scale,
+                    ..p
+                };
+                if winner.is_none_or(|(_, best)| bound.better(best, false)) {
+                    winner = Some((i, bound));
+                }
+            }
+        }
+        let Some((i, bound)) = winner else {
+            return false;
+        };
+        if bound.overflow != 0.
+            || search.paths[i].len() != 1
+            || !search.gaps[i].is_empty()
+            || !search.arrivals[i].is_empty()
+        {
+            return false;
+        }
+        search.goal = Some(bound);
+        if search.range(para, search.paths[i][0]) == Some(true) {
+            self.expand_node(para, graph, search, i);
+        }
+        search.goal = None;
+        if search.paths[last]
+            .first()
+            .is_some_and(|&p| !bound.better(p, false))
+        {
+            return true;
+        }
+        search.paths[last].clear();
+        search.gaps[last].clear();
+        false
+    }
+
+    fn expand_graph(
+        &mut self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &mut Search,
+    ) -> Option<BTreeMap<NodeId, super::ComputedStyle>> {
+        let last = graph.points.len() - 1;
+        let mut first_overlay = None;
+        let mut proved = None;
+        for i in 0..last {
+            if i > 0 || para.base != 0 {
+                if let Some(normal) = self.lines.continuation.take() {
+                    first_overlay = Some(std::mem::replace(&mut self.lines.overlay, normal));
+                }
+            }
+            let active = self
+                .lines
+                .alternate
+                .as_ref()
+                .filter(|_| i == 0 && para.base == 0)
+                .map_or(para, |source| para.opening(source));
+            self.expand_node(active, graph, search, i);
+            if i == 0 && self.reaches_lower_bound(active, graph, search) {
+                if !cfg!(debug_assertions) {
+                    break;
+                }
+                // 调试时继续完整求解，同时核验最优比较键和同价时的断点次序。
+                proved = search.paths[last].pop();
+                search.gaps[last].clear();
+            }
+        }
+        #[cfg(test)]
+        tests::observe(&search.paths, graph.planner.columns.is_empty());
+        let best = search.paths[last].first().copied();
+        if let Some(trial) = proved {
+            let full = best.unwrap();
+            debug_assert!(!trial.better(full, false) && !full.better(trial, false));
+            debug_assert_eq!(full.prev.0, trial.prev.0);
+        }
+
+        first_overlay
+    }
+
+    fn solve_graph(&mut self, para: Paragraph<'_>, graph: &mut Graph) -> Vec<Vec<Path>> {
+        let last = graph.points.len() - 1;
+        let mut guide = !graph.planner.columns.is_empty();
+        let mut goal = None;
         let mut overflow_bound = None;
         loop {
-            let retry_ladder = blocked_by_ladder;
-            let mut paths = vec![Vec::<Path>::new(); points.len()];
-            // 空白坐标只随尚未展开的节点保留。路径回溯只需要前驱下标。
-            let gaps = vec![Vec::new(); points.len()];
-            paths[0].push(Path::default());
             let mut search = Search {
-                paths,
-                gaps,
-                blocked: blocked_by_ladder,
-                retry_ladder,
+                sets: Sets::default(),
+                guide,
+                goal,
+                paths: vec![Vec::new(); last + 1],
+                arrivals: vec![BTreeMap::new(); last + 1],
+                gaps: vec![Vec::new(); last + 1],
                 overflow_bound,
             };
-            let mut first_overlay = None;
-            for i in 0..last {
-                if i > 0 || para.base != 0 {
-                    if let Some(normal) = self.lines.continuation.take() {
-                        first_overlay = Some(std::mem::replace(&mut self.lines.overlay, normal));
-                    }
+            search.paths[0].push(Path::default());
+            let first_overlay = self.expand_graph(para, graph, &mut search);
+            let best = search.paths[last].first().copied();
+            if guide {
+                // 试排只确定可行的溢出、行数和代价上界。即使失败也完整求解。
+                goal = best;
+                guide = false;
+                overflow_bound = Some(best.map_or(f64::INFINITY, |p| p.overflow));
+            } else {
+                let best = best.expect("段尾必有可达路径");
+                // 只要首轮发生超宽，就在相同的作者约束下重搜。后续
+                // 标点可能完全收在注音探出量中，超宽不变却能省下一行。
+                if best.overflow == 0. || overflow_bound.is_some() {
+                    graph.restore(self, para, &search);
+                    return search.paths;
                 }
-                self.expand_node(para, graph, &mut search, i);
+                overflow_bound = Some(best.overflow);
             }
-            let paths = search.paths;
-            blocked_by_ladder = search.blocked;
-            let best = paths[last][0].overflow;
-            if best == 0.
-                || overflow_bound.is_some()
-                || (!blocked_by_ladder && !points.iter().any(|p| p.2.is_some()))
-            {
-                break paths;
-            }
-            overflow_bound = Some(best);
             if let Some(first) = first_overlay {
                 self.lines.continuation = Some(std::mem::replace(&mut self.lines.overlay, first));
             }
@@ -649,6 +922,14 @@ impl LayoutContext<'_> {
         if start == end || paths[i].is_empty() {
             return;
         }
+        if let (Some(goal), true) = (search.goal, graph.planner.contains(start, from)) {
+            paths[i].retain(|p| {
+                graph
+                    .planner
+                    .possible(self, para, points[i], *p, &search.sets, goal)
+            });
+        }
+        search.arrivals[i].clear();
         let incoming = std::mem::take(&mut gaps[i]);
         let trim = self.line_start_trim(items, start);
         let cloned = if vertical {
@@ -661,7 +942,7 @@ impl LayoutContext<'_> {
         // 到达节点后再删除被支配的路径，此时还没有后继引用它的下标。
         // 相同浮动行号和词距分布下，代价不高且连字符更少的路径对任何后缀都不会更差。
         let slot = |p: &Path| (base + p.lines).min(slots);
-        prune_paths(&mut paths[i], &incoming, slot, balance);
+        prune_paths(&search.sets, &mut paths[i], &incoming, slot, balance);
         let mut cache = MeasureCache::default();
         let origin_node = Origin {
             i,
@@ -678,20 +959,24 @@ impl LayoutContext<'_> {
             self.expand_path(para, graph, search, origin_node, k, &mut cache);
         }
     }
-    #[allow(clippy::too_many_arguments)]
     fn split_cost(
         &self,
         para: Paragraph<'_>,
-        node: Origin<'_>,
-        line: usize,
-        origin: f64,
-        avail: f64,
-        boundary: usize,
-        until: Option<RubyCut>,
-        path: Path,
+        graph: &Graph,
+        row: Row<'_>,
         overflow_bound: Option<f64>,
-        seen_word: bool,
     ) -> Split {
+        let Row {
+            node,
+            origin,
+            avail,
+            path,
+            seen_word,
+            j,
+            ..
+        } = row;
+        let line = para.base + path.lines;
+        let (boundary, _, until) = graph.points[j];
         let Origin {
             start, from, trim, ..
         } = node;
@@ -708,8 +993,11 @@ impl LayoutContext<'_> {
         if let Some(cut) = until {
             // 独立柱按基文顺序枚举。即使注音可回到更短的前缀，
             // 所有后继片段也至少和当前的基文一样宽。
-            if cut.additive || (cut.linear && same_column && !cut.first_style) {
-                let base = cut.widths[0] - from.map_or(0., |prev| prev.widths[0]);
+            if (cut.linear || graph.measured.is_some()) && same_column {
+                let base = graph.measured.as_ref().map_or_else(
+                    || cut.widths[0] - from.map_or(0., |prev| prev.widths[0]),
+                    |track| track.minimum(from, cut),
+                );
                 if base > avail + 1. / 64.
                     && overflow_bound.map_or(seen_word, |bound| {
                         path.overflow + (base - avail) * (base - avail) > bound
@@ -718,7 +1006,7 @@ impl LayoutContext<'_> {
                     return Split::Stop;
                 }
             }
-            if same_column && from.is_some_and(|prev| !cut.follows(prev)) {
+            if same_column && cut.index[1] != 0 && from.is_some_and(|prev| !cut.follows(prev)) {
                 return Split::Skip;
             }
             // 整组能移往次行且本行容得下全部注音时，保持短群组完整。
@@ -739,28 +1027,35 @@ impl LayoutContext<'_> {
                             trim,
                         )
                     });
-                if cut.full[1].max(cut.full[2]) + prefix <= avail + 1. / 64. {
+                let head =
+                    graph
+                        .planner
+                        .full_widths(boundary, cut, self.lines.continuation.is_some());
+                if head[1].max(head[2]) + prefix <= avail + 1. / 64. {
                     split_cost = avail * avail;
                 }
             }
         }
         Split::Cost(split_cost)
     }
-    #[allow(clippy::too_many_arguments)]
     fn measure_edge(
         &self,
         para: Paragraph<'_>,
         edge: Fragment,
         slice: &[InlineItem],
-        node: Origin<'_>,
-        origin: f64,
-        avail: f64,
-        hyphen: Option<NodeId>,
-        forced: bool,
+        row: Row<'_>,
         prefix_width: Option<f64>,
-        slot: usize,
         cache: &mut MeasureCache,
     ) -> (f64, f64, bool) {
+        let Row {
+            node,
+            origin,
+            avail,
+            hyphen,
+            forced,
+            ..
+        } = row;
+        let slot = (para.base + row.path.lines).min(para.slots);
         let Fragment {
             from,
             until,
@@ -789,10 +1084,10 @@ impl LayoutContext<'_> {
                 })
                 .unwrap_or_else(|| self.measure_line_inline_size_at(slice, vertical, ctx, trim))
         };
-        let natural = if shared {
+        let natural = if shared && prefix_width.is_none() {
             *cache
                 .widths
-                .entry((slot, fit, until.map(|c| c.index)))
+                .entry((slot, fit, from.map(|c| c.index), until.map(|c| c.index)))
                 .or_insert_with(measure)
         } else {
             measure()
@@ -802,6 +1097,7 @@ impl LayoutContext<'_> {
             || (prefix_width.is_none() || fit > start + 1)
                 && self.fits_adjusted_end(
                     if original { items } else { slice },
+                    positions.filter(|_| original),
                     style,
                     if original { start } else { 0 },
                     if original { fit } else { slice.len() },
@@ -875,30 +1171,35 @@ impl LayoutContext<'_> {
         Some(row)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn gap_score(
         &self,
         para: Paragraph<'_>,
-        node: Origin<'_>,
+        measured: Measured<'_>,
         cache: &mut MeasureCache,
         gaps: &mut [Vec<GapRow>],
-        path: Path,
-        slot: usize,
-        j: usize,
-        terminal: bool,
-        slice: &[InlineItem],
-        ctx: ParagraphContext<'_>,
-        origin: f64,
-        avail: f64,
-        slack: f64,
-        hyphen: Option<NodeId>,
     ) -> (usize, f64) {
-        let Paragraph {
-            container,
-            vertical,
+        let Measured {
+            row,
+            edge,
+            slice,
+            used,
             ..
-        } = para;
-        let Origin { incoming, trim, .. } = node;
+        } = measured;
+        let Row {
+            node,
+            path,
+            j,
+            terminal,
+            origin,
+            avail,
+            hyphen,
+            ..
+        } = row;
+        let slot = (para.base + path.lines).min(para.slots);
+        let slack = (avail - used).max(0.);
+        let until = edge.until;
+        let incoming = node.incoming;
+        let container = para.container;
         let style = self.style(container);
         let mut river = 0.;
         // 对同一起点、终点与浮动区仅测一次。不同前驱的词距要保留到
@@ -910,33 +1211,34 @@ impl LayoutContext<'_> {
             } else {
                 style.text_align == TextAlign::Justify
             }) {
-            *cache.gaps.entry((slot, j)).or_insert_with(|| {
-                let visual = || {
-                    self.expanded_word_gaps(
-                        slice, vertical, ctx, trim, origin, slack, container, avail, terminal,
-                        hyphen,
-                    )
-                };
-                let row = if hyphen.is_none()
-                    && !hang.first
-                    && !hang.last
-                    && !hang.force_end
-                    && !hang.allow_end
-                    && node.from.is_none()
-                    && std::ptr::eq(slice.as_ptr(), para.items[node.start..].as_ptr())
-                {
-                    self.simple_word_gaps(para, node.start, slice, origin, slack)
-                        .inspect(|row| debug_assert_eq!(*row, visual()))
-                        .unwrap_or_else(visual)
-                } else {
-                    visual()
-                };
-                if row.is_empty() {
-                    return 0;
-                }
-                gaps[j].push(row);
-                gaps[j].len()
-            })
+            *cache
+                .gaps
+                .entry((slot, j, node.from.map(|c| c.index), until.map(|c| c.index)))
+                .or_insert_with(|| {
+                    let visual = || self.expanded_word_gaps(para, measured);
+                    let row = if hyphen.is_none()
+                        && !hang.first
+                        && !hang.last
+                        && !hang.force_end
+                        && !hang.allow_end
+                        && node.from.is_none()
+                        && std::ptr::eq(slice.as_ptr(), para.items[node.start..].as_ptr())
+                    {
+                        self.simple_word_gaps(para, node.start, slice, origin, slack)
+                            .inspect(|row| debug_assert_eq!(*row, visual()))
+                            .unwrap_or_else(visual)
+                    } else {
+                        visual()
+                    };
+                    if row.is_empty() {
+                        return 0;
+                    }
+                    if let Some(i) = gaps[j].iter().position(|old| *old == row) {
+                        return i + 1;
+                    }
+                    gaps[j].push(row);
+                    gaps[j].len()
+                })
         } else {
             0
         };
@@ -946,19 +1248,21 @@ impl LayoutContext<'_> {
         (gap_id, river)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn legal_end(
         &self,
         para: Paragraph<'_>,
-        node: Origin<'_>,
+        row: Row<'_>,
         to: usize,
         end: usize,
-        terminal: bool,
-        hyphen: Option<NodeId>,
         found_fit: bool,
-        ladder: usize,
-        blocked: &mut bool,
     ) -> bool {
+        let Row {
+            node,
+            terminal,
+            hyphen,
+            ..
+        } = row;
+        let ladder = row.path.ladder;
         let Origin {
             start, forbid_last, ..
         } = node;
@@ -996,45 +1300,43 @@ impl LayoutContext<'_> {
                 .limit_lines
                 .is_some_and(|n| ladder >= usize::from(n))
         {
-            // 上限为零时所有路径都禁断，不存在通过换一个断点
-            // 恢复该候选的可能。仅在实际遇到阶梯约束时扩展搜索。
-            *blocked |= ladder > 0;
             return false;
         }
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn overflow_action(
-        &self,
-        search: &Search,
-        nonmonotone: bool,
-        until: Option<RubyCut>,
-        path: Path,
-        natural: f64,
-        used: f64,
-        avail: f64,
-        fits: bool,
-        seen_word: bool,
-    ) -> Split {
+    fn overflow_action(&self, search: &Search, nonmonotone: bool, measured: Measured<'_>) -> Split {
+        let Measured {
+            edge,
+            row,
+            natural,
+            used,
+            fits,
+            ..
+        } = measured;
+        let Row {
+            path,
+            avail,
+            seen_word,
+            ..
+        } = row;
+        let until = edge.until;
         let overflow_bound = search.overflow_bound;
-        let retry_ladder = search.retry_ladder;
         // 连字符只在断开时出现，行末约物可能悬挂。负边距使宽度不单调，
         // 不能因当前边超宽而排除更远的断点。
+        if !fits && row.leading_shy {
+            return Split::Skip;
+        }
         if !fits && seen_word {
-            let retry = overflow_bound.filter(|_| retry_ladder || until.is_some());
             let excess = natural - avail;
-            if until.is_none_or(|cut| cut.synced && cut.additive)
+            if until.is_none()
                 && !nonmonotone
                 && excess > 1. / 64.
-                && retry.is_none_or(|bound| {
-                    // 柱内候选的注音前缀可缩短，不能用整片宽度截断。
-                    until.is_none() && path.overflow + excess * excess > bound
-                })
+                && overflow_bound.is_none_or(|bound| path.overflow + excess * excess > bound)
             {
                 return Split::Stop;
             }
-            if retry.is_none() {
+            if overflow_bound.is_none() {
                 return Split::Skip;
             }
         }
@@ -1059,47 +1361,23 @@ impl LayoutContext<'_> {
         k: usize,
         cache: &mut MeasureCache,
     ) {
-        let Origin {
-            i,
-            start,
-            from,
-            cloned,
-            protect_last,
-            ..
-        } = origin_node;
+        let Origin { i, cloned, .. } = origin_node;
         let Paragraph {
             container,
             items,
-            text,
             width,
             vertical,
-            slots,
             base,
-            balance,
             ..
         } = para;
         let points = &graph.points;
         let last = points.len() - 1;
         let end = points[last].0;
-        let emergency = &graph.emergency;
-        let korean = &graph.korean;
-        let nonmonotone = graph.nonmonotone;
         let style = self.style(container);
-        let slot = |p: &Path| (base + p.lines).min(slots);
-        let paths = &search.paths;
-        let path = paths[i][k];
-        // 一条已经到达终点的路径给出上界。所有后继至少还需支付一行的固定费用。
-        let lower = Path {
-            lines: path.lines + 1,
-            cost: path.cost + 4. * para.scale,
-            ..path
-        };
-        if paths[last]
-            .first()
-            .is_some_and(|best| best.better(lower, balance))
-        {
+        let path = search.paths[i][k];
+        let Some(terminal_only) = search.range(para, path) else {
             return;
-        }
+        };
         let overflow_bound = search.overflow_bound;
         let line = base + path.lines;
         let indent = line_indent(style, width, line == 0);
@@ -1110,158 +1388,250 @@ impl LayoutContext<'_> {
         };
         let origin = indent + cloned + offset;
         let avail = (self.line_width_at(line, width) - indent - cloned).max(0.);
-        let terminal_only = paths[last].first().is_some_and(|best| {
-            best.overflow == 0.
-                && best.better(
-                    Path {
-                        lines: lower.lines + 1,
-                        cost: lower.cost + 4. * para.scale,
-                        ..lower
-                    },
-                    balance,
-                )
-        });
-        let mut seen_word = false;
-        let mut found_fit = false;
-        for j in (if terminal_only { last } else { i + 1 })..=last {
+        let mut scan = Scan::default();
+        for j in graph
+            .planner
+            .candidates(points[i], i, last, terminal_only, line < para.slots)
+        {
             let (boundary, hyphen, until) = points[j];
-            let to = boundary + usize::from(until.is_some());
-            let split = self.split_cost(
-                para,
-                origin_node,
-                line,
-                origin,
-                avail,
-                boundary,
-                until,
-                path,
-                overflow_bound,
-                seen_word,
-            );
-            let split_cost = match split {
-                Split::Stop => break,
-                Split::Skip => continue,
-                Split::Cost(v) => v,
-            };
-            if !self.legal_end(
-                para,
-                origin_node,
-                to,
-                end,
-                j == last,
-                hyphen,
-                found_fit,
-                path.ladder,
-                &mut search.blocked,
-            ) {
-                continue;
-            }
-            let forced = items[to - 1].is_forced_break();
-            let fit = self.candidate_fit_end(items, text, start, to, forced);
-            let ctx = ParagraphContext::around(items, start, fit).with_tab_origin(origin);
-            let edge = Fragment {
-                start,
-                fit,
-                boundary,
-                from,
-                until,
-            };
-            let prefix_width = edge.width(para);
-            let mut pieces = Vec::new();
-
-            let (slice, waste) = edge.slice(items, prefix_width.is_some(), &mut pieces);
-            let (natural, used, fits) = self.measure_edge(
-                para,
-                edge,
-                slice,
-                origin_node,
-                origin,
-                avail,
-                hyphen,
-                forced,
-                prefix_width,
-                slot(&path),
-                cache,
-            );
-            let overflow = match self.overflow_action(
-                search,
-                nonmonotone,
-                until,
-                path,
-                natural,
-                used,
-                avail,
-                fits,
-                seen_word,
-            ) {
-                Split::Stop => break,
-                Split::Skip => continue,
-                Split::Cost(v) => v,
-            };
-            found_fit |= fits;
-            // 明示连字符是合法断点。即使单个字素与连字符合计超宽，也不能
-            // 把后面的字素并进同一条溢出行。末行限制需要保留不断字的路径。
-            seen_word |= hyphen.is_none() || !protect_last;
-            let slack = (avail - used).max(0.);
-            let cost = para.edge_cost(graph, i, j, path, split_cost, waste, avail, used);
-            let mut next = Path {
-                gaps: 0,
-                prev: (i, k),
-                emergency: path.emergency + usize::from(emergency.contains(&to)),
-                eojeol_splits: path.eojeol_splits + korean[j].0,
-                isolated_tail: path.isolated_tail + korean[j].1,
-                lines: path.lines + 1,
-                ladder: if hyphen.is_some() { path.ladder + 1 } else { 0 },
-                overflow,
-                cost,
-            };
-            // 本边尚未计入白带，代价为下界。若同一后缀状态的最坏
-            // 白带代价已严格胜出，则后继无论如何扩张都不能逆转。
-            if style.text_align == TextAlign::Justify
-                && search.paths[j].iter().any(|old| {
-                    slot(old) == slot(&next)
-                        && old.ladder == next.ladder
-                        && river_ceiling(*old, &search.gaps[j]).better(next, balance)
-                })
+            if !graph.allows_point(j, i == 0) || (until.is_none() && boundary <= origin_node.start)
             {
                 continue;
             }
-            let (gap_id, river) = self.gap_score(
-                para,
-                origin_node,
-                cache,
-                &mut search.gaps,
+            let to = boundary + usize::from(until.is_some());
+            let mut row = Row {
+                node: origin_node,
+                k,
                 path,
-                slot(&path),
-                j,
-                j == last,
-                slice,
-                ctx,
                 origin,
                 avail,
-                slack,
+                j,
+                split_cost: 0.,
+                forced: items[to - 1].is_forced_break(),
+                seen_word: scan.seen_word,
+                leading_shy: scan.leading_shy,
                 hyphen,
-            );
-            next.cost += river;
-            next.gaps = gap_id;
-            insert_path(&mut search.paths[j], next, j == last, slot, balance);
+                terminal: j == last,
+            };
+            row.split_cost = match self.split_cost(para, graph, row, overflow_bound) {
+                Split::Stop => break,
+                Split::Skip => continue,
+                Split::Cost(v) => v,
+            };
+            if !self.legal_end(para, row, to, end, scan.found_fit) {
+                continue;
+            }
+            // 第一个合法断点若是明示 SHY，不能靠省去行尾字形把后文一起
+            // 挤进溢出行。仍考察能放下的整词。限制连续断字或末行断字时，
+            // 当前断点可能使后缀不可行，须保留跨过它的路径。
+            scan.leading_shy |= !scan.seen_word
+                && hyphen.is_some()
+                && items[to - 1].is_soft_hyphen()
+                && !origin_node.protect_last
+                && style.hyphenate.limit_lines.is_none();
+            if self.visit(para, graph, search, row, cache, &mut scan) {
+                break;
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn expanded_word_gaps(
+    fn visit(
         &self,
-        slice: &[InlineItem],
-        vertical: bool,
-        ctx: ParagraphContext<'_>,
-        trim: bool,
-        origin: f64,
-        slack: f64,
-        container: NodeId,
-        avail: f64,
-        last: bool,
-        hyphen: Option<NodeId>,
-    ) -> Vec<(f64, f64)> {
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &mut Search,
+        mut row: Row<'_>,
+        cache: &mut MeasureCache,
+        scan: &mut Scan,
+    ) -> bool {
+        let Origin { start, from, .. } = row.node;
+        let (boundary, _, until) = graph.points[row.j];
+        let to = boundary + usize::from(until.is_some());
+        let fit = self.candidate_fit_end(para.items, para.text, start, to, row.forced);
+        let edge = Fragment {
+            start,
+            fit,
+            boundary,
+            from,
+            until,
+        };
+        let word = graph.points[row.j].1.is_none() || !row.node.protect_last;
+        if !graph.planner.contains(edge.start, edge.from)
+            && !graph.planner.contains(edge.boundary, edge.until)
+        {
+            let step = graph.measured.as_ref().map_or_else(
+                || Transition::new(edge),
+                |track| track.transition(self, para, edge),
+            );
+            let result = self.try_edge(para, graph, search, row, step, cache);
+            return scan.record(result, word);
+        }
+        let limits = search.limits(row, para.width);
+        let variants = graph.planner.variants(
+            self,
+            para,
+            edge,
+            row.path.progress,
+            &mut search.sets,
+            limits,
+        );
+        for candidate in variants {
+            row.seen_word = scan.seen_word;
+            let result = self.try_edge(para, graph, search, row, candidate, cache);
+            // 某个读音分片过宽，不能据此排除同一基文的其他分片。
+            scan.record(result, word);
+        }
+        false
+    }
+
+    fn try_edge(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &mut Search,
+        row: Row<'_>,
+        candidate: Transition,
+        cache: &mut MeasureCache,
+    ) -> Split {
+        let edge = candidate.edge;
+        let mut row = row;
+        row.node.from = edge.from;
+        let j = row.j;
+        let slot = |p: &Path| (para.base + p.lines).min(para.slots);
+        let prefix_width = candidate.standalone.or_else(|| edge.width(para));
+        let mut pieces = Vec::new();
+        let slice = edge.slice(para.items, prefix_width.is_some(), &mut pieces);
+        let (natural, used, fits) = self.measure_edge(para, edge, slice, row, prefix_width, cache);
+        let measured = Measured {
+            row,
+            edge,
+            slice,
+            natural,
+            used,
+            fits,
+        };
+        let overflow = match self.overflow_action(search, graph.nonmonotone, measured) {
+            Split::Cost(v) => v,
+            other => return other,
+        };
+        let mut next = self.advance(para, graph, row, candidate, used, overflow);
+        let accepted = Split::Cost(if fits { 0. } else { 1. });
+        if !self.competitive(para, graph, search, next, j) {
+            return accepted;
+        }
+        let (gap_id, river) = self.gap_score(para, measured, cache, &mut search.gaps);
+        next.cost += river;
+        next.gaps = gap_id;
+        insert_path(
+            &mut search.paths[j],
+            &mut search.arrivals[j],
+            next,
+            row.terminal,
+            slot,
+            para.balance,
+        );
+        accepted
+    }
+
+    fn advance(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        row: Row<'_>,
+        candidate: Transition,
+        used: f64,
+        overflow: f64,
+    ) -> Path {
+        let Row {
+            node, k, path, j, ..
+        } = row;
+        let Transition {
+            edge,
+            progress,
+            peak,
+            drift,
+            ..
+        } = candidate;
+        let i = node.i;
+        let hyphen = graph.points[j].1;
+        let to = edge.boundary + usize::from(edge.until.is_some());
+        let korean = &graph.korean;
+        let charge = graph.planner.charge(self, para, edge, peak);
+        let waste = edge.waste();
+        let cost = para.edge_cost(graph, row, waste, used) + 2. * para.width * charge;
+        Path {
+            gaps: 0,
+            progress,
+            prev: (i, k),
+            emergency: path.emergency + usize::from(graph.emergency_at(to, i == 0)),
+            eojeol_splits: path.eojeol_splits + korean[j].0,
+            isolated_tail: path.isolated_tail + korean[j].1,
+            lines: path.lines + 1,
+            ladder: if hyphen.is_some() { path.ladder + 1 } else { 0 },
+            overflow,
+            cost,
+            drift: path.drift + drift,
+        }
+    }
+
+    fn competitive(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &Search,
+        next: Path,
+        j: usize,
+    ) -> bool {
+        if let Some(best) = search.goal {
+            if best.better(next, para.balance) {
+                return false;
+            }
+            let point = graph.points[j];
+            if graph.planner.contains(point.0, point.2)
+                && !graph
+                    .planner
+                    .possible(self, para, point, next, &search.sets, best)
+            {
+                return false;
+            }
+        }
+        // 本边尚未计入白带，代价为下界。若同一后缀状态的最坏
+        // 白带代价已严格胜出，则后继无论如何扩张都不能逆转。
+        let slot = |p: &Path| (para.base + p.lines).min(para.slots);
+        self.style(para.container).text_align != TextAlign::Justify
+            || !search.paths[j].iter().any(|old| {
+                slot(old) == slot(&next)
+                    && old.ladder == next.ladder
+                    && old.progress.ends == next.progress.ends
+                    && river_ceiling(*old, &search.gaps[j]).better(next, para.balance)
+            })
+    }
+
+    fn expanded_word_gaps(&self, para: Paragraph<'_>, measured: Measured<'_>) -> Vec<(f64, f64)> {
+        let Measured {
+            row,
+            edge,
+            slice,
+            used,
+            ..
+        } = measured;
+        let Row {
+            node,
+            terminal: last,
+            origin,
+            avail,
+            hyphen,
+            ..
+        } = row;
+        let Paragraph {
+            container,
+            vertical,
+            ..
+        } = para;
+        let trim = node.trim;
+        let slack = (avail - used).max(0.);
+        let ctx =
+            ParagraphContext::around(para.items, edge.start, edge.fit).with_tab_origin(origin);
         use icu_properties::{maps, Script};
         if !slice.iter().any(InlineItem::is_space)
             || !slice.iter().any(|it| {
@@ -1318,19 +1688,21 @@ impl LayoutContext<'_> {
         gaps
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn optimal_lines(
         &mut self,
         container: NodeId,
         items: &mut Vec<InlineItem>,
         text: &str,
-        width: f64,
-        vertical: bool,
-        greedy: &[LineInfo],
-        paragraphs: Vec<std::ops::Range<usize>>,
-        probe: &BreakProbe,
+        plan: BreakPlan<'_>,
         collapsed: &mut [CollapsedMark],
     ) -> Vec<LineInfo> {
+        let BreakPlan {
+            width,
+            vertical,
+            lines: greedy,
+            paragraphs,
+            probe,
+        } = plan;
         let style = self.style(container);
 
         let balance = style.text_wrap_style == TextWrapStyle::Balance;
@@ -1356,9 +1728,15 @@ impl LayoutContext<'_> {
             .iter()
             .any(|it| self.allows_emergency(it))
             .then(|| crate::akshara::akshara_boundaries(text));
+        let styled = self.lines.continuation.is_some();
         let mut out = Vec::with_capacity(greedy.len());
         let mut selected = BTreeMap::new();
         for range in paragraphs {
+            if !out.is_empty() {
+                if let Some(normal) = self.lines.continuation.take() {
+                    self.lines.overlay = normal;
+                }
+            }
             let part = &greedy[range];
             let first = part[0].range.start;
             let end = part.last().unwrap().range.end;
@@ -1367,7 +1745,9 @@ impl LayoutContext<'_> {
                 out.extend_from_slice(part);
                 continue;
             }
-            if part.len() == 1
+            if !styled
+                && part.len() == 1
+                && !probe.overflow_starts.contains(&first)
                 && self.line_slots.is_none()
                 && (!items[first..end]
                     .iter()
@@ -1399,12 +1779,17 @@ impl LayoutContext<'_> {
                 hyphen_cost,
                 slots,
                 base: out.len(),
+                check_pair: part.len() == 2 && !styled,
                 positions,
             };
             let (graph, paths) = self.solve_paragraph(para, first, end, probe, bounds.as_deref());
             self.trace_lines(items, &graph.points, &paths, part, &mut out, &mut selected);
         }
+        let first_cut = selected.get(&0).copied();
         publish_ruby_breaks(items, &mut out, collapsed, selected);
+        if let (Some(first), Some(source)) = (out.first(), self.lines.alternate.as_deref()) {
+            opening::publish_opening(items, first, source, first_cut);
+        }
         out
     }
 }
@@ -1416,13 +1801,11 @@ struct RubyCut {
     widths: [f64; 3],
     full: [f64; 3],
     /// 独立纯文字柱可安全使用各轨的前进量前缀差。
-    additive: bool,
-    synced: bool,
     linear: bool,
-    first_style: bool,
 }
 
 struct RubyTracks {
+    opening: Option<Box<opening::TrackEnds>>,
     cuts: [Vec<(usize, f64)>; 3],
     full: [f64; 3],
     independent: bool,
@@ -1431,6 +1814,7 @@ struct RubyTracks {
 /// 主轨片宽 d 是实宽 d+x 的下界。余白平方最多减少 2*avail*x，
 /// 已由错位费抵消。若最优路径能容纳另外两轨，每条边下界同时取等。
 struct Projection {
+    measured: Option<column::MeasuredAxis>,
     at: usize,
     tracks: [Vec<(usize, f64)>; 3],
     full: [f64; 3],
@@ -1448,16 +1832,19 @@ impl Projection {
                     index: [index; 3],
                     widths: [width; 3],
                     full: [full; 3],
-                    additive: false,
-                    synced: true,
-                    linear: true,
-                    first_style: false,
+                    linear: self.measured.is_none(),
                 }),
             ));
         }
     }
 
-    fn restore(&self, graph: &mut Graph, paths: &[Vec<Path>]) -> bool {
+    fn restore(
+        &self,
+        ctx: &LayoutContext<'_>,
+        para: Paragraph<'_>,
+        graph: &mut Graph,
+        paths: &[Vec<Path>],
+    ) -> bool {
         let mut current = (paths.len() - 1, 0);
         let mut cuts = Vec::new();
         while current.0 != 0 {
@@ -1471,6 +1858,9 @@ impl Projection {
         }
         cuts.reverse();
         for k in 0..3 {
+            if k == self.driver {
+                continue;
+            }
             let Some(selected) =
                 proportional_cuts(&cuts, self.full[self.driver], &self.tracks[k], self.full[k])
                     .or_else(|| {
@@ -1486,131 +1876,61 @@ impl Projection {
                 cut.full[k] = self.full[k];
             }
         }
-        true
+        graph.measured.as_ref().is_none_or(|m| {
+            m.verifies(
+                ctx,
+                para,
+                cuts.iter().map(|&(i, _)| graph.points[i].2.unwrap()),
+            )
+        })
     }
 }
 
-/// 独立、可加且等行宽的注音柱。每轨记录到达断点和从该点排到末尾至少需要的行数。
-/// 切分仅用于构造代价上界，仍由全段求解器决定实际断点。
-struct RubyBounds {
-    tracks: [Vec<(usize, usize)>; 3],
-    lines: usize,
-}
-
-impl RubyBounds {
-    fn new(
-        cuts: [&[(usize, f64)]; 3],
-        full: [f64; 3],
-        (width, fee, balance): (f64, f64, bool),
-    ) -> Option<Self> {
-        let mut tracks = [vec![], vec![], vec![]];
-        let mut partitions = [vec![], vec![], vec![]];
-        let limit = width + 1. / 64.;
-        let mut lines = 0;
-        for k in 0..3 {
-            if full[k] == 0. {
-                tracks[k].push((0, 0));
-                continue;
-            }
-            let widths = std::iter::once(0.)
-                .chain(cuts[k].iter().map(|p| p.1))
-                .chain(std::iter::once(full[k]))
-                .collect::<Vec<_>>();
-            if widths
-                .windows(2)
-                .any(|p| p[1] <= p[0] || p[1] - p[0] > limit)
-            {
-                return None;
-            }
-            // 正前进量下，每行取最远可达点给出单轨最少行数，反向同理。
-            let n = widths.len() - 1;
-            let (mut left, mut right) = (0, n);
-            let mut suffix = 1;
-            tracks[k].resize(n - 1, (0, 0));
-            for i in 1..=n {
-                if widths[i] - widths[left] > limit {
-                    left = i - 1;
-                    partitions[k].push(left);
-                }
-                if widths[right] - widths[n - i] > limit {
-                    right = n - i + 1;
-                    suffix += 1;
-                }
-                if i < n {
-                    tracks[k][i - 1].0 = partitions[k].len() + 1;
-                    tracks[k][n - i - 1].1 = suffix;
-                }
-            }
-            partitions[k].push(n);
-            lines = lines.max(partitions[k].len());
-        }
-        let pieces = Self::partition(cuts, full, &partitions, lines)?;
-        if !balance {
-            let principal = RubyCut::principal(full);
-            let mut upper = 0.;
-            for (line, widths) in pieces.iter().enumerate() {
-                let used = widths.iter().copied().fold(0., f64::max);
-                upper = upper + fee + 2. * width * (used - widths[principal]);
-                if line + 1 < lines {
-                    let slack = (width - used).max(0.);
-                    upper += slack * slack;
-                }
-            }
-            // 与求解器按相同次序累加，避免除法取整误删同分路径。
-            let mut lower = 0.;
-            let max = cuts[0].len() + 1;
-            for count in 1..=max {
-                lower += fee;
-                if lower > upper {
-                    break;
-                }
-                lines = count;
-            }
-        }
-        Some(Self { tracks, lines })
+/// 仅压缩逐基字对齐、至多一轨有一个额外读音单位的可加柱。
+/// 更一般的情形使用可达集，绝不令两个未定范围相乘。
+fn compact_column(
+    tracks: &RubyTracks,
+    needs_all_widths: bool,
+    mut emit: impl FnMut(RubyCut),
+) -> bool {
+    let [b, a, c] = &tracks.cuts;
+    if !tracks.independent || needs_all_widths {
+        return false;
     }
-
-    fn partition(
-        cuts: [&[(usize, f64)]; 3],
-        full: [f64; 3],
-        partitions: &[Vec<usize>; 3],
-        lines: usize,
-    ) -> Option<Vec<[f64; 3]>> {
-        // 每轨都能通过细分排成相同行数时，得到一条确定不溢出的路径。
-        let mut pieces = vec![[0.; 3]; lines];
-        for k in 0..3 {
-            if full[k] == 0. {
-                continue;
-            }
-            let end = cuts[k].len() + 1;
-            if end < lines {
-                return None;
-            }
-            let mut extra = lines - partitions[k].len();
-            let mut prev = 0.;
-            let mut row = 0;
-            for i in 1..=end {
-                if partitions[k].binary_search(&i).is_err() {
-                    if extra == 0 {
-                        continue;
-                    }
-                    extra -= 1;
-                }
-                let at = if i == end { full[k] } else { cuts[k][i - 1].1 };
-                pieces[row][k] = at - prev;
-                prev = at;
-                row += 1;
-            }
+    let [base, rt, rtc] = tracks.full;
+    let excess = |track: &[(usize, f64)], total: f64| {
+        if total <= base {
+            0.
+        } else {
+            (total - base) / track[0].1
         }
-        Some(pieces)
+    };
+    if excess(a, rt) + excess(c, rtc) > 1. {
+        return false;
     }
-
-    fn range(&self, track: usize, before: usize, after: usize) -> std::ops::Range<usize> {
-        let v = &self.tracks[track];
-        let start = v.partition_point(|p| before + p.1 > self.lines);
-        let end = v.partition_point(|p| after + p.0 <= self.lines);
-        start..end.max(start)
+    let [Some(primary), Some(secondary)] = [
+        reading_ranges(b, base, a, rt),
+        reading_ranges(b, base, c, rtc),
+    ] else {
+        return false;
+    };
+    for (i, &(bi, bw)) in b.iter().enumerate() {
+        let p = &a[primary[i].clone()];
+        let q = &c[secondary[i].clone()];
+        // 至多一轨多一个字。只沿这个尚未确定的方向前进。
+        debug_assert!(p.len() == 1 || q.len() == 1);
+        for j in 0..p.len().max(q.len()) {
+            let (ai, aw) = p[j.min(p.len() - 1)];
+            let (ci, cw) = q[j.min(q.len() - 1)];
+            emit(RubyCut {
+                index: [bi, ai, ci],
+                widths: [bw, aw, cw],
+                full: tracks.full,
+                linear: true,
+            });
+        }
     }
+    true
 }
 
 /// 在不扩大主轨片段的前提下，优先将读音放在最接近相对进度的合法边界。
@@ -1718,78 +2038,6 @@ fn reading_ranges(
             (end <= cuts.len()).then_some(start..end)
         })
         .collect()
-}
-
-/// 两条读音轨有相同的合法步长时，长度较短的一轨只需选择在哪些
-/// 片段扣除余字。固定任意长轨分片，每片至少留一个字，其余位置的
-/// 容量之和足以容纳短轨。短轨跨过长轨只会扩大该片的外包宽度。
-fn reading_pair(tracks: [&[(usize, f64)]; 3], full: [f64; 3]) -> Option<(usize, usize)> {
-    let [_, a, b] = tracks;
-    if full[2] == 0. || a.is_empty() || b.is_empty() {
-        return None;
-    }
-    if full[1] == full[2] && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.1 == y.1) {
-        return Some((0, 0));
-    }
-    let step = a[0].1;
-    let uniform = |k: usize| {
-        let t = tracks[k];
-        full[k] == step * (t.len() + 1) as f64
-            && t.iter()
-                .enumerate()
-                .all(|(i, x)| x.1 == step * (i + 1) as f64)
-    };
-    (uniform(1) && uniform(2)).then_some((
-        a.len().saturating_sub(b.len()),
-        b.len().saturating_sub(a.len()),
-    ))
-}
-
-fn aligned_cuts(
-    tracks: [&[(usize, f64)]; 3],
-    full: [f64; 3],
-    first_style: bool,
-    emit: &mut impl FnMut(RubyCut),
-) -> bool {
-    let ranges = |k: usize| reading_ranges(tracks[0], full[0], tracks[k], full[k]);
-    let (primary, secondary) = (ranges(1), ranges(2));
-    let pair = if primary.is_some() && secondary.is_some() {
-        None
-    } else {
-        reading_pair(tracks, full)
-    };
-    if primary.is_none() && (secondary.is_none() || full[2] == 0.) && pair.is_none() {
-        return false;
-    }
-    let span = |ranges: &Option<Vec<std::ops::Range<usize>>>, i: usize, k: usize| {
-        ranges.as_ref().map_or(0..tracks[k].len(), |r| r[i].clone())
-    };
-    for (i, &(bi, bw)) in tracks[0].iter().enumerate() {
-        let p = span(&primary, i, 1);
-        let q = span(&secondary, i, 2);
-        let synced = p.len() == 1 && q.len() == 1;
-        for j in p {
-            let (ai, aw) = tracks[1][j];
-            let others = match pair {
-                Some((left, right)) => {
-                    q.start.max(j.saturating_sub(left))..q.end.min(j + right + 1)
-                }
-                None => q.clone(),
-            };
-            for &(ci, cw) in tracks[2].get(others).unwrap_or_default() {
-                emit(RubyCut {
-                    index: [bi, ai, ci],
-                    widths: [bw, aw, cw],
-                    full,
-                    additive: false,
-                    synced,
-                    linear: true,
-                    first_style,
-                });
-            }
-        }
-    }
-    true
 }
 
 impl RubyCut {
@@ -1984,56 +2232,43 @@ impl LayoutContext<'_> {
             });
         (cuts, ink, additive)
     }
+}
 
-    fn ruby_points(
-        &self,
-        item: &InlineItem,
-        vertical: bool,
-        isolated: bool,
-        fixed: Option<(f64, f64, bool)>,
-        mut emit: impl FnMut(RubyCut),
-    ) {
-        let Some(RubyTracks {
-            cuts: [base, ann, secondary],
-            full: [b, a, c],
-            independent,
-        }) = self.ruby_tracks(item, vertical)
-        else {
-            return;
-        };
-        let first_style = self.lines.continuation.is_some();
-        let plain = independent && !first_style;
-        let additive = isolated && plain;
-        if independent && aligned_cuts([&base, &ann, &secondary], [b, a, c], first_style, &mut emit)
-        {
+/// 从左到右每一行只保存兼容位置及前驱。确定段尾最优路径后，逐轨
+/// 从最后一片反查，直到回到柱首。此时才固定真正发布的三轨偏移。
+impl Graph {
+    fn restore(&mut self, ctx: &LayoutContext<'_>, para: Paragraph<'_>, search: &Search) {
+        if self.planner.columns.is_empty() {
             return;
         }
-        let bounds = fixed
-            .filter(|_| additive)
-            .and_then(|params| RubyBounds::new([&base, &ann, &secondary], [b, a, c], params));
-        for (i, &(bi, bw)) in base.iter().enumerate() {
-            let readings = bounds.as_ref().map_or(0..ann.len(), |r| {
-                let (before, after) = r.tracks[0][i];
-                r.range(1, before, after)
-            });
-            for j in readings {
-                let (ai, aw) = ann[j];
-                let others = bounds.as_ref().map_or(0..secondary.len(), |r| {
-                    let (p, s) = r.tracks[0][i];
-                    let (q, t) = r.tracks[1][j];
-                    r.range(2, p.max(q), s.max(t))
-                });
-                for &(ci, cw) in &secondary[others] {
-                    emit(RubyCut {
-                        index: [bi, ai, ci],
-                        widths: [bw, aw, cw],
-                        full: [b, a, c],
-                        additive,
-                        synced: false,
-                        linear: plain,
-                        first_style: false,
-                    });
-                }
+        let mut cursor = (self.points.len() - 1, 0);
+        let mut current = [0; 2];
+        while cursor.0 != 0 {
+            let path = search.paths[cursor.0][cursor.1];
+            let (next, _, cut) = self.points[cursor.0];
+            cursor = path.prev;
+            let (at, _, prev) = &mut self.points[cursor.0];
+            if let Some(c) = prev
+                .as_mut()
+                .filter(|_| self.planner.columns.contains_key(at))
+            {
+                let until = cut.filter(|_| *at == next);
+                let witness = if until.is_some() {
+                    path.progress.previous(&search.sets, current)
+                } else {
+                    path.progress.tail
+                };
+                let starts = search.paths[cursor.0][cursor.1].progress.ends;
+                let choices = starts.map(|id| search.sets.get(id));
+                current = self.planner.columns[at].choose(
+                    ctx,
+                    &para.items[*at],
+                    para.vertical,
+                    (*c, until),
+                    choices,
+                    witness,
+                );
+                c.index[1..].copy_from_slice(&current);
             }
         }
     }
@@ -2075,7 +2310,254 @@ pub(super) fn resume_ruby(
 
 #[cfg(test)]
 mod tests {
-    use super::aligned_cuts;
+    use super::bands::{sweep, Sets, Step};
+    use super::{compact_column, reading_ranges, Planner, RubyCut, RubyTracks};
+
+    // 连同试排和浮动重新定位，记录每一轮实际保留的最大图和路径数。
+    // 在单元测试内跑完整布局，不把统计接口暴露给引擎调用方。
+    thread_local! {
+        static PEAK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+
+    pub(super) fn observe(paths: &[Vec<super::Path>], projected: bool) {
+        let (nodes, driver, states) = PEAK.get();
+        PEAK.set((
+            if projected {
+                nodes
+            } else {
+                nodes.max(paths.len())
+            },
+            if projected {
+                driver.max(paths.len())
+            } else {
+                driver
+            },
+            states.max(paths.iter().map(Vec::len).sum()),
+        ));
+    }
+
+    #[test]
+    fn rendered_tracks_share_states_with_neighbours_and_variable_widths() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fonts = root.join("conformance/fonts");
+        if !fonts.join("files").exists() {
+            return;
+        }
+        let options = crate::RenderOptions {
+            case_id: "spec/track-states.html".to_owned(),
+            viewport_width: 480.,
+            viewport_height: 640.,
+            device_pixel_ratio: 2.,
+            font_size_px: 16.,
+            line_height: "1.6".to_owned(),
+            matrix_injection: crate::style::MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: Some(root),
+        };
+        let float = r#"<i style="display:block;float:left;width:57px;height:116px">一</i>"#;
+        let tracks = |n: usize| {
+            format!(
+                "<ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>",
+                "東西".repeat(n / 2),
+                "あい".repeat(n),
+                "かき".repeat(n) + "か",
+            )
+        };
+        let render = |html: &str| {
+            PEAK.set((0, 0, 0));
+            crate::render_html(html, &fonts, &options).unwrap();
+            PEAK.get()
+        };
+        for (n, size, opening, lead, prefix, suffix) in [
+            (
+                80,
+                160,
+                "p{text-indent:8px}p::first-line{font-size:18px}",
+                "",
+                "前文",
+                "後文",
+            ),
+            (250, 160, "", float, "「", "」"),
+            (250, 32, "", "", "", ""),
+        ] {
+            let ruby = tracks(n);
+            for axis in [
+                format!("width:{size}px"),
+                format!("height:{size}px;writing-mode:vertical-rl"),
+            ] {
+                for mode in ["auto", "pretty", "balance"] {
+                    let html = format!(
+                        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+                        <style>body{{margin:0;font:16px/1.6 var(--fl-font-japanese)}}
+                        p{{{axis};text-wrap-style:{mode}}}{opening}
+                        rt{{font-size:8.5px}}rtc{{font-size:9.25px}}</style>
+                        <body><p>{lead}{prefix}{ruby}{suffix}</p></body>"#
+                    );
+                    let (nodes, driver, states) = render(&html);
+                    let sample = format!(
+                        "{axis} {mode} n={n}, nodes={nodes}, driver={driver}, states={states}"
+                    );
+                    // 主轨放松图每个读音位置一节点，容量校验失败后
+                    // 重新求解的联合图每个基文位置一节点。
+                    assert!(driver <= 2 * n + 2, "{sample}");
+                    assert!((n - 1..=n + 6).contains(&nodes), "{sample}");
+                    assert!((1..=128 * n).contains(&states), "{sample}");
+                }
+            }
+        }
+        let ruby = tracks(250);
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;width:160px;font:16px/1.6 var(--fl-font-japanese)}}
+            p::first-line{{font-size:18px}}rt{{font-size:8.5px}}rtc{{font-size:9.25px}}</style>
+            <body><p>前{ruby}次{ruby}後</p></body>"#
+        );
+        let (nodes, _, states) = render(&html);
+        assert!((498..=506).contains(&nodes), "{nodes}");
+        assert!((1..=16 * 500).contains(&states), "{states}");
+        // 非布局单位字号，主轨可独立求解，但不能直接使用整段前缀差。
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;width:160px;font:16px/1.6 var(--fl-font-japanese)}}
+            rt{{font-size:8.5px}}rtc{{font-size:9.3px}}</style>
+            <body><p>前文<ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>後文</p></body>"#,
+            "東西".repeat(125),
+            "あい".repeat(250),
+            "かきく".repeat(501),
+        );
+        let (nodes, driver, states) = render(&html);
+        assert_eq!(nodes, 0);
+        assert!((1502..=1508).contains(&driver), "{driver}");
+        assert_eq!(states, driver);
+    }
+
+    // 保留原有对齐候选的参考枚举，仅作逐项核验。生产图须覆盖每个
+    // 参考候选，且记录的基文节点数不随两条注音轨的长度相乘。
+    fn verify_alignment(
+        tracks: [&[(usize, f64)]; 3],
+        full: [f64; 3],
+        first: bool,
+        emit: &mut impl FnMut(RubyCut),
+    ) -> bool {
+        let data = RubyTracks {
+            opening: None,
+            cuts: tracks.map(<[_]>::to_vec),
+            full,
+            independent: true,
+        };
+        let mut points = Vec::new();
+        let compact = compact_column(&data, first, |cut| points.push((0, None, Some(cut))));
+        if !compact {
+            Planner::markers(0, &data, &mut points);
+        }
+        assert_eq!(points.len(), tracks[0].len() * if compact { 2 } else { 1 });
+        let events = [1, 2].map(|k| {
+            tracks[k]
+                .iter()
+                .map(|&(to, width)| Step { from: 0, to, width })
+                .collect::<Vec<_>>()
+        });
+        let mut sets = Sets::default();
+        let rows = if compact {
+            Vec::new()
+        } else {
+            sweep(
+                &mut sets,
+                events.each_ref().map(Vec::as_slice),
+                0.,
+                true,
+                None,
+            )
+        };
+        assert!(rows.len() <= tracks[1].len() + tracks[2].len());
+        reference_cuts(tracks, full, &mut |cut| {
+            if compact {
+                assert!(points
+                    .binary_search_by_key(&cut.index, |p| p.2.unwrap().index)
+                    .is_ok());
+            } else {
+                assert!(points
+                    .binary_search_by_key(&cut.index[0], |p| p.2.unwrap().index[0])
+                    .is_ok());
+                let peak = cut.widths[1].max(cut.widths[2]);
+                let band = &rows[rows.partition_point(|b| b.peak < peak)];
+                assert_eq!(band.peak, peak);
+                for k in 0..2 {
+                    assert!(sets
+                        .get(band.progress.ends[k])
+                        .binary_search(&cut.index[k + 1])
+                        .is_ok());
+                }
+            }
+            emit(cut);
+        })
+    }
+    /// 两条读音轨有相同的合法步长时，长度较短的一轨只需选择在哪些
+    /// 片段扣除余字。固定任意长轨分片，每片至少留一个字，其余位置的
+    /// 容量之和足以容纳短轨。短轨跨过长轨只会扩大该片的外包宽度。
+    fn reading_pair(tracks: [&[(usize, f64)]; 3], full: [f64; 3]) -> Option<(usize, usize)> {
+        let [_, a, b] = tracks;
+        if full[2] == 0. || a.is_empty() || b.is_empty() {
+            return None;
+        }
+        if full[1] == full[2] && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.1 == y.1) {
+            return Some((0, 0));
+        }
+        let step = a[0].1;
+        let uniform = |k: usize| {
+            let t = tracks[k];
+            full[k] == step * (t.len() + 1) as f64
+                && t.iter()
+                    .enumerate()
+                    .all(|(i, x)| x.1 == step * (i + 1) as f64)
+        };
+        (uniform(1) && uniform(2)).then_some((
+            a.len().saturating_sub(b.len()),
+            b.len().saturating_sub(a.len()),
+        ))
+    }
+
+    fn reference_cuts(
+        tracks: [&[(usize, f64)]; 3],
+        full: [f64; 3],
+        emit: &mut impl FnMut(RubyCut),
+    ) -> bool {
+        let ranges = |k: usize| reading_ranges(tracks[0], full[0], tracks[k], full[k]);
+        let (primary, secondary) = (ranges(1), ranges(2));
+        let pair = if primary.is_some() && secondary.is_some() {
+            None
+        } else {
+            reading_pair(tracks, full)
+        };
+        if primary.is_none() && (secondary.is_none() || full[2] == 0.) && pair.is_none() {
+            return false;
+        }
+        let span = |ranges: &Option<Vec<std::ops::Range<usize>>>, i: usize, k: usize| {
+            ranges.as_ref().map_or(0..tracks[k].len(), |r| r[i].clone())
+        };
+        for (i, &(bi, bw)) in tracks[0].iter().enumerate() {
+            let p = span(&primary, i, 1);
+            let q = span(&secondary, i, 2);
+            for j in p {
+                let (ai, aw) = tracks[1][j];
+                let others = match pair {
+                    Some((left, right)) => {
+                        q.start.max(j.saturating_sub(left))..q.end.min(j + right + 1)
+                    }
+                    None => q.clone(),
+                };
+                for &(ci, cw) in tracks[2].get(others).unwrap_or_default() {
+                    emit(RubyCut {
+                        index: [bi, ai, ci],
+                        widths: [bw, aw, cw],
+                        full,
+                        linear: true,
+                    });
+                }
+            }
+        }
+        true
+    }
 
     #[test]
     fn matched_annotation_steps_need_no_integral_base_ratio() {
@@ -2087,7 +2569,7 @@ mod tests {
             let b = track(2 * n + 1, 9.);
             let mut count = 0;
             let w = n as f64;
-            assert!(aligned_cuts(
+            assert!(verify_alignment(
                 [&base, &a, &b],
                 [16. * w, 18. * w, 18. * w + 9.],
                 false,
@@ -2106,7 +2588,7 @@ mod tests {
         let rt = [(1, 8.), (2, 16.), (3, 24.), (4, 32.), (5, 40.)];
         let rtc = (1..13).map(|i| (i, 8. * i as f64)).collect::<Vec<_>>();
         let mut selected = Vec::new();
-        assert!(aligned_cuts(
+        assert!(verify_alignment(
             [&base, &rt, &rtc],
             [80., 48., 104.],
             false,
@@ -2129,7 +2611,7 @@ mod tests {
             let width = 16. * n as f64;
             for first in [true, false] {
                 let mut count = 0;
-                assert!(aligned_cuts(
+                assert!(verify_alignment(
                     [&base, &rt, &rtc],
                     [width, width, width + 8.],
                     first,

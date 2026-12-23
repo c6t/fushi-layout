@@ -1923,6 +1923,81 @@ fn clreq_proper_name_underline_gap_punctuation_styles_and_font_harmonization() {
 }
 
 #[test]
+fn vertical_date_combines_source_digits_before_full_width_and_first_line() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for axis in ["vertical-rl", "vertical-lr"] {
+        // CSS Writing Modes 4 §9.1.3.1 的日期例。显式排出同一字形序列，
+        // 同时验证单独输入的全角数字不会被归入 ASCII 数字串。
+        let render = |declaration: &str, body: &str| {
+            let html = format!(
+                r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+              <style>body{{margin:0;font:20px/1.5 var(--fl-font-japanese);writing-mode:{axis}}}
+              p{{margin:0;height:400px;color:#123456;text-autospace:no-autospace}}
+              span{{text-combine-upright:all}} {declaration}</style><body><p>{body}</p></body>"#
+            );
+            render_html(&html, &fonts, &base_options("spec/vertical-date")).unwrap()
+        };
+        // 纵中横与普通文字可分批绘制。逐列按纸面坐标比较，
+        // 避免把绘制批次顺序误当作文本顺序。
+        let ordered = |out: &fl_engine::layout::LayoutOutput, color| {
+            let mut glyphs = glyphs_with_color(&out.display_list, color);
+            glyphs.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+            glyphs.into_iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+        };
+        let ids = |out: &fl_engine::layout::LayoutOutput| ordered(out, [0x12, 0x34, 0x56, 255]);
+        let reference = render("", "２０１０年<span>２</span>月<span>23</span>日４５");
+        let expected = ids(&reference);
+        assert_eq!(expected.len(), 12);
+        assert_ne!(
+            ids(&render(
+                "",
+                "２０１０年<span>2</span>月<span>23</span>日４５"
+            )),
+            expected
+        );
+        for selector in ["p", "p::first-line"] {
+            let css = format!(
+                "p{{text-combine-upright:digits 2}} {selector}{{text-transform:full-width}}"
+            );
+            let result = render(&css, "2010年2月23日４５");
+            assert_eq!(ids(&result), expected, "{axis} {selector}");
+            let c = &result.layout_dump.root.children[1].children[0].texts[0].clusters;
+            assert_eq!(
+                c.iter().map(|c| c.text.as_str()).collect::<String>(),
+                "2010年2月23日４５"
+            );
+            let r = |i: usize| c[i].rects[0];
+            assert_eq!(r(7).y, r(8).y);
+            assert!(r(7).x < r(8).x);
+            assert_eq!(r(9).y - r(7).y, 20.);
+            assert_eq!(r(11).y - r(10).y, 20.);
+            assert_eq!(r(4).y - r(0).y, 80.);
+        }
+        let first = render(
+            "p{height:60px;text-combine-upright:digits 2} p::first-line{text-transform:full-width;color:#654321}",
+            "A23月乙45日",
+        );
+        let ids_first = ordered(&first, [0x65, 0x43, 0x21, 255]);
+        assert_eq!(ids_first, ids(&render("", "Ａ<span>23</span>月")), "{axis}");
+        assert_eq!(
+            ids(&first),
+            ids(&render("", "乙<span>45</span>日")),
+            "{axis}"
+        );
+        assert_eq!(
+            ids(&render("", "<span>ＡＢ</span>")),
+            ids(&render("", "<span>AB</span>"))
+        );
+        assert_ne!(
+            ids(&render("", "<span>Ａ</span>")),
+            ids(&render("", "<span>A</span>"))
+        );
+    }
+}
+
+#[test]
 fn jlreq_text_combine_upright_digits_combines_within_limit_and_supports_query() {
     let Some(fonts_dir) = conformance_fonts_dir() else {
         return;
@@ -3716,6 +3791,594 @@ fn embedded_unequal_ruby_tracks_fit_the_projected_lines() {
                 rows[0][i] <= rows[2][i] && rows[1][i] <= rows[2][i] && rows[2][i] <= capacity,
                 "{rows:?}"
             );
+        }
+    }
+}
+
+// 不依赖求解器内部的断点、宽度表、剪枝或试排。每条轨上的每个
+// 字间隙可选或不选，枚举所有非空分片后仅配对行数相等的方案。
+fn partitions(n: usize) -> Vec<Vec<usize>> {
+    (0..1 << (n - 1))
+        .map(|mask: usize| {
+            let mut prev = 0;
+            let mut pieces = Vec::new();
+            for i in 1..=n {
+                if i == n || mask & (1 << (i - 1)) != 0 {
+                    pieces.push(i - prev);
+                    prev = i;
+                }
+            }
+            pieces
+        })
+        .collect()
+}
+
+fn ruby_counts(node: &BoxNode, vertical: bool) -> Vec<usize> {
+    let cs = &node.texts[0].clusters;
+    assert!(cs.iter().all(|c| c.rects.len() == 1));
+    let line = |c: &Cluster| if vertical { c.rects[0].x } else { c.rects[0].y };
+    cs.chunk_by(|a, b| line(a) == line(b))
+        .map(|row| row.len())
+        .collect()
+}
+
+#[test]
+fn three_ruby_tracks_match_exhaustive_multiline_cost() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let [base, primary, secondary] = [5, 9, 8].map(partitions);
+    // 以 1/64px 为单位，行尾空白、每行固定代价和三轨外包宽度均取整数。
+    let em = 16 * 64;
+    let steps = [em, 8 * 64 + 32, 9 * 64 + 16];
+    for mode in ["auto", "pretty", "balance"] {
+        for (px, extra) in [(18, 0), (31, 0), (38, 0), (47, 0), (18, 27), (31, 35)] {
+            let width = px * 64;
+            let balance = mode == "balance";
+            let score = |lines: [&[usize]; 3]| {
+                let mut overflow = 0usize;
+                let mut cost = 0usize;
+                let n = lines[0].len();
+                for (row, _) in lines[0].iter().enumerate() {
+                    let used = lines
+                        .iter()
+                        .zip(steps)
+                        .map(|(v, w)| v[row] * w)
+                        .max()
+                        .unwrap();
+                    let room = width + if row == 0 { extra * 64 } else { 0 };
+                    overflow += used.saturating_sub(room).pow(2);
+                    cost += width * (4 * em + 2 * used);
+                    if balance || row + 1 < n {
+                        cost += room.saturating_sub(used).pow(2);
+                    }
+                }
+                (overflow, if balance { n } else { 0 }, cost)
+            };
+            let mut best = (usize::MAX, usize::MAX, usize::MAX);
+            for b in &base {
+                for a in primary.iter().filter(|v| v.len() == b.len()) {
+                    for c in secondary.iter().filter(|v| v.len() == b.len()) {
+                        best = best.min(score([b, a, c]));
+                    }
+                }
+            }
+            for vertical in [false, true] {
+                let axis = if vertical {
+                    format!("height:{px}px;writing-mode:vertical-rl")
+                } else {
+                    format!("width:{px}px")
+                };
+                let opening = if extra == 0 {
+                    "p::first-line{color:blue}".to_owned()
+                } else {
+                    format!("p{{text-indent:-{extra}px}}")
+                };
+                let html = format!(
+                    r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+                    <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+                    p{{margin:0;{axis};text-wrap-style:{mode}}}{opening}
+                    rt{{font-size:8.5px}}rtc{{font-size:9.25px}}</style>
+                    <body><p><ruby>東西南北山<rt>あいうえおかきくけ</rt><rtc>はひふへほなにぬ</rtc></ruby></p></body>"#
+                );
+                let dump = render_html(&html, &fonts, &base_options("spec/exhaustive-rtc.html"))
+                    .unwrap()
+                    .layout_dump;
+                let r = &dump.root.children[1].children[0].children[0];
+                let rows =
+                    [r, &r.children[0], &r.children[1]].map(|node| ruby_counts(node, vertical));
+                assert_eq!(rows.each_ref().map(|v| v.iter().sum::<usize>()), [5, 9, 8]);
+                assert!(rows.iter().all(|v| v.len() == rows[0].len()));
+                assert_eq!(
+                    score(rows.each_ref().map(Vec::as_slice)),
+                    best,
+                    "{mode} {axis} {opening} {rows:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn overflow_does_not_prune_a_neighbour_that_fits_the_ruby_overhang() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for (lang, axis, font, first, primary, secondary, vertical) in [
+        (
+            "ja",
+            "width:55px;text-indent:6px;text-align:justify",
+            "rt{font-size:8.5px}rtc{font-size:9.25px}",
+            "後文",
+            "あいう",
+            "いうえおかきく",
+            false,
+        ),
+        (
+            "zh-TW",
+            "height:55px;writing-mode:vertical-rl;text-wrap-style:pretty",
+            "rt{font-size:12px}rtc{font-size:9.3px}",
+            "（",
+            "かき。くけこさ",
+            "はひふへほな",
+            true,
+        ),
+    ] {
+        let html = format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}{font}
+            p{{margin:0;{axis}}}ruby{{ruby-align:start;ruby-overhang:auto;padding:2px 4px}}</style>
+            <body><p>{first}<ruby>東、<rt>{primary}</rt><rtc>{secondary}</rtc></ruby>（</p></body>"#
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/overflow-neighbour.html"))
+            .unwrap()
+            .layout_dump;
+        let p = &dump.root.children[1].children[0];
+        let axis_of = |c: &Cluster| if vertical { c.rects[0].x } else { c.rects[0].y };
+        let row = axis_of(&p.children[0].texts[0].clusters[0]);
+        assert_eq!(row, axis_of(&p.texts[1].clusters[0]), "{lang}");
+        assert_eq!(vertical, row == axis_of(&p.texts[0].clusters[0]), "{lang}");
+    }
+}
+
+#[test]
+fn narrow_embedded_ruby_can_use_every_base_boundary_beyond_line_64() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for (vertical, axis) in [
+        (false, "width:20px"),
+        (true, "height:20px;writing-mode:vertical-rl"),
+    ] {
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+            p{{margin:0;{axis}}}rt{{font-size:8.5px}}rtc{{font-size:9.25px}}</style>
+            <body><p>前<ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>後</p></body>"#,
+            "東".repeat(80),
+            "あ".repeat(160),
+            "か".repeat(161)
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/narrow-rtc.html"))
+            .unwrap()
+            .layout_dump;
+        let p = &dump.root.children[1].children[0];
+        let r = &p.children[0];
+        let [base, primary, secondary] =
+            [r, &r.children[0], &r.children[1]].map(|node| ruby_counts(node, vertical));
+        assert_eq!(base, [1; 80]);
+        assert_eq!(primary, [2; 80]);
+        assert_eq!(secondary.len(), 80);
+        assert_eq!(secondary.iter().filter(|&&n| n == 2).count(), 79);
+        assert_eq!(secondary.iter().sum::<usize>(), 161);
+        assert_eq!(p.texts.iter().map(|t| t.clusters.len()).sum::<usize>(), 2);
+    }
+}
+
+#[test]
+fn styled_first_line_measures_and_places_the_same_text_around_floats() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for (vertical, axis) in [
+        (false, "width:100px"),
+        (true, "height:100px;writing-mode:vertical-rl"),
+        (true, "height:100px;writing-mode:vertical-lr"),
+    ] {
+        for prefix in ["前<i></i>", "<i></i>", ""] {
+            let html = format!(
+                r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+                <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}
+                p{{margin:0;{axis}}}i{{float:left;width:20px;height:20px}}
+                p::first-line{{font-size:20px;color:blue;background:#088}}</style>
+                <body><p>{prefix}春夏秋冬東西南北天地人間</p></body>"#
+            );
+            let dump = render_html(&html, &fonts, &base_options("spec/float-first-line.html"))
+                .unwrap()
+                .layout_dump;
+            let p = &dump.root.children[1].children[0];
+            let cs = p
+                .texts
+                .iter()
+                .flat_map(|t| &t.clusters)
+                .map(|c| c.rects[0])
+                .collect::<Vec<_>>();
+            let count = if prefix.is_empty() { 5 } else { 4 };
+            let row = |i: usize| if vertical { cs[i].x } else { cs[i].y };
+            for (i, c) in cs.iter().enumerate() {
+                let (pos, size) = if vertical {
+                    (c.y, c.height)
+                } else {
+                    (c.x, c.width)
+                };
+                assert_eq!(row(i) == row(0), i < count, "{prefix} {axis} {i}");
+                assert_eq!(
+                    size,
+                    if i < count { 20. } else { 16. },
+                    "{prefix} {axis} {i}"
+                );
+                if i < count {
+                    assert_eq!(pos, 100. - 20. * (count - i) as f64, "{prefix} {axis} {i}");
+                }
+            }
+            assert_eq!(
+                if vertical {
+                    p.rect.width
+                } else {
+                    p.rect.height
+                },
+                104.
+            );
+        }
+    }
+}
+
+#[test]
+fn float_clearance_across_a_column_boundary_stays_with_the_following_line() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>body{margin:0;font:16px/1.3 var(--fl-font-japanese)}
+    p{margin:0;width:162px;columns:2;column-fill:auto;height:91px}
+    p::first-line{font-size:14px}i{float:right;width:79px;height:66px}</style>
+    <body><p>二三abcdef<i></i>五月</p></body>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/column-float-skip.html"))
+        .unwrap()
+        .layout_dump;
+    let p = &dump.root.children[1].children[0];
+    let lead = &p.texts[0].clusters;
+    let trail = &p.texts[1].clusters;
+    // 第一栏宽 73px。超出栏宽的浮动推迟到第二行之后，前两行仍在第一栏。
+    let a = lead[2].rects[0];
+    assert_eq!(a.x, 0.);
+    assert!(a.y > lead[0].rects[0].y);
+    assert_eq!(trail[0].rects[0].y, a.y);
+    // “月”在下一栏，保留 66px 高浮动越过栏底后的剩余避让量。
+    let last = trail[1].rects[0];
+    assert_eq!(last.x, 89.);
+    assert!((last.y - (a.y + 20.796875 + 66. - 91.)).abs() < 1. / 64.);
+}
+
+#[test]
+fn transformed_first_line_preserves_source_clusters_and_switches_back_after_a_float() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for wrap in ["auto", "pretty", "balance", "stable"] {
+        for (vertical, axis) in [
+            (false, "width:100px"),
+            (
+                true,
+                "height:100px;writing-mode:vertical-rl;text-orientation:upright",
+            ),
+        ] {
+            let html = format!(
+                r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}
+            p{{margin:0;{axis};word-break:break-all;text-wrap-style:{wrap}}}
+            i{{float:left;width:20px;height:20px}}
+            p::first-line{{font-size:20px;text-transform:uppercase;color:#103050;background:#008888}}</style>
+            <body><p><i></i>{}</p></body>"#,
+                "ß".repeat(16)
+            );
+            let output =
+                render_html(&html, &fonts, &base_options("spec/first-transform.html")).unwrap();
+            let p = &output.layout_dump.root.children[1].children[0];
+            let cs = &p.texts[0].clusters;
+            assert_eq!(cs.len(), 16);
+            assert!(cs.iter().all(|c| c.rects.len() == 1 && c.text == "ß"));
+            let row = |c: &Cluster| if vertical { c.rects[0].x } else { c.rects[0].y };
+            let size = |c: &Cluster| {
+                if vertical {
+                    c.rects[0].height
+                } else {
+                    c.rects[0].width
+                }
+            };
+            let count = cs.iter().take_while(|c| row(c) == row(&cs[0])).count();
+            assert!(count > 0 && count < cs.len());
+            let color = [0x10, 0x30, 0x50, 255];
+            let first_glyphs = glyph_ids_with_color(&output.display_list, color);
+            assert_eq!(first_glyphs.len(), count * 2, "{axis} {wrap}");
+            // 每个原文字素的字偶距可能不同。显式排出同一行，对照实际字形和两端边界。
+            let rows = cs.chunk_by(|a, b| row(a) == row(b));
+            for (i, run) in rows.enumerate() {
+                let display = if i == 0 { "SS" } else { "ß" }.repeat(run.len());
+                let font = if i == 0 { 20 } else { 16 };
+                let prefix = if i == 0 { "<i></i>" } else { "" };
+                let reference = format!(
+                    r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
+                    <style>body{{margin:0;font:{font}px/2 var(--fl-font-japanese)}}
+                    p{{margin:0;{axis};white-space:nowrap;color:#103050}}
+                    i{{float:left;width:20px;height:20px}}</style><body><p>{prefix}{display}</p></body>"#
+                );
+                let literal =
+                    render_html(&reference, &fonts, &base_options("spec/first-literal.html"))
+                        .unwrap();
+                let expected = &literal.layout_dump.root.children[1].children[0].texts[0].clusters;
+                let pos = |c: &Cluster| if vertical { c.rects[0].y } else { c.rects[0].x };
+                let edges = |line: &[Cluster]| {
+                    let last = line.last().unwrap();
+                    (pos(&line[0]), pos(last) + size(last))
+                };
+                assert_eq!(edges(run), edges(expected), "{axis} {wrap} {i}");
+                if i == 0 {
+                    assert_eq!(
+                        first_glyphs,
+                        glyph_ids_with_color(&literal.display_list, color)
+                    );
+                }
+            }
+            let backgrounds: Vec<_> = output
+                .display_list
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::FillRect { rect, color } if *color == [0, 0x88, 0x88, 255] => {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(backgrounds.len(), 1);
+            let b = backgrounds[0];
+            assert_eq!(
+                if vertical {
+                    (b.y, b.height)
+                } else {
+                    (b.x, b.width)
+                },
+                (20., 80.)
+            );
+        }
+    }
+}
+
+#[test]
+fn first_line_small_type_does_not_shorten_a_later_forced_paragraph() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for axis in ["width:80px", "height:80px;writing-mode:vertical-rl"] {
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}
+        p{{margin:0;{axis}}}p::first-line{{font-size:12px}}</style>
+        <body><p>天<br>春秋天地甲乙</p></body>"#
+        );
+        let out = render_html(&html, &fonts, &base_options("spec/first-forced.html")).unwrap();
+        let p = &out.layout_dump.root.children[1].children[0];
+        let cs = &p.texts[1].clusters;
+        let row = |c: &Cluster| {
+            if axis.starts_with("height") {
+                c.rects[0].x
+            } else {
+                c.rects[0].y
+            }
+        };
+        assert_eq!(cs.len(), 6);
+        assert_ne!(row(&cs[0]), row(&cs[5]));
+        assert!(cs.iter().all(|c| if axis.starts_with("height") {
+            c.rects[0].height == 16.
+        } else {
+            c.rects[0].width == 16.
+        }));
+    }
+}
+
+#[test]
+fn long_adjacent_three_track_groups_keep_fractional_readings_and_first_line() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let ruby = format!(
+        "<ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>",
+        "東".repeat(80),
+        "あ".repeat(160),
+        "か".repeat(161)
+    );
+    for (vertical, axis) in [
+        (false, "width:160px"),
+        (true, "height:160px;writing-mode:vertical-rl"),
+    ] {
+        for wrap in ["auto", "balance", "pretty"] {
+            let html = format!(
+                r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+            p{{margin:0;{axis};text-indent:8px;text-wrap-style:{wrap}}}
+            p::first-line{{font-size:18px}}rt{{font-size:8.5px}}rtc{{font-size:9.25px}}</style>
+            <body><p>前{ruby}次{ruby}後</p></body>"#
+            );
+            let dump = render_html(&html, &fonts, &base_options("spec/adjacent-columns.html"))
+                .unwrap()
+                .layout_dump;
+            let p = &dump.root.children[1].children[0];
+            let first = p.texts[0].clusters[0].rects[0];
+            assert_eq!(
+                if vertical {
+                    (first.y, first.height)
+                } else {
+                    (first.x, first.width)
+                },
+                (8., 18.)
+            );
+            assert_eq!(p.children.len(), 2);
+            for r in &p.children {
+                let rows =
+                    [r, &r.children[0], &r.children[1]].map(|node| ruby_counts(node, vertical));
+                assert_eq!(
+                    rows.each_ref().map(|v| v.iter().sum::<usize>()),
+                    [80, 160, 161]
+                );
+                assert!(rows.iter().all(|v| v.len() == rows[0].len()));
+                assert!(rows[0].len() >= 10);
+            }
+        }
+    }
+}
+
+#[test]
+fn opening_and_continuation_keep_distinct_breaks_on_every_ruby_track() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for mode in ["auto", "balance", "pretty"] {
+        for vertical in [false, true] {
+            let axis = if vertical {
+                "height:48px;writing-mode:vertical-rl"
+            } else {
+                "width:48px"
+            };
+            for (base, main, second) in [
+                ("ABCDEF", "あいうえおか", "かきくけこさ"),
+                ("東京大阪京都", "abcdef", "あいうえおか"),
+                ("東京大阪京都", "あいうえおか", "abcdef"),
+                ("ABCDEF", "abcdef", "abcdef"),
+            ] {
+                for reverse in [false, true] {
+                    let (regular, opening) = if reverse {
+                        ("full-width", "none")
+                    } else {
+                        ("none", "full-width")
+                    };
+                    let html = format!(
+                        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+                        <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+                        p{{margin:0;{axis};text-transform:{regular};text-wrap-style:{mode}}}
+                        rt,rtc{{font-size:8px}}
+                        p::first-line{{text-transform:{opening}}}</style>
+                        <body><p><ruby>{base}<rt>{main}</rt><rtc>{second}</rtc></ruby></p></body>"#
+                    );
+                    let dump = render_html(&html, &fonts, &base_options("spec/first-ruby-cuts"))
+                        .unwrap()
+                        .layout_dump;
+                    let ruby = &dump.root.children[1].children[0].children[0];
+                    let size = if vertical {
+                        ruby.rect.height
+                    } else {
+                        ruby.rect.width
+                    };
+                    let label = format!("{mode} {axis} {opening} {base}/{main}/{second}");
+                    // 初始全角使三轨都有合法断点。反向样式使首行的拉丁字母
+                    // 不可分，不能从下一行借用全角断点来消除溢出。
+                    assert_eq!(size > 48., reverse, "{label} {size}");
+                    for (node, original) in [
+                        (ruby, base),
+                        (&ruby.children[0], main),
+                        (&ruby.children[1], second),
+                    ] {
+                        let c = &node.texts[0].clusters;
+                        assert_eq!(
+                            c.iter().map(|c| c.text.as_str()).collect::<String>(),
+                            original
+                        );
+                        assert!(c.iter().all(|c| c.rects.len() == 1), "{label}");
+                        let cross =
+                            |a: &Cluster| if vertical { a.rects[0].x } else { a.rects[0].y };
+                        let rows = c.chunk_by(|a, b| cross(a) == cross(b)).count();
+                        assert_eq!(rows, if reverse { 1 } else { 2 }, "{label} {original}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hebrew_hyphen_uses_the_less_overflowing_legal_partition() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    // UAX #14 LB21a 允许 HL HY ÷ HL。若 HY 已成为行首，LB20a
+    // 禁止再在它和后一个 HL 之间断开。这两种分法只涉及相邻三个字。
+    for mode in ["auto", "pretty", "balance"] {
+        let html = format!(
+            r#"<!doctype html><html lang="he" dir="rtl"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/1.5 var(--fl-font-hebrew),var(--fl-font-latin)}}
+            div{{width:0;word-break:break-all;text-wrap-style:{mode}}}</style>
+            <body><div>ספר-טוב</div><div>גן-ילדים</div></body>"#
+        );
+        let dump = render_html(&html, &fonts, &base_options("spec/hebrew-hyphen"))
+            .unwrap()
+            .layout_dump;
+        let body = &dump.root.children[1];
+        for (node, at) in body.children.iter().zip([3, 2]) {
+            let c = &node.texts[0].clusters;
+            let r = |i: usize| c[i].rects[0];
+            let (a, h, b) = (r(at - 1), r(at), r(at + 1));
+            assert_eq!(c[at].text, "-");
+            assert_ne!(a.y, b.y);
+            let square = |w: f64| w * w;
+            let before = square(a.width) + square(h.width + b.width);
+            let after = square(a.width + h.width) + square(b.width);
+            assert_ne!(before, after);
+            assert_eq!(h.y, if after < before { a.y } else { b.y }, "{mode} {at}");
+        }
+    }
+}
+
+#[test]
+fn first_line_inherits_empty_inline_edges_without_losing_the_source_at_a_float() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    for wrap in ["auto", "pretty", "balance", "stable"] {
+        for float in ["", "<i></i>"] {
+            for (edge, first, rest) in [
+                ("calc(1em - 16px)", 4., 0.),
+                ("calc(20px - 1em)", 0., 4.),
+                ("1em", 20., 16.),
+            ] {
+                let html = format!(
+                    r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
+                    <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}
+                    p{{margin:0;width:123px;text-wrap-style:{wrap};word-break:break-all}}
+                    p::first-line{{font-size:20px;text-transform:uppercase;color:#103050}}
+                    i{{float:left;width:14px;height:14px}}span{{padding-left:{edge}}}</style>
+                    <body><p>{float}<span></span>{}<br><span></span>ß</p></body>"#,
+                    "ß".repeat(16)
+                );
+                let rendered =
+                    render_html(&html, &fonts, &base_options("spec/first-edges.html")).unwrap();
+                let p = &rendered.layout_dump.root.children[1].children[0];
+                let cs = &p.texts[0].clusters;
+                assert_eq!(cs.len(), 16);
+                assert!(cs.iter().all(|c| c.text == "ß" && c.rects.len() == 1));
+                let head = cs[0].rects[0];
+                let n = cs.iter().take_while(|c| c.rects[0].y == head.y).count();
+                assert!(n > 0 && n < 16);
+                assert_eq!(
+                    glyph_ids_with_color(&rendered.display_list, [0x10, 0x30, 0x50, 255]).len(),
+                    2 * n,
+                    "{wrap} {float} {edge}"
+                );
+                let spans: Vec<_> = p.children.iter().filter(|n| n.tag == "span").collect();
+                assert_eq!(spans[0].rect.width, first, "{wrap} {float} {edge}");
+                assert_eq!(head.x, first + if float.is_empty() { 0. } else { 14. });
+                assert_eq!(spans[1].rect.width, rest);
+                assert_eq!(p.texts[1].clusters[0].rects[0].x, rest);
+            }
         }
     }
 }

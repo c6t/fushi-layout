@@ -1,4 +1,5 @@
 //! 断行机会、断字符号与折行空格。
+use super::cjk_spacing_layout::CompressionIndex;
 use super::*;
 
 impl<'a> LayoutContext<'a> {
@@ -270,6 +271,7 @@ impl<'a> LayoutContext<'a> {
                     if rem_w <= avail + 1. / 64.
                         || self.fits_adjusted_end(
                             items,
+                            shape_data.as_ref(),
                             container_style,
                             next_start,
                             tail_end,
@@ -609,6 +611,7 @@ impl<'a> LayoutContext<'a> {
                     candidate_fits
                         || self.fits_adjusted_end(
                             items,
+                            shape_data.as_ref(),
                             container_style,
                             line_start,
                             fit_end,
@@ -946,6 +949,7 @@ impl<'a> LayoutContext<'a> {
     pub(super) fn fits_adjusted_end(
         &self,
         items: &[InlineItem],
+        measured: Option<&ParagraphShapeData>,
         container_style: &ComputedStyle,
         line_start: usize,
         fit_end: usize,
@@ -992,17 +996,25 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        if exact
-            && !for_min_content
-            && self
-                .compression_plan(
-                    &items[line_start..fit_end],
-                    container_style,
-                    w - max_inline_size,
-                )
-                .is_some()
-        {
-            return true;
+        let need = w - max_inline_size;
+        if exact && !for_min_content && CompressionIndex::enabled(container_style, need) {
+            let fresh = || {
+                self.compression_plan(&items[line_start..fit_end], container_style, need)
+                    .is_some()
+            };
+            let fits = if let Some(data) = measured {
+                let index = data
+                    .compression
+                    .get_or_init(|| self.compression_index(items));
+                let fits = index.fits(line_start, fit_end, need);
+                debug_assert_eq!(fits, fresh(), "追込区间 {line_start}..{fit_end}");
+                fits
+            } else {
+                fresh()
+            };
+            if fits {
+                return true;
+            }
         }
         !for_min_content
             && hyphen.is_none()
@@ -1040,7 +1052,7 @@ impl<'a> LayoutContext<'a> {
                 *max_font_size = max_font_size.max(fs);
             }
             InlinePayload::Atomic { elem_id } => {
-                width = self.atomic_boxes.get(elem_id).map_or(0.0, |a| {
+                width = self.line_atomic(elem_id).map_or(0.0, |a| {
                     if vertical {
                         a.margin_height
                     } else {
@@ -1066,6 +1078,7 @@ impl<'a> LayoutContext<'a> {
         let mut unsafe_items = vec![false; items.len()];
         let mut autospace_after = vec![0.0_f64; items.len()];
         let mut item_adv = vec![0.0_f64; items.len()];
+        let mut cluster_advances = Vec::new();
         let mut has_negative = false;
         let mut has_tab = false;
         let mut has_rtl_or_complex = false;
@@ -1129,7 +1142,7 @@ impl<'a> LayoutContext<'a> {
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
                 has_rtl_or_complex |= is_rtl;
 
-                mark_safe_boundaries(&sub, &shaped, &mut safe_before);
+                let joined = mark_safe_boundaries(&sub, &shaped, &mut safe_before);
                 has_negative |= self.record_advances(
                     &sub,
                     &mut shaped,
@@ -1143,6 +1156,22 @@ impl<'a> LayoutContext<'a> {
                     flush_positions(&mut open, &mut runs);
                     continue;
                 }
+                if joined {
+                    let advances = distribute_glyph_advances(
+                        |pos| items[sub.item_indices[pos]].paint_owner(),
+                        &shaped.glyphs,
+                        &sub.local_ranges,
+                        false,
+                        false,
+                    );
+                    cluster_advances.extend(
+                        sub.item_indices
+                            .iter()
+                            .copied()
+                            .zip(advances)
+                            .filter(|&(i, advance)| item_adv[i] != advance),
+                    );
+                }
                 has_rtl_or_complex |= !record_positions(items, &sub, &shaped, &mut open, &mut runs);
             }
         }
@@ -1154,8 +1183,14 @@ impl<'a> LayoutContext<'a> {
             fractional,
             negative,
         } = shape_prefixes(items, &item_adv, &unsafe_items, vertical);
+        // 断行用原始字形的前缀和。词距位置则与绘制一样逐簇相加，
+        // 包括 fi、ffi 等连字的各个分量，避免加法次序改变词距交集。
+        for (i, advance) in cluster_advances {
+            item_adv[i] = advance;
+        }
         has_negative |= negative;
         ParagraphShapeData {
+            compression: std::cell::OnceCell::new(),
             item_adv,
             unsafe_prefix,
             fractional,
@@ -1337,6 +1372,8 @@ impl<'a> LayoutContext<'a> {
 
 /// 整段不折行时的字符位置、安全断行表与前缀行进和（对齐 Blink `ShapeResult::ComputePositionData`）。
 pub(super) struct ParagraphShapeData {
+    /// 首次试排超宽时才提取压缩机会，后续起止点与正式段落图共用。
+    compression: std::cell::OnceCell<CompressionIndex>,
     item_adv: Vec<f64>,
     unsafe_prefix: Vec<usize>,
     fractional: Vec<usize>,
@@ -1394,7 +1431,27 @@ impl ParagraphShapeData {
             return None;
         }
         let w = self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1];
-        Some(if vertical { w } else { ceil_layout_unit(w) })
+        if vertical {
+            Some(w)
+        } else {
+            self.round_width(start, end, w)
+        }
+    }
+
+    /// 前缀相减可能把恰好落在布局单位上的行推进下一格。若累加和
+    /// 与逐行重算的舍入区间可能跨格，交回原始字形和片段测量。
+    fn round_width(&self, start: usize, end: usize, w: f64) -> Option<f64> {
+        if self.fractional[end] != 0 {
+            let magnitude = self.prefix_adv[end].abs() + self.prefix_adv[start].abs() + w.abs();
+            let radius = (end + 2) as f64 * f64::EPSILON * magnitude;
+            if (w - snap_layout_unit(w)).abs() <= radius {
+                if self.fractional[start] == self.fractional[end] && radius < 1. / 128. {
+                    return Some(snap_layout_unit(w));
+                }
+                return None;
+            }
+        }
+        Some(ceil_layout_unit(w))
     }
 
     /// 同一文本元素内的安全边界可复用一次整形的前进量，行尾不继承下一字的自动间距。
@@ -1410,9 +1467,8 @@ impl ParagraphShapeData {
         {
             return None;
         }
-        Some(ceil_layout_unit(
-            self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1],
-        ))
+        let w = self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1];
+        self.round_width(start, end, w)
     }
 
     fn run_containing(&self, item_idx: usize) -> Option<&TextNodePositions> {
@@ -1440,11 +1496,11 @@ fn finish_open(
         runs.push(cur);
     }
 }
-fn mark_safe_boundaries(
+pub(super) fn mark_safe_boundaries(
     sub: &StyledFontSubrun,
     shaped: &crate::text::ShapedRun,
     safe_before: &mut [bool],
-) {
+) -> bool {
     // Blink `ShapeResult::ApplyTextAutoSpacing` 只记录 `has_auto_spacing_after`，
     // 不把后一项标为 `safe_to_break_before = false`（折行时由 `UnapplyAutoSpacing`
     // 去掉行尾间距，不触发行尾重整形校验），因此 `safe_before` 在加自动间距前采样。
@@ -1464,12 +1520,15 @@ fn mark_safe_boundaries(
             }
         }
     }
+    let mut joined = false;
     for (local, &has_glyph) in has_start_glyph.iter().enumerate() {
         let (lo, hi) = sub.local_ranges[local];
         if lo < hi && !has_glyph {
             safe_before[sub.item_indices[local]] = false;
+            joined = true;
         }
     }
+    joined
 }
 
 fn record_positions(

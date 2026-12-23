@@ -239,6 +239,43 @@ fn ruby_layout_unit_remainder_does_not_widen_last_glyph() {
     assert_eq!(last.x + last.width, 50.);
 }
 
+#[test]
+fn exact_ruby_uses_the_last_layout_unit_on_both_tracks() {
+    for vertical in [false, true] {
+        for (base, reading) in [(0.015625, 0.), (0., 0.015625)] {
+            let axis = if vertical {
+                "vertical-rl"
+            } else {
+                "horizontal-tb"
+            };
+            let html = format!(
+                r#"<!doctype html><style>
+                @font-face{{font-family:Square;src:url(ahem.woff)}}
+                body{{margin:0;writing-mode:{axis};font:20px/2 Square;text-orientation:upright;letter-spacing:{base}px}}
+                rt{{font-size:20px;letter-spacing:{reading}px}}
+                </style><body><ruby>X<rt>a</rt></ruby></body>"#
+            );
+            let frame = render_html(
+                &html,
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets"),
+                &options(),
+            )
+            .unwrap();
+            let ruby = &frame.layout_dump.root.children[1].children[0];
+            for n in [ruby, &ruby.children[0]] {
+                let r = n.texts[0].clusters[0].rects[0];
+                let (start, size, text_start, text_size) = if vertical {
+                    (n.rect.y, n.rect.height, r.y, r.height)
+                } else {
+                    (n.rect.x, n.rect.width, r.x, r.width)
+                };
+                assert_eq!(size, 20.015625, "{axis} {base} {reading} {}", n.tag);
+                assert_eq!((start, size), (text_start, text_size));
+            }
+        }
+    }
+}
+
 /// 选择框具有 1/64 px 边界，但绘制笔尖必须保留完整的整形精度。
 /// 使用仓库内的等宽字体，不需要下载对照字体或启用 Skia。
 #[test]

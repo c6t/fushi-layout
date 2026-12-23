@@ -174,33 +174,61 @@ const HALFWIDTH_KATAKANA_TO_FULLWIDTH: [char; 63] = [
     '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー',
     'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
     'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
-    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '\u{3099}',
+    '\u{309A}',
 ];
 
-/// CSS Text 3 §2.1 `text-transform: full-width` 单字符全角映射。
+/// CSS Text 3 §2.1.1 / UAX #44，按 (窄端起点、窄端终点、宽端起点)
+/// 列举连续段。正逆变换使用同一张表，不作 NFKC 等其他兼容分解。
+const WIDTH_RANGES: &[(char, char, char)] = &[
+    (' ', ' ', '\u{3000}'),
+    ('!', '~', '\u{FF01}'),
+    ('¢', '£', '\u{FFE0}'),
+    ('¬', '¬', '\u{FFE2}'),
+    ('¯', '¯', '\u{FFE3}'),
+    ('¦', '¦', '\u{FFE4}'),
+    ('¥', '¥', '\u{FFE5}'),
+    ('₩', '₩', '\u{FFE6}'),
+    ('\u{2985}', '\u{2986}', '\u{FF5F}'),
+    ('\u{FFA0}', '\u{FFA0}', '\u{3164}'),
+    ('\u{FFA1}', '\u{FFBE}', '\u{3131}'),
+    ('\u{FFC2}', '\u{FFC7}', '\u{314F}'),
+    ('\u{FFCA}', '\u{FFCF}', '\u{3155}'),
+    ('\u{FFD2}', '\u{FFD7}', '\u{315B}'),
+    ('\u{FFDA}', '\u{FFDC}', '\u{3161}'),
+    ('\u{FFE8}', '\u{FFE8}', '│'),
+    ('\u{FFE9}', '\u{FFEC}', '←'),
+    ('\u{FFED}', '\u{FFED}', '■'),
+    ('\u{FFEE}', '\u{FFEE}', '○'),
+];
+
 fn to_full_width_char(ch: char) -> char {
-    match ch {
-        ' ' => '\u{3000}',
-        '\u{0021}'..='\u{007E}' => char::from_u32(ch as u32 + 0xFEE0).unwrap_or(ch),
-        '\u{FF61}'..='\u{FF9F}' => HALFWIDTH_KATAKANA_TO_FULLWIDTH[(ch as usize) - 0xFF61],
-        '\u{00A2}' => '\u{FFE0}',
-        '\u{00A3}' => '\u{FFE1}',
-        '\u{00AC}' => '\u{FFE2}',
-        '\u{00AF}' => '\u{FFE3}',
-        '\u{00A6}' => '\u{FFE4}',
-        '\u{00A5}' => '\u{FFE5}',
-        '\u{20A9}' => '\u{FFE6}',
-        '\u{2985}' => '\u{FF5F}',
-        '\u{2986}' => '\u{FF60}',
-        '\u{FFE8}' => '│',
-        '\u{FFE9}' => '←',
-        '\u{FFEA}' => '↑',
-        '\u{FFEB}' => '→',
-        '\u{FFEC}' => '↓',
-        '\u{FFED}' => '■',
-        '\u{FFEE}' => '○',
-        _ => ch,
+    if ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+        return HALFWIDTH_KATAKANA_TO_FULLWIDTH[(ch as usize) - 0xFF61];
     }
+    for &(start, end, wide) in WIDTH_RANGES {
+        if (start..=end).contains(&ch) {
+            return char::from_u32(wide as u32 + (ch as u32 - start as u32)).unwrap_or(ch);
+        }
+    }
+    ch
+}
+
+pub(crate) fn to_non_full_width_char(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch;
+    }
+    for &(start, end, wide) in WIDTH_RANGES {
+        let offset = (ch as u32).wrapping_sub(wide as u32);
+        if offset <= end as u32 - start as u32 {
+            return char::from_u32(start as u32 + offset).unwrap_or(ch);
+        }
+    }
+    HALFWIDTH_KATAKANA_TO_FULLWIDTH
+        .iter()
+        .position(|&c| c == ch)
+        .and_then(|i| char::from_u32(0xFF61 + i as u32))
+        .unwrap_or(ch)
 }
 
 /// 片假名语音扩展 `U+31F0..=U+31FF` 对应的大字片假名表（CSS Text 3 §2.1）。
@@ -1744,6 +1772,39 @@ mod tests {
     }
 
     #[test]
+    fn width_mapping_round_trips_unicode_wide_and_narrow_pairs() {
+        use super::{to_full_width_char, to_non_full_width_char};
+        let mut count = 0;
+        for c in '\0'..='\u{FFFF}' {
+            let wide = to_full_width_char(c);
+            if wide != c {
+                assert_eq!(to_non_full_width_char(wide), c);
+                assert_eq!(to_full_width_char(wide), wide);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 226);
+        assert_eq!(
+            "\u{FFA0}\u{FFA1}\u{FFC2}\u{FFDC}"
+                .chars()
+                .map(to_full_width_char)
+                .collect::<String>(),
+            "\u{3164}ㄱㅏㅣ"
+        );
+        assert_eq!(
+            "ｶﾞﾊﾟ".chars().map(to_full_width_char).collect::<String>(),
+            "カ\u{3099}ハ\u{309A}"
+        );
+        assert_eq!(
+            "①㍍ﬃ"
+                .chars()
+                .map(to_non_full_width_char)
+                .collect::<String>(),
+            "①㍍ﬃ"
+        );
+    }
+
+    #[test]
     fn full_width_and_full_size_kana_transforms() {
         use super::apply_text_transform;
         use crate::style::TextTransform;
@@ -1756,7 +1817,7 @@ mod tests {
         // 半角标点、半角片假名、浊音半浊音记号。
         assert_eq!(
             apply_text_transform("｡｢｣､･ｦｧｨｩｪｫｬｭｮｯｰｱｶﾀﾅﾊﾏﾔﾗﾜﾝﾞﾟ", TextTransform::FullWidth, None),
-            "。「」、・ヲァィゥェォャュョッーアカタナハマヤラワン゛゜"
+            "。「」、・ヲァィゥェォャュョッーアカタナハマヤラワン\u{3099}\u{309A}"
         );
         // 半角货币/符号与框线箭头图形。
         assert_eq!(

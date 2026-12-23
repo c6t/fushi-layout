@@ -172,7 +172,7 @@ pub struct LayoutConfig {
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum InlinePayload {
     /// 普通 DOM 文本字素簇。
     Text {
@@ -217,7 +217,7 @@ enum InlinePayload {
 }
 
 /// 逻辑行内格式化流里的单个可见项（字素簇、Ruby 列或纵中横单元）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct InlineItem {
     /// 附着在首尾可见项上的水平盒边。断成多行后只在元素的真正首尾占宽。
     edges: Vec<InlineEdge>,
@@ -278,7 +278,7 @@ fn rejoin_cluster_fragments(items: &[InlineItem]) -> std::borrow::Cow<'_, [Inlin
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct InlineEdge {
     elem: NodeId,
     side: usize,
@@ -1366,8 +1366,7 @@ impl RubyRun {
                 ruby_expansion_gap(&pair[0].shaped_text, &pair[1].shaped_text).then_some(i)
             })
             .collect();
-        // Blink 的 ApplyJustificationInternal 先按 LayoutUnit 整除得到首尾的合计
-        // 内缩，再分给两侧。奇数余量不能转移给末字，否则会把后续整行向后推。
+        // 先按 LayoutUnit 整除得到首尾的合计内缩，再分给两侧。
         let outer = if gaps.is_empty() || align == RubyAlign::Center {
             extra
         } else if align == RubyAlign::SpaceBetween {
@@ -1378,7 +1377,17 @@ impl RubyRun {
         };
         self.inset = floor_layout_unit(outer / 2.0);
         self.advances[0] += self.inset;
-        self.advances[items.len() - 1] += self.inset;
+        // Exact 按三轨最大宽度占位，末端补足奇数个布局单位的余量，
+        // 保持选择范围、占用框和后文的起点一致。首字笔尖和字间距不变。
+        // 平台对照模式沿用 Blink 两端分别向下取整的行为。
+        let trailing = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            outer - self.inset
+        } else {
+            self.inset
+        };
+        self.advances[items.len() - 1] += trailing;
         if !gaps.is_empty() {
             let step = (extra - outer) / gaps.len() as f64;
             for i in gaps {
@@ -1785,9 +1794,12 @@ fn distribute_glyph_advances(
 }
 
 fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usize> {
+    // 子段按逻辑次序追加，空项与上一项共用末端。按上界找首个覆盖字节的项。
+    let index = ranges.partition_point(|&(_, end)| end <= byte);
     ranges
-        .iter()
-        .position(|&(s, e)| s < e && byte >= s && byte < e)
+        .get(index)
+        .filter(|&&(start, _)| start <= byte)
+        .map(|_| index)
         .or_else(|| ranges.iter().rposition(|&(s, e)| s < e))
 }
 

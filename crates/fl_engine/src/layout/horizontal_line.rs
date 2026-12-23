@@ -531,10 +531,7 @@ impl<'a> LayoutContext<'a> {
                 match line_items[li].payload {
                     InlinePayload::Atomic { elem_id } => {
                         flush_text(self, &mut text_group, &mut run_pieces);
-                        let w = self
-                            .atomic_boxes
-                            .get(&elem_id)
-                            .map_or(0.0, |a| a.margin_width);
+                        let w = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
                             kind: PieceKind::Atomic(elem_id, li),
@@ -1071,7 +1068,7 @@ impl<'a> LayoutContext<'a> {
                 .is_some_and(|&(li, _)| tab_stops::is_preserved_tab(&line_items[li]));
             match piece.kind {
                 PieceKind::Atomic(elem_id, li) => {
-                    let a = self.atomic_boxes.get(&elem_id).copied();
+                    let a = self.placing_atomic(&elem_id);
                     // 两端对齐的前置扩展把原子盒向后推，后置扩展留在其后（Blink `spacing_before`）。
                     let (justify_before, justify_after) = justify_space[li];
                     let piece_start_x = piece_start_x + justify_before;

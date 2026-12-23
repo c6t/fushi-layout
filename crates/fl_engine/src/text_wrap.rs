@@ -180,6 +180,14 @@ impl LayoutContext<'_> {
                 {
                     if let Some((left, right)) = super::optimal::resume_ruby(&items[i], offsets) {
                         items.splice(i..=i, [left, right]);
+                        if let Some(source) = &mut self.lines.alternate {
+                            let head = std::rc::Rc::make_mut(source);
+                            if let Some((a, b)) =
+                                super::optimal::resume_ruby(&head.items[i], offsets)
+                            {
+                                head.items.splice(i..=i, [a, b]);
+                            }
+                        }
                         for mark in collapsed.iter_mut() {
                             let (CollapsedMark::Space { after_item, .. }
                             | CollapsedMark::EmptyInline { after_item, .. }
@@ -203,6 +211,9 @@ impl LayoutContext<'_> {
             && width.is_finite()
             && (!matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
                 || exact && self.has_wrappable_child(items));
+        if (!exact || !applies) && self.lines.continuation.is_some() {
+            return self.wrap_unscored_first(container, items, text, width, vertical, collapsed);
+        }
         // 二分平衡要在未拆分的 ruby 柱上以不同宽度重新断行，先留一份原始行内项与折叠标记。
         let original = (!exact && applies && wrap == TextWrapStyle::Balance)
             .then(|| (items.clone(), collapsed.to_vec()));
@@ -226,16 +237,29 @@ impl LayoutContext<'_> {
         if !applies || greedy.is_empty() {
             return greedy;
         }
-        if greedy.len()==1 && (!exact || !items.iter().any(|it| {
-            matches!(&it.payload, InlinePayload::RubyColumn {base_items,rt_items,..} if base_items.len()>1 && rt_items.len()>1)
-        })) {
+        // 仅无超宽、无柱内候选的一行可直接证明最优。单行试排
+        // 发生溢出时仍须从完整的断点图选择路径。
+        if greedy.len() == 1
+            && self.lines.alternate.is_none()
+            && (!exact
+                || (!paragraph_overflowed(&probe, &greedy)
+                    && !items.iter().any(|it| {
+                        matches!(&it.payload, InlinePayload::RubyColumn {base_items,rt_items,..}
+                    if base_items.len()>1 && rt_items.len()>1)
+                    })))
+        {
             return greedy;
         }
         let paragraphs = self.paragraph_ranges(container, &greedy, items, exact);
         if exact {
-            return self.optimal_lines(
-                container, items, text, width, vertical, &greedy, paragraphs, &probe, collapsed,
-            );
+            let plan = super::optimal::BreakPlan {
+                width,
+                vertical,
+                lines: &greedy,
+                paragraphs,
+                probe: &probe,
+            };
+            return self.optimal_lines(container, items, text, plan, collapsed);
         }
         self.compute_line_breaks_ext(
             container,

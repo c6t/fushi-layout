@@ -195,7 +195,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 InlinePayload::Atomic { elem_id } => {
                     cursor_x += line_items[i].edge_width(3) + spacing[i].0;
-                    if let Some(atom) = self.atomic_boxes.get(elem_id).copied() {
+                    if let Some(atom) = self.placing_atomic(elem_id) {
                         let s = self.style(*elem_id);
                         let m = self.resolved_margin(*elem_id);
                         let item_x = cursor_x + m[3];
@@ -435,12 +435,7 @@ impl<'a> LayoutContext<'a> {
             if let InlinePayload::Atomic { elem_id } = it.payload {
                 // 基文里的原子盒：首项的对齐内缩在盒前（Blink `ApplyLeftAndRightExpansion`），
                 // 外边距盒的基线落在基文基线上；所属行内盒按字体高度覆盖该项的行内跨度。
-                if let Some(atom) = self
-                    .atomic_boxes
-                    .get(&elem_id)
-                    .copied()
-                    .filter(|_| !vertical)
-                {
+                if let Some(atom) = self.placing_atomic(&elem_id).filter(|_| !vertical) {
                     self.shift_subtree_x(elem_id, origins[i]);
                     self.shift_subtree_y(elem_id, baseline - atom.baseline);
                     let metrics = self.resolve_font_metrics(self.style(it.owner_elem));

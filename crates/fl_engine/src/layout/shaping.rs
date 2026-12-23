@@ -1,6 +1,13 @@
 //! 行宽、整形上下文、注音度量与双向重排。
 use super::*;
 
+pub(super) struct RubyReading<'a> {
+    pub items: &'a [InlineItem],
+    pub owner: Option<NodeId>,
+    pub primary: bool,
+    pub natural: f64,
+}
+
 impl<'a> LayoutContext<'a> {
     /// 计算文本子段的有效整形与绘制字号（`-fl-font-harmonize: auto` 跨脚本回退字体视觉协调）。
     ///
@@ -232,7 +239,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 InlinePayload::ForcedBreak { .. } => i += 1,
                 InlinePayload::Atomic { elem_id } => {
-                    total += self.atomic_boxes.get(elem_id).map_or(0.0, |a| {
+                    total += self.line_atomic(elem_id).map_or(0.0, |a| {
                         if vertical {
                             a.margin_height
                         } else {
@@ -279,48 +286,23 @@ impl<'a> LayoutContext<'a> {
         raw[..offset].chars().rev().find(|&ch| strong(ch))
     }
 
-    /// CSS Text 的行末标点压缩。对齐 Blink `ShapingLineBreaker::ShapeLine`：
-    /// 用前缀到 `last_safe` 的 `LayoutUnit` 上取整宽度加上行末重整形（施加 `halt` / `vhal`）
-    /// 的未取整单精度宽度，与可用空间（含 1/64 px 容差）比较，不在普通全宽标点放得下时触发。
-    /// 竖排时直立的收尾标点改用 `vhal`（Blink `HanKerning` 按缓冲区方向选特性）。
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn end_trim(
-        &self,
-        items: &[InlineItem],
-        para: ParagraphContext<'_>,
-        measured: Option<f64>,
-        available: f64,
-        vertical: bool,
-        trim_start: bool,
-    ) -> bool {
-        let Some(last) = items.last() else {
-            return false;
-        };
+    /// 断行与后缀下界共用行末压缩后字形，不能假定标点恒为半字宽。
+    pub(super) fn trimmed_end_advance(&self, last: &InlineItem, vertical: bool) -> Option<f32> {
         let style = self.style(last.owner_elem);
+        let ch = last.shaped_text.chars().next()?;
         if !last.is_plain_text()
             || !should_trim_end(style.text_spacing_trim)
             || style.direction == Direction::Rtl
+            || ch.is_ascii()
         {
-            return false;
+            return None;
         }
-        let Some(ch) = last.shaped_text.chars().next() else {
-            return false;
-        };
-        if ch.is_ascii()
-            || measured.is_some_and(|width| {
-                width <= available + 1. / 64. || width > available + style.font_size
-            })
-        {
-            return false;
-        }
-        let Some(font) = crate::text::pick_font_for_cluster_with_pool(
+        let font = crate::text::pick_font_for_cluster_with_pool(
             self.fonts,
             &style.font_family,
             &last.shaped_text,
             Some(&self.face_pool),
-        ) else {
-            return false;
-        };
+        )?;
         let lang = self.dom.effective_lang(last.owner_elem);
         let axis_vertical = vertical && is_vertical_upright(ch);
         let effective_font_size = self.subrun_effective_font_size(style, &font.family);
@@ -339,12 +321,7 @@ impl<'a> LayoutContext<'a> {
             font: self.font_context_for_style(style),
         };
         if !crate::text::allows_end_trim(ch, font, opts) {
-            return false;
-        }
-        let width = measured
-            .unwrap_or_else(|| self.measure_line_inline_size_at(items, vertical, para, trim_start));
-        if width <= available + 1. / 64. || width > available + style.font_size {
-            return false;
+            return None;
         }
         let features = [rustybuzz::Feature::new(
             rustybuzz::ttf_parser::Tag::from_bytes(if axis_vertical { b"vhal" } else { b"halt" }),
@@ -361,6 +338,40 @@ impl<'a> LayoutContext<'a> {
             &self.face_pool,
         )
         .total_advance as f32;
+        Some(compressed)
+    }
+
+    /// CSS Text 的行末标点压缩。对齐 Blink `ShapingLineBreaker::ShapeLine`：
+    /// 用前缀到 `last_safe` 的 `LayoutUnit` 上取整宽度加上行末重整形（施加 `halt` / `vhal`）
+    /// 的未取整单精度宽度，与可用空间（含 1/64 px 容差）比较，不在普通全宽标点放得下时触发。
+    /// 竖排时直立的收尾标点改用 `vhal`（Blink `HanKerning` 按缓冲区方向选特性）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn end_trim(
+        &self,
+        items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        measured: Option<f64>,
+        available: f64,
+        vertical: bool,
+        trim_start: bool,
+    ) -> bool {
+        let Some(last) = items.last() else {
+            return false;
+        };
+        let style = self.style(last.owner_elem);
+        if measured.is_some_and(|width| {
+            width <= available + 1. / 64. || width > available + style.font_size
+        }) {
+            return false;
+        }
+        let Some(compressed) = self.trimmed_end_advance(last, vertical) else {
+            return false;
+        };
+        let width = measured
+            .unwrap_or_else(|| self.measure_line_inline_size_at(items, vertical, para, trim_start));
+        if width <= available + 1. / 64. || width > available + style.font_size {
+            return false;
+        }
         let last_edges: f64 = last.edges.iter().map(|e| e.advance).sum();
         let prefix_width = if items.len() > 1 {
             let prefix_para = ParagraphContext {
@@ -599,10 +610,7 @@ impl<'a> LayoutContext<'a> {
         let mut indices: Vec<usize> = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             if let InlinePayload::Atomic { elem_id } = it.payload {
-                out.advances[i] = self
-                    .atomic_boxes
-                    .get(&elem_id)
-                    .map_or(0.0, |a| a.margin_width);
+                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
             } else {
                 indices.push(i);
             }
@@ -627,10 +635,7 @@ impl<'a> LayoutContext<'a> {
         let mut indices: Vec<usize> = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             if let InlinePayload::Atomic { elem_id } = it.payload {
-                out.advances[i] = self
-                    .atomic_boxes
-                    .get(&elem_id)
-                    .map_or(0.0, |a| a.margin_width);
+                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
             } else {
                 indices.push(i);
             }
@@ -719,6 +724,17 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 台湾横排注音也可采用直立字间专列，显式 over/under 保持普通上下轨道。
+    pub(super) fn inter_character_enabled(&self, id: NodeId) -> bool {
+        let st = self.style(id);
+        !st.writing_mode.is_vertical()
+            && st.ruby_inter_character.unwrap_or_else(|| {
+                self.dom.effective_lang(id).is_some_and(|lang| {
+                    let lang = lang.to_ascii_lowercase();
+                    lang == "zh-tw" || lang.starts_with("zh-tw-") || lang.starts_with("zh-hant")
+                })
+            })
+    }
+
     pub(super) fn inter_character_width(
         &self,
         base: &[InlineItem],
@@ -727,14 +743,7 @@ impl<'a> LayoutContext<'a> {
     ) -> Option<f64> {
         let id = ann_id?;
         let st = self.style(id);
-        if st.writing_mode.is_vertical()
-            || !st.ruby_inter_character.unwrap_or_else(|| {
-                self.dom.effective_lang(id).is_some_and(|lang| {
-                    let lang = lang.to_ascii_lowercase();
-                    lang == "zh-tw" || lang.starts_with("zh-tw-") || lang.starts_with("zh-hant")
-                })
-            })
-        {
+        if !self.inter_character_enabled(id) {
             return None;
         }
         let syl = parse_vertical_bopomofo(base, visible_ruby_text(ann))?;
@@ -750,6 +759,42 @@ impl<'a> LayoutContext<'a> {
         )
     }
 
+    /// 柱内候选和正式排版都按实际音节决定是否改用注音专列。
+    /// 返回行内占位、横排专列额外宽度、是否使用竖排注音布局。
+    pub(super) fn ruby_reading_size(
+        &self,
+        base: &[InlineItem],
+        base_width: f64,
+        reading: RubyReading<'_>,
+        vertical: bool,
+    ) -> (f64, Option<f64>, bool) {
+        let RubyReading {
+            items: ann,
+            owner,
+            primary,
+            natural,
+        } = reading;
+        if !vertical && primary {
+            if let Some(side) = self.inter_character_width(base, owner, ann) {
+                return (0., Some(side), false);
+            }
+        }
+        if vertical {
+            if let (Some(syl), Some(id)) = (parse_vertical_bopomofo(base, ann), owner) {
+                let style = self.style(id);
+                let track = self.resolve_font_metrics(style).line_height_normal;
+                let h = if base_width > 0. {
+                    base_width
+                } else {
+                    self.style(base[0].owner_elem).font_size
+                };
+                let size = crate::ruby::layout_bopomofo_vertical(&syl, h, style.font_size, track);
+                return (size.total_height, None, true);
+            }
+        }
+        (natural, None, false)
+    }
+
     // 显式块尺寸也参与列宽。嵌套块内部按自己的 text-align 排列文字。
     fn ruby_block_width(&self, id: NodeId, vertical: bool) -> Option<f64> {
         if self.dom.tag_name(id).is_none() || !self.is_block_level(id) {
@@ -758,7 +803,7 @@ impl<'a> LayoutContext<'a> {
         let style = self.style(id);
         self.resolve_length_raw(if vertical { style.height } else { style.width }, None)
     }
-    fn ruby_block_extents(
+    pub(super) fn ruby_block_extents(
         &self,
         ruby_elem: NodeId,
         rt_elem: Option<NodeId>,
@@ -849,36 +894,21 @@ impl<'a> LayoutContext<'a> {
 
         // CLREQ §3.4.2 台湾直排注音符号（Bopomofo）：竖排单字注音自动按基文高度缩放排布在 1em 内，
         // 纵向占用不超过单字基文高，绝不撑开单个汉字的字距。
-        let bopomofo_base_h = if base_nat > 0.0 { base_nat } else { base_fs };
-        let bopomofo_rt = vertical
-            .then(|| parse_vertical_bopomofo(base_items, rt_items))
-            .flatten();
-        let bopomofo_rtc = vertical
-            .then(|| parse_vertical_bopomofo(base_items, rtc_items))
-            .flatten();
-        let side_width = if vertical {
-            None
-        } else {
-            self.inter_character_width(base_items, *rt_elem, rt_items)
+        let reading = |ann: &[InlineItem], id, primary, run: &RubyRun| {
+            self.ruby_reading_size(
+                base_items,
+                base_nat,
+                RubyReading {
+                    items: ann,
+                    owner: id,
+                    primary,
+                    natural: run.advances.iter().sum(),
+                },
+                vertical,
+            )
         };
-        let rt_nat = if side_width.is_some() {
-            0.
-        } else if let Some(syl) = &bopomofo_rt {
-            let rt_w = rt_elem
-                .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
-                .unwrap_or(rt_fs);
-            crate::ruby::layout_bopomofo_vertical(syl, bopomofo_base_h, rt_fs, rt_w).total_height
-        } else {
-            rt.advances.iter().sum::<f64>()
-        };
-        let rtc_nat = if let Some(syl) = &bopomofo_rtc {
-            let rtc_w = rtc_elem
-                .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
-                .unwrap_or(rtc_fs);
-            crate::ruby::layout_bopomofo_vertical(syl, bopomofo_base_h, rtc_fs, rtc_w).total_height
-        } else {
-            rtc.advances.iter().sum::<f64>()
-        };
+        let (rt_nat, side_width, bopomofo_rt) = reading(rt_items, *rt_elem, true, &rt);
+        let (rtc_nat, _, bopomofo_rtc) = reading(rtc_items, *rtc_elem, false, &rtc);
         let block_width = |id| self.ruby_block_width(id, vertical);
         let (base_extent, rt_extent, rtc_extent) =
             self.ruby_block_extents(*ruby_elem, *rt_elem, *rtc_elem, vertical);
@@ -958,7 +988,11 @@ impl<'a> LayoutContext<'a> {
             (0.0, 0.0)
         };
 
-        let base_width = if base_items.is_empty()
+        // 精确模式的基文和注音均按三轨外包尺寸占位。
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        let base_width = if exact
+            || base_items.is_empty()
             || rt_extent > 0.0
             || rtc_extent > 0.0
             || base_extent > 0.0
@@ -968,12 +1002,13 @@ impl<'a> LayoutContext<'a> {
         } else {
             ceil_layout_unit(base.advances.iter().sum()).min(col_size)
         };
-        let measured_col_size = if side_width.is_some()
+        let measured_col_size = if exact
+            || side_width.is_some()
             || (rt_items.is_empty() && rtc_items.is_empty())
             || rt_extent > 0.0
             || rtc_extent > 0.0
-            || bopomofo_rt.is_some()
-            || bopomofo_rtc.is_some()
+            || bopomofo_rt
+            || bopomofo_rtc
         {
             col_size
         } else if rtc_items.is_empty() {
