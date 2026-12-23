@@ -261,7 +261,7 @@ pub struct ScriptConfig {
     /// 子框架加载完之后经 [`ScriptSession::fire_load`] 派发，定时器由 [`settle_frames`] 在共用时钟的
     /// 全部框架之间统一结算。
     pub host_driven: bool,
-    /// 独立文档由宿主按单调时钟推进，不自动结算到终态。
+    /// 由宿主按单调时钟推进，不自动结算。多文档一起调用 [`advance_frames`]到终态。
     pub realtime: bool,
     /// 文档是否启用脚本（HTML「scripting flag」）。不带 `allow-scripts` 的沙箱子框架为假：文档照常
     /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
@@ -466,6 +466,70 @@ pub fn settle_frames(
     )
 }
 
+fn frame_clock(config: &ScriptConfig) -> Result<Option<SharedClock>, String> {
+    if !config.realtime {
+        return Ok(None);
+    }
+    if config.host_driven != config.clock.is_some() {
+        return Err("多文档实时会话需要宿主提供共用时钟".into());
+    }
+    Ok(config.clock.clone())
+}
+
+fn frame_deadline(clock: &SharedClock, elapsed: u64) -> Result<u64, String> {
+    let deadline = VIRTUAL_EPOCH_MS.saturating_add(elapsed);
+    if deadline < clock.now_ms() || elapsed > MAX_FRAME_MS {
+        return Err("帧时间越界或回退".into());
+    }
+    Ok(deadline)
+}
+
+fn wakeup(elapsed: u64, active: bool, timer: Option<(u64, u64)>) -> Option<u64> {
+    if active {
+        Some(elapsed + 1)
+    } else {
+        timer.map(|(at, _)| at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
+    }
+}
+
+/// 在同一时间轴上推进同源框架。共享整帧的任务预算，先跨窗口按排队顺序处理到期任务，
+/// 再在同一时刻采样动画。导航可能替换上下文，最后统一查询仍然活跃的文档。
+pub fn advance_frames(
+    frames: &mut dyn FrameSet,
+    clock: &SharedClock,
+    config: &ScriptConfig,
+    elapsed: u64,
+) -> Result<Option<u64>, String> {
+    let deadline = frame_deadline(clock, elapsed)?;
+    let mut host = FrameTasks { frames, clock };
+    host.check_clocks(0)?;
+    let mut counts = SettleCounts::default();
+    if fire_due_timers(&mut host, deadline, SettleLimits::of(config), &mut counts)? {
+        return Err("单帧脚本超过预算".into());
+    }
+    for i in 0..host.frame_count() {
+        if host.next_timer(i, deadline)?.is_some() {
+            return Err("单帧任务超过预算".into());
+        }
+    }
+    clock.advance_to(deadline);
+    let mut active = false;
+    let mut i = 0;
+    while i < host.frame_count() {
+        active |= host.frames.session(i).frame_flag(Request::SampleFrame)?;
+        host.after_task(i)?;
+        i += 1;
+    }
+    let mut timer = None;
+    for i in 0..host.frame_count() {
+        active |= host.frames.session(i).frame_flag(Request::PendingFrame)?;
+        if let Some(due) = host.next_timer(i, u64::MAX)? {
+            timer = Some(timer.map_or(due, |prev| due.min(prev)));
+        }
+    }
+    Ok(wakeup(elapsed, active, timer))
+}
+
 /// 一次结算的次数上限（取自 [`ScriptConfig`]）。
 #[derive(Debug, Clone, Copy)]
 struct SettleLimits {
@@ -524,6 +588,23 @@ struct FrameTasks<'a> {
     clock: &'a SharedClock,
 }
 
+impl FrameTasks<'_> {
+    fn check_clocks(&mut self, start: usize) -> Result<(), String> {
+        for i in start..self.frames.len() {
+            if !self
+                .frames
+                .session(i)
+                .frame_clock
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.0, &self.clock.0))
+            {
+                return Err("文档未加入同一实时帧时钟".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TaskHost for FrameTasks<'_> {
     fn frame_count(&self) -> usize {
         self.frames.len()
@@ -552,7 +633,13 @@ impl TaskHost for FrameTasks<'_> {
     }
 
     fn after_task(&mut self, index: usize) -> Result<(), String> {
-        self.frames.after_task(index)
+        let before = self.frames.len();
+        let live = self.frames.session(index).frame_clock.is_some();
+        self.frames.after_task(index)?;
+        if live {
+            self.check_clocks(before)?;
+        }
+        Ok(())
     }
 
     fn rest(&mut self, index: usize) -> Result<bool, String> {
@@ -714,6 +801,8 @@ fn wait_reply<T>(
 
 /// 绑定单篇词典 HTML 文档的沙箱脚本执行会话（宿主侧句柄，可跨线程移动）。
 pub struct ScriptSession {
+    // 仅由宿主按整页推进的实时会话持有，用于验证一组会话共用同一条时间线。
+    frame_clock: Option<SharedClock>,
     requests: Option<mpsc::Sender<Envelope>>,
     /// 只有主框架（[`Self::new`] 建立的会话）持有工作线程；子框架会话（[`Self::open_frame`]）
     /// 与它共用同一个线程与 QuickJS `Runtime`。
@@ -764,9 +853,7 @@ impl ScriptSession {
     /// 名额已满返回 [`SessionError::Saturated`]（这里只是准入检查；名额在真正丢弃线程时原子预占，
     /// 见 [`Self::abandon`]，所以并发新建、并发超时都不会让计数越过上限）。
     pub fn try_new(html: &str, config: ScriptConfig) -> Result<Self, SessionError> {
-        if config.realtime && (config.host_driven || config.clock.is_some()) {
-            return Err(SessionError::Failed("实时会话需要独立时钟".into()));
-        }
+        let frame_clock = frame_clock(&config).map_err(SessionError::Failed)?;
         let abandoned = abandoned_worker_count();
         if abandoned >= MAX_ABANDONED_WORKERS {
             return Err(SessionError::Saturated { abandoned });
@@ -790,6 +877,7 @@ impl ScriptSession {
 
         let mut session = Self {
             requests: Some(req_tx),
+            frame_clock,
             worker: Some(handle),
             cancel,
             life,
@@ -831,6 +919,7 @@ impl ScriptSession {
         let call_time_limit = config
             .enforce_call_time_limit
             .then_some(config.call_time_limit);
+        let frame_clock = frame_clock(&config)?;
         let request = Request::OpenRealm {
             owner,
             html: html.to_owned(),
@@ -843,6 +932,7 @@ impl ScriptSession {
         };
         Ok(ScriptSession {
             requests: self.requests.clone(),
+            frame_clock,
             worker: None,
             cancel: Arc::clone(&self.cancel),
             life: Arc::clone(&self.life),
@@ -985,6 +1075,16 @@ impl ScriptSession {
 
     /// 按树序列出连入文档的 `<iframe>` 元素。
     pub fn frame_elements(&mut self) -> Result<Vec<FrameElement>, String> {
+        Ok(self
+            .frame_navigations()?
+            .into_iter()
+            .map(|(el, _)| el)
+            .collect())
+    }
+
+    /// 元素及其当前导航序号。句柄标识 DOM 节点，序号标识它本次承载的文档。
+    /// 序号仅在本会话内比较，不得跨会话传递或用作权限凭证。
+    pub fn frame_navigations(&mut self) -> Result<Vec<(FrameElement, u64)>, String> {
         match self.call(Request::Frames)? {
             Reply::Frames(frames) => Ok(frames),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
@@ -993,7 +1093,16 @@ impl ScriptSession {
 
     /// 在句柄所指的元素上派发不冒泡的 `load`（子框架加载完成）。句柄已失效时什么都不做。
     pub fn dispatch_load(&mut self, handle: u64) -> Result<(), String> {
-        match self.call(Request::DispatchLoad(handle))? {
+        self.frame_load(handle, None)
+    }
+
+    /// 导航期间子脚本可能再次改写父文档。仅让本次导航的承载元素收到 load。
+    pub fn dispatch_frame_load(&mut self, handle: u64, revision: u64) -> Result<(), String> {
+        self.frame_load(handle, Some(revision))
+    }
+
+    fn frame_load(&mut self, handle: u64, revision: Option<u64>) -> Result<(), String> {
+        match self.call(Request::DispatchLoad(handle, revision))? {
             Reply::Count(_) => Ok(()),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
         }
@@ -1050,8 +1159,18 @@ impl ScriptSession {
         }
     }
 
+    fn frame_flag(&mut self, request: Request) -> Result<bool, String> {
+        match self.call(request)? {
+            Reply::Bool(result) => result,
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 推进到加载后的绝对毫秒数，返回下一次需唤醒的毫秒数。空闲返回 None。
     pub fn advance_frame(&mut self, elapsed_ms: u64) -> Result<Option<u64>, String> {
+        if self.frame_clock.is_some() {
+            return Err("共享时钟必须整页推进".into());
+        }
         match self.call(Request::AdvanceFrame(elapsed_ms))? {
             Reply::NextFrame(result) => result,
             _ => Err("脚本会话协议错误".into()),
@@ -1208,10 +1327,12 @@ enum Request {
     StepCount,
     Settle,
     AdvanceFrame(u64),
+    SampleFrame,
+    PendingFrame,
     FireLoad,
     ViewportChange(bool),
     Frames,
-    DispatchLoad(u64),
+    DispatchLoad(u64, Option<u64>),
     NextTimer(u64),
     FireTimer(u64),
     PendingExternal(bool),
@@ -1264,7 +1385,7 @@ enum Reply {
     Dom(Box<ScriptDom>),
     Actions(Vec<HostAction>),
     Errors(Vec<String>),
-    Frames(Vec<FrameElement>),
+    Frames(Vec<(FrameElement, u64)>),
     Timer(Option<(u64, u64)>),
     Pending(PendingScript),
     Steps(u64),
@@ -1369,7 +1490,7 @@ struct RealmLink {
     wrap_node: Option<Persistent<Function<'static>>>,
     parent: Option<usize>,
     /// 父文档里承载本框架的 `<iframe>` 元素。
-    owner: Option<NodeId>,
+    owner: Option<(NodeId, u64)>,
     origin: FrameOrigin,
 }
 
@@ -1407,14 +1528,16 @@ impl AgentState {
             let Some(parent) = parent else {
                 return true;
             };
-            let Some(owner) = owner else {
+            let Some((owner, revision)) = owner else {
                 return false;
             };
             let Some(parent_shared) = self.shared(parent) else {
                 return false;
             };
             if let Ok(inner) = parent_shared.state.try_borrow() {
-                if !inner.dom.is_connected(owner) {
+                if inner.dom.frame_revisions.get(&owner) != Some(&revision)
+                    || !inner.dom.is_connected(owner)
+                {
                     return false;
                 }
             }
@@ -1431,10 +1554,10 @@ impl AgentState {
 
     /// `owner` 元素（`parent` 文档里）承载的子框架。
     fn child_by_owner(&self, parent: usize, owner: NodeId) -> Option<usize> {
-        self.realms
-            .borrow()
-            .iter()
-            .position(|r| r.parent == Some(parent) && r.owner == Some(owner))
+        let child = self.realms.borrow().iter().rposition(|r| {
+            r.parent == Some(parent) && r.owner.is_some_and(|(id, _)| id == owner)
+        })?;
+        self.fully_active(child).then_some(child)
     }
 
     /// 子框架按承载元素的树序排列（HTML「文档树子可导航对象」，`window[i]` / `frames.length`）。
@@ -1483,6 +1606,10 @@ struct HostInner {
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
     viewport_size: [f64; 2],
+    viewport_valid: bool,
+    // 属性读取能同步改变尺寸，resize 仍须按上次通知过的视口去重。
+    reported_viewport: Option<[f64; 2]>,
+    media_dirty: bool,
     viewport_range: [[f64; 2]; 2],
     media_denied: usize,
     /// 样式变更事件之间保存的动画 / 过渡状态。
@@ -1944,10 +2071,14 @@ impl Realms {
             return Ok(Reply::Realm(Err("父框架 realm 不存在".to_owned())));
         };
         let owner_id = {
-            let inner = parent_worker.shared.state.borrow();
+            let mut inner = parent_worker.shared.state.borrow_mut();
             match inner.dom.resolve(owner) {
-                Ok(id) => id,
-                Err(_) => return Ok(Reply::Realm(Err("子框架的承载元素已失效".to_owned()))),
+                Ok(id)
+                    if inner.dom.tag_name(id) == Some("iframe") && inner.dom.is_connected(id) =>
+                {
+                    (id, inner.dom.frame_revision(id))
+                }
+                _ => return Ok(Reply::Realm(Err("子框架的承载元素已失效".to_owned()))),
             }
         };
         let origin = match origin {
@@ -1999,7 +2130,7 @@ struct RealmBase {
     runtime: Runtime,
     guard: Rc<Guard>,
     parent: usize,
-    owner: NodeId,
+    owner: (NodeId, u64),
     origin: FrameOrigin,
 }
 
@@ -2099,6 +2230,9 @@ impl Worker {
                 pending_external: VecDeque::new(),
                 activation: None,
                 viewport_size: [360., 640.],
+                viewport_valid: false,
+                reported_viewport: None,
+                media_dirty: false,
                 viewport_range: [[0.; 2]; 2],
                 media_denied: 0,
                 anim: crate::anim::AnimState::default(),
@@ -2213,7 +2347,10 @@ impl Worker {
                 Err(ExecError::Script(msg)) => Ok(Reply::Text(Err(msg))),
                 Err(ExecError::Fatal(msg)) => Err(msg),
             },
-            Request::RunDocumentScripts => self.run_document_scripts().map(Reply::Report),
+            Request::RunDocumentScripts => {
+                self.sync_embedded_events()?;
+                self.run_document_scripts().map(Reply::Report)
+            }
             Request::Click(selector) => self
                 .interact(&Step::Click { click: selector }, true)
                 .map(Reply::Bool),
@@ -2223,6 +2360,8 @@ impl Worker {
             Request::SyncLayout(provider, dpr) => {
                 let mut inner = self.shared.state.borrow_mut();
                 inner.config.layout_provider = Some(provider);
+                inner.viewport_valid = false;
+                inner.media_dirty = true;
                 inner.config.device_pixel_ratio = dpr;
                 self.shared.layout_cache.replace(Default::default());
                 Ok(Reply::Count(0))
@@ -2256,33 +2395,47 @@ impl Worker {
                 }
                 Ok(Reply::Count(0))
             }
+            Request::FireLoad | Request::DispatchLoad(_, _)
+                if !self.shared.agent.fully_active(self.shared.realm) =>
+            {
+                Ok(Reply::Count(0))
+            }
             Request::FireLoad => {
                 let load = self.entry.fire_load.clone();
                 self.call_entry(&load, &[]).map(|()| Reply::Count(0))
             }
             Request::Frames => {
-                let inner = self.shared.state.borrow();
-                let dom = &inner.dom;
+                if !self.shared.agent.fully_active(self.shared.realm) {
+                    return Ok(Reply::Frames(Vec::new()));
+                }
+                let mut inner = self.shared.state.borrow_mut();
+                let dom = &mut inner.dom;
                 let frames = dom
                     .get_elements_by_tag_name(dom.document, "iframe")
                     .into_iter()
-                    .map(|id| FrameElement {
-                        handle: dom.handle_of(id),
-                        srcdoc: dom.attr(id, "srcdoc").map(str::to_owned),
-                        src: dom.attr(id, "src").map(str::to_owned),
-                        sandbox: dom.attr(id, "sandbox").map(str::to_owned),
-                        loading: dom.attr(id, "loading").map(str::to_owned),
+                    .map(|id| {
+                        (
+                            FrameElement {
+                                handle: dom.handle_of(id),
+                                srcdoc: dom.attr(id, "srcdoc").map(str::to_owned),
+                                src: dom.attr(id, "src").map(str::to_owned),
+                                sandbox: dom.attr(id, "sandbox").map(str::to_owned),
+                                loading: dom.attr(id, "loading").map(str::to_owned),
+                            },
+                            dom.frame_revision(id),
+                        )
                     })
                     .collect();
                 Ok(Reply::Frames(frames))
             }
-            Request::DispatchLoad(handle) => {
+            Request::DispatchLoad(handle, revision) => {
                 let live = {
                     let inner = self.shared.state.borrow();
-                    inner
-                        .dom
-                        .resolve(handle)
-                        .is_ok_and(|id| inner.dom.is_connected(id))
+                    inner.dom.resolve(handle).is_ok_and(|id| {
+                        inner.dom.is_connected(id)
+                            && revision
+                                .is_none_or(|n| inner.dom.frame_revisions.get(&id) == Some(&n))
+                    })
                 };
                 if live {
                     let func = self.entry.dispatch_script_event.clone();
@@ -2295,12 +2448,22 @@ impl Worker {
             Request::OpenRealm { .. } | Request::Shutdown => {
                 Err("脚本工作线程收到了错位的请求".to_owned())
             }
+            Request::PendingExternal(_) if !self.shared.agent.fully_active(self.shared.realm) => {
+                Ok(Reply::Pending(PendingScript::None))
+            }
+            Request::Rest | Request::SampleFrame | Request::PendingFrame
+                if !self.shared.agent.fully_active(self.shared.realm) =>
+            {
+                Ok(Reply::Bool(Ok(false)))
+            }
             Request::PendingExternal(allowed) => {
                 self.pending_external_step(allowed).map(Reply::Pending)
             }
-            Request::Rest => self
-                .animations_rest()
-                .map(|changed| Reply::Bool(Ok(changed))),
+            Request::Rest => {
+                let resized = self.sync_embedded_events()?;
+                self.animations_rest()
+                    .map(|changed| Reply::Bool(Ok(changed || resized)))
+            }
             Request::ReportError(message) => {
                 self.push_error(message);
                 Ok(Reply::Count(0))
@@ -2310,6 +2473,13 @@ impl Worker {
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
             Request::AdvanceFrame(ms) => self.advance_frame(ms).map(Reply::NextFrame),
+            Request::SampleFrame => self.sample_frame().map(|running| Reply::Bool(Ok(running))),
+            Request::PendingFrame => Ok(Reply::Bool(Ok(!self
+                .shared
+                .state
+                .borrow()
+                .pending_external
+                .is_empty()))),
             Request::Serialize => self.serialize_with_animations().map(Reply::Html),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
@@ -2759,17 +2929,17 @@ impl Worker {
     }
 
     fn advance_frame(&mut self, elapsed: u64) -> Result<Result<Option<u64>, String>, String> {
-        let Some(sample) = self.entry.animations_sample.clone() else {
+        if self.entry.animations_sample.is_none() {
             return Ok(Err("未启用实时模式".into()));
-        };
+        }
         let (clock, limits) = {
             let inner = self.shared.state.borrow();
             (inner.clock.clone(), SettleLimits::of(&inner.config))
         };
-        let deadline = VIRTUAL_EPOCH_MS.saturating_add(elapsed);
-        if deadline < clock.now_ms() || elapsed > MAX_FRAME_MS {
-            return Ok(Err("帧时间越界或回退".into()));
-        }
+        let deadline = match frame_deadline(&clock, elapsed) {
+            Ok(at) => at,
+            Err(err) => return Ok(Err(err)),
+        };
         let mut counts = SettleCounts::default();
         if fire_due_timers(self, deadline, limits, &mut counts)?
             || self.earliest_timer(deadline).is_some()
@@ -2777,17 +2947,61 @@ impl Worker {
             return Err("单帧任务超过预算".into());
         }
         clock.advance_to(deadline);
+        let active = self.sample_frame()?;
+        let pending = !self.shared.state.borrow().pending_external.is_empty();
+        Ok(Ok(wakeup(
+            elapsed,
+            active || pending,
+            self.earliest_timer(u64::MAX),
+        )))
+    }
+
+    fn sync_embedded_events(&mut self) -> Result<bool, String> {
+        if self.shared.realm == 0 || !self.shared.state.borrow().config.live_viewport {
+            return Ok(false);
+        }
+        web_api::sync_embedded(&self.shared);
+        let (resized, dirty) = {
+            let mut inner = self.shared.state.borrow_mut();
+            let size = inner.viewport_size;
+            let resized = inner
+                .reported_viewport
+                .replace(size)
+                .is_some_and(|old| old != size);
+            (resized, std::mem::take(&mut inner.media_dirty))
+        };
+        if resized || dirty {
+            let fire = self.entry.fire_viewport.clone().ok_or("未启用视口事件")?;
+            self.call_entry(&fire, &[if resized { 1. } else { 0. }])?;
+        }
+        Ok(resized)
+    }
+
+    fn sample_frame(&mut self) -> Result<bool, String> {
+        let resized = self.sync_embedded_events()?;
+        let sample = self
+            .entry
+            .animations_sample
+            .clone()
+            .ok_or("未启用实时模式")?;
         let active = self.call_entry_text(&sample)? == "1";
         let flush = self.entry.animations_flush.clone();
         self.call_entry_text(&flush)?;
-        let pending = !self.shared.state.borrow().pending_external.is_empty();
-        let next = if active || pending {
-            Some(elapsed + 1)
-        } else {
-            self.earliest_timer(u64::MAX)
-                .map(|(at, _)| at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
-        };
-        Ok(Ok(next))
+        if self.shared.state.borrow().config.live_viewport
+            && !self
+                .shared
+                .agent
+                .children_in_tree_order(self.shared.realm)
+                .is_empty()
+        {
+            let export = self.entry.export_animations.clone();
+            let current = self.call_entry_text(&export)?;
+            self.shared
+                .layout_cache
+                .borrow_mut()
+                .set_owner_animations(current);
+        }
+        Ok(active || resized)
     }
 
     /// 一次结算（[`settle`]，与 [`settle_frames`] 同一套流程）：本 realm 是唯一的框架。
@@ -4472,11 +4686,14 @@ fn native_frame_element<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let realm = arg_realm(ctx, sh, args, 0)?;
+    if !sh.agent.fully_active(realm) {
+        return Ok(Value::new_null(ctx.clone()));
+    }
     let found = {
         let realms = sh.agent.realms.borrow();
         realms.get(realm).and_then(|link| {
             let parent = link.parent?;
-            let owner = link.owner?;
+            let (owner, _) = link.owner?;
             let wrap = realms.get(parent)?.wrap_node.clone()?;
             Some((parent, owner, wrap))
         })

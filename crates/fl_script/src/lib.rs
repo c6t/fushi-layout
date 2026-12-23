@@ -30,6 +30,7 @@ pub use node_state::{
     reserved_name, ANIMATION_MARKER_NAME, SCROLL_OFFSET_ATTR, TEXT_RUNS_ATTR, VIEWPORT_SCROLL_ATTR,
 };
 pub use runtime::{
-    scripts_available, settle_frames, FrameElement, FrameSet, HostAction, OriginPolicy,
-    PendingScript, ScriptConfig, ScriptReport, ScriptSession, SessionError, SharedClock,
+    advance_frames, scripts_available, settle_frames, FrameElement, FrameSet, HostAction,
+    OriginPolicy, PendingScript, ScriptConfig, ScriptReport, ScriptSession, SessionError,
+    SharedClock,
 };

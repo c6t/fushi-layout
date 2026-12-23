@@ -203,6 +203,8 @@ enum Request {
     },
     LoadRealtime {
         #[serde(default)]
+        frame_document: Option<String>,
+        #[serde(default)]
         script_preloads: Vec<String>,
         html: String,
         view: Settings,
@@ -407,7 +409,14 @@ impl Endpoint {
                 html,
                 view,
                 script_preloads,
-            } => self.load_interactive(&html, view.checked()?, true, &script_preloads, None),
+                frame_document,
+            } => self.load_interactive(
+                &html,
+                view.checked()?,
+                true,
+                &script_preloads,
+                frame_document,
+            ),
             Request::Tick {
                 version,
                 elapsed_ms,

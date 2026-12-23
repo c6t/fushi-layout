@@ -282,8 +282,8 @@ struct Context {
     clock: SharedClock,
     /// 从本文档到顶层的各级本地文件文档路径（自引用判断）。
     ancestors: Vec<PathBuf>,
-    /// 已加载的子框架：iframe 元素句柄 → 上下文下标。
-    children: BTreeMap<u64, usize>,
+    /// 导航序号 → 子文档下标。不可用的来源也记一次，避免反复读取。
+    children: BTreeMap<u64, Option<usize>>,
 }
 
 /// 一页的全部浏览上下文。按 `docs/interaction-steps.md` 的子框架语义：子框架照常加载、执行脚本；
@@ -350,36 +350,37 @@ impl Page {
         self.load_children(index)
     }
 
-    /// 文档里按树序的 iframe。
-    fn frame_elements(&mut self, index: usize) -> Result<Vec<FrameElement>, String> {
-        self.session(index).frame_elements()
-    }
-
-    /// 一个任务（脚本、定时器、消息、交互）可以经同源窗口改写任何框架的 DOM：逐个框架加载新插入的子框架。
+    /// 同源窗口能改写已扫描过的祖先或兄弟。只有新加载的脚本能在扫描期间继续改树。
     fn load_all_children(&mut self) -> Result<(), String> {
-        let mut index = 0;
-        while index < self.contexts.len() {
-            self.load_children(index)?;
-            index += 1;
-        }
-        Ok(())
-    }
-
-    /// 加载文档里还没有加载的子框架，加载完在 iframe 元素上派发 `load`。
-    fn load_children(&mut self, index: usize) -> Result<(), String> {
-        for element in self.frame_elements(index)? {
-            if self.contexts[index].children.contains_key(&element.handle) {
-                continue;
+        loop {
+            let before = self.contexts.len();
+            for index in 0..before {
+                self.load_children(index)?;
             }
-            if self.contexts.len() > MAX_FRAMES {
+            if before == self.contexts.len() {
                 return Ok(());
             }
-            let Some(child) = self.open_child(index, &element)? else {
-                continue;
+        }
+    }
+
+    fn load_children(&mut self, index: usize) -> Result<(), String> {
+        // 子文档脚本及 load 回调可替换后续兄弟，执行后必须重取树序。
+        while self.contexts.len() <= MAX_FRAMES {
+            let next = self
+                .session(index)
+                .frame_navigations()?
+                .into_iter()
+                .find(|(_, revision)| !self.contexts[index].children.contains_key(revision));
+            let Some((element, revision)) = next else {
+                break;
             };
-            self.contexts[index].children.insert(element.handle, child);
-            self.load_context(child)?;
-            self.session(index).dispatch_load(element.handle)?;
+            let child = self.open_child(index, &element)?;
+            self.contexts[index].children.insert(revision, child);
+            if let Some(child) = child {
+                self.load_context(child)?;
+                self.session(index)
+                    .dispatch_frame_load(element.handle, revision)?;
+            }
         }
         Ok(())
     }
@@ -533,8 +534,8 @@ impl Page {
     fn snapshot(&mut self, index: usize) -> Result<(String, Vec<Option<SubframeDoc>>), String> {
         let html = self.session(index).serialize_html()?;
         let mut frames = Vec::new();
-        for element in self.frame_elements(index)? {
-            let Some(&child) = self.contexts[index].children.get(&element.handle) else {
+        for (_, revision) in self.session(index).frame_navigations()? {
+            let Some(&Some(child)) = self.contexts[index].children.get(&revision) else {
                 frames.push(None);
                 continue;
             };

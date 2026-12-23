@@ -1649,7 +1649,7 @@ impl LayoutContext<'_> {
         wm: WritingMode,
     ) -> (f64, f64) {
         let children = self.dom.node(id).children.clone();
-        let mut items = self.flex_items(&children);
+        let mut items = self.flex_items(&children, Some(inline_size));
         let is_column = matches!(
             style.flex_direction,
             FlexDirection::Column | FlexDirection::ColumnReverse

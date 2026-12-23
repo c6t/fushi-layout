@@ -101,6 +101,20 @@ pub trait LayoutProvider: Send + Sync + Debug {
     /// `getComputedStyle` 与几何读取因此反映当前时刻的动画值。
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String>;
 
+    /// 同步取得嵌入元素的内容盒尺寸，键沿用布局快照的元素路径。旧提供者无需支持子文档。
+    fn layout_with_frames(
+        &self,
+        html: &str,
+        _frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<LayoutSnapshot, String> {
+        self.layout(html)
+    }
+
+    /// 保持同一资源权限和环境，按嵌入视口重建样式及媒体查询提供者。
+    fn resized(&self, _viewport: [f64; 2]) -> Option<std::sync::Arc<dyn LayoutProvider>> {
+        None
+    }
+
     /// 媒体查询列表求值（`window.matchMedia(query).matches`，Blink `MediaQueryMatcher::Evaluate`）。
     /// 求值环境（视口、设备像素比、`prefers-color-scheme`、`forced-colors` 等）必须与 [`Self::layout`]
     /// 样式级联用的是同一份。
@@ -167,6 +181,7 @@ pub(crate) struct LayoutCache {
     /// 最近一次交给提供者的排版快照（序列化文档）。
     html: Option<String>,
     snapshot: Option<LayoutSnapshot>,
+    pub(crate) frames: HashMap<String, [f64; 2]>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
     /// 当前任务的标识（工作线程每处理一个宿主请求加一的单调序号）与本任务里已排版的次数。
@@ -202,7 +217,8 @@ impl LayoutCache {
             animations.clone_into(&mut self.animations);
             return Refresh::Reused;
         }
-        if self.layouts_in_task >= max_layouts && self.html.is_some() {
+        if self.layouts_in_task >= max_layouts && (self.html.is_some() || self.layouts_in_task != 0)
+        {
             // 不更新代：下一个任务里第一次读取仍会按最新文档重排。
             let first = !self.capped_in_task;
             self.capped_in_task = true;
@@ -211,7 +227,8 @@ impl LayoutCache {
         self.layouts_in_task += 1;
         self.epoch = Some(epoch);
         animations.clone_into(&mut self.animations);
-        match provider.layout(&html) {
+        self.frames.clear();
+        match provider.layout_with_frames(&html, &mut self.frames) {
             Ok(snapshot) => {
                 self.snapshot = Some(snapshot);
                 self.last_error = None;
@@ -223,6 +240,25 @@ impl LayoutCache {
         }
         self.html = Some(html);
         Refresh::Laid
+    }
+
+    /// 跨窗口不能沿用当前窗口的布局代，仍可按同一份序列化快照去重。
+    pub(crate) fn refresh_owner(&mut self) -> String {
+        self.epoch = None;
+        self.animations.clone()
+    }
+
+    pub(crate) fn set_owner_animations(&mut self, animations: String) {
+        if self.animations != animations {
+            self.epoch = None;
+            self.animations = animations;
+        }
+    }
+
+    /// 视口改变只让几何失效，不能借此重置当前任务的排版次数配额。
+    pub(crate) fn invalidate_viewport(&mut self) {
+        self.epoch = None;
+        self.html = None;
     }
 
     /// 当前缓存的布局（最近一次布局失败时为 `None`）。

@@ -20,8 +20,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub(crate) fn content_box(rect: Rect, style: &ComputedStyle) -> Rect {
+    content_box_with_padding(rect, style, style.padding)
+}
+
+pub(crate) fn content_box_with_padding(
+    rect: Rect,
+    style: &ComputedStyle,
+    padding: [f64; 4],
+) -> Rect {
     let [t, r, b, l] = style.border_width;
-    let [pt, pr, pb, pl] = style.padding;
+    let [pt, pr, pb, pl] = padding;
     Rect {
         x: rect.x + l + pl,
         y: rect.y + t + pt,

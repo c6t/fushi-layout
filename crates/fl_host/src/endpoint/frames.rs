@@ -3,17 +3,76 @@ use crate::{Error, Resources};
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
     local_resource::ResourceRoot,
+    script_layout::EngineLayout,
     style::unsupported,
     subframe::{frame_source, FrameSource, Sandbox, SubframeDoc},
 };
 use fl_script::{
     settle_frames, FrameElement, FrameSet, OriginPolicy, ScriptConfig, ScriptSession, SharedClock,
 };
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHILDREN: usize = 16;
 const MAX_DEPTH: usize = 6;
+
+/// 主文档、子文档和后续导航累计使用同一份配额。相同相对地址在不同目录下可能指向不同脚本。
+#[derive(Default)]
+pub(super) struct ScriptBudget {
+    requests: usize,
+    bytes: usize,
+}
+
+impl ScriptBudget {
+    pub(super) fn sources(
+        &mut self,
+        root: &ResourceRoot,
+        dir: &Path,
+        html: &str,
+        preloads: &[String],
+    ) -> Result<BTreeMap<String, String>, Error> {
+        const REQUESTS: usize = 32;
+        if preloads.len() > REQUESTS {
+            return Err(Error::InvalidRequest);
+        }
+        let dom = DomTree::parse_document(html).dom;
+        let declared = dom
+            .nodes
+            .iter()
+            .filter(|n| dom.tag_name(n.id) == Some("script"))
+            .filter_map(|n| dom.attr(n.id, "src"));
+        let mut seen = BTreeSet::new();
+        let requested: Vec<_> = declared
+            .chain(preloads.iter().map(String::as_str))
+            .filter(|src| seen.insert(*src))
+            .take(REQUESTS + 1)
+            .collect();
+        self.requests += requested.len();
+        if self.requests > REQUESTS {
+            return Err(Error::InvalidRequest);
+        }
+        let mut sources = BTreeMap::new();
+        for src in requested {
+            // 只有包端点可启用交互。沿用单项传输上限，另行检查整页总量。
+            // 若用余量作为单项限额，提供方返回 None 会把合计超限误判为缺失，
+            // 还可能让拒绝超限字节的桌面管道断开，丢失此前的有效帧。
+            if let Some(bytes) = root.media(crate::ResourceKind::Script, dir, src) {
+                if bytes.len() > MAX_BYTES - self.bytes {
+                    return Err(Error::InvalidRequest);
+                }
+                self.bytes += bytes.len();
+                // 无效编码照样扣费，执行时仍按缺失脚本处理。
+                if let Ok(code) = String::from_utf8(bytes) {
+                    sources.insert(src.to_owned(), code);
+                }
+            }
+        }
+        Ok(sources)
+    }
+}
 
 struct Context {
     js: ScriptSession,
@@ -36,8 +95,11 @@ pub(super) struct Page {
     root: ResourceRoot,
     dpr: f64,
     enabled: bool,
+    realtime: bool,
     remaining: usize,
     attempts: usize,
+    budget: ScriptBudget,
+    layout: Option<std::sync::Arc<EngineLayout>>,
 }
 
 impl Page {
@@ -46,6 +108,7 @@ impl Page {
         mut config: ScriptConfig,
         resources: &Resources,
         key: Option<PathBuf>,
+        budget: ScriptBudget,
     ) -> Result<Self, String> {
         let enabled = key.is_some();
         let clock = SharedClock::new(config.random_seed);
@@ -54,6 +117,7 @@ impl Page {
             config.clock = Some(clock.clone());
         }
         let dpr = config.device_pixel_ratio;
+        let realtime = config.realtime;
         let js = ScriptSession::new(html, config)?;
         Ok(Self {
             contexts: vec![Context {
@@ -72,9 +136,29 @@ impl Page {
             root: resources.source.clone(),
             dpr,
             enabled,
+            realtime,
             remaining: MAX_BYTES,
             attempts: 0,
+            budget,
+            layout: None,
         })
+    }
+
+    /// 整页只持有一份临时资源权限。根与同源子文档每次命令都换用新提供者，
+    /// 不给不透明源脚本读取宿主包中字体、图片等资源的机会。
+    pub(super) fn sync_layout(&mut self, layout: EngineLayout, dpr: f64) -> Result<(), String> {
+        let layout = std::sync::Arc::new(layout);
+        self.dpr = dpr;
+        self.main().sync_layout(layout.clone(), dpr)?;
+        for &index in self.shared.iter().skip(1) {
+            let context = &mut self.contexts[index];
+            let child = layout
+                .package_child(context.dir.clone(), context.srcdoc)
+                .ok_or("无效的子文档资源")?;
+            context.js.sync_layout(std::sync::Arc::new(child), dpr)?;
+        }
+        self.layout = Some(layout);
+        Ok(())
     }
 
     pub(super) fn main(&mut self) -> &mut ScriptSession {
@@ -113,22 +197,28 @@ impl Page {
     }
 
     fn load_children(&mut self, i: usize) -> Result<(), String> {
-        for element in self.contexts[i].js.frame_elements()? {
-            if self.contexts[i].children.contains_key(&element.handle) {
-                continue;
-            }
+        loop {
+            let next = self.contexts[i]
+                .js
+                .frame_navigations()?
+                .into_iter()
+                .find(|(_, revision)| !self.contexts[i].children.contains_key(revision));
+            let Some((element, revision)) = next else {
+                return Ok(());
+            };
             self.attempts += 1;
             if self.attempts > MAX_CHILDREN || self.contexts[i].depth >= MAX_DEPTH {
                 return Err("子文档数量或深度超限".into());
             }
             let child = self.open(i, &element)?;
-            self.contexts[i].children.insert(element.handle, child);
+            self.contexts[i].children.insert(revision, child);
             if let Some(child) = child {
                 self.load_context(child)?;
-                self.contexts[i].js.dispatch_load(element.handle)?;
+                self.contexts[i]
+                    .js
+                    .dispatch_frame_load(element.handle, revision)?;
             }
         }
-        Ok(())
     }
 
     fn open(&mut self, i: usize, element: &FrameElement) -> Result<Option<usize>, String> {
@@ -170,13 +260,31 @@ impl Page {
             parent.clock.clone()
         };
         let depth = parent.depth + 1;
-        // 不继承主文档脚本表、媒体动作或卡片命令，不允许回退到磁盘。
+        // 每次导航只读取本子文档声明的脚本，既不继承主文档的预载和动作权限，也不读磁盘。
+        let sources = if shared && sandbox.scripts {
+            self.budget
+                .sources(&self.root, &dir, &html, &[])
+                .map_err(|_| "子文档外链脚本超限")?
+        } else {
+            BTreeMap::new()
+        };
+        let provider = self
+            .layout
+            .as_ref()
+            .filter(|_| shared)
+            .and_then(|layout| layout.package_child(dir.clone(), srcdoc))
+            .map(|child| {
+                std::sync::Arc::new(child) as std::sync::Arc<dyn fl_script::LayoutProvider>
+            });
         let config = ScriptConfig {
+            live_viewport: provider.is_some(),
+            layout_provider: provider,
             device_pixel_ratio: self.dpr,
             clock: Some(clock.clone()),
             host_driven: true,
             scripting: sandbox.scripts,
-            script_sources: Some(BTreeMap::new()),
+            realtime: shared && self.realtime,
+            script_sources: Some(sources),
             ..ScriptConfig::default()
         };
         let js = self.contexts[i]
@@ -202,19 +310,33 @@ impl Page {
     }
 
     fn discover(&mut self) -> Result<(), String> {
-        let mut i = 0;
-        while i < self.contexts.len() {
-            self.load_children(i)?;
-            i += 1;
+        loop {
+            let before = self.contexts.len();
+            for i in 0..before {
+                self.load_children(i)?;
+            }
+            if before == self.contexts.len() {
+                return Ok(());
+            }
         }
-        Ok(())
+    }
+
+    pub(super) fn advance(&mut self, elapsed: u64) -> Result<Option<u64>, String> {
+        if !self.enabled {
+            return self.main().advance_frame(elapsed);
+        }
+        self.discover()?;
+        let clock = self.contexts[0].clock.clone();
+        fl_script::advance_frames(self, &clock, &ScriptConfig::default(), elapsed)
     }
 
     pub(super) fn finish(&mut self) -> Result<(), String> {
         if self.enabled {
             self.discover()?;
-            let clock = self.contexts[0].clock.clone();
-            settle_frames(self, &clock, &ScriptConfig::default())?;
+            if !self.realtime {
+                let clock = self.contexts[0].clock.clone();
+                settle_frames(self, &clock, &ScriptConfig::default())?;
+            }
         }
         let mut errors = 0;
         for context in &mut self.contexts {
@@ -235,7 +357,18 @@ impl Page {
         } else {
             None
         };
+        root.frame_access = self.access(0);
         Ok(DomTree::parse_document_scripting(&html, true))
+    }
+
+    fn access(&self, i: usize) -> crate::semantics::FrameAccess {
+        let mut access = crate::semantics::FrameAccess::default();
+        for (ordinal, child) in self.contexts[i].published.iter().enumerate() {
+            if let Some(index) = child.filter(|&n| self.contexts[n].shared) {
+                access.0.insert(ordinal, self.access(index));
+            }
+        }
+        access
     }
 
     fn serialize(&mut self, i: usize, left: &mut usize) -> Result<String, Error> {
@@ -250,12 +383,12 @@ impl Page {
     fn children(&mut self, i: usize, left: &mut usize) -> Result<Vec<Option<SubframeDoc>>, Error> {
         let mut frames = Vec::new();
         let mut published = Vec::new();
-        for el in self.contexts[i]
+        for (_, revision) in self.contexts[i]
             .js
-            .frame_elements()
+            .frame_navigations()
             .map_err(super::interactive::failed)?
         {
-            let child = self.contexts[i].children.get(&el.handle).copied().flatten();
+            let child = self.contexts[i].children.get(&revision).copied().flatten();
             published.push(child);
             let Some(child) = child else {
                 frames.push(None);

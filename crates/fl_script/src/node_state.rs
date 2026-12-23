@@ -202,8 +202,9 @@ impl ScriptDom {
 
     /// 子树脱离父节点：子树里所有元素的滚动偏移归零（Blink 移除 / 移动元素时重建布局盒，滚动
     /// 位置随旧的 `PaintLayerScrollableArea` 一起丢弃）。
-    pub(crate) fn forget_scroll_offsets(&mut self, root: NodeId) {
-        if self.scroll_offsets.is_empty() {
+    /// iframe 被移除时销毁子可导航对象，不能因同一任务内重新插入而恢复旧文档。
+    pub(crate) fn forget_detached_state(&mut self, root: NodeId) {
+        if self.scroll_offsets.is_empty() && self.frame_revisions.is_empty() {
             return;
         }
         let mut stack = vec![root];
@@ -213,6 +214,7 @@ impl ScriptDom {
                 return;
             }
             self.scroll_offsets.remove(&id);
+            self.frame_revisions.remove(&id);
             if let Some(node) = self.nodes.get(id) {
                 stack.extend(node.children.iter().copied());
             }
@@ -232,6 +234,7 @@ impl ScriptDom {
     pub(crate) fn forget_node_state(&mut self, id: NodeId) {
         self.template_contents.remove(&id);
         self.scroll_offsets.remove(&id);
+        self.frame_revisions.remove(&id);
     }
 }
 

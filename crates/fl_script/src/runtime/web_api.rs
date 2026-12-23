@@ -56,12 +56,74 @@ pub(super) fn extend_bridge<'js>(
         }
         let sh = Rc::clone(shared);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            if matches!(
+                name,
+                "layoutGeometryJson"
+                    | "getComputedStyleJson"
+                    | "getRectJson"
+                    | "viewportJson"
+                    | "viewportScrollJson"
+                    | "matchMedia"
+            ) {
+                sync_embedded(&sh);
+            }
             f(&ctx, &sh, &sh.layout_cache, &args.0)
         })?
         .with_name(name)?;
         bridge.set(name, func)?;
     }
     Ok(())
+}
+
+/// 父文档可在同一脚本任务中改动框架样式后立即读子窗口。沿拥有者链由外向内
+/// 更新视口，使用父文档自己的布局缓存与配额，不借用子文档的布局代。
+pub(super) fn sync_embedded(sh: &Shared) {
+    if sh.realm == 0 || !sh.state.borrow().config.live_viewport {
+        return;
+    }
+    let Some(size) = owner_size(sh) else {
+        return;
+    };
+    let mut inner = sh.state.borrow_mut();
+    if inner.viewport_valid && inner.viewport_size == size {
+        return;
+    }
+    if let Some(provider) = inner
+        .config
+        .layout_provider
+        .as_ref()
+        .and_then(|p| p.resized(size))
+    {
+        inner.viewport_size = size;
+        inner.viewport_valid = true;
+        inner.config.layout_provider = Some(provider);
+        sh.layout_cache.borrow_mut().invalidate_viewport();
+    }
+}
+
+fn owner_size(sh: &Shared) -> Option<[f64; 2]> {
+    let (parent, (owner, revision)) = {
+        let realms = sh.agent.realms.borrow();
+        let link = realms.get(sh.realm)?;
+        (sh.agent.shared(link.parent?)?, link.owner?)
+    };
+    sync_embedded(&parent);
+    let mut inner = parent.state.try_borrow_mut().ok()?;
+    if inner.dom.frame_revisions.get(&owner) != Some(&revision) || !inner.dom.is_connected(owner) {
+        return None;
+    }
+    let path = crate::layout_bridge::element_path(&inner.dom, owner)?;
+    let animations = parent.layout_cache.borrow_mut().refresh_owner();
+    with_layout(
+        &mut inner,
+        &parent.guard,
+        &parent.layout_cache,
+        (u64::MAX, &animations),
+        |_, _| (),
+    );
+    let cache = parent.layout_cache.borrow();
+    cache.current()?;
+    Some(cache.frames.get(&path).copied().unwrap_or_default())
 }
 
 /// 读布局代参数（垫片传入的非负整数；缺省或非法时按 0，即「从未变过」）。

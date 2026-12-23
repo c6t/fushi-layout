@@ -316,6 +316,9 @@ pub struct ScriptDom {
     pub(crate) template_contents: BTreeMap<NodeId, NodeId>,
     /// 滚动容器 → 脚本写入的滚动偏移 `(x, y)`（见 `node_state.rs`）。
     pub(crate) scroll_offsets: BTreeMap<NodeId, [f64; 2]>,
+    /// 仅登记已由宿主发现的 iframe。元素句柄在再次插入后不变，文档身份必须变化。
+    pub(crate) frame_revisions: BTreeMap<NodeId, u64>,
+    next_frame_revision: u64,
     /// 页面级共用的配额记账（[`ScriptDom::join_pool`]）；不在记账里时只按本文档计。
     pool: PoolLink,
 }
@@ -719,6 +722,8 @@ impl ScriptDom {
         if self.check_id(root).is_err() || self.nodes[root].parent.is_some() {
             return;
         }
+        // 即使脚本仍持有节点，替换 innerHTML / textContent 也销毁其中的嵌套浏览上下文。
+        self.forget_detached_state(root);
         let mut ids = Vec::new();
         let mut stack = vec![root];
         let mut poll = Poller::new();
@@ -907,6 +912,21 @@ impl ScriptDom {
         }
     }
 
+    pub(crate) fn frame_revision(&mut self, id: NodeId) -> u64 {
+        *self.frame_revisions.entry(id).or_insert_with(|| {
+            self.next_frame_revision += 1;
+            self.next_frame_revision
+        })
+    }
+
+    /// HTML iframe attribute change steps：srcdoc 遮蔽 src，sandbox 由下次导航读取。
+    /// 同值重写也会重新处理属性。失效的旧文档不能在下一轮任务中复活。
+    fn frame_attribute_changed(&mut self, id: NodeId, key: &str) {
+        if key == "srcdoc" || (key == "src" && !self.has_attr(id, "srcdoc")) {
+            self.frame_revisions.remove(&id);
+        }
+    }
+
     /// 设置属性（受字符串字节与属性条数上限约束；超限时属性保持原值）。非元素节点忽略。
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), DomError> {
         let key = name.to_ascii_lowercase();
@@ -919,6 +939,7 @@ impl ScriptDom {
             None => (key.len() + value.len(), 1),
         };
         self.check_room(0, add_bytes, add_attrs)?;
+        self.frame_attribute_changed(id, &key);
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id].kind {
             attrs.set(key, value.to_owned());
         }
@@ -938,6 +959,7 @@ impl ScriptDom {
         if let Some(NodeKind::Element { attrs, .. }) = self.nodes.get_mut(id).map(|n| &mut n.kind) {
             if let Some(old) = attrs.get(&key).map(str::len) {
                 attrs.remove(&key);
+                self.frame_attribute_changed(id, &key);
                 self.string_bytes -= key.len() + old;
                 self.attributes -= 1;
                 self.sync_pool();
@@ -963,7 +985,7 @@ impl ScriptDom {
     pub fn detach(&mut self, child: NodeId) {
         if let Some(old_parent) = self.nodes.get_mut(child).and_then(|n| n.parent.take()) {
             self.nodes[old_parent].children.retain(|&c| c != child);
-            self.forget_scroll_offsets(child);
+            self.forget_detached_state(child);
         }
     }
 
@@ -2325,6 +2347,8 @@ impl TreeSink for ArenaSink {
             quirks_mode: self.quirks_mode.get(),
             template_contents: self.template_contents.into_inner(),
             scroll_offsets: BTreeMap::new(),
+            frame_revisions: BTreeMap::new(),
+            next_frame_revision: 0,
             pool: PoolLink::default(),
         };
         dom.recount();

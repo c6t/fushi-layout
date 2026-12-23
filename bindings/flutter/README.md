@@ -213,4 +213,4 @@ flutter test --no-pub -r expanded tool/media_change_test.dart tool/live_session_
 
 在主界面选择“实时时钟”查看日出。云层由 CSS 关键帧驱动。600 毫秒后 setTimeout 改变类名，触发太阳、天空和湖面的过渡。可以暂停、继续和重播。画面由 Rust 端渲染，Flutter 负责显示和计时。
 
-FlSession.loadRealtime 和 tick 提供手动时钟，FlRaster.timeline 返回经过时间和下一次唤醒时间。FlPlayback 独占会话和位图，使用 Flutter Ticker 驱动，最多保留一个在途采样请求。等待中跳过的节拍不补发，空闲后停止。控件销毁时释放 FlPlayback，不另行释放它提供的图像。
+FlSession.loadRealtime 和 tick 提供手动时钟，FlRaster.timeline 返回经过时间和下一次唤醒时间。两种入口都可传入 `frameDocument` 和 `scriptPreloads`。前者指定当前包内主文档的规范键，只有显式传入才启用子窗口交互。定时器和动画随同源窗口统一推进，朗读位置带有 `/::document/` 路径段。FlPlayback 独占会话和位图，使用 Flutter Ticker 驱动，最多保留一个在途采样请求。等待中跳过的节拍不补发，空闲后停止。控件销毁时释放 FlPlayback，不另行释放它提供的图像。

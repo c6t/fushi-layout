@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
+import 'package:fushi_layout/device_fonts.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fl_view_example/preview_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +40,8 @@ void main() {
     final session = FlSession(await PreviewTransport.start(
         executable: Platform.environment['FL_TEST_EXE'] ??
             '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
+        // 孙文档仅有默认字体，不继承父页注册的 @font-face。单独授权锁定的宿主后备。
+        deviceFonts: [FlDeviceFont(File('$dir/$fontKey'))],
         interactive: true,
         read: (kind, key, limit) async {
           final bytes = assets[(kind, key)];
@@ -70,7 +73,44 @@ void main() {
                   for (final cluster in text['clusters']) cluster['text']
               ].join()
         ];
-        expect(frame.semantics.map((s) => s.label), expected,
+        // Chrome 的 fl-tree 只导出顶层文档。保留对全部主体段落的逐项比较，
+        // 再核对同源子窗口的脚本终态、朗读顺序与各级路径。不可访问的窗口没有条目。
+        final childLabels = switch (name) {
+          'iframe-frames-access' => ['quill, set by the entry', 'ember'],
+          'iframe-sandbox-tokens' => [
+              'shared, edited by the entry',
+              'quiet page',
+              'grand quiet',
+              'ran 31'
+            ],
+          'iframe-post-message' => [
+              '1:3,1,4:2001:sepia:true${step.isEmpty ? '' : ' 2:3,1,4:2001:sepia:true'}'
+            ],
+          'iframe-content-script' => [
+              'random 651 perf 0 / 30',
+              'child 0 at 0',
+              '40 / 0 then 10'
+            ],
+          'iframe-event-handler-attributes' => ['inner load'],
+          // 同一文件允许嵌入一次。末窗高度只够显示说明文字的前两行。
+          'iframe-content-self' => [
+              ...expected,
+              expected.first,
+              'A road that bends back to the gate it left '
+            ],
+          'iframe-post-message-removed' => <String>[],
+          _ => fail('未登记的子文档 $name'),
+        };
+        expect(
+            frame.semantics.map((s) => s.label), [...expected, ...childLabels],
+            reason: '$name$step');
+        expect(
+            frame.semantics
+                .map((s) => '/::document/'.allMatches(s.path).length),
+            [
+              for (final _ in expected) 0,
+              for (final text in childLabels) text == 'grand quiet' ? 2 : 1
+            ],
             reason: '$name$step');
         final buttons = <ui.Offset>[];
         void collect(Map<String, dynamic> element) {
@@ -371,15 +411,27 @@ void main() {
           (page['semantics'] as List).map((n) => n['label']).toList();
       switch (name) {
         case 'iframe-frames-access.html':
-          expect(labels,
-              ['ink:true/ink', '3 true quill true p true SecurityError true']);
+          expect(labels, [
+            'ink:true/ink',
+            '3 true quill true p true SecurityError true',
+            'quill, set by the entry',
+            'ember'
+          ]);
         case 'iframe-sandbox-tokens.html':
-          expect(labels, ['true shared true ran 31']);
+          expect(labels, [
+            'true shared true ran 31',
+            'shared, edited by the entry',
+            'quiet page',
+            'ran 31'
+          ]);
         case 'iframe-post-message-removed.html':
           expect(labels, ['t1 kept-re:first t2:none t3']);
         case 'iframe-post-message.html':
-          expect(labels,
-              ['sent1 a1 b1 reply1', 'back 4 kept 3 from frame true true']);
+          expect(labels, [
+            'sent1 a1 b1 reply1',
+            'back 4 kept 3 from frame true true',
+            '1:3,1,4:2001:sepia:true'
+          ]);
       }
       expect(page['png'] == reference['png'], isTrue, reason: name);
       expect(page['semantics'], reference['semantics'], reason: name);

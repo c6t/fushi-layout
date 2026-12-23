@@ -27,6 +27,7 @@ impl<'a> LayoutContext<'a> {
             last_line_hung_inline: 0.0,
             box_rects: BTreeMap::new(),
             resolved_insets: BTreeMap::new(),
+            item_styles: BTreeMap::new(),
             paint_boxes: BTreeMap::new(),
             marker_edges: BTreeMap::new(),
             vector_images: BTreeMap::new(),
@@ -96,7 +97,28 @@ impl<'a> LayoutContext<'a> {
         self.lines
             .overlay
             .get(&id)
+            .or_else(|| self.item_styles.get(&id).map(Box::as_ref))
             .unwrap_or_else(|| &self.styles[&id])
+    }
+
+    /// CSS Box 3 §4、§5：四边的百分比都以包含块行内尺寸为基准。在项目求解前一次性
+    /// 解析，避免块流把分配的外尺寸再次当成基准。试排后重排总从原始百分比开始。
+    pub(super) fn resolve_item_box(&mut self, id: NodeId, inline: f64) {
+        let style = &self.styles[&id];
+        if style
+            .padding_pct
+            .iter()
+            .chain(&style.margin_pct)
+            .all(Option::is_none)
+        {
+            return;
+        }
+        let mut used = Box::new(style.clone());
+        used.resolve_box_percentages(inline);
+        used.padding_pct = Default::default();
+        used.margin_pct = Default::default();
+        self.record_resolved_insets(id, &used);
+        self.item_styles.insert(id, used);
     }
 
     /// 记录盒在流式排版中已按包含块行内尺寸解析出的物理内边距与外边距（供分页与滚动阶段读取）。
@@ -220,6 +242,7 @@ impl<'a> LayoutContext<'a> {
         embed: &mut dyn FnMut(
             crate::subframe::FrameRequest<'_>,
         ) -> Result<Option<crate::subframe::Subframe>, String>,
+        sizes: Option<&super::FrameSizes<'_>>,
     ) -> Result<BTreeMap<NodeId, crate::subframe::Subframe>, String> {
         let mut out = BTreeMap::new();
         let mut ordinal = 0;
@@ -231,23 +254,28 @@ impl<'a> LayoutContext<'a> {
             }
             let index = ordinal;
             ordinal += 1;
-            let (Some(style), Some(&rect)) = (self.styles.get(&id), self.box_rects.get(&id)) else {
+            let viewport =
+                self.styles
+                    .get(&id)
+                    .zip(self.box_rects.get(&id))
+                    .and_then(|(style, &rect)| {
+                        crate::subframe::viewport(rect, style, self.resolved_padding(id))
+                    });
+            // 多遍排版每次都更新，包括从有盒变为无盒的情形。
+            if let Some(size) = sizes.and_then(|sizes| sizes.get(&id)) {
+                size.set(viewport.unwrap_or_default());
+                continue;
+            }
+            let Some(viewport) = viewport else {
                 continue;
             };
-            if style.display == Display::None {
-                continue;
-            }
-            let content = crate::frame::snapped(crate::inline_svg::content_box(rect, style), 1.);
-            if !(content.width > 0. && content.height > 0.) {
-                continue;
-            }
             let request = crate::subframe::FrameRequest {
                 ordinal: index,
                 srcdoc: self.dom.attr(id, "srcdoc"),
                 src: self.dom.attr(id, "src"),
                 sandbox: self.dom.attr(id, "sandbox"),
                 loading: self.dom.attr(id, "loading"),
-                viewport: [content.width, content.height],
+                viewport,
             };
             if let Some(frame) = embed(request)? {
                 out.insert(id, frame);
@@ -813,7 +841,8 @@ impl<'a> LayoutContext<'a> {
         {
             return;
         }
-        let style = style.clone();
+        let mut style = style.clone();
+        style.padding = self.resolved_padding(id);
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };

@@ -395,6 +395,10 @@ pub fn projective_rect_bounds(m: &Projective, r: Rect) -> Option<Rect> {
             points.push([p[0] / p[2], p[1] / p[2]]);
         }
     }
+    point_bounds(&points)
+}
+
+fn point_bounds(points: &[[f64; 2]]) -> Option<Rect> {
     let first = points.first()?;
     let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0], first[1]);
     for p in &points[1..] {
@@ -428,7 +432,7 @@ fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
 pub struct HitRegion {
     pub node: crate::dom::NodeId,
     pub rect: Rect,
-    child: Option<std::sync::Arc<(FramePlacement, EmbeddedInput)>>,
+    child: Option<std::sync::Arc<(FramePlacement, crate::export::EmbeddedDocument)>>,
     inverse: Projective,
     clips: Vec<(Projective, Rect)>,
 }
@@ -540,6 +544,86 @@ impl HitMap {
     }
 }
 
+/// 宿主可从已绘制的框架提取阅读语义。与命中图共用布局、裁剪和变换，
+/// 仅借用原始字素，不把子文档的文字接入主文档的 UTF-16 流。
+pub struct EmbeddedView<'a> {
+    pub document: &'a crate::export::EmbeddedDocument,
+    placement: &'a FramePlacement,
+    forward: Projective,
+    clips: &'a [(Projective, Rect)],
+}
+
+impl HitRegion {
+    pub fn embedded_view(&self) -> Option<EmbeddedView<'_>> {
+        let (placement, child) = self.child.as_deref()?;
+        let forward = projective_mul(
+            &projective_inverse(&self.inverse)?,
+            &projective_inverse(placement.inverse.as_ref()?)?,
+        );
+        Some(EmbeddedView {
+            document: child,
+            placement,
+            forward,
+            clips: &self.clips,
+        })
+    }
+}
+
+impl EmbeddedView<'_> {
+    /// 先在子视口裁去不可见字素，再在齐次坐标中应用每个祖先的裁剪平面。
+    /// 变换后的包围盒可能跨过裁剪边界，必须对真实四边形裁剪后再取外接矩形。
+    pub fn visible_bounds(&self, r: Rect) -> Option<Rect> {
+        let [w, h] = self.placement.viewport;
+        let (x, y) = (r.x.max(0.), r.y.max(0.));
+        let (right, bottom) = ((r.x + r.width).min(w), (r.y + r.height).min(h));
+        if right <= x || bottom <= y || !self.placement.intersects([x, y, right, bottom]) {
+            return None;
+        }
+        let mut polygon = [[x, y], [right, y], [right, bottom], [x, bottom]]
+            .into_iter()
+            .map(|[u, v]| apply(&self.forward, u, v))
+            .collect();
+        clip_plane(&mut polygon, |p| p[2] - W_EPSILON);
+        for (inverse, rect) in self.clips {
+            clip_local(&mut polygon, inverse, *rect);
+        }
+        let points: Vec<_> = polygon.iter().map(|[a, b, c]| [a / c, b / c]).collect();
+        let bounds = point_bounds(&points)?;
+        (bounds.width > 0. && bounds.height > 0.).then_some(bounds)
+    }
+}
+
+fn clip_local(poly: &mut Vec<[f64; 3]>, inv: &Projective, r: Rect) {
+    let row = |i: usize, p: [f64; 3]| inv[i] * p[0] + inv[i + 1] * p[1] + inv[i + 2] * p[2];
+    clip_plane(poly, |p| row(6, p) - W_EPSILON);
+    clip_plane(poly, |p| row(0, p) - r.x * row(6, p));
+    clip_plane(poly, |p| (r.x + r.width) * row(6, p) - row(0, p));
+    clip_plane(poly, |p| row(3, p) - r.y * row(6, p));
+    clip_plane(poly, |p| (r.y + r.height) * row(6, p) - row(3, p));
+}
+
+fn clip_plane(poly: &mut Vec<[f64; 3]>, distance: impl Fn([f64; 3]) -> f64) {
+    let Some(&last) = poly.last() else {
+        return;
+    };
+    let mut start = last;
+    let mut d = distance(start);
+    let mut kept = Vec::with_capacity(poly.len() + 1);
+    for &end in &*poly {
+        let e = distance(end);
+        if (d >= 0.) != (e >= 0.) {
+            let t = d / (d - e);
+            kept.push(std::array::from_fn(|i| start[i] + t * (end[i] - start[i])));
+        }
+        if e >= 0. {
+            kept.push(end);
+        }
+        start = end;
+        d = e;
+    }
+    *poly = kept;
+}
+
 /// 仅向持有文档的 Rust 宿主返回子文档引用，协议调用者不能指定节点或脚本。
 pub struct FrameHit<'a> {
     pub route: Vec<usize>,
@@ -554,12 +638,6 @@ impl FrameHit<'_> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct EmbeddedInput {
-    pub ordinal: usize,
-    pub dom: crate::dom::DomTree,
-    pub map: HitMap,
-}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FramePlacement {
     inverse: Option<Projective>,
@@ -593,18 +671,27 @@ impl FramePlacement {
         if !(0. ..w).contains(&u) || !(0. ..h).contains(&v) {
             return None;
         }
-        for ([dx, dy], [rx, ry]) in [[u, v], [w - u, v], [w - u, h - v], [u, h - v]]
-            .into_iter()
-            .zip(self.radii)
-        {
-            if dx < rx && dy < ry {
-                let (a, b) = (1. - dx / rx, 1. - dy / ry);
-                if a * a + b * b > 1. {
-                    return None;
-                }
+        self.intersects([u, v, u, v]).then_some([u, v])
+    }
+
+    // 矩形与圆角相交当且仅当每个角最靠近椭圆中心的点均未被该角剔除。
+    fn intersects(&self, [left, top, right, bottom]: [f64; 4]) -> bool {
+        let [w, h] = self.viewport;
+        [
+            [right, bottom],
+            [w - left, bottom],
+            [w - left, h - top],
+            [right, h - top],
+        ]
+        .into_iter()
+        .zip(self.radii)
+        .all(|([dx, dy], [rx, ry])| {
+            if dx >= rx || dy >= ry {
+                return true;
             }
-        }
-        Some([u, v])
+            let (a, b) = (1. - dx / rx, 1. - dy / ry);
+            a * a + b * b <= 1.
+        })
     }
 }
 

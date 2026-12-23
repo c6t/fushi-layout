@@ -55,6 +55,7 @@ pub struct EngineLayout {
     glyph_metrics: GlyphMetricsBackend,
     package: Option<crate::local_resource::ResourceRoot>,
     pointers: crate::style::Pointers,
+    srcdoc: bool,
     default_lang: Option<String>,
     host_matrix_css: Option<String>,
     memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
@@ -77,6 +78,7 @@ impl EngineLayout {
             glyph_metrics: glyph_metrics::backend(),
             package: None,
             pointers: crate::style::Pointers::file_input(),
+            srcdoc: false,
             default_lang: None,
             host_matrix_css: None,
             memo: Arc::new(Mutex::new(Vec::new())),
@@ -117,8 +119,37 @@ impl EngineLayout {
         self
     }
 
-    fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
+    /// 子文档保留当前脚本调用的临时读权限与设备环境。主文档的默认语种和宿主样式不穿透框架。
+    pub fn package_child(&self, dir: PathBuf, srcdoc: bool) -> Option<Self> {
+        self.package.as_ref()?;
+        let mut child = self.clone();
+        child.base_dir = dir;
+        child.srcdoc = srcdoc;
+        child.default_lang = None;
+        child.host_matrix_css = None;
+        child.memo = Default::default();
+        Some(child)
+    }
+
+    fn compute(
+        &self,
+        html: &str,
+        frames: Option<&mut HashMap<String, [f64; 2]>>,
+    ) -> Result<LayoutSnapshot, String> {
+        if self.package.is_some() && html.len() > 4 * 1024 * 1024 {
+            return Err("同步排版文档超限".into());
+        }
+        let viewport = [self.opts.viewport_width, self.opts.viewport_height];
+        if viewport.contains(&0.) {
+            return Ok(LayoutSnapshot {
+                viewport,
+                ..Default::default()
+            });
+        }
         let mut document = DomTree::parse_document(html);
+        if self.srcdoc {
+            document.mode = html5ever::interface::QuirksMode::NoQuirks;
+        }
         document.dom.set_default_lang(self.default_lang.as_deref());
         document
             .dom
@@ -132,6 +163,7 @@ impl EngineLayout {
             layout_for_script(
                 document,
                 &self.base_dir,
+                frames,
                 &self.opts,
                 &axes,
                 self.package.as_ref(),
@@ -164,17 +196,14 @@ impl LayoutProvider for EngineLayout {
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
         if self.package.is_some() {
             // 宿主会话只保留脚本桥的最近一次快照，避免积累 32 份动态页面。
-            if html.len() > 4 * 1024 * 1024 {
-                return Err("同步排版文档超限".into());
-            }
-            return self.compute(html);
+            return self.compute(html, None);
         }
         if let Ok(memo) = self.memo.lock() {
             if let Some((_, hit)) = memo.iter().find(|(k, _)| k == html) {
                 return Ok(hit.clone());
             }
         }
-        let snapshot = self.compute(html)?;
+        let snapshot = self.compute(html, None)?;
         if let Ok(mut memo) = self.memo.lock() {
             if memo.len() >= MEMO_ENTRIES {
                 memo.remove(0);
@@ -184,12 +213,54 @@ impl LayoutProvider for EngineLayout {
         Ok(snapshot)
     }
 
+    fn layout_with_frames(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<LayoutSnapshot, String> {
+        if self.package.is_some() {
+            self.compute(html, Some(frames))
+        } else {
+            self.layout(html)
+        }
+    }
+
+    fn resized(&self, [width, height]: [f64; 2]) -> Option<Arc<dyn LayoutProvider>> {
+        self.package.as_ref()?;
+        let mut next = self.clone();
+        next.opts.viewport_width = width;
+        next.opts.viewport_height = height;
+        next.memo = Default::default();
+        Some(Arc::new(next))
+    }
+
     /// `matchMedia`：与样式级联同一份媒体查询实现（`style::media`）与同一个环境
     /// （[`crate::pipeline::script_media_env`]）。
     fn match_media(&self, query: &str) -> bool {
         crate::style::media::MediaQueryList::parse(query)
             .matches(&crate::pipeline::script_media_env(&self.opts).with_pointers(self.pointers))
     }
+}
+
+/// 先分配所有结果，再借用各自的槽位。未生成布局盒的子窗口保持零视口。
+pub(crate) fn frame_sizes<'a>(
+    dom: &DomTree,
+    frames: &'a mut HashMap<String, [f64; 2]>,
+) -> crate::layout::FrameSizes<'a> {
+    frames.clear();
+    if !(0..dom.nodes.len()).any(|id| dom.tag_name(id) == Some("iframe")) {
+        return Default::default();
+    }
+    let paths = element_paths(dom);
+    for (path, &id) in &paths {
+        if dom.tag_name(id) == Some("iframe") {
+            frames.insert(path.clone(), [0.; 2]);
+        }
+    }
+    frames
+        .iter_mut()
+        .map(|(path, size)| (paths[path], std::cell::Cell::from_mut(size)))
+        .collect()
 }
 
 /// 元素路径 → 节点（从 `<html>` 起，每层取「在父元素的元素子节点里的下标」）。

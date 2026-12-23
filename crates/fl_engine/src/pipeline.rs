@@ -454,6 +454,8 @@ struct FrameEnv<'a> {
     hyphenation: HyphenationRegistry,
     /// 还能加载的子框架数（[`crate::subframe::MAX_FRAMES`]）。
     frames_left: Cell<usize>,
+    /// 同步排版只读取 iframe 的内容盒，既不加载子文档，也不占用加载预算。
+    frame_sizes: crate::layout::FrameSizes<'a>,
     /// 本次渲染的本地资源根（[`RenderOptions::resource_root`]，缺省为顶层文档的基准目录）：
     /// 子框架文档与全部文档的样式表、字体都限定在它之下。
     root: crate::local_resource::ResourceRoot,
@@ -481,6 +483,7 @@ struct Styled {
 pub(crate) fn layout_for_script(
     document: ParsedDocument,
     base_dir: &Path,
+    frames: Option<&mut std::collections::HashMap<String, [f64; 2]>>,
     opts: &RenderOptions,
     axes: &Axes<'_>,
     package: Option<&crate::local_resource::ResourceRoot>,
@@ -492,6 +495,9 @@ pub(crate) fn layout_for_script(
         None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
     };
     env.pointers = pointers;
+    if let Some(frames) = frames {
+        env.frame_sizes = crate::script_layout::frame_sizes(&document.dom, frames);
+    }
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
     let (output, _scene, _) =
@@ -730,6 +736,7 @@ impl<'a> FrameEnv<'a> {
             hyphenation,
             pointers: crate::style::Pointers::file_input(),
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
+            frame_sizes: Default::default(),
             root,
         })
     }
@@ -892,6 +899,7 @@ impl<'a> FrameEnv<'a> {
                 &mut |_| Ok(None),
                 styled.page_model.as_ref(),
                 Some(crate::layout::ImageResources {
+                    frame_sizes: &self.frame_sizes,
                     root: &self.root,
                     dir: base_dir,
                     pointers: self.pointers,
@@ -962,6 +970,7 @@ impl<'a> FrameEnv<'a> {
                 &mut embed,
                 page_model.as_ref(),
                 Some(crate::layout::ImageResources {
+                    frame_sizes: &self.frame_sizes,
                     root: &self.root,
                     dir: base_dir,
                     pointers: self.pointers,
@@ -1122,10 +1131,12 @@ impl<'a> FrameEnv<'a> {
                 }
             }
         }
-        let input = matches!(frames, Frames::Given(_)).then(|| crate::transform3d::EmbeddedInput {
+        let input = matches!(frames, Frames::Given(_)).then(|| crate::export::EmbeddedDocument {
             ordinal: request.ordinal,
             dom: styled.dom,
             map: out.hit_map,
+            root: out.layout_dump.root,
+            styles: styled.styles,
         });
         Ok(Some(Subframe {
             input,

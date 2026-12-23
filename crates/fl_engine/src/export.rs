@@ -21,6 +21,16 @@ pub struct LayoutOutput {
     pub script_geometry: ScriptGeometry,
 }
 
+/// 已绘制子文档的宿主快照。保留一份已有的导出结果，不在坐标变换模块生成对照树。
+#[derive(Clone, Debug)]
+pub struct EmbeddedDocument {
+    pub ordinal: usize,
+    pub dom: crate::dom::DomTree,
+    pub map: crate::transform3d::HitMap,
+    pub root: BoxNode,
+    pub styles: std::collections::BTreeMap<crate::dom::NodeId, crate::style::ComputedStyle>,
+}
+
 /// 脚本几何补充，键为源 DOM 节点（排版前的文档节点，生成内容不在其中）。
 #[derive(Debug, Clone, Default)]
 pub struct ScriptGeometry {

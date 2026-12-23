@@ -4,14 +4,33 @@ use super::*;
 impl<'a> LayoutContext<'a> {
     /// 收集弹性项目：先展平 `display: contents`，每个流内子元素一项（块化），
     /// 连续的非空白文本合成匿名项目，最后按 CSS Flexbox §5.4 `order` 稳定排序。
-    pub(super) fn flex_items(&mut self, children: &[NodeId]) -> Vec<FlexItem> {
+    pub(super) fn flex_items(
+        &mut self,
+        children: &[NodeId],
+        flex_inline: Option<f64>,
+    ) -> Vec<FlexItem> {
         let flat = self.flatten_display_contents(children);
         for &c in &flat {
+            // 网格的内在轨道贡献须在给定新区域宽度之前试算，不能读取上次试排的边距。
+            self.item_styles.remove(&c);
             if self.dom.tag_name(c).is_some() && self.style(c).display == Display::None {
                 self.box_rects.insert(c, zero_rect());
             }
         }
-        self.flex_items_from_flat(&flat)
+        let items = self.flex_items_from_flat(&flat);
+        if let Some(inline) = flex_inline {
+            for item in &items {
+                self.resolve_item_insets(item, inline);
+            }
+        }
+        items
+    }
+
+    /// Flexbox 1 §4.2 取容器内容盒，Grid 1 §6.4 取项目实际跨越的网格区域。
+    pub(super) fn resolve_item_insets(&mut self, item: &FlexItem, inline: f64) {
+        if let FlexItemKind::Element(id) = item.kind {
+            self.resolve_item_box(id, inline);
+        }
     }
 
     /// 未被块化时是行内级的流内元素（行内、行内块、行内弹性、ruby）。
@@ -84,6 +103,7 @@ impl<'a> LayoutContext<'a> {
         is_bfc_root: bool,
     ) -> BlockResult {
         let mut style = self.style(id).clone();
+        style.resolve_box_percentages(containing_width);
         self.aspect_resolve_block_width(id, &mut style, containing_width);
         let [mt, _, mb, _] = style.margin;
         let [pt, pr, pb, pl] = style.padding;
@@ -126,7 +146,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         let children = self.dom.node(id).children.clone();
-        let mut items = self.flex_items(&children);
+        let mut items = self.flex_items(&children, (!style.grid.active).then_some(content_width));
 
         let is_row = matches!(
             style.flex_direction,

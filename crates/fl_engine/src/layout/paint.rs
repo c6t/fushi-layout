@@ -910,7 +910,7 @@ impl<'a> LayoutContext<'a> {
                     width: (rect.width - l - r).max(0.),
                     height: (rect.height - t - b).max(0.),
                 };
-                let [pt, pr, pb, pl] = scale.widths(style.padding);
+                let [pt, pr, pb, pl] = scale.widths(self.resolved_padding(id));
                 let mut content = Rect {
                     x: inner.x + pl,
                     y: inner.y + pt,

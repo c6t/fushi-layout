@@ -1,14 +1,16 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
-use super::{frames::Page, Endpoint, Reply};
+use super::{
+    frames::{Page, ScriptBudget},
+    Endpoint, Reply,
+};
 use crate::{Error, Session, Version, View};
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
     local_resource::ScriptReads,
     style::unsupported,
 };
-use fl_script::{HostAction, ScriptConfig, ScriptSession};
+use fl_script::{HostAction, ScriptConfig};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) enum Scripts {
     Disabled,
@@ -40,9 +42,9 @@ pub(super) fn failed(_: String) -> Error {
     Error::Render("脚本会话失败".into())
 }
 
-/// 只有主文档启用同步布局。每次事件按当前已发布视图更新，不向脚本暴露目录。
+/// 每次事件按当前已发布视图更新整页的同步布局，不向脚本暴露目录。
 fn sync_layout(
-    js: &mut ScriptSession,
+    page: &mut Page,
     root: &crate::Resources,
     view: &View,
     document: u64,
@@ -55,13 +57,11 @@ fn sync_layout(
         &root.source,
     )
     .ok_or(Error::InvalidRoot)?;
-    js.sync_layout(
-        std::sync::Arc::new(
-            layout
-                .with_pointers(view.pointers)
-                .with_default_lang(view.normalized_default_lang().map(str::to_owned))
-                .with_host_matrix_css(view.host_matrix_css()),
-        ),
+    page.sync_layout(
+        layout
+            .with_pointers(view.pointers)
+            .with_default_lang(view.normalized_default_lang().map(str::to_owned))
+            .with_host_matrix_css(view.host_matrix_css()),
         view.dpr,
     )
     .map_err(failed)?;
@@ -186,42 +186,8 @@ impl Endpoint {
         } else {
             None
         };
-        // 外链只可来自当前包。按原始 src 交给脚本运行时，缺失时不回退到磁盘。
-        let mut sources = BTreeMap::new();
-        let mut bytes_left = 4 * 1024 * 1024usize;
-        if preloads.len() > 32 {
-            return Err(Error::InvalidRequest);
-        }
-        let dom = DomTree::parse_document(html).dom;
-        let declared = dom
-            .nodes
-            .iter()
-            .filter(|n| dom.tag_name(n.id) == Some("script"))
-            .filter_map(|n| dom.attr(n.id, "src"));
-        // 动态创建的脚本没有初始节点。宿主只登记候选源码，执行时机仍由 DOM 决定。
-        let mut seen = BTreeSet::new();
-        let requested: Vec<_> = declared
-            .chain(preloads.iter().map(String::as_str))
-            .filter(|src| seen.insert(*src))
-            .take(33)
-            .collect();
-        if requested.len() > 32 {
-            return Err(Error::InvalidRequest);
-        }
-        for src in requested {
-            if let Some(bytes) = root
-                .source
-                .media(crate::ResourceKind::Script, &root.dir, src)
-            {
-                bytes_left = bytes_left
-                    .checked_sub(bytes.len())
-                    .ok_or(Error::InvalidRequest)?;
-                // 编码无效与缺失同样处理。只有实际执行相应脚本时才产生脚本错误。
-                if let Ok(code) = String::from_utf8(bytes) {
-                    sources.insert(src.to_owned(), code);
-                }
-            }
-        }
+        let mut budget = ScriptBudget::default();
+        let sources = budget.sources(&root.source, &root.dir, html, preloads)?;
         let config = ScriptConfig {
             script_sources: Some(sources),
             realtime,
@@ -231,18 +197,15 @@ impl Endpoint {
             device_pixel_ratio: view.dpr,
             ..ScriptConfig::default()
         };
-        let mut page = Page::new(html, config, root, key).map_err(failed)?;
-        let js = page.main();
-        let reads = sync_layout(js, root, view, 0)?;
-        js.sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
+        let mut page = Page::new(html, config, root, key, budget).map_err(failed)?;
+        let reads = sync_layout(&mut page, root, view, 0)?;
+        page.main()
+            .sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
             .map_err(failed)?;
         page.load().map_err(failed)?;
-        let js = page.main();
         let timeline = if realtime {
-            let next_ms = js.advance_frame(0).map_err(failed)?;
-            if !js.take_script_errors().map_err(failed)?.is_empty() {
-                return Err(Error::Render("首帧脚本失败".into()));
-            }
+            let next_ms = page.advance(0).map_err(failed)?;
+            page.finish().map_err(failed)?;
             Some(Timeline {
                 elapsed_ms: 0,
                 next_ms,
@@ -423,21 +386,21 @@ impl Endpoint {
         else {
             unreachable!()
         };
-        let js = page.main();
         let reads = sync_layout(
-            js,
+            &mut page,
             &self.session.current(version)?.root,
             view,
             version.document,
         )?;
-        js.sync_viewport([view.width, view.height], g.viewport_scroll_range, offset)
+        page.main()
+            .sync_viewport([view.width, view.height], g.viewport_scroll_range, offset)
             .map_err(failed)?;
         if !run(&mut page).map_err(failed)? {
             return Err(Error::InvalidRequest);
         }
         if let Some(t) = &mut timeline {
             t.elapsed_ms = advance.unwrap_or(t.elapsed_ms);
-            t.next_ms = page.main().advance_frame(t.elapsed_ms).map_err(failed)?;
+            t.next_ms = page.advance(t.elapsed_ms).map_err(failed)?;
         }
         page.finish().map_err(failed)?;
         let actions = page.main().take_host_actions().map_err(failed)?;
@@ -474,6 +437,7 @@ fn publish(
         dir: doc.root.dir.clone(),
         source: doc.root.source.clone(),
         frames: None,
+        frame_access: Default::default(),
     };
     let mut parsed = page.snapshot(&mut root)?;
     let snapshot = crate::render(

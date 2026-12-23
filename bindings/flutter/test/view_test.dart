@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fushi_layout/session.dart';
+import 'package:fushi_layout/realtime.dart';
 
 Future<(FlRaster, FlOverlay)> fixture(String name) async {
   final String base = 'example/assets/$name';
@@ -329,9 +330,9 @@ void main() {
     }
   });
 
-  test('FlSession.load 与 loadResilient 按可选参数转发 entry 字段', () async {
-    final Map<String, dynamic> meta = jsonDecode(
-        File('example/assets/horizontal.json').readAsStringSync());
+  test('加载时只转发显式指定的主文档位置和脚本预载', () async {
+    final Map<String, dynamic> meta =
+        jsonDecode(File('example/assets/horizontal.json').readAsStringSync());
     final String pngBase64 =
         base64Encode(File('example/assets/horizontal.png').readAsBytesSync());
     final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
@@ -345,6 +346,9 @@ void main() {
         'revision': 0,
         'png': pngBase64,
       };
+      if (request['op'] == 'load_realtime') {
+        reply['timeline'] = {'elapsed_ms': 0, 'next_ms': null};
+      }
       if (request['op'] == 'load_resilient') {
         reply['diagnostics'] = <String, dynamic>{
           'unknown_properties': 0,
@@ -374,7 +378,17 @@ void main() {
         scripts: true, entry: 'OEBPS/ch2.xhtml');
     addTearDown(res2.page.image.dispose);
 
-    expect(sent.length, 4);
+    final FlRaster r3 = await session.loadRealtime('<p>e</p>', view);
+    addTearDown(r3.image.dispose);
+    final FlRaster r4 = await session.loadRealtime('<p>f</p>', view,
+        frameDocument: 'Pages/home.html', scriptPreloads: ['main.js']);
+    addTearDown(r4.image.dispose);
+
+    expect(sent.length, 6);
+    expect(sent[4]['op'], 'load_realtime');
+    expect(sent[4].containsKey('frame_document'), isFalse);
+    expect(sent[5]['frame_document'], 'Pages/home.html');
+    expect(sent[5]['script_preloads'], ['main.js']);
     expect(sent[0]['op'], 'load');
     expect(sent[0].containsKey('entry'), isFalse);
     expect(sent[1]['op'], 'load');
@@ -384,6 +398,17 @@ void main() {
     expect(sent[3]['op'], 'load_resilient');
     expect(sent[3]['entry'], 'OEBPS/ch2.xhtml');
     expect(res2.diagnostics.scriptErrors, 0);
+
+    final FlPlayback playback =
+        FlPlayback(FlSession(transport), const TestVSync());
+    addTearDown(playback.dispose);
+    await playback.load('<iframe></iframe>', view,
+        frameDocument: 'demo/live.html', scriptPreloads: ['move.js']);
+    expect(playback.failed, isFalse);
+    expect(playback.finished, isTrue);
+    expect(playback.playing, isFalse);
+    expect(sent.last['frame_document'], 'demo/live.html');
+    expect(sent.last['script_preloads'], ['move.js']);
   });
 }
 

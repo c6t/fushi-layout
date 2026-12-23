@@ -287,16 +287,18 @@ impl Model {
         root: &BoxNode,
         styles: &BTreeMap<NodeId, ComputedStyle>,
     ) -> Self {
+        Self::with_context(dom, root, styles, crate::semantics::Context::default())
+    }
+
+    pub(crate) fn with_context<'a>(
+        dom: &DomTree,
+        root: &'a BoxNode,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        context: crate::semantics::Context<'a>,
+    ) -> Self {
         let mut model = Self::default();
         if let Some(id) = dom.document_element() {
-            model.walk(
-                dom,
-                id,
-                root,
-                crate::semantics::Context::default(),
-                styles,
-                Selection::Text,
-            );
+            model.walk(dom, id, root, context, styles, Selection::Text);
         }
         model.pieces.finish(&mut model.semantics);
         model.body.finish_paragraph();

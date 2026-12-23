@@ -21,7 +21,8 @@ final class FlPlayback extends ChangeNotifier {
   Duration _base = Duration.zero;
   int _generation = 0;
 
-  Future<void> load(String html, FlSettings view) async {
+  Future<void> load(String html, FlSettings view,
+      {String? frameDocument, List<String> scriptPreloads = const []}) async {
     if (_closed) throw StateError('播放会话已关闭');
     _ticker.stop();
     final generation = ++_generation;
@@ -29,7 +30,8 @@ final class FlPlayback extends ChangeNotifier {
     _loading = true;
     notifyListeners();
     try {
-      final page = await _session.loadRealtime(html, view);
+      final page = await _session.loadRealtime(html, view,
+          frameDocument: frameDocument, scriptPreloads: scriptPreloads);
       if (_closed || generation != _generation) {
         page.image.dispose();
         return;

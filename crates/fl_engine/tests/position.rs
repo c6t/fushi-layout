@@ -96,3 +96,29 @@ fn vertical_atomics_contribute_physical_height_and_full_column_width() {
     check(&col.children[0], [0., 0., 30., 20.]);
     check(&col.children[1], [10., 20., 10., 40.]);
 }
+
+#[test]
+fn assigned_boxes_keep_their_percentage_basis_for_all_four_sides() {
+    for (container, child, x) in [
+        ("width:200px;display:flex", "", 0.),
+        ("width:200px;display:flex;flex-direction:column", "", 0.),
+        (
+            "width:300px;display:grid;grid-template-columns:100px 200px",
+            "grid-column:2",
+            100.,
+        ),
+        (
+            "width:180px;padding:0 10px;position:relative",
+            "position:absolute;left:0;top:0",
+            0.,
+        ),
+    ] {
+        let page = body(&format!(
+            "<div style='{container}'><div style='{child};margin:5% 2%;padding:10% 5%;border:2px solid;box-sizing:border-box;width:140px;height:60px'><div style='height:5px'></div></div></div>"
+        ));
+        // 包含块行内尺寸均为 200px。边框盒宽 140px，不能把它当百分比的基准。
+        let item = &page.children[0].children[0];
+        check(item, [x + 4., 10., 140., 60.]);
+        check(&item.children[0], [x + 16., 32., 116., 5.]);
+    }
+}

@@ -733,9 +733,10 @@ final class FlSession {
 
   /// 加载后在 0 毫秒绘制首帧，后续由宿主的单调时钟驱动。
   Future<FlRaster> loadRealtime(String html, FlSettings view,
-          {List<String> scriptPreloads = const []}) =>
+          {List<String> scriptPreloads = const [], String? frameDocument}) =>
       _render({
         'op': 'load_realtime',
+        if (frameDocument != null) 'frame_document': frameDocument,
         'html': html,
         'view': view.toJson(),
         if (scriptPreloads.isNotEmpty)
