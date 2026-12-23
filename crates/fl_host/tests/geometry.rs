@@ -206,3 +206,57 @@ fn split_akshara_has_no_interior_selection_or_search_endpoint() {
     assert!(text.position(3).is_some());
     assert!(!text.rects(0..3).unwrap().is_empty());
 }
+
+#[test]
+fn split_akshara_hit_uses_the_whole_syllable_on_each_track() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for mode in ["horizontal-tb", "vertical-lr"] {
+        let mut s = Session::default();
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{writing-mode:{mode};font:32px/2 var(--fl-font-devanagari)}}rt{{font-size:20px}}</style><p>क्<span>ष</span>त</p><ruby>ततत<rt>क्<span>ष</span>त</rt></ruby>"#
+        );
+        let v = s.load(&html, &root, View::default()).unwrap();
+        let model = &s.snapshot(v).unwrap().text;
+        for text in [&model.body, &model.ruby] {
+            assert!(text.value.starts_with("क्षत"), "{mode}: {:?}", text.value);
+            let first = &text.spans[0];
+            let tail = &text.spans[1];
+            assert_eq!(tail.range.end, 3);
+            let mut end = tail.source.clone();
+            end.offset += tail.range.len() as u32;
+            let mut count = 0;
+            for span in [first, tail] {
+                for r in &span.rects {
+                    if r.width <= 0. || r.height <= 0. {
+                        continue;
+                    }
+                    for f in [0.25, 0.75] {
+                        let (u, w) = if mode == "horizontal-tb" {
+                            (f, 0.5)
+                        } else {
+                            (0.5, f)
+                        };
+                        let hit = s
+                            .hit(v, r.x + r.width * u, r.y + r.height * w)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            hit.position,
+                            Some(&first.source),
+                            "{mode} {f} {:?}",
+                            span.source
+                        );
+                        assert_eq!(
+                            hit.caret.as_ref(),
+                            Some(if f < 0.5 { &first.source } else { &end }),
+                            "{mode} {f} {:?}",
+                            span.source
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count >= 2);
+        }
+    }
+}

@@ -287,6 +287,55 @@ void main() {
     expect(tester.takeException(), isA<StateError>());
   });
 
+  test('连续流兼容旧光标，拒绝不属于所报音节的端点', () async {
+    const version = (document: 1, revision: 0);
+    const start = {'path': '1/0', 'node_index': 0, 'offset': 2};
+    const end = {'path': '1/0/0', 'node_index': 0, 'offset': 1};
+    final reply = <String, dynamic>{
+      'protocol': 1,
+      'document': 1,
+      'revision': 0,
+      'matches': 0,
+      'overlay': [],
+      'caret': start,
+    };
+    final session = FlSession(_RecordingTransport((_) => reply));
+    addTearDown(session.close);
+    Future<FlMark> hit() => session.hit(version, ui.Offset.zero);
+    final legacy = await hit();
+    expect(legacy.offset, 2);
+    expect(legacy.position, isNull);
+    expect(legacy.caret, (path: '1/0', nodeIndex: 0, offset: 2));
+    reply['position'] = start;
+    reply['caret'] = end;
+    await expectLater(hit(), throwsFormatException);
+    reply['cluster_end'] = end;
+    expect((await hit()).caret, (path: '1/0/0', nodeIndex: 0, offset: 1));
+    for (final bad in [
+      null,
+      {...end, 'offset': 2},
+      {...start, 'node_index': 1}
+    ]) {
+      reply['caret'] = bad;
+      await expectLater(hit(), throwsFormatException);
+    }
+    reply['caret'] = start;
+    for (final bad in [
+      null,
+      start,
+      {...end, 'offset': 0},
+      {...end, 'offset': -1},
+      {...end, 'node_index': 0x100000000},
+      {...end, 'offset': 0x100000000}
+    ]) {
+      reply['cluster_end'] = bad;
+      await expectLater(hit(), throwsFormatException);
+    }
+    reply.remove('position');
+    reply['cluster_end'] = end;
+    await expectLater(hit(), throwsFormatException);
+  });
+
   test('协议与图层校验', () async {
     final (FlRaster page, _) = await fixture('vertical');
     addTearDown(page.image.dispose);

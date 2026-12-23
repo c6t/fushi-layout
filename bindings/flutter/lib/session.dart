@@ -837,14 +837,18 @@ final class FlSession {
         final Map<String, dynamic> data =
             await _send({...request, 'version': _version(version)});
         if (_readVersion(data) != version) throw StateError('已过期的宿主回复');
+        final (pos, caret, end) = _hitBounds(data, continuous: true);
         return FlMark(
             FlOverlay.fromCommands(version, data['overlay'] as List<dynamic>),
             data['matches'] as int,
-            data['caret']?['offset'] as int?,
+            caret?.offset,
             data['field'] as String?,
             data['anchor'] == null
                 ? null
-                : FlChapterAnchor.fromJson(data['anchor']));
+                : FlChapterAnchor.fromJson(data['anchor']),
+            pos,
+            caret,
+            end);
       });
 
   Future<FlMark> hit(FlVersion v, ui.Offset point) =>
@@ -874,6 +878,47 @@ final class FlSession {
 
 typedef FlPageLocation = ({int page, ui.Offset point});
 typedef FlDomPosition = ({String path, int nodeIndex, int offset});
+
+// 同时校验两种阅读方式。旧协议的连续流只给出 caret，分页只允许同节点。
+(FlDomPosition?, FlDomPosition?, FlDomPosition?) _hitBounds(
+    Map<String, dynamic> data,
+    {bool continuous = false}) {
+  const error = FormatException('命中字素端点无效');
+  FlDomPosition? dom(dynamic p) {
+    if (p == null) return null;
+    if (p
+        case {'path': String path, 'node_index': int node, 'offset': int offset}
+        when node >= 0 &&
+            node <= 0xffffffff &&
+            offset >= 0 &&
+            offset <= 0xffffffff) {
+      return (path: path, nodeIndex: node, offset: offset);
+    }
+    throw error;
+  }
+
+  bool same(FlDomPosition a, FlDomPosition b) =>
+      a.path == b.path && a.nodeIndex == b.nodeIndex;
+
+  final pos = dom(data['position']), caret = dom(data['caret']);
+  if (!data.containsKey('cluster_end')) {
+    if (continuous && !data.containsKey('position')) return (null, caret, null);
+    if ((pos == null) != (caret == null) ||
+        (pos != null && (!same(pos, caret!) || caret.offset < pos.offset))) {
+      throw error;
+    }
+    return (pos, caret, null);
+  }
+  final end = dom(data['cluster_end']);
+  if (pos == null ||
+      end == null ||
+      end.offset == 0 ||
+      (same(pos, end) && end.offset <= pos.offset) ||
+      (caret != pos && caret != end)) {
+    throw error;
+  }
+  return (pos, caret, end);
+}
 
 typedef FlPageSelection = FlTextSelection;
 
@@ -947,6 +992,7 @@ final class FlPagePick {
       this.image,
       this.position,
       this.caret,
+      this.clusterEnd,
       this.anchor,
       this.selection);
   final Object _owner;
@@ -957,7 +1003,9 @@ final class FlPagePick {
   final FlPageLocation origin;
   final FlPageLocation? focus;
   final String? path, href, image;
-  final FlDomPosition? position, caret;
+
+  /// 跨文本节点的正字法音节可在另一个节点结束。旧宿主没有 clusterEnd。
+  final FlDomPosition? position, caret, clusterEnd;
   final FlChapterAnchor? anchor;
   final FlPageSelection? selection;
 
@@ -969,23 +1017,7 @@ final class FlPagePick {
       String chapter,
       int units) {
     const error = FormatException('分页命中回复无效');
-    FlDomPosition? dom(dynamic p) {
-      if (p == null) return null;
-      if (p
-          case {
-            'path': String path,
-            'node_index': int node,
-            'offset': int offset
-          } when node >= 0 && offset >= 0) {
-        return (path: path, nodeIndex: node, offset: offset);
-      }
-      throw error;
-    }
-
-    final pos = dom(data['position']), caret = dom(data['caret']);
-    if ((pos == null) != (caret == null) ||
-        pos?.path != caret?.path ||
-        pos?.nodeIndex != caret?.nodeIndex) throw error;
+    final (pos, caret, end) = _hitBounds(data);
     final anchor = data['anchor'] == null
         ? null
         : FlChapterAnchor.fromJson(data['anchor']);
@@ -1013,6 +1045,7 @@ final class FlPagePick {
         data['image'] as String?,
         pos,
         caret,
+        end,
         anchor,
         selection);
   }
@@ -1312,7 +1345,10 @@ final class FlChapterPoint {
 
 class FlMark {
   const FlMark(this.overlay, this.matches, this.offset,
-      [this.field, this.anchor]);
+      [this.field, this.anchor, this.position, this.caret, this.clusterEnd]);
+
+  /// offset 沿用 caret 所在节点的 UTF-16 坐标。跨节点时须同时保留节点标识。
+  final FlDomPosition? position, caret, clusterEnd;
   final FlChapterAnchor? anchor;
   final String? field;
   final FlOverlay overlay;

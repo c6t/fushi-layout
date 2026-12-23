@@ -75,6 +75,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 在 native_page 成功后用相同 version 调用 `page_pick`。page 指要显示高亮的页号，origin 与可选 focus 分别带 page、x、y。坐标是从对应页盒左上角量起的 CSS px，不乘 DPR。命中先恢复为整条页带坐标，按变换、裁剪、绘制层次找元素，再取子树内字素。用字形矩形的横向中心判定所属页，防止分页带相邻页之间的分数像素外扩串页。
 
 - 缺省 focus 时按句选择。指定 focus 时选取两个端点之间包含两端的完整字素。返回 DOM 坐标 position、最近字素边界 caret、可选正文学习单位 anchor 和所选文本。链接与图片地址只作数据，调用方须按资源策略判断，不自动访问。
+- 连续流的 `hit` 和分页的 `page_pick` 同时报告起点 `position`、末尾后一位置 `cluster_end` 和靠近点击处的 `caret`。每个端点有独立的 path、node_index 和节点内 UTF-16 offset。跨节点音节的起点和终点可以分属不同元素，光标只能是两端之一。Flutter 的 `FlMark.offset` 保留旧语义，表示光标所在节点内的偏移。保存位置须使用完整的 `caret`。旧宿主没有 `cluster_end` 时连续流仍可单独返回光标，分页仅接受同一文本节点的起点和光标。
 - 跨页范围按正文顺序返回，backward 单独表示反向拖动。ruby 注音与基文分开，禁止混选。user-select:none 从范围及文本中剔除，user-select:all 扩展到整个目标。空白点按可无选区。没有有效文字端点的拖选拒绝。
 - selection.ranges 是该分页版本所属文本层的 UTF-16 半开区间，rects 只含请求页内的裁切结果。最多 4096 段、65536 字节 UTF-8 文本和 8192 个页内矩形，超出时拒绝整次请求。重排后重新命中，不能复用旧页的选区。返回值含阅读内容，不得写入遥测。
 

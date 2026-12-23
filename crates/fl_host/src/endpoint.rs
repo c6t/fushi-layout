@@ -446,20 +446,22 @@ impl Endpoint {
                 let hit = self.session.hit(version, x, y)?;
                 let s = self.session.snapshot(version)?;
                 let position = hit.as_ref().and_then(|h| h.position);
-                let (track, ranges) = if let Some(i) = position.and_then(|p| s.text.body.offset(p))
-                {
-                    (Track::Body, s.text.body.user_ranges(i))
-                } else {
-                    let ranges = position
-                        .and_then(|p| s.text.ruby.offset(p))
-                        .map(|i| s.text.ruby.user_ranges(i))
-                        .unwrap_or_default();
-                    (Track::Ruby, ranges)
+                let target = position.and_then(|p| s.text.track(p));
+                let (track, ranges) = match target {
+                    Some((text, span, ruby)) => (
+                        if ruby { Track::Ruby } else { Track::Body },
+                        text.user_ranges(span.range.start),
+                    ),
+                    None => (Track::Body, Vec::new()),
                 };
                 let selected = !ranges.is_empty();
                 let mut result = self.highlight(version, track, ranges, [241, 177, 37, 92])?;
                 // 排除不可选片段后可能留下几段矩形，仍是一次点选。
                 result.metadata["matches"] = json!(usize::from(selected));
+                if let Some((text, span, _)) = target {
+                    result.metadata["position"] = json!(span.source);
+                    result.metadata["cluster_end"] = json!(text.cluster_end(span));
+                }
                 if let Some(point) = position.and_then(|pos| {
                     self.session
                         .document
@@ -484,7 +486,7 @@ impl Endpoint {
                         }
                     }
                     if let Some(caret) = h.caret {
-                        result.metadata["caret"] = json!({"path":caret.path,"node_index":caret.node_index,"offset":caret.offset});
+                        result.metadata["caret"] = json!(caret);
                     }
                 }
                 Ok(result)

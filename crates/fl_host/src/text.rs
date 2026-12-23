@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::{collections::HashMap, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Position {
     pub path: String,
     pub node_index: u32,
@@ -38,6 +38,7 @@ struct Axis {
     vertical: bool,
     reversed: bool,
     line_height: f64,
+    annotation: bool,
 }
 
 impl Span {
@@ -228,10 +229,19 @@ impl Text {
     }
 
     pub fn offset(&self, position: &Position) -> Option<usize> {
-        self.spans
-            .iter()
-            .find(|s| s.source == *position)
-            .map(|s| self.spans[s.syllable.start].range.start)
+        self.cluster(position).map(|s| s.range.start)
+    }
+
+    fn cluster(&self, position: &Position) -> Option<&Span> {
+        let span = self.spans.iter().find(|s| s.source == *position)?;
+        Some(&self.spans[span.syllable.start])
+    }
+
+    pub(crate) fn cluster_end(&self, span: &Span) -> Position {
+        let tail = &self.spans[span.syllable.end - 1];
+        let mut end = tail.source.clone();
+        end.offset += tail.range.len() as u32;
+        end
     }
 
     /// 精确查找，不跨段落，不把代理对或组合字素切开。返回的范围可直接用于高亮。
@@ -356,6 +366,7 @@ impl Model {
                 vertical: s.writing_mode.is_vertical()
                     && s.text_combine_upright != TextCombineUpright::All,
                 reversed: s.direction == Direction::Rtl,
+                annotation: false,
                 line_height: match s.line_height {
                     fl_engine::style::LineHeight::Number(n) => n * s.font_size,
                     fl_engine::style::LineHeight::LengthPx(px) => px,
@@ -389,6 +400,7 @@ impl Model {
         }
         let ctx = parent.enter(dom, id, node, paragraph, visible, self);
         let annotation = ctx.annotation;
+        let axis = Axis { annotation, ..axis };
         if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
             ctx.append(self, "\n", &[]);
             let text = if annotation {
@@ -494,6 +506,36 @@ pub(crate) fn page_owns(b: Rect, r: &Rect) -> bool {
 }
 
 impl Model {
+    pub(crate) fn track(&self, pos: &Position) -> Option<(&Text, &Span, bool)> {
+        if let Some(span) = self.body.cluster(pos) {
+            return Some((&self.body, span, false));
+        }
+        self.ruby.cluster(pos).map(|span| (&self.ruby, span, true))
+    }
+
+    /// 先由实际片段选中邻近边缘，再把端点扩展到该轨道的整个正字法音节。
+    fn snap_syllable<'a>(&'a self, span: &Span, hit: &mut Hit<'a>) {
+        if span.syllable.len() == 1 {
+            return;
+        }
+        let text = if span.axis.annotation {
+            &self.ruby
+        } else {
+            &self.body
+        };
+        let head = &text.spans[span.syllable.start];
+        let after = hit
+            .caret
+            .as_ref()
+            .is_some_and(|p| p.offset > span.source.offset);
+        hit.position = Some(&head.source);
+        hit.caret = Some(if after {
+            text.cluster_end(span)
+        } else {
+            head.source.clone()
+        });
+    }
+
     pub(crate) fn hit<'a>(
         &'a self,
         dom: &'a DomTree,
@@ -524,9 +566,8 @@ impl Model {
             .ruby
             .spans
             .iter()
-            .map(|s| (&self.ruby, s))
-            .chain(self.body.spans.iter().map(|s| (&self.body, s)))
-            .find_map(|(text, s)| {
+            .chain(&self.body.spans)
+            .find_map(|s| {
                 let p = &s.source.path;
                 if !(path.is_empty()
                     || p == path
@@ -543,23 +584,21 @@ impl Model {
                             && y < r.y + r.height
                             && page.is_none_or(|b| page_owns(b, r))
                     })
-                    .map(|r| (text, s, r))
+                    .map(|r| (s, r))
             });
-        if let Some((text, s, r)) = span {
-            let head = &text.spans[s.syllable.start];
-            let tail = &text.spans[s.syllable.end - 1];
-            hit.position = Some(&head.source);
-            let mut caret = head.source.clone();
+        if let Some((s, r)) = span {
+            hit.position = Some(&s.source);
+            let mut caret = s.source.clone();
             let after = if s.axis.vertical {
                 y >= r.y + r.height / 2.
             } else {
                 x >= r.x + r.width / 2.
             };
             if after != s.axis.reversed {
-                caret = tail.source.clone();
-                caret.offset += tail.range.len() as u32;
+                caret.offset += s.range.len() as u32;
             }
             hit.caret = Some(caret);
+            self.snap_syllable(s, &mut hit);
         }
         Some(hit)
     }
