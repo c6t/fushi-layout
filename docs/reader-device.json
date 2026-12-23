@@ -1,0 +1,1933 @@
+{
+  "device": {
+    "rounds": 8,
+    "macOS": "26.3",
+    "chip": "Apple M4",
+    "flutter": "3.50.3",
+    "dart": "3.14.3",
+    "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "arch": "arm64",
+    "source": "aa02c2af0ff316367f8f2c1035efc0997302bebd",
+    "dirty": false,
+    "font": "c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f"
+  },
+  "frames": 11712,
+  "groups": [
+    {
+      "input": "c562c43a2b22d0f042932d698a7ee13be3320d1fba7419019f91e09c0e7c98ff",
+      "theme": "light",
+      "mode": "horizontal-tb",
+      "flutter": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 35294,
+              "p95": 39489,
+              "max": 39489
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 38636,
+              "p95": 42953,
+              "max": 42953
+            },
+            "transfer": {
+              "foregroundBytes": 3745392,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 11890,
+              "p95": 12544,
+              "max": 13767
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 14971,
+              "p95": 15663,
+              "max": 17174
+            },
+            "transfer": {
+              "foregroundBytes": 112361760,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 11517,
+              "p95": 12226,
+              "max": 13465
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 14605,
+              "p95": 15348,
+              "max": 16638
+            },
+            "transfer": {
+              "foregroundBytes": 112408440,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 555,
+              "p95": 646,
+              "max": 1723
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3631,
+              "p95": 3914,
+              "max": 5146
+            },
+            "transfer": {
+              "foregroundBytes": 92800,
+              "withoutPng": 232,
+              "backgroundRequests": 240
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 11899,
+              "p95": 12061,
+              "max": 12061
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 15132,
+              "p95": 15378,
+              "max": 15378
+            },
+            "transfer": {
+              "foregroundBytes": 3543872,
+              "withoutPng": 0,
+              "backgroundRequests": 8
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 374,
+              "p95": 479,
+              "max": 618
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3350,
+              "p95": 3535,
+              "max": 3796
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 240,
+              "backgroundRequests": 24
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 473,
+              "p95": 517,
+              "max": 517
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 3510,
+              "p95": 3708,
+              "max": 3708
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 16,
+              "backgroundRequests": 16
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 373,
+              "p95": 441,
+              "max": 618
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 3344,
+              "p95": 3487,
+              "max": 3796
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 224,
+              "backgroundRequests": 8
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 266699640,
+            "p95": 272319352,
+            "max": 272319352
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 265388920,
+            "p95": 270992248,
+            "max": 270992248
+          }
+        },
+        "backgroundBytes": 18076688
+      },
+      "webkit": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 189487,
+              "p95": 319996,
+              "max": 319996
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 191198,
+              "p95": 321891,
+              "max": 321891
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 6074,
+              "p95": 6973,
+              "max": 7924
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 7381,
+              "p95": 8489,
+              "max": 9208
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 1960,
+              "p95": 3032,
+              "max": 5248
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3268,
+              "p95": 4336,
+              "max": 6489
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 903,
+              "p95": 1285,
+              "max": 2175
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 2171,
+              "p95": 2566,
+              "max": 3501
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 3056,
+              "p95": 6835,
+              "max": 6835
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 4446,
+              "p95": 8005,
+              "max": 8005
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 1031,
+              "p95": 1487,
+              "max": 2207
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 2292,
+              "p95": 2803,
+              "max": 3527
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 1431,
+              "p95": 2207,
+              "max": 2207
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 2645,
+              "p95": 3527,
+              "max": 3527
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 1009,
+              "p95": 1343,
+              "max": 1972
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 2284,
+              "p95": 2627,
+              "max": 3286
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 343655792,
+            "p95": 344393048,
+            "max": 344393048
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 544622584,
+            "p95": 546162680,
+            "max": 546162680
+          },
+          "webBytes": {
+            "n": 8,
+            "p50": 206619296,
+            "p95": 207405728,
+            "max": 207405728
+          }
+        }
+      },
+      "slower": [
+        "warm.p50",
+        "warm.p95",
+        "reflow.p50",
+        "reflow.p95",
+        "paginate.p50",
+        "paginate.p95"
+      ]
+    },
+    {
+      "input": "7cb52f9abc1c0a6651d453d7958b75a8b0806c20928c9499284a46b1165cdd16",
+      "theme": "dark",
+      "mode": "horizontal-tb",
+      "flutter": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 35050,
+              "p95": 36345,
+              "max": 36345
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 38061,
+              "p95": 39604,
+              "max": 39604
+            },
+            "transfer": {
+              "foregroundBytes": 3765800,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 11858,
+              "p95": 12658,
+              "max": 30527
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 14903,
+              "p95": 15853,
+              "max": 42755
+            },
+            "transfer": {
+              "foregroundBytes": 112974000,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 11311,
+              "p95": 12385,
+              "max": 21944
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 14315,
+              "p95": 15445,
+              "max": 27107
+            },
+            "transfer": {
+              "foregroundBytes": 112326720,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 560,
+              "p95": 683,
+              "max": 1401
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3646,
+              "p95": 3981,
+              "max": 4752
+            },
+            "transfer": {
+              "foregroundBytes": 93416,
+              "withoutPng": 232,
+              "backgroundRequests": 240
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 11973,
+              "p95": 12177,
+              "max": 12177
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 15248,
+              "p95": 15721,
+              "max": 15721
+            },
+            "transfer": {
+              "foregroundBytes": 3564392,
+              "withoutPng": 0,
+              "backgroundRequests": 8
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 379,
+              "p95": 512,
+              "max": 566
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3354,
+              "p95": 3587,
+              "max": 3910
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 240,
+              "backgroundRequests": 24
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 505,
+              "p95": 538,
+              "max": 538
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 3567,
+              "p95": 3910,
+              "max": 3910
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 16,
+              "backgroundRequests": 16
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 378,
+              "p95": 467,
+              "max": 566
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 3347,
+              "p95": 3548,
+              "max": 3747
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 224,
+              "backgroundRequests": 8
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 266732408,
+            "p95": 269665144,
+            "max": 269665144
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 265094032,
+            "p95": 268370808,
+            "max": 268370808
+          }
+        },
+        "backgroundBytes": 18181120
+      },
+      "webkit": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 184645,
+              "p95": 202695,
+              "max": 202695
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 186533,
+              "p95": 204490,
+              "max": 204490
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 6132,
+              "p95": 7270,
+              "max": 7898
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 7495,
+              "p95": 8656,
+              "max": 9440
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 1951,
+              "p95": 2504,
+              "max": 5217
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3242,
+              "p95": 3792,
+              "max": 6438
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 900,
+              "p95": 1253,
+              "max": 2687
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 2159,
+              "p95": 2536,
+              "max": 4069
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 2624,
+              "p95": 3968,
+              "max": 3968
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 3941,
+              "p95": 5283,
+              "max": 5283
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 1032,
+              "p95": 1467,
+              "max": 2701
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 2319,
+              "p95": 2785,
+              "max": 4096
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 1212,
+              "p95": 2213,
+              "max": 2213
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 2509,
+              "p95": 3587,
+              "max": 3587
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 1029,
+              "p95": 1350,
+              "max": 2701
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 2307,
+              "p95": 2652,
+              "max": 4096
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 343786768,
+            "p95": 344327512,
+            "max": 344327512
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 544278520,
+            "p95": 544999368,
+            "max": 544999368
+          },
+          "webBytes": {
+            "n": 8,
+            "p50": 206062240,
+            "p95": 208388768,
+            "max": 208388768
+          }
+        }
+      },
+      "slower": [
+        "warm.p50",
+        "warm.p95",
+        "reflow.p50",
+        "reflow.p95",
+        "paginate.p50",
+        "paginate.p95"
+      ]
+    },
+    {
+      "input": "8cb9b08d87fe73de4871acf6aa05436a04ada8b0967c93dde3a2b1bd92f159ef",
+      "theme": "sepia",
+      "mode": "horizontal-tb",
+      "flutter": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 35730,
+              "p95": 36649,
+              "max": 36649
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 38885,
+              "p95": 39660,
+              "max": 39660
+            },
+            "transfer": {
+              "foregroundBytes": 3704768,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 11903,
+              "p95": 12552,
+              "max": 13468
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 14982,
+              "p95": 15751,
+              "max": 16674
+            },
+            "transfer": {
+              "foregroundBytes": 111143040,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 11642,
+              "p95": 12253,
+              "max": 13825
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 14726,
+              "p95": 15498,
+              "max": 17001
+            },
+            "transfer": {
+              "foregroundBytes": 111378240,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 552,
+              "p95": 636,
+              "max": 1402
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3623,
+              "p95": 3838,
+              "max": 4708
+            },
+            "transfer": {
+              "foregroundBytes": 91856,
+              "withoutPng": 232,
+              "backgroundRequests": 240
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 11900,
+              "p95": 12294,
+              "max": 12294
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 15177,
+              "p95": 15470,
+              "max": 15470
+            },
+            "transfer": {
+              "foregroundBytes": 3506576,
+              "withoutPng": 0,
+              "backgroundRequests": 8
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 383,
+              "p95": 498,
+              "max": 560
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3357,
+              "p95": 3551,
+              "max": 3762
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 240,
+              "backgroundRequests": 24
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 499,
+              "p95": 531,
+              "max": 531
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 3540,
+              "p95": 3762,
+              "max": 3762
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 16,
+              "backgroundRequests": 16
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 381,
+              "p95": 463,
+              "max": 560
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 3350,
+              "p95": 3525,
+              "max": 3636
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 224,
+              "backgroundRequests": 8
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 266666872,
+            "p95": 269779832,
+            "max": 269779832
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 265126776,
+            "p95": 268501880,
+            "max": 268501880
+          }
+        },
+        "backgroundBytes": 17888096
+      },
+      "webkit": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 192334,
+              "p95": 227364,
+              "max": 227364
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 194159,
+              "p95": 229181,
+              "max": 229181
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 6085,
+              "p95": 7095,
+              "max": 7940
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 7403,
+              "p95": 8520,
+              "max": 9238
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 1947,
+              "p95": 2504,
+              "max": 5121
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3237,
+              "p95": 3810,
+              "max": 6406
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 882,
+              "p95": 1325,
+              "max": 2777
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 2135,
+              "p95": 2628,
+              "max": 3971
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 2662,
+              "p95": 5495,
+              "max": 5495
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 3924,
+              "p95": 6750,
+              "max": 6750
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 1012,
+              "p95": 1462,
+              "max": 3194
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 2281,
+              "p95": 2732,
+              "max": 4455
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 987,
+              "p95": 2348,
+              "max": 2348
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 2246,
+              "p95": 3684,
+              "max": 3684
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 1012,
+              "p95": 1377,
+              "max": 3194
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 2281,
+              "p95": 2679,
+              "max": 4455
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 343721256,
+            "p95": 343917864,
+            "max": 343917864
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 544065504,
+            "p95": 545310664,
+            "max": 545310664
+          },
+          "webBytes": {
+            "n": 8,
+            "p50": 205947552,
+            "p95": 206996128,
+            "max": 206996128
+          }
+        }
+      },
+      "slower": [
+        "warm.p50",
+        "warm.p95",
+        "reflow.p50",
+        "reflow.p95",
+        "paginate.p50",
+        "paginate.p95"
+      ]
+    },
+    {
+      "input": "539e898e71dcadabaea432e25fdd23885351d75f4db953d83f60d9ed66fbe92c",
+      "theme": "light",
+      "mode": "vertical-rl",
+      "flutter": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 38087,
+              "p95": 38925,
+              "max": 38925
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 41211,
+              "p95": 42214,
+              "max": 42214
+            },
+            "transfer": {
+              "foregroundBytes": 5334008,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 14158,
+              "p95": 14711,
+              "max": 15511
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 17236,
+              "p95": 17860,
+              "max": 18624
+            },
+            "transfer": {
+              "foregroundBytes": 160020240,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 13269,
+              "p95": 14374,
+              "max": 14728
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 16359,
+              "p95": 17494,
+              "max": 17929
+            },
+            "transfer": {
+              "foregroundBytes": 123312480,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 545,
+              "p95": 708,
+              "max": 1726
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3583,
+              "p95": 4579,
+              "max": 8237
+            },
+            "transfer": {
+              "foregroundBytes": 264392,
+              "withoutPng": 232,
+              "backgroundRequests": 240
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 13858,
+              "p95": 14198,
+              "max": 14198
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 17301,
+              "p95": 17561,
+              "max": 17561
+            },
+            "transfer": {
+              "foregroundBytes": 5075624,
+              "withoutPng": 0,
+              "backgroundRequests": 8
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 409,
+              "p95": 540,
+              "max": 4400
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3387,
+              "p95": 3652,
+              "max": 7569
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 240,
+              "backgroundRequests": 24
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 514,
+              "p95": 4400,
+              "max": 4400
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 3568,
+              "p95": 7569,
+              "max": 7569
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 16,
+              "backgroundRequests": 16
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 407,
+              "p95": 511,
+              "max": 1220
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 3371,
+              "p95": 3612,
+              "max": 7534
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 224,
+              "backgroundRequests": 8
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 271844216,
+            "p95": 275972984,
+            "max": 275972984
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 268944272,
+            "p95": 269845368,
+            "max": 269845368
+          }
+        },
+        "backgroundBytes": 25892120
+      },
+      "webkit": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 191016,
+              "p95": 260830,
+              "max": 260830
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 192929,
+              "p95": 262684,
+              "max": 262684
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 19552,
+              "p95": 34526,
+              "max": 39529
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 20893,
+              "p95": 35700,
+              "max": 41352
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 5257,
+              "p95": 8773,
+              "max": 23937
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 6594,
+              "p95": 10420,
+              "max": 25399
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 3411,
+              "p95": 4600,
+              "max": 9099
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 4690,
+              "p95": 5809,
+              "max": 10427
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 6002,
+              "p95": 13768,
+              "max": 13768
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 7270,
+              "p95": 14983,
+              "max": 14983
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 5617,
+              "p95": 6673,
+              "max": 8279
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 6914,
+              "p95": 7942,
+              "max": 9878
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 6282,
+              "p95": 8279,
+              "max": 8279
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 7473,
+              "p95": 9617,
+              "max": 9617
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 5615,
+              "p95": 6281,
+              "max": 8058
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 6906,
+              "p95": 7613,
+              "max": 9878
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 343524648,
+            "p95": 343770456,
+            "max": 343770456
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 559941648,
+            "p95": 561432520,
+            "max": 561432520
+          },
+          "webBytes": {
+            "n": 8,
+            "p50": 222380680,
+            "p95": 223560352,
+            "max": 223560352
+          }
+        }
+      },
+      "slower": [
+        "reflow.p50",
+        "reflow.p95",
+        "paginate.p50",
+        "paginate.p95"
+      ]
+    },
+    {
+      "input": "4c058187b641f4d0d8817662f063512953af6b6c71a8c4ab7610821df47d47dc",
+      "theme": "dark",
+      "mode": "vertical-rl",
+      "flutter": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 38188,
+              "p95": 40099,
+              "max": 40099
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 41479,
+              "p95": 43244,
+              "max": 43244
+            },
+            "transfer": {
+              "foregroundBytes": 5355320,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 14152,
+              "p95": 15095,
+              "max": 28314
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 17244,
+              "p95": 18203,
+              "max": 31909
+            },
+            "transfer": {
+              "foregroundBytes": 160659600,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 13190,
+              "p95": 14342,
+              "max": 15215
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 16241,
+              "p95": 17554,
+              "max": 18407
+            },
+            "transfer": {
+              "foregroundBytes": 123280200,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 545,
+              "p95": 703,
+              "max": 1693
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3585,
+              "p95": 3885,
+              "max": 5040
+            },
+            "transfer": {
+              "foregroundBytes": 282360,
+              "withoutPng": 232,
+              "backgroundRequests": 240
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 13754,
+              "p95": 13937,
+              "max": 13937
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 17055,
+              "p95": 17253,
+              "max": 17253
+            },
+            "transfer": {
+              "foregroundBytes": 5102960,
+              "withoutPng": 0,
+              "backgroundRequests": 8
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 421,
+              "p95": 575,
+              "max": 4547
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3413,
+              "p95": 3703,
+              "max": 7736
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 240,
+              "backgroundRequests": 24
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 523,
+              "p95": 4547,
+              "max": 4547
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 3615,
+              "p95": 7736,
+              "max": 7736
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 16,
+              "backgroundRequests": 16
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 419,
+              "p95": 535,
+              "max": 4256
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 3407,
+              "p95": 3620,
+              "max": 7328
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 224,
+              "backgroundRequests": 8
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 271991672,
+            "p95": 275972984,
+            "max": 275972984
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 268927864,
+            "p95": 271188880,
+            "max": 271188880
+          }
+        },
+        "backgroundBytes": 26604440
+      },
+      "webkit": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 220564,
+              "p95": 248202,
+              "max": 248202
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 222427,
+              "p95": 250028,
+              "max": 250028
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 19064,
+              "p95": 34332,
+              "max": 38229
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 20368,
+              "p95": 35537,
+              "max": 39379
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 5170,
+              "p95": 8644,
+              "max": 25772
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 6565,
+              "p95": 10387,
+              "max": 27026
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 3432,
+              "p95": 4344,
+              "max": 9527
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 4737,
+              "p95": 5690,
+              "max": 10826
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 5634,
+              "p95": 9056,
+              "max": 9056
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 6887,
+              "p95": 10375,
+              "max": 10375
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 5449,
+              "p95": 6227,
+              "max": 6553
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 6705,
+              "p95": 7575,
+              "max": 7887
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 5898,
+              "p95": 6553,
+              "max": 6553
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 7077,
+              "p95": 7887,
+              "max": 7887
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 5427,
+              "p95": 6052,
+              "max": 6477
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 6684,
+              "p95": 7396,
+              "max": 7866
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 343442752,
+            "p95": 343934320,
+            "max": 343934320
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 559761424,
+            "p95": 561350672,
+            "max": 561350672
+          },
+          "webBytes": {
+            "n": 8,
+            "p50": 222249608,
+            "p95": 223560352,
+            "max": 223560352
+          }
+        }
+      },
+      "slower": [
+        "reflow.p50",
+        "reflow.p95",
+        "paginate.p50",
+        "paginate.p95"
+      ]
+    },
+    {
+      "input": "c45eebd24beb867bc1e782a4ddcb2e3b7b560debbae343a789a54bfe0558042d",
+      "theme": "sepia",
+      "mode": "vertical-rl",
+      "flutter": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 38237,
+              "p95": 39091,
+              "max": 39091
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 41407,
+              "p95": 42319,
+              "max": 42319
+            },
+            "transfer": {
+              "foregroundBytes": 5262888,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 14102,
+              "p95": 14966,
+              "max": 32046
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 17182,
+              "p95": 18149,
+              "max": 35269
+            },
+            "transfer": {
+              "foregroundBytes": 157886640,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 13240,
+              "p95": 14513,
+              "max": 15364
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 16337,
+              "p95": 17683,
+              "max": 18441
+            },
+            "transfer": {
+              "foregroundBytes": 121902240,
+              "withoutPng": 0,
+              "backgroundRequests": 0
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 550,
+              "p95": 898,
+              "max": 1695
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3602,
+              "p95": 3940,
+              "max": 5171
+            },
+            "transfer": {
+              "foregroundBytes": 278888,
+              "withoutPng": 232,
+              "backgroundRequests": 240
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 14007,
+              "p95": 14248,
+              "max": 14248
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 17291,
+              "p95": 17459,
+              "max": 17459
+            },
+            "transfer": {
+              "foregroundBytes": 5014840,
+              "withoutPng": 0,
+              "backgroundRequests": 8
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 419,
+              "p95": 675,
+              "max": 4430
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 3394,
+              "p95": 3836,
+              "max": 7534
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 240,
+              "backgroundRequests": 24
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 558,
+              "p95": 4430,
+              "max": 4430
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 3752,
+              "p95": 7534,
+              "max": 7534
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 16,
+              "backgroundRequests": 16
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 417,
+              "p95": 554,
+              "max": 4430
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 3390,
+              "p95": 3593,
+              "max": 7532
+            },
+            "transfer": {
+              "foregroundBytes": 0,
+              "withoutPng": 224,
+              "backgroundRequests": 8
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 271909728,
+            "p95": 275383160,
+            "max": 275383160
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 269075320,
+            "p95": 272204664,
+            "max": 272204664
+          }
+        },
+        "backgroundBytes": 26209600
+      },
+      "webkit": {
+        "metrics": {
+          "cold": {
+            "readyUs": {
+              "n": 8,
+              "p50": 201798,
+              "p95": 273154,
+              "max": 273154
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 203605,
+              "p95": 274995,
+              "max": 274995
+            }
+          },
+          "warm": {
+            "readyUs": {
+              "n": 240,
+              "p50": 19880,
+              "p95": 35110,
+              "max": 37913
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 21231,
+              "p95": 36285,
+              "max": 39315
+            }
+          },
+          "reflow": {
+            "readyUs": {
+              "n": 240,
+              "p50": 5276,
+              "p95": 8813,
+              "max": 23753
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 6649,
+              "p95": 10444,
+              "max": 25096
+            }
+          },
+          "scroll": {
+            "readyUs": {
+              "n": 240,
+              "p50": 3471,
+              "p95": 4400,
+              "max": 9834
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 4752,
+              "p95": 5734,
+              "max": 11186
+            }
+          },
+          "paginate": {
+            "readyUs": {
+              "n": 8,
+              "p50": 6558,
+              "p95": 8745,
+              "max": 8745
+            },
+            "rgbaUs": {
+              "n": 8,
+              "p50": 7719,
+              "p95": 10043,
+              "max": 10043
+            }
+          },
+          "turn": {
+            "readyUs": {
+              "n": 240,
+              "p50": 5536,
+              "p95": 6403,
+              "max": 7850
+            },
+            "rgbaUs": {
+              "n": 240,
+              "p50": 6829,
+              "p95": 7706,
+              "max": 9214
+            }
+          },
+          "forward": {
+            "readyUs": {
+              "n": 16,
+              "p50": 5973,
+              "p95": 7264,
+              "max": 7264
+            },
+            "rgbaUs": {
+              "n": 16,
+              "p50": 7207,
+              "p95": 8840,
+              "max": 8840
+            }
+          },
+          "return": {
+            "readyUs": {
+              "n": 224,
+              "p50": 5534,
+              "p95": 6156,
+              "max": 7850
+            },
+            "rgbaUs": {
+              "n": 224,
+              "p50": 6819,
+              "p95": 7564,
+              "max": 9214
+            }
+          }
+        },
+        "footprints": {
+          "hostBytes": {
+            "n": 8,
+            "p50": 343541056,
+            "p95": 344065368,
+            "max": 344065368
+          },
+          "sampledBytes": {
+            "n": 8,
+            "p50": 559925240,
+            "p95": 561104864,
+            "max": 561104864
+          },
+          "webBytes": {
+            "n": 8,
+            "p50": 222364320,
+            "p95": 223380104,
+            "max": 223380104
+          }
+        }
+      },
+      "slower": [
+        "reflow.p50",
+        "reflow.p95",
+        "paginate.p50",
+        "paginate.p95"
+      ]
+    }
+  ],
+  "failures": 0,
+  "production": null
+}
