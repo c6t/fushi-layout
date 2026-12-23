@@ -29,8 +29,8 @@
 
 - `chapter_points` 按版本和 offsets 查询 1 至 64 个学习单位。返回章节键、序号、首码点、DOM 路径、文本节点序号、节点内 UTF-16 偏移、正文首字素范围和视口 CSS 矩形。批内任一位置不可用即失败。普通 load 不建立该索引。
 - `reading_window` 接收当前 version，按单栏连续阅读方向返回同一帧的 chapter、total、read、end、at_end 和可空 point。read 按视口首边之前完全通过的学习单位计数，跨行单词到末字母才计入。end 使用相同的判据和视口末边。物理章末（距边界不超过 1 CSS px）把两者置为总数。point 另按正文内边距加 2 CSS px 的行框探点选取，章末仍保留实际重开位置。仅当 point 非空且序号小于 end 时提供半开区间。纯媒体章无文字点，只有物理章末可以视为完成。
-- 学习单位与字素几何按快照惰性关联，平移投影复用，重排后重建。对正文顺序沿块轴推进的文档，首末边查询在缓存建立后采用二分。学习单位定位的行框以指定行高和字形框的非负半行距估算。任意坐标的编辑光标另走下文的 `caret` 查询。
-- `first_visible_unit` 接收当前 version，返回同版本、章节键和可空 point，不改变画面。按正文 DOM 顺序查找首字素的首个非空矩形中心在视口内的第一个学习单位。无可用正文时返回 null，不能将其写成偏移零。该查询不计算遮挡、嵌套裁剪或系统工具栏，也不保证与浏览器视口角点的光标采样完全相同。
+- 学习单位与字素几何按快照惰性关联，平移投影复用，重排后重建。对正文顺序沿块轴推进的文档，首末边查询在缓存建立后采用二分。行框按指定行高和字形框估算非负半行距。学习单位的阅读位置和任意坐标的编辑插入点使用不同的判据。
+- `first_visible_unit` 接收当前 version，返回同版本、章节键和可空 point，不改变画面。按正文 DOM 顺序查找首字素的首个非空矩形中心在视口内的第一个学习单位。无可用正文时返回 null，不能将其写成偏移零。该查询不推断浮层遮挡或系统工具栏的位置。
 - `hit` 命中学习单位时附带 anchor，包含 chapter、unit、cp。点击词内字母也指向该词的首码点。偏移从零起，勿把学习单位与 DOM 偏移、朗读匹配偏移混用。定位记录含阅读信息，不记录整份回复。
 - `restore_anchor` 校验当前版本、章节键、学习单位与首码点。按当前布局把目标移入视口，受实际滚动范围限制。只有字素矩形与视口相交并成功绘制才发布新帧。已在视口内时可保留修订号。此检查不判定浮层遮挡或内部滚动容器。请只保存定位记录，重新打开后使用新帧版本。
 
@@ -112,7 +112,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 直接写在 `rtc` 内的内容、`rt` 和计算后的 `display: ruby-text` 进入注音通道。相邻注音层有独立的搜索边界，朗读正文不重复包含注音。运行 `cargo test -p fl_host --test ruby_visual` 可核对两个基础方向、三种书写模式、跨文本节点、带背景的链接及两层注音中每个字素的双侧光标和语义。
 
-显式调用 `Session::caret_at` 或 Flutter `FlSession.caretAt` 可在行外空白查找最近插入点。命令为 `{"op":"caret","version":…,"x":…,"y":…}`。附加从零开始的 `page` 或用 `FlSession.pageCaret` 时，坐标以指定页左上角为原点，仅考虑该页拥有的片段。响应回显版本和页号，`caret` 为可空的 `{path, node_index, offset}`。沿用 [CSSOM View 的文本插入点语义](https://www.w3.org/TR/cssom-view-1/#dom-document-caretpositionfrompoint)。行外吸附规则由本宿主定义，最上层元素限定候选范围，直接命中优先。其余候选先比较到行带的块向距离，再比较行内距离。裁剪、`user-select: none` 和 `all` 沿用选择策略。
+连续阅读的 `first_visible_unit` 使用首字素中心判据。对带嵌套裁剪的页面，需同时使用阅读器分支的滚动口检查。显式调用 `Session::caret_at` 或 Flutter `FlSession.caretAt` 可在行外空白查找最近插入点。命令为 `{"op":"caret","version":…,"x":…,"y":…}`。附加从零开始的 `page` 或用 `FlSession.pageCaret` 时，坐标以指定页左上角为原点，仅考虑该页拥有的片段。响应回显版本和页号，`caret` 为可空的 `{path, node_index, offset}`。沿用 [CSSOM View 的文本插入点语义](https://www.w3.org/TR/cssom-view-1/#dom-document-caretpositionfrompoint)。行外吸附规则由本宿主定义，最上层元素限定候选范围，直接命中优先。其余候选先比较到行带的块向距离，再比较行内距离。裁剪、`user-select: none` 和 `all` 沿用选择策略。
 
 高亮及命中共享绘制阶段的变换、圆角溢出裁剪与 [CSS Masking 1 裁剪路径](https://www.w3.org/TR/css-masking-1/#clipping-paths)。`overlay_commands` 可含嵌套的 `PushTransform`、`PushPath` 和带圆角的 `Push`。同层范围合成一次透明度。连续和分页选区保留 `rects` 供定位，需要变换或裁剪时额外返回当前视口内的 `overlay`。Flutter 绘制时使用 `FlTextSelection.path`，不能用视口包围盒替代旋转后的路径。滚动平移时裁剪链随同文字更新。
 
