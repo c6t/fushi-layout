@@ -41,14 +41,13 @@ pub(crate) const MARKER_NAME: &str = crate::node_state::ANIMATION_MARKER_NAME;
 pub(crate) struct AnimState {
     /// 上一次样式变更事件时各元素的属性值（过渡的「变更前样式」）。
     before: BTreeMap<NodeHandle, Rc<BTreeMap<String, String>>>,
-    /// 上一次样式变更事件时整份文档的序列化摘要：文档没变时不必重新级联。
-    last_digest: Option<u64>,
+    inputs: crate::dom::style_inputs::Inputs,
     active: change::Active,
 }
 
 impl AnimState {
     pub(crate) fn invalidate_conditions(&mut self) {
-        self.last_digest = None;
+        self.inputs.invalidate_conditions(!self.active.is_empty());
     }
 }
 
@@ -109,27 +108,14 @@ pub(crate) fn sync(
     provider: Option<&dyn crate::LayoutProvider>,
 ) -> SyncReport {
     let mut report = SyncReport::default();
-    let digest = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        dom.serialize_document().hash(&mut hasher);
-        // 相同的 CSSOM 序列化不代表长属性列表相同，替换为同标记的新节点也必须取消旧动画。
-        dom.walk_descendant_elements(dom.document, false, &mut |id| {
-            dom.handle_of(id).hash(&mut hasher);
-            dom.inline_groups(id).hash(&mut hasher);
-        });
-        hasher.finish()
-    };
-    if state.last_digest == Some(digest) {
+    let Some(rules) = state.inputs.changed(dom, provider) else {
         report.unchanged = true;
         return report;
-    }
-    state.last_digest = Some(digest);
+    };
     let mut changes = state.active.sample(times, provider);
     let sheets = style_texts(dom);
     // 即使本次没有过渡声明也要记录样式。下一次变更可能同时添加过渡和目标值。
     let keyframes = keyframes_names(&sheets);
-    let rules = dom.rules_for(provider);
     let mut styles = styles::Styles::new(dom, &rules, &keyframes);
     let mut hidden: HashSet<NodeId> = HashSet::new();
     let mut seen: HashSet<NodeHandle> = HashSet::new();

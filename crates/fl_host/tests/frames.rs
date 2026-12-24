@@ -541,6 +541,30 @@ fn realtime_child_animation_wakes_host_and_runs_finished_tasks() {
 }
 
 #[test]
+fn child_animation_queries_use_the_current_viewport_even_without_a_geometry_read() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let frame = call(&mut host, request(r#"
+      <div id=log></div><script>function add(t){document.getElementById('log').textContent+=t+'|'}</script>
+      <iframe style="width:100px;height:48px;border:0"
+        srcdoc="<style>div{opacity:1;transition:opacity .3s linear}
+              @media(min-width:120px){div{opacity:.2;transition-duration:.45s}}
+              </style><div></div>
+            <script>
+              const item=document.querySelector('div');
+              function durations(){return item.getAnimations().map(a=>a.effect.getTiming().duration).join(',')||'none'}
+              parent.add(durations());
+              frameElement.style.width='140px';
+              parent.add(durations());
+              parent.add(getComputedStyle(item).transitionDuration);
+              parent.add(durations());
+            </script>"></iframe>"#)).unwrap();
+    assert_eq!(
+        frame.metadata["semantics"][0]["label"],
+        "none|450|0.45s|450|"
+    );
+}
+
+#[test]
 fn child_geometry_tracks_content_box_media_and_same_task_mutations() {
     let mut host = Endpoint::interactive(Arc::new(Package::default()));
     let p = call(&mut host, request(r#"

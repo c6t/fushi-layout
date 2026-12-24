@@ -58,6 +58,7 @@ const MAX_GENERATION: u32 = (1 << 21) - 1;
 const MAX_SLOTS: u64 = 1 << HANDLE_SLOT_BITS;
 
 use crate::transition::inline::Entry;
+pub(crate) mod style_inputs;
 mod stylesheet;
 
 /// 元素属性表：按首次出现（书写）顺序保存，名字已小写化。
@@ -2131,9 +2132,13 @@ impl ScriptDom {
         &self,
         provider: Option<&dyn crate::LayoutProvider>,
     ) -> Vec<CompiledRule> {
+        Self::compile_rules(self.collect_inline_css_rules(provider))
+    }
+
+    fn compile_rules(raw: Vec<CssRule>) -> Vec<CompiledRule> {
         let mut poll = Poller::new();
         let mut out = Vec::new();
-        for rule in self.collect_inline_css_rules(provider) {
+        for rule in raw {
             if poll.tick() {
                 break;
             }

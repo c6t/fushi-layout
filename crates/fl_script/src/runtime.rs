@@ -4676,6 +4676,9 @@ fn native_anim_sync_json<'js>(
     } else {
         arg_str(ctx, args, 0)?
     };
+    // Web Animations 的 getAnimations() 本身要求结算待处理样式。
+    // 父文档可在同一任务中改动框架，不能依赖调用方先读取几何。
+    web_api::sync_embedded(sh);
     let report = with_inner(ctx, sh, |inner| {
         crate::anim::sync(
             &inner.dom,

@@ -106,6 +106,7 @@ pub(super) fn sync_embedded(sh: &Shared) {
         inner.viewport_size = size;
         inner.viewport_valid = true;
         inner.config.layout_provider = Some(provider);
+        inner.anim.invalidate_conditions();
         sh.layout_cache.borrow_mut().invalidate_viewport();
     }
 }
