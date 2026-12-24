@@ -449,14 +449,6 @@ impl Endpoint {
                 elapsed_ms,
             } => self.tick(version, elapsed_ms),
             Request::Activate { version, x, y } => self.interact(version, x, y, None),
-            Request::ScrollAt {
-                version,
-                retained,
-                x,
-                y,
-                dx,
-                dy,
-            } => self.scroll_at(version, [x, y], [dx, dy], retained.as_ref()),
             Request::SetValue {
                 version,
                 x,
@@ -486,6 +478,14 @@ impl Endpoint {
                 }
             }
             Request::Frame { version } => Self::frame(self.session.snapshot(version)?),
+            Request::ScrollAt {
+                version,
+                retained,
+                x,
+                y,
+                dx,
+                dy,
+            } => self.scroll_at(version, [x, y], [dx, dy], retained.as_ref()),
             Request::Hit { version, x, y } => {
                 let hit = self.session.hit(version, x, y)?;
                 let s = self.session.snapshot(version)?;
