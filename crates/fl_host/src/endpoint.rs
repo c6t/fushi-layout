@@ -264,6 +264,10 @@ enum Request {
     Frame {
         version: Version,
     },
+    ActivateButton {
+        version: Version,
+        path: String,
+    },
     Close,
 }
 
@@ -274,7 +278,7 @@ pub struct Reply {
 
 impl Snapshot {
     pub fn metadata(&self) -> Value {
-        let entries = crate::semantics::metadata(&self.text.semantics);
+        let entries = crate::semantics::metadata(&self.text, &self.text.semantics);
         let mut result = json!({"scroll":self.layout.script_geometry.viewport_scroll,
             "limits":self.layout.script_geometry.viewport_scroll_range,
             "semantics":entries,"document":self.version.document,"revision":self.version.revision,
@@ -541,6 +545,7 @@ impl Endpoint {
                 let ranges = text.find_ranges(&query);
                 self.highlight(version, Track::Body, ranges, [81, 178, 235, 105])
             }
+            Request::ActivateButton { version, path } => self.activate_button(version, &path),
             Request::Close => {
                 self.scripts.reset();
                 self.session.close();

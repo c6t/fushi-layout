@@ -777,6 +777,14 @@ fn shadow_text(dom: &DomTree, id: NodeId, kind: Kind) -> Option<(String, bool)> 
     }
 }
 
+impl DomTree {
+    /// 按钮型 input 绘制的文字。不要把密码、文件或普通输入框的值当作按钮名称。
+    pub fn input_button_label(&self, id: NodeId) -> Option<String> {
+        (id < self.nodes.len() && Kind::of(self, id) == Some(Kind::InputButton))
+            .then(|| label(self, id))
+    }
+}
+
 /// 按钮型 input 的标签：value 属性；缺省时 submit / reset 用 Chromium 的默认文字。
 fn label(dom: &DomTree, id: NodeId) -> String {
     if let Some(value) = dom.attr(id, "value") {

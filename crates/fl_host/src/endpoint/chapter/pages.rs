@@ -463,7 +463,7 @@ impl Endpoint {
             "page":n,"pages":deck.ranges.len(),"side":side,"reverse":deck.reverse,"area":area,
             "viewport":[b.width,b.height],"dpr":dpr,"first":point(range.first)?,"last":point(range.last)?,
             "count":range.count,"total":index.units.len(),"unplaced":deck.unplaced,"ordered":deck.ordered,
-            "semantics":crate::semantics::metadata(&deck.text.reading_entries(b.into(),true)),
+            "semantics":crate::semantics::metadata(&deck.text,&deck.text.reading_entries(b.into(),true)),
             "landing":landing,"selected":point(selected)?});
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
         let png = doc

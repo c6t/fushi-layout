@@ -2,6 +2,14 @@
 use super::{CascadedColor, ComputedStyle, DomTree, NodeId};
 use crate::{fragments::Rect, frame::Scene};
 
+impl DomTree {
+    /// 判定表单元素是否禁用，包括外层 fieldset 和首个 legend 的例外。
+    /// 该节点应属于当前文档，失效的节点不接受操作。
+    pub fn form_control_disabled(&self, id: NodeId) -> bool {
+        id >= self.nodes.len() || disabled(self, id)
+    }
+}
+
 pub(super) fn disabled(dom: &DomTree, id: NodeId) -> bool {
     if dom.attr(id, "disabled").is_some() {
         return true;

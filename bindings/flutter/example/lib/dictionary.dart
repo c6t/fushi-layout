@@ -225,7 +225,14 @@ class _DictionaryPageState extends State<DictionaryPage> {
             ));
   }
 
-  Future<void> _tap(FlVersion version, Offset point) async {
+  Future<void> _tap(FlVersion version, Offset point) =>
+      _activate(version, point: point);
+
+  Future<void> _pressButton(FlVersion version, String path) =>
+      _activate(version, button: path);
+
+  Future<void> _activate(FlVersion version,
+      {Offset? point, String? button}) async {
     final host = session, previous = page;
     if (busy || host == null || previous == null || previous.version != version)
       return;
@@ -233,7 +240,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
       busy = true;
     });
     try {
-      if (widget.practice) {
+      if (widget.practice && point != null) {
         final hit = await host.hit(version, point);
         if (!mounted) return;
         if (hit.field == 'text') {
@@ -245,7 +252,9 @@ class _DictionaryPageState extends State<DictionaryPage> {
           return;
         }
       }
-      final next = await host.activate(version, point);
+      final next = button == null
+          ? await host.activate(version, point!)
+          : await host.activateButton(version, button);
       if (!mounted) {
         next.page.image.dispose();
         return;
@@ -348,6 +357,8 @@ class _DictionaryPageState extends State<DictionaryPage> {
                 child: FlView(
                     raster: current,
                     onTap: d?.staticFallback == true ? null : _tap,
+                    onActivateButton:
+                        d?.staticFallback == true ? null : _pressButton,
                     onScrollAt: _wheel))
           else if (busy)
             const CircularProgressIndicator(),

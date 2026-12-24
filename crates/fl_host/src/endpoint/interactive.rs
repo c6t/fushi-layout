@@ -1,4 +1,5 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
+mod buttons;
 use super::{
     frames::{Page, ScriptBudget},
     Endpoint, Reply, Retained,

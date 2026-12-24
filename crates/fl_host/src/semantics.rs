@@ -1,4 +1,6 @@
 //! 从同一轮排版的可见字素生成阅读顺序。原始链接由宿主命中接口解析，不在语义层自动导航。
+mod buttons;
+pub(crate) mod names;
 use fl_engine::dom::{DomTree, NodeId};
 use fl_tree::{BoxNode, Rect};
 
@@ -25,6 +27,7 @@ pub(crate) struct FrameAccess(pub std::collections::BTreeMap<usize, FrameAccess>
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Context<'a> {
     pub annotation: bool,
+    names: Option<&'a names::Names<'a>>,
     hidden: bool,
     frames: Option<(&'a fl_engine::transform3d::HitMap, &'a FrameAccess)>,
     group: Option<(&'a str, Role)>,
@@ -35,6 +38,19 @@ impl<'a> Context<'a> {
         self.frames
             .map(|(_, access)| access.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn with_names<'b>(self, names: &'b names::Names<'b>) -> Context<'b>
+    where
+        'a: 'b,
+    {
+        Context {
+            names: Some(names),
+            annotation: self.annotation,
+            hidden: self.hidden,
+            frames: self.frames,
+            group: self.group,
+        }
     }
 
     pub(crate) fn for_frames(
@@ -81,6 +97,11 @@ impl<'a> Context<'a> {
                     .collect();
                 if !rects.is_empty() {
                     group.append(out, &entry.label[part[0].bytes.clone()], &rects);
+                    if let Some(target) = child.pieces.buttons.get(&entry.path) {
+                        std::sync::Arc::make_mut(&mut out.pieces.buttons)
+                            .entry(key.clone())
+                            .or_insert_with(|| target.nested(view.document.ordinal));
+                    }
                 }
             }
         }
@@ -99,6 +120,7 @@ impl<'a> Context<'a> {
         let hidden = self.hidden
             || annotation
             || node.tag == "rp"
+            || dom.attr(id, "inert").is_some()
             || dom
                 .attr(id, "aria-hidden")
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -107,6 +129,7 @@ impl<'a> Context<'a> {
             hidden,
             group: self.group,
             frames: self.frames,
+            names: self.names,
         };
         if hidden {
             return next;
@@ -116,6 +139,10 @@ impl<'a> Context<'a> {
                 self.append_frame(out, id, &node.path);
             }
             // iframe 的后备文本不属于已渲染的子文档。
+            next.hidden = true;
+            return next;
+        }
+        if self.append_button(dom, id, node, visible, out) {
             next.hidden = true;
             return next;
         }
@@ -217,6 +244,7 @@ struct Piece {
 
 #[derive(Default, Clone)]
 pub(crate) struct Pieces {
+    buttons: std::sync::Arc<std::collections::BTreeMap<String, buttons::Button>>,
     groups: std::sync::Arc<Vec<Vec<Piece>>>,
     shift: [f64; 2],
 }
@@ -311,12 +339,16 @@ impl crate::text::Model {
     }
 }
 
-pub(crate) fn metadata(entries: &[Entry]) -> Vec<serde_json::Value> {
+pub(crate) fn metadata(model: &crate::text::Model, entries: &[Entry]) -> Vec<serde_json::Value> {
     entries.iter().map(|e|{
         let (role,level)=match e.role{
             Role::Text=>("text",0),Role::Heading(n)=>("heading",n),
             Role::Link=>("link",0),Role::Image=>("image",0)
         };
-        serde_json::json!({"role":role,"level":level,"label":e.label,"path":e.path,"rect":e.bounds})
+        let mut value=serde_json::json!({"role":role,"level":level,"label":e.label,"path":e.path,"rect":e.bounds});
+        if let Some(enabled)=model.button_enabled(&e.path) {
+            value["control"]=serde_json::json!({"kind":"button","enabled":enabled});
+        }
+        value
     }).collect()
 }

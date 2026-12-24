@@ -303,7 +303,15 @@ impl Model {
             ..Self::default()
         };
         if let Some(id) = dom.document_element() {
-            model.walk(dom, id, root, context, styles, Selection::Text);
+            let names = crate::semantics::names::Names::new(dom, styles);
+            model.walk(
+                dom,
+                id,
+                root,
+                context.with_names(&names),
+                styles,
+                Selection::Text,
+            );
         }
         model.pieces.finish(&mut model.semantics);
         model.body.finish_paragraph();

@@ -787,14 +787,27 @@ final class FlSession {
 
   /// 只传真实用户点击在当前帧里的 CSS 坐标。
   Future<({FlRaster page, FlAction? action})> activate(
-      FlVersion version, ui.Offset point) async {
+          FlVersion version, ui.Offset point) =>
+      _activate(version, {
+        'op': 'activate',
+        'version': _version(version),
+        'x': point.dx,
+        'y': point.dy,
+      });
+
+  /// 用户通过无障碍操作或键盘激活当前帧提供的按钮。宿主重新验证版本、路径和权限。
+  Future<({FlRaster page, FlAction? action})> activateButton(
+          FlVersion version, String path) =>
+      _activate(version, {
+        'op': 'activate_button',
+        'version': _version(version),
+        'path': path,
+      });
+
+  Future<({FlRaster page, FlAction? action})> _activate(
+      FlVersion version, Map<String, dynamic> request) async {
     FlAction? action;
-    final page = await _render({
-      'op': 'activate',
-      'version': _version(version),
-      'x': point.dx,
-      'y': point.dy
-    }, validate: (page, data) {
+    final page = await _render(request, validate: (page, data) {
       if (page.version.document != version.document ||
           page.version.revision != version.revision + 1) {
         throw const FormatException('动作回复已过期');

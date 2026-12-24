@@ -450,7 +450,7 @@ impl Endpoint {
         let clip = Self::band_rect(&doc.snapshot, visible)?;
         let entries = doc.snapshot.text.reading_entries(clip, false);
         Ok(Reply {
-            metadata: json!({"document":version.document,"revision":version.revision,"chapter":chapter.key,"semantics":crate::semantics::metadata(&entries)}),
+            metadata: json!({"document":version.document,"revision":version.revision,"chapter":chapter.key,"semantics":crate::semantics::metadata(&doc.snapshot.text,&entries)}),
             png: vec![],
         })
     }

@@ -82,6 +82,16 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 静态会话按 DOM 阅读顺序生成文本、标题、链接和图片条目。标题保留级别，链接只交付路径。隐藏的子树不朗读，CSS visibility 允许后代重新显示。Rust 和 [Flutter 示例](../bindings/flutter/README.md) 分别验证条目顺序、分段与首句高亮。实际移动端读屏和跨窗口焦点待验证。
 
+### 按钮名称、状态和激活
+
+协议 1 的可朗读按钮沿用 `role: "text"`，增加可选的 `control: {"kind":"button","enabled":true}`。原有 Rust `Role` 和 `Entry` 不加变体或字段。Rust 可按语义路径查询 `Model::button_enabled`，Flutter 的 `FlReadingNode.buttonEnabled` 用 `null` 区别普通条目。禁用按钮可朗读，不派发操作。
+
+- 原生 `button`、按钮型 `input` 和 `role="button"` 用一个条目承载名称和按钮片段。按 [HTML-AAM §4.1.2–4.1.4](https://www.w3.org/TR/html-aam-1.0/) 和 [AccName §4.3.2](https://www.w3.org/TR/accname-1.2/) 依次处理引用、显式名称、关联标签、控件替代文字或内容、标题。引用按 ID 顺序去重，原生标签按 DOM 顺序关联。隐藏的引用根和标签可为控件命名。普通内容跳过隐藏子树、注音及脚本，生成文字沿用排版后的朗读片段。行内内容连续拼接，块边界增加空白。缺少有效名称时不猜测按钮的用途。
+- 启用状态考虑 [HTML 禁用规则](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled)、首个 `legend` 例外和 `aria-disabled`。静态章节只提供阅读信息。交互宿主可将 `FlView.onActivateButton` 交给 `FlSession.activateButton(version, path)`。Flutter 为可操作按钮提供读屏点击、Tab 焦点、回车和空格激活。
+- `activate_button` 仅接收当前帧的版本和已发布的按钮路径。宿主复核脚本节点身份及窗口权限，按目标派发点击。路径不作为脚本选择器，遮挡层不会收到代点。子框架不能把点击升级为顶层权限。旧版、隐藏、禁用、越权或替换后的目标被拒绝。正文索引、搜索、选区及书签保持原有偏移。
+
+[协议测试](../crates/fl_host/tests/accessible_buttons.rs)、[语义与键盘测试](../bindings/flutter/test/accessible_buttons_test.dart)和[进程交互测试](../bindings/flutter/example/tool/accessible_buttons_test.dart)覆盖名称来源、禁用切换、遮挡和嵌套窗口。系统读屏的播报和跨窗口焦点仍需用真机核验。
+
 ## 内容映射与待评审接口
 
 | 盘点 | 会话侧 | Dart 侧与回归 |
