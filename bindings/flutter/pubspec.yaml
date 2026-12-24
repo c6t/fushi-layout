@@ -4,6 +4,8 @@ publish_to: none
 environment:
   sdk: '>=3.5.0 <4.0.0'
 dependencies:
+  # 固定 Unicode 数据版本，供本机字体目录与检索框作规范等价比较。
+  unorm_dart: 0.3.4
   flutter:
     sdk: flutter
 dev_dependencies:

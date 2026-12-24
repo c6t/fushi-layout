@@ -51,9 +51,7 @@ fn fills(frame: &Frame) -> Vec<([u8; 4], usize)> {
                 depth += usize::from(clip.is_some());
             }
             Command::Pop => {
-                if clips.pop() == Some(true) {
-                    depth -= 1;
-                }
+                depth -= usize::from(clips.pop() == Some(true));
             }
             Command::Box {
                 widths: None,

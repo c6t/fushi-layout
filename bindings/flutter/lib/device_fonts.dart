@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
+import 'package:unorm_dart/unorm_dart.dart' as unicode;
 
 /// 应用选中的本机字体。文件路径只留在宿主，不能来自 HTML、CSS 或脚本。
 final class FlDeviceFont {
@@ -8,7 +9,9 @@ final class FlDeviceFont {
   final File file;
   final int index;
   String get name => file.uri.pathSegments.last;
-  String get label => '$name  #$index';
+  // APFS 可返回分解形式的浊音或重音。只规范化显示和检索键，不把它们用作路径。
+  String get label => '${unicode.nfc(name)}  #$index';
+  static String searchKey(String text) => unicode.nfc(text.toLowerCase());
 
   static const maxBytes = 48 << 20;
   static const maxTotal = 96 << 20;
@@ -103,8 +106,11 @@ final class FlDeviceFont {
         // 部分平台没有可读的补充目录。
       }
     }
+    final names = <String, String>{};
+    String key(FlDeviceFont face) =>
+        names.putIfAbsent(face.file.path, () => searchKey(face.name));
     result.sort((a, b) {
-      final name = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      final name = key(a).compareTo(key(b));
       if (name != 0) return name;
       final path = a.file.path.compareTo(b.file.path);
       return path == 0 ? a.index.compareTo(b.index) : path;
@@ -121,13 +127,12 @@ final class FlDeviceFont {
     final result = <FlDeviceFont>[if (selected != null) selected];
     final byName = <String, FlDeviceFont>{};
     for (final face in catalog) {
-      byName.putIfAbsent(
-          '${face.name.toLowerCase()}#${face.index}', () => face);
+      byName.putIfAbsent('${searchKey(face.name)}#${face.index}', () => face);
     }
     void choose(List<String> names) {
       if (result.length >= maxCount) return;
       for (final name in names) {
-        final candidate = byName[name];
+        final candidate = byName[searchKey(name)];
         if (candidate == null) continue;
         if (result.any((f) => f.file.path == candidate.file.path)) {
           if (result.any((f) =>

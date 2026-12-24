@@ -672,12 +672,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, String> {
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 return Err("不支持无损、分层或算术编码的 JPEG".into());
             }
-            0xEE => {
+            0xEE
                 // Adobe APP14：transform = 0 表示 RGB 直存，Chromium 按 RGB 输出，此处不支持。
-                if seg.starts_with(b"Adobe") && seg.get(11) == Some(&0) {
+                if seg.starts_with(b"Adobe") && seg.get(11) == Some(&0) => {
                     adobe_rgb = true;
                 }
-            }
             0xDA => {
                 if comps.is_empty() {
                     return Err("JPEG 扫描先于帧头".into());

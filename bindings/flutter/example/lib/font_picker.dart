@@ -6,6 +6,9 @@ Future<List<FlDeviceFont>?> chooseDeviceFont(
     BuildContext context, List<FlDeviceFont> current,
     {bool japaneseFirst = true}) {
   final catalog = FlDeviceFont.enumerate();
+  final keys = <FlDeviceFont, String>{};
+  String key(FlDeviceFont font) =>
+      keys.putIfAbsent(font, () => FlDeviceFont.searchKey(font.label));
   var query = '';
   return showDialog<List<FlDeviceFont>>(
       context: context,
@@ -20,8 +23,8 @@ Future<List<FlDeviceFont>?> chooseDeviceFont(
                                 decoration: const InputDecoration(
                                     labelText: '搜索字体文件或字面编号',
                                     prefixIcon: Icon(Icons.search)),
-                                onChanged: (value) => update(
-                                    () => query = value.trim().toLowerCase())),
+                                onChanged: (value) => update(() => query =
+                                    FlDeviceFont.searchKey(value.trim()))),
                             Expanded(
                                 child: FutureBuilder<List<FlDeviceFont>>(
                                     future: catalog,
@@ -34,9 +37,7 @@ Future<List<FlDeviceFont>?> chooseDeviceFont(
                                             child: CircularProgressIndicator());
                                       final all = snapshot.data!;
                                       final entries = all
-                                          .where((f) => f.label
-                                              .toLowerCase()
-                                              .contains(query))
+                                          .where((f) => key(f).contains(query))
                                           .toList();
                                       if (entries.isEmpty)
                                         return const Center(
