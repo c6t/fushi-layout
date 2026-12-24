@@ -272,17 +272,23 @@ node "$script" compare-manifests "$out"/rev-*.json
 
 ## Linux Chrome 逐项复核
 
-本节补充 #111 与 #238。原 [macOS 审查表](paragraph-review.csv) 与 191 项历史检查保留。[Linux 对照表](paragraph-review-linux.csv) 只记录本次参考上发生 L1 通过状态变化的 238 个组合。主线为 `3bf12748`，全段断行为 `653dc6a`，叠加 #262 行内分片修订为 `28c657e`。各阶段都对同一份 Chrome 参考比较。所有数字都是诊断结果。
+本节补充 #111 与 #238。原 [macOS 审查表](paragraph-review.csv) 与 191 项历史检查保留。[Linux 对照表](paragraph-review-linux.csv) 只记录本次参考上发生 L1 通过状态变化的 241 个组合。主线为 `3bf12748`，全段断行为 `653dc6a`，叠加 #262 行内分片修订为 `28c657e`。各阶段都对同一份 Chrome 参考比较。所有数字都是诊断结果。
 
 | 版本 | L1 几何 | L2 像素 | L3 自绘 | L1 新增差异 | L1 消除差异 | 新增中有盒变化 | 新增中变化盒数 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 主线 | 1403/1731 | 97/1731 | 97/99 | — | — | — | — |
-| 全段断行 | 1171/1731 | 97/1731 | 97/99 | 235 | 3 | 82 | 316 |
-| 叠加分片 | 1171/1731 | 97/1731 | 97/99 | 235 | 3 | 85 | 334 |
+| 主线 | 1406/1731 | 97/1731 | 97/99 | — | — | — | — |
+| 全段断行 | 1171/1731 | 97/1731 | 97/99 | 238 | 3 | 82 | 316 |
+| 叠加分片 | 1171/1731 | 97/1731 | 97/99 | 238 | 3 | 85 | 334 |
 
 - Linux x64 参考在 macOS ARM64 上以 Rosetta 运行 Ubuntu 24.04 容器，使用仓库锁定的 Chrome for Testing 158.0.8127.88、Node 24.14.0、30 份锁定字体与断字数据。各组合记录的指针能力均为 `none`。每组有 252 个语料、297 个回归用例和 28 个交互帧。三组共 1,731 份布局、1,731 张截图与 6 份输入记录。引擎在 macOS ARM64 运行 Exact。独立分支均未叠加 #237。
 - 三组同时提取时出现内存不足和 CDP 超时。改为至多两个组合并行，每组一个提取进程，重跑受影响的整个语料组或回归组。保留默认时限。只采用完整成功的组，按相对路径核对全部 3,468 份文件。完整 Chrome 对照仍因归档差异退出 1，三份报告均完整，无工具执行错误。此轮只覆盖本地对照，不能替代正式参考端的连续运行。
-- 全段断行新增 212 项美学选择与 23 项规范变化。其中 210 项也在原审查表，另 25 项逐个强制顺序断行均能还原主线整棵布局树。3 项消除来自英文两端对齐。叠加分片后 3 个组合同时涉及行内装饰，表中分别列出两个阶段的依据。这些组合的强制顺序断行也会为装饰留空间。
+- 全段断行新增 215 项美学选择与 23 项规范变化。其中 210 项也在原审查表，另 28 项逐个强制顺序断行均能还原主线整棵布局树。3 项消除来自英文两端对齐。叠加分片后 3 个组合同时涉及行内装饰，表中分别列出两个阶段的依据。这些组合的强制顺序断行也会为装饰留空间。
+
+#### 对照主线正式产物
+
+[主线 3bf12748 的 CI](https://github.com/hajisensai/fushi-layout/actions/runs/50621554686) 使用 Linux 版 Chrome 同目录下的断字词典。在 macOS 手工传入部分词典时会漏掉 `hyph-hy.hyb`，使主线亚美尼亚文自动断字三组提前失配，因而漏记分支的三项新增差异。换用仓库锁定的 Linux 包内全部 52 份词典后，三组原样 Exact 转储均与发布程序一致，切到顺序断行均还原主线，属于 §3.1 的断点选择。原先的 235 项新增和 3 项消除逐项不变。
+
+用同一份完整词典重跑主线的 3,561 个判定。与正式 `engine-conformance` 产物按层、用例和矩阵比对，1,731 项 L1 和 99 项 L3 的通过状态均相同。L2 有 1 项不同，`images-webp.html` 在 360px 条件下本机为 0 个失败像素，主线 CI 为 1,406 个。表内列出本机实测，正式主线 L2 为 96/1,731。两处记录均保留，没有更改像素容差。
 
 ### 片段宽度的独立核对
 
@@ -291,6 +297,8 @@ node "$script" compare-manifests "$out"/rev-*.json
 核验时用直接文字和子行内盒的片段推算外层内容宽度，另按 [CSSOM View §6](https://www.w3.org/TR/cssom-view-1/#dom-element-getboundingclientrect) 检查外包矩形和空片段。对原 macOS 390 项重算，叠加分片修订后有 113 项盒变化，原 191 项内有 68 项。漏算、多算、移动或篡改片段的反例必须报错。
 
 ### 重现
+
+`HYPHEN_DATA` 指向 [.github/actions/chrome-for-testing/action.yml](../.github/actions/chrome-for-testing/action.yml) 锁定的 Linux x64 包内 `chrome-linux64/hyphen-data`。用 `node tools/verify_paragraph_linux.mjs --check-hyphen-data "$HYPHEN_DATA"` 复核文件名与内容。按文件名排序，每项用小写 SHA-256、两个空格、文件名和换行拼接，再计算总摘要。换版时应重新锁定参考、转储及诊断记录。
 
 在三份源码上分别执行 `node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --reference "$LINUX_REFERENCE" --glyph-metrics exact --hyphen-data "$HYPHEN_DATA" --output-dir "$OUTPUT"`。三个输出目录分开。Linux 参考使用仓库提取脚本的核心矩阵、`--record-pointers` 与 `--concurrency 1`，回归用例以 `crates/fl_engine/tests/corpus` 为 `--case-root`。
 
@@ -305,11 +313,11 @@ node tools/verify_paragraph_linux.mjs "$BASE" "$PARAGRAPH" "$FRAGMENTS" \
 
 | 子目录 | 只在实验副本调整的条件 | 新增项中整树相等数，断行 / 叠加分片 |
 |---|---|---:|
-| `original` | 原样 Exact，分别对照本阶段发布程序 | 235 / 235 |
-| `stable` | 在 `text_wrap.rs` 选取换行策略时统一用 `TextWrapStyle::Stable`，对照主线 | 208 / 205 |
-| `stableplus` | 在上一项基础上关闭 `style.rs` 按语种默认开启的 `allow_end`，对照主线 | 230 / 227 |
+| `original` | 原样 Exact，分别对照本阶段发布程序 | 238 / 238 |
+| `stable` | 在 `text_wrap.rs` 选取换行策略时统一用 `TextWrapStyle::Stable`，对照主线 | 211 / 208 |
+| `stableplus` | 在上一项基础上关闭 `style.rs` 按语种默认开启的 `allow_end`，对照主线 | 233 / 230 |
 | `nohang` | 仅关闭语种默认悬挂，仍遵守显式声明，对照主线 | 10 / 10 |
-| `freetype` | 原样选择归档 FreeType 度量，对照参考 | 183 / 180 |
+| `freetype` | 原样选择归档 FreeType 度量，对照参考 | 185 / 182 |
 | `directwrite` | 原样选择归档 DirectWrite 度量，对照参考 | 51 / 51 |
 
 表格的 0 和 1 由解析后的 `root` 严格深比较产生，包括数值的正零与负零。原样转储若与发布程序不同，立即报错。控制实验不改变发布默认值、验收基线或坐标容差。
@@ -320,11 +328,11 @@ node tools/verify_paragraph_linux.mjs "$BASE" "$PARAGRAPH" "$FRAGMENTS" \
 
 | 低于仓库登记数的格子 | 主线 Exact | 断行 Exact | 叠加分片 Exact | 主线、断行 FreeType | 主线、断行 DirectWrite |
 |---|---:|---:|---:|---:|---:|
-| 文字 123 项 | 81 | 109 | 109 | 29 | 65 |
+| 文字 123 项 | 80 | 109 | 109 | 28 | 64 |
 | 词典 47 项 | 39 | 41 | 41 | 12 | 39 |
 | 其中 #111 列出的 29 项 | 27 | 29 | 29 | 12 | 22 |
 
-表内共用同一 Linux 参考。FreeType 和 DirectWrite 列表示主动指定的引擎归档度量后端。没有将 DirectWrite 一列当作 Windows Chrome 的实测参考。FreeType 仍有 29 个文字格子低于登记数，其中 12 个与 #111 重合，原表的其余 17 个已达到登记数。主线与断行分支在 FreeType 下同为 1,615/1,731，在 DirectWrite 下同为 1,493/1,731。两种后端分别逐项一致。在共同的语料上，按当前规范使用的 Exact 和旧版浏览器度量对照分列，两套结果均不回写 `ratchet.json`。
+表内共用同一 Linux 参考。FreeType 和 DirectWrite 列表示主动指定的引擎归档度量后端。没有将 DirectWrite 一列当作 Windows Chrome 的实测参考。FreeType 有 28 个文字格子低于登记数，其中 12 个与 #111 重合，原表的其余 17 个已达到登记数。主线与断行分支在 FreeType 下同为 1,618/1,731，在 DirectWrite 下同为 1,496/1,731。两种后端分别逐项一致。在共同的语料上，按当前规范使用的 Exact 和旧版浏览器度量对照分列，两套结果均不回写 `ratchet.json`。
 
 主线和断行副本都对同一参考执行前述命令，分别将 `--glyph-metrics exact` 换成 `--geometry-only --glyph-metrics freetype` 与 `--geometry-only --glyph-metrics directwrite`。每轮给出独立目录。核验时保留全部失败记录，同时检查每个格子的分母和通过数、两次几何对照的键集合及通过状态。
 

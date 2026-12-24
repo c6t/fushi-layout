@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
-import {linuxScope, parseTable} from './verify_paragraph_linux.mjs';
+import {checkHyphens, hyphenDigest, linuxScope, parseTable} from './verify_paragraph_linux.mjs';
 
 const csv = readFileSync(new URL('../docs/paragraph-review-linux.csv',import.meta.url),'utf8');
 
 test('Linux 归因覆盖新增与消除两个方向，逐列保留断行和叠加分片两组数据', () => {
   const rows = [...parseTable(csv).values()];
   const lost = rows.filter(r => r[2] === '新增');
-  assert.equal(rows.length,238);
-  assert.equal(lost.length,235);
-  assert.equal(lost.filter(r => r[4] === '美学选择').length,212);
+  assert.equal(rows.length,241);
+  assert.equal(lost.length,238);
+  assert.equal(lost.filter(r => r[4] === '美学选择').length,215);
   assert.equal(lost.filter(r => r[4] === '排版规范').length,23);
+  const controls = lost[0].slice(9).map((_,i) => lost.reduce((n,r) => n + Number(r[i+9]),0));
+  assert.deepEqual(controls,[211,233,10,185,51,208,230,10,182,51]);
   for (const [column,changed,total] of [[7,82,316],[8,85,334]]) {
     assert.equal(lost.filter(r => Number(r[column]) > 0).length,changed);
     assert.equal(lost.reduce((n,r) => n + Number(r[column]),0),total);
@@ -52,4 +56,22 @@ test('环境和各组总数独立于两个报告之间的键比较', () => {
   invalid(results.map(row => row.level==='L2'?{...row,id:row.id+'a'}:row));
   pointers[variants[0]] = 'fine_hover';
   invalid(results);
+});
+
+test('Linux 断字输入核对数量、名称和内容，忽略无关元数据', t => {
+  const dir = mkdtempSync(join(tmpdir(),'fl-linux-hyphens-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  assert.throws(() => checkHyphens(dir),/数量/);
+  for (let i=0; i<52; ++i) writeFileSync(join(dir,i+'.hyb'),String(i));
+  assert.throws(() => checkHyphens(dir),/文件名或内容/);
+  const before = hyphenDigest(dir);
+  writeFileSync(join(dir,'manifest.json'),'{}');
+  assert.deepEqual(hyphenDigest(dir),before);
+  const first = join(dir,'0.hyb');
+  const other = join(dir,'other.hyb');
+  renameSync(first,other);
+  assert.notEqual(hyphenDigest(dir).digest,before.digest);
+  renameSync(other,first);
+  writeFileSync(first,'1');
+  assert.notEqual(hyphenDigest(dir).digest,before.digest);
 });

@@ -15,6 +15,9 @@ dict/mdx/styled-entry.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,�
 features/arabic/joining-line-start-context.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,0,1,1,0,1,0
 features/arabic/joining-line-start-context.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
 features/arabic/joining-line-start-context.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
+features/armenian/hyphens.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,0,0,1,1,0,1,0,1,1,0,1,0
+features/armenian/hyphens.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,0,0,1,1,0,1,0,1,1,0,1,0
+features/armenian/hyphens.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,0,0,1,1,0,0,0,1,1,0,0,0
 features/bengali/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1
 features/bengali/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
 features/bengali/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1

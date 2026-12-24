@@ -1,7 +1,8 @@
 // 使用同一份 Linux CFT 参考，逐项核验主线、全段断行和叠加行内分片修订后的转储。
 // 可选的三份目录用于复算控制实验。工具只读，不改参考、报告或排版策略。
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {readdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
@@ -15,6 +16,27 @@ const variants = new Set([
 const groups = {smoke:36, features:146, dict:70, interaction:28, regression:297};
 const read = path => JSON.parse(readFileSync(path,'utf8'));
 const table = new URL('../docs/paragraph-review-linux.csv',import.meta.url);
+
+// 对应 Chrome for Testing 158.0.8127.88 的 Linux x64 制品。
+// 只计使用的 .hyb。文件名和内容都进入摘要，以免缺词典时静默切换断字策略。
+const pinnedHyphens = '4eaf1acc68be5e658e1dc43c81fe0120feb15d5274656b9a788f0486c9d4ae71';
+
+export function hyphenDigest(dir) {
+  const files = readdirSync(dir).filter(name => name.endsWith('.hyb')).sort();
+  const hash = createHash('sha256');
+  for (const name of files) {
+    const digest = createHash('sha256').update(readFileSync(join(dir,name))).digest('hex');
+    hash.update(digest + '  ' + name + '\n');
+  }
+  return {count:files.length, digest:hash.digest('hex')};
+}
+
+export function checkHyphens(dir) {
+  const result = hyphenDigest(dir);
+  assert.equal(result.count,52,'Linux 参考断字词典数量不同');
+  assert.equal(result.digest,pinnedHyphens,'Linux 参考断字词典文件名或内容不同');
+  return result;
+}
 
 function checkPixelResult(row) {
   assert.ok(Number.isSafeInteger(row.failedPixels) && row.failedPixels >= 0,row.id);
@@ -152,5 +174,10 @@ export function verifyMatrix([base,...revisions], controls) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
-  console.table(verifyMatrix(args.slice(0,3),args.slice(3)));
+  if (args[0] === '--check-hyphen-data') {
+    assert.equal(args.length,2,'请给出 Linux Chrome 包内的 hyphen-data 目录');
+    console.log(checkHyphens(args[1]));
+  } else {
+    console.table(verifyMatrix(args.slice(0,3),args.slice(3)));
+  }
 }
