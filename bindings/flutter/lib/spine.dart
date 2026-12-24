@@ -207,6 +207,7 @@ final class FlSpineReader {
           load,
       required FlSettings settings,
       bool paired = false,
+      this.leadingBlank = false,
       this.reverse})
       : _source = (connect: connect, load: load),
         _initial = settings,
@@ -217,6 +218,7 @@ final class FlSpineReader {
   Future<FlChapterSource> Function(FlSpineItem, FlSettings) get load =>
       _source.load;
   final bool? reverse;
+  final bool leadingBlank;
   final FlSettings _initial;
   bool _paired;
   FlSpineScreen? _current;
@@ -283,6 +285,7 @@ final class FlSpineReader {
       if (_closed) throw StateError('阅读会话已关闭');
       final spread = await FlSpread.open(session, version, page,
           paired: paired,
+          leadingBlank: leadingBlank,
           prefetchForward: share ? page >= old.spread.first.index : !end,
           reverse: reverse ?? (settings.mode == 'vertical-rl' ? true : null));
       return FlSpineScreen._(section, session, spread, settings,
@@ -344,6 +347,7 @@ final class FlSpineReader {
   Future<void> show(
           {int? section,
           int page = 0,
+          bool end = false,
           FlSettings? settings,
           bool? paired,
           FlChapterAnchor? anchor}) =>
@@ -352,6 +356,7 @@ final class FlSpineReader {
               ? section ?? _current?.section ?? spine.adjacent(-1, true)!
               : spine.section(anchor.chapter),
           page: page,
+          end: end,
           settings: settings,
           paired: paired,
           anchor: anchor);

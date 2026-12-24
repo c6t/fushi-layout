@@ -105,6 +105,7 @@ final class FlFlowReader {
       required this.connect,
       required this.load,
       required this.settings,
+      this.canJoin,
       this.hysteresis = 24}) {
     if (!hysteresis.isFinite ||
         hysteresis < 0 ||
@@ -116,6 +117,9 @@ final class FlFlowReader {
   final Future<FlChapterSource> Function(FlSpineItem item, FlSettings settings)
       load;
   final FlSettings settings;
+
+  /// 相邻章节能否共享连续滚动视口。分页、独立滚动或块轴改变时应在边界停下。
+  final bool Function(int from, int to)? canJoin;
   final double hysteresis;
   bool get vertical => settings.mode != 'horizontal-tb';
   bool get reverse => settings.mode == 'vertical-rl';
@@ -136,6 +140,12 @@ final class FlFlowReader {
   // 直接打开非线性条目时把本次引用暂时加入阅读序列，直到下一次显式跳转。
   int? _included;
   int? _neighbor(int section, bool forward) {
+    final target = _orderedNeighbor(section, forward);
+    if (target == null || canJoin?.call(section, target) == false) return null;
+    return target;
+  }
+
+  int? _orderedNeighbor(int section, bool forward) {
     final linear = spine.adjacent(section, forward);
     final n = _included;
     if (n != null &&
@@ -350,7 +360,8 @@ final class FlFlowReader {
     }
   }
 
-  Future<FlFlowViewport> open({int? section, FlFlowBookmark? bookmark}) =>
+  Future<FlFlowViewport> open(
+          {int? section, FlFlowBookmark? bookmark, bool end = false}) =>
       _serial(() async {
         final n = bookmark == null
             ? section ?? spine.adjacent(-1, true)!
@@ -358,8 +369,12 @@ final class FlFlowReader {
         final previous = _included;
         _included = spine.items[n].linear ? null : n;
         try {
-          final offset =
-              bookmark == null ? 0.0 : await _bookmarkOffset(n, bookmark);
+          var offset = 0.0;
+          if (bookmark != null) {
+            offset = await _bookmarkOffset(n, bookmark);
+          } else if (end) {
+            offset = math.max(0.0, (await _ensure(n)).length - extent);
+          }
           return await _place(n, offset, explicit: n);
         } catch (_) {
           _included = previous;
@@ -464,6 +479,7 @@ final class FlFlowReader {
       connect: connect,
       load: load,
       settings: settings,
+      canJoin: canJoin,
       hysteresis: hysteresis)
     .._included = included;
 
@@ -655,6 +671,7 @@ class FlFlowView extends StatelessWidget {
       required this.reader,
       required this.viewport,
       required this.onScroll,
+      this.lockAxis = false,
       this.onTap,
       this.hit,
       this.selection,
@@ -663,6 +680,9 @@ class FlFlowView extends StatelessWidget {
   final FlFlowReader reader;
   final FlFlowViewport viewport;
   final ValueChanged<double> onScroll;
+
+  /// 锁定到章节块轴，让外层可在另一轴接收换章手势。
+  final bool lockAxis;
   final ValueChanged<Offset>? onTap;
   final FlFlowHit? hit;
   final FlFlowSelection? selection;
@@ -692,7 +712,15 @@ class FlFlowView extends StatelessWidget {
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   excludeFromSemantics: true,
-                  onPanUpdate: (d) => onScroll(-reader._position(d.delta)),
+                  onPanUpdate: lockAxis
+                      ? null
+                      : (d) => onScroll(-reader._position(d.delta)),
+                  onHorizontalDragUpdate: lockAxis && reader.vertical
+                      ? (d) => onScroll(-reader._position(d.delta))
+                      : null,
+                  onVerticalDragUpdate: lockAxis && !reader.vertical
+                      ? (d) => onScroll(-d.delta.dy)
+                      : null,
                   onTapUp:
                       onTap == null ? null : (d) => onTap!(d.localPosition),
                   onLongPressStart: onSelect == null

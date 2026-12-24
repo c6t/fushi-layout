@@ -147,7 +147,9 @@
       "upstream": "tests/lay-reflow-align-x-center",
       "group": "pagination",
       "topic": "重排内容的 rendition:align-x-center 逐页居中",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "d040fe2f8d16a423899e4dfcd6aeaf003b2564103c1bc7192f7da4df53f39778",
         "EPUB/content_002.xhtml": "fb31f143a9df67a17a85a3a1d17c1700dfad163ed1157a0113438ec49265c384",
@@ -163,7 +165,9 @@
       "upstream": "tests/lay-pkg-flow-paginated",
       "group": "pagination",
       "topic": "rendition:flow paginated：溢出内容动态分页",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "1abdeb8bfd08c6d663bbabb397a908e14f20ccfc3fe97674b0d2aae5d9a57c25",
         "EPUB/content_002.xhtml": "802815e3c1ef5fd98e993d6ce9b934c542173a463c875a58a31072e119032b8b",
@@ -180,7 +184,9 @@
       "upstream": "tests/lay-pkg-flow-scrolled-continuous",
       "group": "pagination",
       "topic": "rendition:flow scrolled-continuous：整书连续滚动、不分页",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "b0474db5b8b61e434c497efc012ee3fc013489eb3657cc4503e368545fffa816",
         "EPUB/content_002.xhtml": "18913ed03c3d9735e7c2faea1506b626b6705083accdaa22b5ffd86f77b1f963",
@@ -197,7 +203,9 @@
       "upstream": "tests/lay-pkg-flow-scrolled-doc",
       "group": "pagination",
       "topic": "rendition:flow scrolled-doc：每章纵向滚动、章间横向切换",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "d4e77981bc2c2b706b76830c113bec2073c818d74176df4ccdcf09e4bc140793",
         "EPUB/content_002.xhtml": "f4abed72091c068adf22b8a144305c9daa4d7e06f363d74e32303953eccdd5ad",
@@ -214,7 +222,9 @@
       "upstream": "tests/lay-rendition-flow-pre-pag",
       "group": "pagination",
       "topic": "固定版式条目忽略 rendition:flow",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "f5a93244fbbb19fee577f4dcf425c5b26b2a445a2b77439a7895aa46cd728720",
         "EPUB/content_002.xhtml": "61265e3951b7519e19e0604c07d43bdc3d338631c4605578ebf3212e13f0e258",
@@ -233,7 +243,8 @@
       "group": "pagination",
       "topic": "rendition:layout 缺省为 reflowable",
       "checks": [
-        "spine"
+        "spine",
+        "pagination"
       ],
       "files": {
         "EPUB/content_001.xhtml": "c0195c8c9ba7a3318156c70262411c4bfb48752e0847a049c49755240eb4eef2",

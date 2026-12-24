@@ -234,7 +234,26 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 }
 ```
 
-每个检查项都是布尔值，缺项视为未测，不算通过。`conformance/hosts/reader/w3c.py --check-host` 输出这种格式。`rendition:flow` 与固定版式的检查项名在接入对应宿主时再登记进本文。
+每个检查项都是布尔值，缺项视为未测，不算通过。`conformance/hosts/reader/w3c.py --check-host` 输出这种格式。
+
+[阅读视口测试](../conformance/corpus/epub/README.md)以相同格式输出以下检查名。缺少一本或任何一项都会使测试失败。
+
+| 样本 | 布尔检查项 | 断言 |
+|---|---|---|
+| `lay-pkg-flow-paginated` | `paginated`、`return` | 内容溢出时有多张原生页，回翻落在前章末页，学习单位无漏放或逆序 |
+| `lay-pkg-flow-scrolled-doc` | `scrolledDoc`、`boundary` | 每章可独立滚动，滑到末端保持原章，显式翻动跨章 |
+| `lay-pkg-flow-scrolled-continuous` | `continuous`、`reverseScroll` | 三处跨章接缝都出现同屏切片，顺读及回读均遍历四章 |
+| `lay-rendition-flow-pre-pag` | `prePaginated`、`ignoreFlow`、`fixedViewport` | 两个中间条目不参与全局连续流，各有 900 × 600 内容视口 |
+| `lay-reflow-align-x-center` | `center`、`pageSize` | 逐页水平居中，页面尺寸不随居中改变 |
+| `lay-pp-layout-default` | `reflowable`、`resize` | 无声明时可重排，较小的视口产生更多页 |
+
+### 逐章呈现
+
+Flutter 应用从 `package:fushi_layout/rendition.dart` 导入接口。对每个书脊位置调用 `FlRendition.resolve`。传入展开为标准 `rendition:` 前缀的全局元数据和当前 `itemref` 的 `properties`、XHTML 的 `viewport` 内容及根元素生效的 `writingMode`。相同资源的不同引用可以具有不同属性。没有指定行进方向时用宿主设置。读取、净化与资源回调使用现有的 `FlSpineSource` 契约。
+
+`FlRenditionReader` 以每页的 `settings` 和实际视口 `screen` 建立阅读顺序。宿主调用 `open`、`scrollBy`、`turn` 后用返回的屏重建 `FlRenditionView`，读取结束时调用 `close`。滚动采用根元素的块轴。分章模式滚动到边缘后需要换章手势，连续模式在相邻章节使用同一块轴和方向时拼接。固定页按显式视口渲染，越界裁剪，首个宽高声明优先。无有效尺寸会报告格式错误。对开时按书脊前进方向放置左右页，空白槽不计页数。固定页之间没有中缝。方向调整只作用于组件，不更改操作系统设置。
+
+[EPUB Reading Systems 3.3 §8](https://www.w3.org/TR/epub-rs-33/) 是上述呈现行为的依据。该文档的 CSS 分页规则仍由原生分页器处理。
 
 ## 实现清单
 
