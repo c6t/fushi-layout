@@ -212,7 +212,7 @@ function installWebApis(api) {
   function invalidateLayout() {
     layoutDirty = true;
   }
-  function currentEpoch() {
+  function currentEpoch() { /* HOST_ANCHOR_EPOCH */
     if (layoutDirty) {
       layoutEpoch++;
       layoutDirty = false;
@@ -4595,6 +4595,7 @@ function installWebApis(api) {
 
   return {
     __proto__: null,
+    /* HOST_ANCHOR_HOOK */
     /* HOST_VIEWPORT_HOOK */
     preActivation,
     postActivation,

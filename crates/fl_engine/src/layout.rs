@@ -31,6 +31,7 @@ use aspect_ratio::InlineSpace;
 mod cjk_spacing_layout;
 #[path = "column_layout.rs"]
 mod column_layout;
+pub(crate) use column_layout::principal_writing_mode;
 #[path = "inline_clone.rs"]
 mod inline_clone;
 #[path = "page_margin_layout.rs"]

@@ -34,6 +34,7 @@ pub(super) fn extend_bridge<'js>(
     bridge: &Object<'js>,
 ) -> JsResult<()> {
     let functions: &[(&str, WebFn)] = &[
+        ("anchorEvents", native_anchor_events),
         ("layoutGeometryJson", native_layout_geometry_json),
         ("elementsAtJson", native_elements_at_json),
         ("inlineStyleDisabled", native_inline_style_disabled),
@@ -58,6 +59,12 @@ pub(super) fn extend_bridge<'js>(
     for &(name, f) in functions {
         if name == "serializeMedia" && !shared.state.borrow().config.media_environment() {
             continue;
+        }
+        if name == "anchorEvents" {
+            let inner = shared.state.borrow();
+            if !inner.config.live_viewport && inner.config.layout_provider.is_none() {
+                continue;
+            }
         }
         if name == "pixelRatio" && !shared.state.borrow().config.live_viewport {
             continue;
@@ -182,11 +189,13 @@ fn with_layout<R>(
         guard.task.get(),
         max,
         provider.as_ref(),
-        &inner.dom,
+        &mut inner.dom,
     );
+    if outcome != Refresh::Reused {
+        guard.expired();
+    }
     match outcome {
         Refresh::Laid => {
-            guard.expired();
             if !had_error {
                 if let Some(err) = cache.last_error.clone() {
                     inner.push_error(format!("同步布局失败，几何退回近似值：{err}"));
@@ -300,6 +309,48 @@ fn native_inline_style_disabled<'js>(
         Some(disabled) => Value::new_bool(ctx.clone(), disabled),
         None => Value::new_null(ctx.clone()),
     })
+}
+
+/// 私有桥无参标记内容变化，单参数更新焦点，双参数在当前抑制窗口结尾取出实际发生的滚动。
+fn native_anchor_events<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    if args.is_empty() {
+        cache.borrow_mut().content_changed = true;
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    if let [focus] = args {
+        cache.borrow_mut().focus = if focus.is_null() {
+            None
+        } else {
+            Some(arg_node(ctx, args, 0)?)
+        };
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    let epoch = arg_epoch(ctx, args, 0)?;
+    let animations = arg_animations(args, 1);
+    let handles = with_inner(ctx, sh, |inner| {
+        if !inner.dom.scroll_offsets.is_empty() && cache.borrow().needs_anchor(&animations) {
+            with_layout(inner, &sh.guard, cache, (epoch, &animations), |_, _| ());
+        }
+        let dom = &inner.dom;
+        cache
+            .borrow_mut()
+            .anchored
+            .drain(..)
+            .filter_map(|handle| {
+                let id = dom.resolve(handle).ok()?;
+                if id == dom.document {
+                    return Some(None);
+                }
+                dom.is_connected(id).then_some(Some(handle))
+            })
+            .collect::<Vec<_>>()
+    })?;
+    json_value(ctx, &handles, "[]")
 }
 
 /// CSSOM View §5。同步布局、命中与脚本视口滚动共用同一代，不进入子文档。
@@ -566,7 +617,7 @@ fn native_template_content<'js>(
 fn native_set_scroll_offset<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
-    _cache: &RefCell<LayoutCache>,
+    cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
@@ -581,9 +632,13 @@ fn native_set_scroll_offset<'js>(
     let y = arg_num(ctx, args, 2)?;
     let ok = with_node(ctx, sh, h, |inner, id| {
         if args.len() == 4 {
-            return inner.dom.step_scroll(id, [x, y]);
+            if !inner.dom.step_scroll(id, [x, y]) {
+                return false;
+            }
+        } else {
+            inner.dom.set_scroll_offset(id, [x, y]);
         }
-        inner.dom.set_scroll_offset(id, [x, y]);
+        cache.borrow_mut().remember(&inner.dom);
         true
     })?;
     Ok(Value::new_bool(ctx.clone(), ok))
@@ -624,12 +679,15 @@ fn native_viewport_scroll_json<'js>(
 fn native_set_viewport_scroll<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
-    _cache: &RefCell<LayoutCache>,
+    cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let x = arg_num(ctx, args, 0)?;
     let y = arg_num(ctx, args, 1)?;
-    with_inner(ctx, sh, |inner| inner.dom.set_viewport_scroll([x, y]))?;
+    with_inner(ctx, sh, |inner| {
+        inner.dom.set_viewport_scroll([x, y]);
+        cache.borrow_mut().remember(&inner.dom);
+    })?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 

@@ -122,6 +122,37 @@ pub(crate) fn propagates(s: &ComputedStyle) -> bool {
     !s.overflow_x.clips() && !s.overflow_y.clips()
 }
 
+/// 书签与脚本必须使用同一套书写方向和物理滚动原点。
+#[derive(Default)]
+pub(crate) struct ViewportAxes {
+    vertical: bool,
+    reverse: [bool; 2],
+}
+
+impl ViewportAxes {
+    pub(crate) fn new(
+        dom: &DomTree,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        mode: crate::style::WritingMode,
+    ) -> Self {
+        let root = dom.document_element();
+        let direction = root
+            .and_then(|id| body(dom, id))
+            .and_then(|id| styles.get(&id))
+            .or_else(|| root.and_then(|id| styles.get(&id)))
+            .map_or(crate::style::Direction::Ltr, |s| s.direction);
+        let origin = scroll_origin(mode, direction);
+        Self {
+            vertical: mode.is_vertical(),
+            reverse: [origin.x_end, origin.y_end],
+        }
+    }
+    pub(crate) fn apply(&self, port: &mut Port) {
+        port.vertical = self.vertical;
+        port.reverse = self.reverse;
+    }
+}
+
 /// 视口按传播后的主书写模式与正文方向计算。根元素的滚动内边距用于视口。
 pub fn collect(
     dom: &DomTree,
@@ -137,10 +168,7 @@ pub fn collect(
     };
     let body = body(dom, root);
     let propagate = propagates(style);
-    let direction = body.and_then(|b| styles.get(&b)).unwrap_or(style).direction;
     let geo = &layout.script_geometry;
-    let mode = geo.principal_writing_mode;
-    let origin = scroll_origin(mode, direction);
     let size = &layout.layout_dump.meta.viewport;
     let mut context = Context::default();
     let mut planes = Planes::default();
@@ -154,8 +182,7 @@ pub fn collect(
                 geo.viewport_scroll,
                 geo.viewport_scroll_range,
             );
-            context.viewport.vertical = mode.is_vertical();
-            context.viewport.reverse = [origin.x_end, origin.y_end];
+            ViewportAxes::new(dom, styles, geo.principal_writing_mode).apply(&mut context.viewport);
             if rule.attachment == Attachment::Flow && rule.insets.is_none() {
                 continue;
             }

@@ -279,6 +279,29 @@ fn parent(path: &str) -> Option<&str> {
 }
 
 impl Context {
+    /// 取得目标在指定滚动口局部坐标中的矩形。选择时裁掉中间各层不可见的部分，
+    /// 计算位移时保留完整边缘。跨越滚动口的定位元素没有随该口移动的坐标。
+    pub(crate) fn anchor_rect(
+        &self,
+        path: &str,
+        scroller: &str,
+        mut rect: LayoutRect,
+        clip: bool,
+    ) -> Option<LayoutRect> {
+        for (key, layer) in self.ports(path, self.viewport.offset, false) {
+            if key == scroller {
+                return match layer.plane {
+                    Some(plane) => plane.to_local(rect),
+                    None => Some(rect),
+                };
+            }
+            if clip && !layer.intersect(&mut rect) {
+                return None;
+            }
+        }
+        None
+    }
+
     fn ports<'a>(
         &'a self,
         path: &'a str,

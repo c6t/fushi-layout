@@ -56,6 +56,7 @@ pub(crate) fn canonical(key: &str) -> Option<&'static str> {
     match key {
         "appearance" | "-webkit-appearance" => Some("appearance"),
         "text-size-adjust" | "-webkit-text-size-adjust" => Some("text-size-adjust"),
+        "overflow-anchor" => Some("overflow-anchor"),
         "scrollbar-color" => Some("scrollbar-color"),
         "scrollbar-width" => Some("scrollbar-width"),
         "scrollbar-gutter" => Some("scrollbar-gutter"),
@@ -71,6 +72,7 @@ pub(super) fn supports(key: &str, value: &str) -> Option<bool> {
     Some(match canonical(key)? {
         "appearance" => appearance(value).is_some(),
         "text-size-adjust" => SizeAdjustment::parse(value).is_some(),
+        "overflow-anchor" => matches!(value, "auto" | "none"),
         prop => super::scrollbar_style::supports(prop, value),
     })
 }

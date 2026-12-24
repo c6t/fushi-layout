@@ -1,5 +1,6 @@
 // CSSOM View §4、§6、§13。完整几何会话使用同一套调用和事件队列。
 // 按 (目标, 类型) 分别去重。取走本帧快照后产生的事件归到下一帧。
+let scrollWritten = false;
 let pendingScrollTargets = list();
 let scrollFrameTimer = 0;
 const shimSetTimeout = global.setTimeout;
@@ -23,7 +24,21 @@ function queueScrollEvent(target, type, done) {
     }, 16]);
   }
 }
+// CSS Scroll Anchoring 1 §2.2。在微任务之后及帧队列取快照前完成本轮补偿。
+// 使用私有入口，避免用户覆写 activeElement、事件方法或原型后改变宿主的目标。
+function syncAnchors() {
+  const epoch = currentEpoch();
+  const handles = jsonParse(native.anchorEvents(epoch, animationState(epoch)));
+  let index = 0;
+  while (index < handles.length) {
+    const handle = handles[index++];
+    const target = handle === null ? documentNode : wrapNode(handle);
+    queueScrollEvent(target, 'scroll');
+    queueScrollEvent(target, 'scrollend');
+  }
+}
 function runScrollSteps() {
+  syncAnchors();
   if (scrollFrameTimer !== 0) {
     reflectApply(shimClearTimeout, global, [scrollFrameTimer]);
     scrollFrameTimer = 0;
@@ -52,7 +67,7 @@ function writeScroll(target, handle, left, top, animated) {
   else if (animated) {
     if (!native.setScrollOffset(handle, left, top, true)) return false;
   } else native.setScrollOffset(handle, left, top);
-  invalidateLayout();
+  scrollWritten = true;
   queueScrollEvent(target, 'scroll');
   return true;
 }

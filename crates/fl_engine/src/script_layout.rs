@@ -49,9 +49,18 @@ use script_scroll::Feedback;
 struct ScriptHits {
     map: crate::transform3d::HitMap,
     paths: HashMap<NodeId, String>,
+    anchors: HashMap<String, String>,
 }
 
 impl PaintHitTest for ScriptHits {
+    fn anchor_coordinate(&self, value: f64) -> f64 {
+        crate::text::snap_layout_unit(value)
+    }
+
+    fn anchor_properties(&self, path: &str) -> Option<&str> {
+        self.anchors.get(path).map(String::as_str)
+    }
+
     fn paths_at(&self, point: [f64; 2], first_only: bool) -> Vec<&str> {
         let mut targets = Vec::new();
         for (region, _) in self.map.regions_at(point) {
@@ -167,7 +176,7 @@ impl EngineLayout {
         frames: Option<&mut HashMap<String, [f64; 2]>>,
     ) -> Result<ViewLayout, String> {
         let mut rules = BTreeMap::new();
-        let mut paths = HashMap::new();
+        let mut paths = script_scroll::Paths::default();
         let hit_map = std::cell::Cell::default();
         let snapshot = self.snapshot_with(
             html,
@@ -178,11 +187,14 @@ impl EngineLayout {
                 hit_map: &hit_map,
             },
         )?;
+        let mut scroll = script_scroll::resolve(&snapshot, rules);
+        paths.axes.apply(&mut scroll.viewport);
         Ok(ViewLayout {
-            scroll: Some(script_scroll::resolve(&snapshot, rules)),
+            scroll: Some(scroll),
             hits: Some(Arc::new(ScriptHits {
                 map: hit_map.into_inner(),
-                paths,
+                anchors: paths.anchors,
+                paths: paths.nodes,
             })),
             snapshot,
         })
@@ -981,6 +993,15 @@ fn resolved_style(
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());
     put("overflow-y", oy.to_owned());
+    put(
+        "overflow-anchor",
+        if s.overflow_ext.no_anchor {
+            "none"
+        } else {
+            "auto"
+        }
+        .to_owned(),
+    );
     s.scrollbar_cssom(css_color, &mut put);
     crate::style::scroll_style::write_cssom(s, &mut put);
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];

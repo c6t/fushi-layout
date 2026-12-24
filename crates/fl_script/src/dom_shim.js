@@ -944,12 +944,14 @@ function installDom(global, native, options) {
     if (target === activeElement || (target && target.disabled)) return;
     const previous = activeElement;
     activeElement = null;
+    /* HOST_ANCHOR_FOCUS */
     if (previous) {
       emit(previous, 'blur', false);
       emit(previous, 'focusout', true);
     }
     if (target) {
       activeElement = target;
+      /* HOST_ANCHOR_FOCUS */
       emit(target, 'focus', false);
       emit(target, 'focusin', true);
     }
@@ -3736,6 +3738,7 @@ function installDom(global, native, options) {
   // （选择器匹配在 Rust 侧完成）。
   const originalDispatch = EventTarget.prototype.dispatchEvent;
   return {
+    /* HOST_ANCHOR_ENTRY */
     /* HOST_VIEWPORT_ENTRY */
     fireDomContentLoaded() {
       readyStateValue = 'interactive';

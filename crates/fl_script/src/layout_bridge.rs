@@ -27,7 +27,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::dom::{NodeId, NodeKind, ScriptDom};
+use crate::dom::{NodeHandle, NodeId, NodeKind, ScriptDom};
+#[path = "scroll_anchor.rs"]
+mod scroll_anchor;
 
 /// 排版引擎标记层序的注入元素带这个属性，不计入元素路径（与 `fl_engine::export` 一致）。
 pub const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
@@ -95,6 +97,16 @@ pub struct LayoutSnapshot {
 pub trait PaintHitTest: Send + Sync + Debug {
     /// 坐标为视口 CSS 像素。单目标查询可在首次命中时停止。
     fn paths_at(&self, point: [f64; 2], first_only: bool) -> Vec<&str>;
+
+    /// 与命中几何同代的锚定抑制属性。只比较两次计算值是否相同，不把已用尺寸当成指定的宽高。
+    fn anchor_properties(&self, _path: &str) -> Option<&str> {
+        None
+    }
+
+    /// 把从屏幕位置还原的内容坐标对齐到本提供者的布局单位。任意精度的实现保留原值。
+    fn anchor_coordinate(&self, value: f64) -> f64 {
+        value
+    }
 }
 
 /// 同一代布局的三个视图。保持已有 LayoutSnapshot 结构字面量和 LayoutProvider 实现可用。
@@ -247,6 +259,15 @@ pub(crate) enum Refresh {
     Capped(bool),
 }
 
+#[derive(Debug)]
+struct DeferredScroll {
+    html: String,
+    tree: Option<scroll_anchor::Tree>,
+    focus: Option<NodeHandle>,
+    epoch: u64,
+    plan: Vec<scroll_anchor::Adjustment>,
+}
+
 /// 会话内的布局缓存：按垫片推进的「布局代」失效，按排版快照去重。
 #[derive(Debug, Default)]
 pub(crate) struct LayoutCache {
@@ -256,6 +277,11 @@ pub(crate) struct LayoutCache {
     /// 最近一次交给提供者的排版快照（序列化文档）。
     html: Option<String>,
     view: Option<ViewLayout>,
+    anchors: Option<scroll_anchor::Tree>,
+    pub(crate) focus: Option<NodeHandle>,
+    pub(crate) content_changed: bool,
+    pub(crate) anchored: Vec<NodeHandle>,
+    deferred: Option<DeferredScroll>,
     pub(crate) frames: HashMap<String, [f64; 2]>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
@@ -266,6 +292,101 @@ pub(crate) struct LayoutCache {
 }
 
 impl LayoutCache {
+    /// 第一次从原点滚开也要保存当前几何所对应的节点。多次连续写偏移不重建同一棵树。
+    pub(crate) fn remember(&mut self, dom: &ScriptDom) {
+        if dom.scroll_offsets.is_empty() {
+            self.anchors = None;
+        } else if self.anchors.is_none() && self.scroll().is_some() {
+            self.anchors = scroll_anchor::Tree::capture(dom);
+        }
+    }
+
+    /// 纯滚动改变几何代，但不改变内容。不能把滚动动画当成内容漂移，
+    /// 也不能为了结算空队列让可平移复用的宿主帧重新布局。
+    pub(crate) fn needs_anchor(&self, animations: &str) -> bool {
+        self.anchors.is_some()
+            && self.scroll().is_some()
+            && (self.content_changed || self.animations != animations)
+    }
+
+    fn capped(&mut self) -> Refresh {
+        let first = !self.capped_in_task;
+        self.capped_in_task = true;
+        Refresh::Capped(first)
+    }
+
+    fn adjustments(
+        &self,
+        dom: &ScriptDom,
+        tree: Option<&scroll_anchor::Tree>,
+        view: &ViewLayout,
+    ) -> Vec<scroll_anchor::Adjustment> {
+        match (self.anchors.as_ref(), self.view.as_ref(), tree) {
+            (Some(before), Some(old), Some(after)) => {
+                scroll_anchor::plan((before, old), (after, view), dom, self.focus)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn queue_scroll(&mut self, handle: NodeHandle) {
+        if !self.anchored.contains(&handle) {
+            self.anchored.push(handle);
+        }
+    }
+
+    fn sync_clamped(
+        &mut self,
+        dom: &mut ScriptDom,
+        view: &ViewLayout,
+        animations: &str,
+        html: &mut String,
+    ) {
+        let Some(tree) = &self.anchors else {
+            return;
+        };
+        let changes = scroll_anchor::clamped(tree, view, dom);
+        if changes.is_empty() {
+            return;
+        }
+        for step in changes {
+            step.apply(dom, true);
+            self.queue_scroll(dom.handle_of(step.id));
+        }
+        *html = crate::anim::document_with_marker(dom, animations);
+    }
+
+    fn apply_adjustments(
+        &mut self,
+        dom: &mut ScriptDom,
+        provider: &dyn LayoutProvider,
+        animations: &str,
+        plan: &[scroll_anchor::Adjustment],
+        source: &mut String,
+    ) -> Result<ViewLayout, String> {
+        for step in plan {
+            step.apply(dom, true);
+        }
+        let html = crate::anim::document_with_marker(dom, animations);
+        self.layouts_in_task += 1;
+        self.frames.clear();
+        match provider.layout_for_view(&html, &mut self.frames) {
+            Ok(view) => {
+                for step in plan {
+                    self.queue_scroll(dom.handle_of(step.id));
+                }
+                *source = html;
+                Ok(view)
+            }
+            Err(err) => {
+                for step in plan {
+                    step.apply(dom, false);
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn current_at(&self, epoch: u64, animations: &str) -> Option<&LayoutSnapshot> {
         self.current()
             .filter(|_| self.epoch == Some(epoch) && self.animations == animations)
@@ -281,7 +402,7 @@ impl LayoutCache {
         task: u64,
         max_layouts: usize,
         provider: &dyn LayoutProvider,
-        dom: &ScriptDom,
+        dom: &mut ScriptDom,
     ) -> Refresh {
         if self.task != Some(task) {
             self.task = Some(task);
@@ -291,8 +412,11 @@ impl LayoutCache {
         if self.epoch == Some(epoch) && self.animations == animations {
             return Refresh::Reused;
         }
-        let html = crate::anim::document_with_marker(dom, animations);
+        let mut html = crate::anim::document_with_marker(dom, animations);
         if self.html.as_deref() == Some(html.as_str()) {
+            self.anchors = scroll_anchor::Tree::capture(dom);
+            self.deferred = None;
+            self.content_changed = false;
             self.epoch = Some(epoch);
             animations.clone_into(&mut self.animations);
             return Refresh::Reused;
@@ -300,20 +424,56 @@ impl LayoutCache {
         if self.layouts_in_task >= max_layouts && (self.html.is_some() || self.layouts_in_task != 0)
         {
             // 不更新代：下一个任务里第一次读取仍会按最新文档重排。
-            let first = !self.capped_in_task;
-            self.capped_in_task = true;
-            return Refresh::Capped(first);
+            return self.capped();
         }
-        self.layouts_in_task += 1;
+        // 每次真实重排都消耗一次配额。若只剩一次，可在下一任务直接兑现已算出的位移。
+        // 相同 HTML 也可能换过节点，只有代和动画状态不变时才能复用计划。
+        let tree = scroll_anchor::Tree::capture(dom);
+        let pending = self.deferred.take().filter(|d| {
+            d.epoch == epoch && d.html == html && d.focus == self.focus && d.tree == tree
+        });
+        let result = if let Some(d) = pending {
+            self.apply_adjustments(dom, provider, animations, &d.plan, &mut html)
+        } else {
+            self.layouts_in_task += 1;
+            let mut frames = HashMap::new();
+            let preview = provider.layout_for_view(&html, &mut frames);
+            let plan = if self.needs_anchor(animations) {
+                preview
+                    .as_ref()
+                    .map(|v| self.adjustments(dom, tree.as_ref(), v))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if plan.is_empty() {
+                self.frames = frames;
+                preview
+            } else if self.layouts_in_task >= max_layouts {
+                self.deferred = Some(DeferredScroll {
+                    epoch,
+                    html,
+                    tree,
+                    focus: self.focus,
+                    plan,
+                });
+                return self.capped();
+            } else {
+                self.apply_adjustments(dom, provider, animations, &plan, &mut html)
+            }
+        };
         self.epoch = Some(epoch);
+        self.anchors = tree;
+        self.content_changed = false;
         animations.clone_into(&mut self.animations);
-        self.frames.clear();
-        match provider.layout_for_view(&html, &mut self.frames) {
+        match result {
             Ok(view) => {
+                self.sync_clamped(dom, &view, animations, &mut html);
                 self.view = Some(view);
                 self.last_error = None;
             }
             Err(e) => {
+                self.frames.clear();
                 self.view = None;
                 self.last_error = Some(e);
             }
@@ -339,6 +499,8 @@ impl LayoutCache {
     pub(crate) fn invalidate_viewport(&mut self) {
         self.epoch = None;
         self.html = None;
+        self.anchors = None;
+        self.deferred = None;
     }
 
     /// 当前缓存的布局（最近一次布局失败时为 `None`）。

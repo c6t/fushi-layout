@@ -6,16 +6,24 @@ use fl_script::scroll_view::{client_box, Context};
 use fl_script::LayoutSnapshot;
 use std::collections::{BTreeMap, HashMap};
 
+/// 与命中图同代的源元素索引。在样式仍可读时采集，不依赖转储结构。
+#[derive(Default)]
+pub(crate) struct Paths {
+    pub nodes: HashMap<crate::dom::NodeId, String>,
+    pub anchors: HashMap<String, String>,
+    pub axes: crate::scroll_context::ViewportAxes,
+}
+
 pub(crate) struct Feedback<'a> {
     pub frames: Option<&'a mut HashMap<String, [f64; 2]>>,
     pub rules: &'a mut BTreeMap<String, Rule>,
-    pub paths: &'a mut HashMap<crate::dom::NodeId, String>,
+    pub paths: &'a mut Paths,
     pub hit_map: &'a std::cell::Cell<crate::transform3d::HitMap>,
 }
 
 pub(crate) fn capture(
     rules: &mut BTreeMap<String, Rule>,
-    paths: &mut HashMap<crate::dom::NodeId, String>,
+    paths: &mut Paths,
     dom: &DomTree,
     styles: &BTreeMap<crate::dom::NodeId, ComputedStyle>,
 ) {
@@ -25,6 +33,8 @@ pub(crate) fn capture(
     let Some(style) = styles.get(&root) else {
         return;
     };
+    let (mode, _) = crate::layout::principal_writing_mode(dom, styles, root);
+    paths.axes = crate::scroll_context::ViewportAxes::new(dom, styles, mode);
     let body = body(dom, root);
     let propagate = propagates(style);
     for (path, id) in super::element_paths(dom) {
@@ -34,7 +44,10 @@ pub(crate) fn capture(
         if let Some(rule) = Rule::new(style, id == root, body == Some(id) && propagate) {
             rules.insert(path.clone(), rule);
         }
-        paths.insert(id, path);
+        if let Some(key) = anchor_properties(style) {
+            paths.anchors.insert(path.clone(), key);
+        }
+        paths.nodes.insert(id, path);
     }
 }
 
@@ -69,4 +82,38 @@ pub(crate) fn resolve(snapshot: &LayoutSnapshot, rules: BTreeMap<String, Rule>) 
     }
     planes.bind(&mut context);
     context
+}
+
+/// CSS Scroll Anchoring 1 §2.2.2。CSSOM 将 auto 宽高解析为像素，静态元素的
+/// inset 解析为 auto，百分比变换解析为矩阵。保留会在这些步骤中丢失的计算值。
+/// 只在进程内比较相邻两帧。其余属性直接使用快照里的值。
+fn anchor_properties(s: &ComputedStyle) -> Option<String> {
+    use crate::style::LengthOrAuto;
+    let functions = s
+        .transform3d
+        .as_ref()
+        .map(|t| t.functions.as_slice())
+        .unwrap_or_default();
+    if s.width == LengthOrAuto::Auto
+        && s.height == LengthOrAuto::Auto
+        && s.width_keyword.is_none()
+        && s.inset.iter().all(Option::is_none)
+        && s.transforms.is_empty()
+        && functions.is_empty()
+        && s.rotated_surface.is_none()
+    {
+        return None;
+    }
+    Some(format!(
+        "{:?}",
+        (
+            s.width,
+            s.width_keyword,
+            s.height,
+            &s.inset,
+            &s.transforms,
+            functions,
+            &s.rotated_surface
+        )
+    ))
 }

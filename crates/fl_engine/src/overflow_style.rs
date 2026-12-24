@@ -119,6 +119,8 @@ pub(crate) struct Extras {
     pub(crate) scrollbar_gutter_stable: bool,
     pub(crate) scrollbar_gutter_both: bool,
     pub(crate) scrollbar_width: ScrollbarWidth,
+    /// CSS Scroll Anchoring 1 §3。不继承；被排除的子树内仍可有独立的滚动口。
+    pub(crate) no_anchor: bool,
     pub(crate) scroll_smooth: bool,
     pub(crate) scroll_insets: Option<Box<super::scroll_style::Insets>>,
     pub(crate) clip_margin: Option<(ClipBox, f64)>,
@@ -444,6 +446,7 @@ pub(super) fn apply(
             | "-webkit-box-align"
             | "contain"
             | "content-visibility"
+            | "overflow-anchor"
             | "scrollbar-color"
             | "scrollbar-gutter"
             | "scrollbar-width"
@@ -637,6 +640,14 @@ pub(super) fn apply(
             } else if let Some(v) = intrinsic_length(val, ctx) {
                 x.contain_intrinsic[axis] = v;
             }
+        }
+        "overflow-anchor" => {
+            x.no_anchor = match lower.as_str() {
+                "inherit" => p.no_anchor,
+                "auto" | "unset" | "initial" => false,
+                "none" => true,
+                _ => x.no_anchor,
+            };
         }
         "scrollbar-gutter" | "scrollbar-color" | "scrollbar-width" => {
             super::scrollbar_style::apply(style, parent, key, &lower);
