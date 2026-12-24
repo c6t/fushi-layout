@@ -437,37 +437,37 @@ fn no_third_column_for_an_odd_number_of_indivisible_blocks() {
 
 #[test]
 fn a_vertical_sequential_line_receives_the_space_left_after_spanning() {
+    // 以逻辑坐标独立列出两行各四块及中间通栏。后行只能使用余下的 40px。
+    let logical = [
+        [0., 0., 20., 100.],
+        [20., 0., 20., 100.],
+        [0., 110., 20., 100.],
+        [20., 110., 20., 100.],
+        [40., 0., 20., 210.],
+        [60., 0., 20., 100.],
+        [80., 0., 20., 100.],
+        [60., 110., 20., 100.],
+        [80., 110., 20., 100.],
+    ];
     for mode in ["vertical-rl", "vertical-lr"] {
         for dir in ["ltr", "rtl"] {
             let css=format!("section{{writing-mode:{mode};direction:{dir};height:210px;width:100px;column-fill:auto}}");
             let html = format!("{}<h2></h2>{}", blocks(4), blocks(4));
             let rects = boxes(&render(&css, &html));
-            assert_eq!(rects.len(), 9);
-            for (i, &rect) in rects.iter().enumerate() {
-                let (start, rank) = if i == 4 {
-                    (40., 0)
-                } else {
-                    let n = if i < 4 { i } else { i - 5 };
-                    ((n % 2) as f64 * 20. + if i < 4 { 0. } else { 60. }, n / 2)
-                };
+            let expected = logical.map(|[block, inline, w, h]| {
                 let x = if mode == "vertical-rl" {
-                    80. - start
+                    100. - block - w
                 } else {
-                    start
+                    block
                 };
-                let y = if i == 4 {
-                    0.
-                } else if dir == "ltr" {
-                    rank as f64 * 110.
+                let y = if dir == "rtl" {
+                    210. - inline - h
                 } else {
-                    (1 - rank) as f64 * 110.
+                    inline
                 };
-                assert_eq!(
-                    rect,
-                    [x, y, 20., if i == 4 { 210. } else { 100. }],
-                    "{mode} {dir} {i}"
-                );
-            }
+                [x, y, w, h]
+            });
+            assert_eq!(rects, expected, "{mode} {dir}");
         }
     }
 }
