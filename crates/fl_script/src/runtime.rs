@@ -2446,6 +2446,7 @@ impl Worker {
             Request::SyncLayout(provider, dpr) => {
                 let mut inner = self.shared.state.borrow_mut();
                 inner.config.layout_provider = Some(provider);
+                inner.anim.invalidate_conditions();
                 inner.viewport_valid = false;
                 inner.media_dirty = true;
                 inner.config.device_pixel_ratio = dpr;
@@ -4099,6 +4100,12 @@ fn native_create_fragment<'js>(
 fn native_get_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
+    if name == "style" && args.len() > 2 && arg_bool(ctx, args, 2)? {
+        let saved = read_node(ctx, sh, h, |dom, id| {
+            dom.inline_transitions(id).map(<[_]>::to_vec)
+        })?;
+        return json_value(ctx, &saved, "null");
+    }
     match read_node(ctx, sh, h, |dom, id| dom.attr(id, &name).map(str::to_owned))? {
         Some(v) => js_string(ctx, &v),
         None => Ok(Value::new_null(ctx.clone())),
@@ -4109,7 +4116,19 @@ fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
     let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
     let val = arg_str(ctx, args, 2)?;
-    let r = with_node(ctx, sh, h, |inner, id| inner.dom.set_attr(id, &name, &val))?;
+    // 垫片只在通过 CSSOM 更新行内过渡时附加长属性。与可见属性一次提交或全部失败。
+    let entries = if args.len() > 3 && name == "style" {
+        let json = arg_str(ctx, args, 3)?;
+        Some(
+            serde_json::from_str(&json)
+                .map_err(|_| Exception::throw_type(ctx, "无效的 CSSOM 声明"))?,
+        )
+    } else {
+        None
+    };
+    let r = with_node(ctx, sh, h, |inner, id| {
+        inner.dom.set_attribute_data(id, &name, &val, entries)
+    })?;
     unit_or_dom_error(ctx, r)
 }
 
@@ -4521,10 +4540,20 @@ fn native_get_computed_style_json<'js>(
 fn native_anim_sync_json<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
-    _args: &[Value<'js>],
+    args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
+    let times = if args.is_empty() {
+        String::new()
+    } else {
+        arg_str(ctx, args, 0)?
+    };
     let report = with_inner(ctx, sh, |inner| {
-        crate::anim::sync(&inner.dom, &mut inner.anim)
+        crate::anim::sync(
+            &inner.dom,
+            &mut inner.anim,
+            &times,
+            inner.config.layout_provider.as_deref(),
+        )
     })?;
     json_value(ctx, &report, "{\"unchanged\":true}")
 }

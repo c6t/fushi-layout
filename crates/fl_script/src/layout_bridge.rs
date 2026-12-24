@@ -124,6 +124,17 @@ pub trait LayoutProvider: Send + Sync + Debug {
     /// （Blink `Document::UpdateStyleAndLayout` → `StyleResolver::ApplyAnimatedStyle`），
     /// `getComputedStyle` 与几何读取因此反映当前时刻的动画值。
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String>;
+    /// 用绘制端同一套插值取得被打断时的实际值。无渲染器时仍可处理同单位数值和离散属性。
+    fn transition_value(
+        &self,
+        _property: &str,
+        _from: &str,
+        _to: &str,
+        _progress: f64,
+        _color: Option<&str>,
+    ) -> Option<String> {
+        None
+    }
 
     /// 同步取得嵌入元素的内容盒尺寸，键沿用布局快照的元素路径。旧提供者无需支持子文档。
     fn layout_with_frames(
@@ -167,6 +178,11 @@ pub trait LayoutProvider: Send + Sync + Debug {
     /// 求值环境（视口、设备像素比、`prefers-color-scheme`、`forced-colors` 等）必须与 [`Self::layout`]
     /// 样式级联用的是同一份。
     fn match_media(&self, query: &str) -> bool;
+
+    /// 对 @supports 使用与布局相同的能力判断。未提供判断的宿主不激活条件块。
+    fn supports_condition(&self, _query: &str) -> bool {
+        false
+    }
 
     /// CSSOM 的媒体查询列表文本。旧的自定义布局提供者没有 CSS 解析器时保持原值。
     fn media_text(&self, query: &str) -> String {
@@ -582,8 +598,10 @@ pub(crate) fn computed_style_from_snapshot(
     snapshot: Option<&LayoutSnapshot>,
     dom: &ScriptDom,
     id: NodeId,
-) -> ComputedStyleReply {
-    let mut map = dom.computed_longhand_map(id);
+    limit: usize,
+    provider: Option<&dyn LayoutProvider>,
+) -> Option<ComputedStyleReply> {
+    let mut map = dom.longhands_for(id, provider);
     if let Some(entry) = snapshot
         .zip(element_path(dom, id))
         .and_then(|(s, p)| s.elements.get(&p))
@@ -600,9 +618,9 @@ pub(crate) fn computed_style_from_snapshot(
         .filter(|k| !crate::shorthand::is_shorthand(k))
         .cloned()
         .collect();
-    crate::shorthand::serialize_shorthands(&mut map);
-    ComputedStyleReply {
+    crate::shorthand::serialize_for_script(&mut map, limit)?;
+    Some(ComputedStyleReply {
         values: map,
         longhands,
-    }
+    })
 }

@@ -875,8 +875,27 @@ function installAnimations(global, native, hooks) {
     return effect;
   }
 
+  // 只提交活动过渡的线性进度，不暴露闭包，也不从可被覆盖的公开方法读取计时。
+  // 两层记录都没有原型，页面设置的 toJSON 不会接触内部状态。
+  function readTransitions() {
+    let times = null;
+    let index = 0;
+    meach(transitionsByHandle, (map, h) => {
+      meach(map, (anim, property) => {
+        const r = rec(anim);
+        if (r.idle || r.effectRec === null || r.endDispatched) return;
+        const ct = computeTiming(r.effectRec.timing, currentTime(r), r.rate);
+        if (ct.progress === null || ct.phase === 'after') return;
+        if (times === null) times = objectCreate(null);
+        times[index++] = { __proto__: null, h, property, before: ct.phase === 'before', progress: ct.progress };
+      });
+    });
+    return times;
+  }
+
   function sync() {
-    const report = jsonParse(native.animSyncJson());
+    const times = registry.length === 0 ? null : readTransitions();
+    const report = jsonParse(times === null ? native.animSyncJson() : native.animSyncJson(jsonStringify(times)));
     if (report.unchanged) return;
     // CSS 动画：按 (名字, 位置) 与已有的对上，没对上的取消。
     const live = new NativeMap();
@@ -940,6 +959,18 @@ function installAnimations(global, native, hooks) {
       if (map === undefined) continue;
       meach(map, (anim) => doCancel(anim));
       mdel(transitionsByHandle, report.hidden[i]);
+    }
+
+    // 改了属性列表、目标值或组合时长时，不能把同元素的其他过渡一起取消。
+    for (let i = 0; i < report.stopped.length; i++) {
+      const t = report.stopped[i];
+      const map = mget(transitionsByHandle, t.h);
+      if (map === undefined) continue;
+      const anim = mget(map, t.property);
+      if (anim !== undefined) {
+        doCancel(anim);
+        mdel(map, t.property);
+      }
     }
 
     // 新触发的过渡：同一属性上正在跑的过渡先取消（CSS Transitions 1 §3 的替换）。

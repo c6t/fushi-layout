@@ -22,7 +22,7 @@ use super::{
 use crate::css_math::LengthContext;
 
 /// 条件是否成立（语法错误时为假，整个 `@supports` 块不生效）。
-pub(super) fn enabled(input: &str) -> bool {
+pub(crate) fn enabled(input: &str) -> bool {
     let tokens = split_top_level_ws(input.trim());
     let Some(cond) = parse_tokens(&tokens, true, &mut leaf, 0) else {
         return false;
@@ -250,6 +250,9 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
         return false;
     }
     let lower = value.to_ascii_lowercase();
+    if let Some(ok) = fl_script::transition::supports(name, value) {
+        return ok;
+    }
     let global = matches!(
         lower.as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
@@ -298,6 +301,42 @@ fn bases() -> (ComputedStyle, ComputedStyle) {
 #[cfg(test)]
 mod tests {
     use super::enabled;
+
+    #[test]
+    fn transition_lists_use_the_script_grammar() {
+        for value in [
+            "transition: opacity 240ms ease-out, transform .3s cubic-bezier(.22, 1, .36, 1)",
+            "transition: opacity .1s -20ms allow-discrete",
+            "-webkit-transition: opacity 2s",
+            "transition-property: all, --accent, opacity",
+            "transition-duration: calc(1s / 2 - 50ms), 1e2ms",
+            "transition-delay: -200ms, 0s",
+            "transition-timing-function: linear(0, 1 30% 60%, 0), steps(2, jump-none)",
+            "transition-behavior: normal, allow-discrete",
+            "transition: none !important",
+        ] {
+            assert!(enabled(&format!("({value})")), "{value}");
+        }
+        for value in [
+            "transition: opacity 200ms, none",
+            "transition: transform -1s",
+            "transition: opacity 0",
+            "transition: opacity 1s 2s 3s",
+            "transition: opacity 1.s",
+            "transition: opacity cubic-bezier(1.1, 0, 0, 1)",
+            "transition-property: opacity, default",
+            "transition-duration: 4s, -2s",
+            "transition-duration: 1e308s",
+            "transition-timing-function: steps(1, jump-none)",
+            "transition-timing-function: steps(2.0)",
+            "transition-timing-function: linear(1 20% 60%)",
+            "transition-behavior: normal allow-discrete",
+            "-webkit-transition-behavior: normal",
+            "transition-invented: initial",
+        ] {
+            assert!(!enabled(&format!("({value})")), "{value}");
+        }
+    }
 
     #[test]
     fn conditions() {

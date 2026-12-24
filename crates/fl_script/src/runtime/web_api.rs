@@ -50,6 +50,8 @@ pub(super) fn extend_bridge<'js>(
         ("viewportScrollJson", native_viewport_scroll_json),
         ("setViewportScroll", native_set_viewport_scroll),
         ("specifiedValue", native_specified_value),
+        ("transitionParts", native_transition_parts),
+        ("transitionText", native_transition_text),
         ("matchMedia", native_match_media),
         ("serializeMedia", native_serialize_media),
     ];
@@ -381,14 +383,19 @@ fn native_computed_style_json<'js>(
     let epoch = arg_epoch(ctx, args, 1)?;
     let animations = arg_animations(args, 2);
     let map = with_node(ctx, sh, h, |inner, id| {
+        let limit = inner.config.memory_limit;
+        let provider = inner.config.layout_provider.clone();
         with_layout(
             inner,
             &sh.guard,
             cache,
             (epoch, &animations),
-            |snapshot, dom| computed_style_from_snapshot(snapshot, dom, id),
+            |snapshot, dom| {
+                computed_style_from_snapshot(snapshot, dom, id, limit, provider.as_deref())
+            },
         )
-    })?;
+    })?
+    .ok_or_else(|| rquickjs::Exception::throw_range(ctx, "计算样式超出脚本内存上限"))?;
     json_value(ctx, &map, "{\"values\":{},\"longhands\":[]}")
 }
 
@@ -482,6 +489,35 @@ fn native_parse_html_document<'js>(
         }
         Ok(doc)
     })
+}
+
+/// 过渡简写先验证、后展开。无效时不覆盖原先的任何一个长属性。
+fn native_transition_parts<'js>(
+    ctx: &Ctx<'js>,
+    _sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let name = arg_str(ctx, args, 0)?;
+    let raw = arg_str(ctx, args, 1)?;
+    let parts = crate::transition::inline::parts(&name, &raw);
+    json_value(ctx, &parts, "null")
+}
+
+fn native_transition_text<'js>(
+    ctx: &Ctx<'js>,
+    _sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let value = crate::transition::inline::shorthand([
+        &arg_str(ctx, args, 0)?,
+        &arg_str(ctx, args, 1)?,
+        &arg_str(ctx, args, 2)?,
+        &arg_str(ctx, args, 3)?,
+        &arg_str(ctx, args, 4)?,
+    ]);
+    js_string(ctx, value.as_deref().unwrap_or(""))
 }
 
 /// `specifiedValue(name, value)`：行内样式声明值按 CSSOM 的序列化（颜色写成 `rgb()` /

@@ -64,7 +64,7 @@ const SHORTHANDS: [&str; 29] = [
 
 /// `name` 是否是简写（不参与计算样式的枚举）。
 pub fn is_shorthand(name: &str) -> bool {
-    SHORTHANDS.contains(&name)
+    name == "transition" || SHORTHANDS.contains(&name)
 }
 
 /// 按层叠顺序落一条声明：简写展开为长属性，其余原样写入。
@@ -180,6 +180,7 @@ pub fn add_initial_longhands(map: &mut BTreeMap<String, String>) {
             map.insert(format!("border-{side}-width"), "0px".to_owned());
         }
     }
+    crate::transition::defaults(map);
     // outline-width 不随 outline-style: none 归零：CfT 158 实测 `outline: thick solid red;
     // outline-style: none` 读回 `outline-width: 5px`，未设 outline 的元素读回 `3px`（medium）。
 }
@@ -200,6 +201,11 @@ pub fn resolve_current_color(map: &mut BTreeMap<String, String>) {
 /// 由长属性序列化各简写并写回表里（Blink `ComputedStyleUtils` 的规则）。拼不出来的简写
 /// （例如四边不同的 `border`）按 Chromium 写成空串。
 pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
+    let _ = serialize_for_script(map, usize::MAX);
+}
+
+pub(crate) fn serialize_for_script(map: &mut BTreeMap<String, String>, limit: usize) -> Option<()> {
+    crate::transition::serialize_shorthand(map, limit)?;
     let mut out: Vec<(&str, String)> = Vec::new();
     {
         let get = |k: &str| map.get(k).map(String::as_str);
@@ -329,6 +335,7 @@ pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
     for (k, v) in out {
         map.insert(k.to_owned(), v);
     }
+    Some(())
 }
 
 /// Blink `CSSQuadValue`（`kSerializeAsQuad`）的折叠：左右相同省左、上下相同省下、四边相同只留一个。
@@ -499,7 +506,7 @@ fn stretch_keyword(v: &str) -> Option<&'static str> {
 }
 
 /// 简写包含的长属性（序列化与复位用）。
-fn longhands_of(name: &str) -> Option<Vec<String>> {
+pub(crate) fn longhands_of(name: &str) -> Option<Vec<String>> {
     let sides =
         |f: &dyn Fn(&str) -> String| -> Vec<String> { SIDES.iter().map(|s| f(s)).collect() };
     Some(match name {
@@ -568,6 +575,30 @@ fn longhands_of(name: &str) -> Option<Vec<String>> {
             "outline-width".into(),
         ],
         _ => return None,
+    })
+}
+
+/// 未显式声明的过渡端点。只为需要比较的长属性求值，复用简写的初始值表。
+pub(crate) fn transition_initial(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
+        | "box-shadow" | "text-shadow" | "perspective" | "clip-path" => "none",
+        "color" => "rgb(0, 0, 0)",
+        "letter-spacing" | "word-spacing" => "0px",
+        "order" => "0",
+        "transform-origin" | "perspective-origin" => "50% 50%",
+        "width" | "height" | "min-width" | "min-height" | "inline-size" | "block-size"
+        | "z-index" | "pointer-events" => "auto",
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" | "float" | "clear" => {
+            "none"
+        }
+        "text-align" => "start",
+        "text-align-last" => "auto",
+        "box-sizing" => "content-box",
+        "white-space" | "word-break" => "normal",
+        "line-break" => "auto",
+        "object-fit" => "fill",
+        _ => initial_value(name)?,
     })
 }
 

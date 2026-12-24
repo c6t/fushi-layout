@@ -316,8 +316,23 @@ impl LayoutProvider for EngineLayout {
         )
     }
 
+    fn transition_value(
+        &self,
+        property: &str,
+        from: &str,
+        to: &str,
+        progress: f64,
+        color: Option<&str>,
+    ) -> Option<String> {
+        crate::style::animation::transition_value(property, from, to, progress, color)
+    }
+
     /// `matchMedia`：与样式级联同一份媒体查询实现（`style::media`）与同一个环境
     /// （[`crate::pipeline::script_media_env`]）。
+    fn supports_condition(&self, query: &str) -> bool {
+        crate::style::supports::enabled(query)
+    }
+
     fn match_media(&self, query: &str) -> bool {
         crate::style::media::MediaQueryList::parse(query)
             .matches(&crate::pipeline::script_media_env(&self.opts).with_pointers(self.pointers))

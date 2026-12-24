@@ -11,10 +11,14 @@
 //! 样式变更事件在这些时刻发生（[`sync`]）：文档脚本跑完、每个宿主任务（定时器回调、交互、外链脚本）之后、
 //! 脚本强制样式刷新（`getComputedStyle`、几何查询、`getAnimations()`）时、静止阶段开始时。
 //! 级联用本 crate 的轻量级联（[`ScriptDom::computed_style_map`] 同一套），只看主文档 `<style>` 与行内样式；
-//! 它把同名声明合并成一张表，`animation` / `transition` 简写与长写跨规则的先后关系近似为「先简写后长写」。
+//! 过渡按级联顺序展开并采用最后一次匹配的参数。动画名称和播放参数由动画列表解析。
 //!
 //! 快照：[`marker_json`] 把垫片导出的动画（以节点句柄标识）换成元素先序序号，写成
 //! `<meta name="fushi-layout-animations">`，排版引擎（`fl_engine::style::animation::external`）据此取样。
+
+mod change;
+mod value;
+use value::can_start;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,6 +27,7 @@ use serde_json::Value;
 
 use crate::dom::{NodeHandle, NodeId, ScriptDom};
 use crate::selector::MatchContext;
+use crate::transition::{transitions, TransitionSpec};
 
 /// 一次结算里「定时器 → 静止」最多重复的轮数（与参考端 `REST_MAX_ROUNDS` 一致）。
 pub const REST_MAX_ROUNDS: usize = 8;
@@ -37,6 +42,13 @@ pub(crate) struct AnimState {
     before: BTreeMap<NodeHandle, BTreeMap<String, String>>,
     /// 上一次样式变更事件时整份文档的序列化摘要：文档没变时不必重新级联。
     last_digest: Option<u64>,
+    active: change::Active,
+}
+
+impl AnimState {
+    pub(crate) fn invalidate_conditions(&mut self) {
+        self.last_digest = None;
+    }
 }
 
 /// 一次样式变更事件的结果，交给垫片对账。
@@ -48,6 +60,7 @@ pub(crate) struct SyncReport {
     elements: Vec<ElementAnimations>,
     /// 本次新触发的过渡。
     transitions: Vec<TransitionStart>,
+    stopped: Vec<change::Cancellation>,
     /// 本次变成不渲染（`display: none` 或移出文档）的元素：其上的 CSS 过渡取消。
     hidden: Vec<NodeHandle>,
 }
@@ -72,8 +85,12 @@ struct CssAnimation {
     easing: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct TransitionStart {
+    #[serde(skip)]
+    adjusted: String,
+    #[serde(skip)]
+    factor: f64,
     h: NodeHandle,
     property: String,
     from: String,
@@ -84,12 +101,22 @@ struct TransitionStart {
 }
 
 /// 样式变更事件：对全文档做一次级联，给出 CSS 动画列表与新触发的过渡。
-pub(crate) fn sync(dom: &ScriptDom, state: &mut AnimState) -> SyncReport {
+pub(crate) fn sync(
+    dom: &ScriptDom,
+    state: &mut AnimState,
+    times: &str,
+    provider: Option<&dyn crate::LayoutProvider>,
+) -> SyncReport {
     let mut report = SyncReport::default();
     let digest = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         dom.serialize_document().hash(&mut hasher);
+        // 相同的 CSSOM 序列化不代表长属性列表相同，替换为同标记的新节点也必须取消旧动画。
+        dom.walk_descendant_elements(dom.document, false, &mut |id| {
+            dom.handle_of(id).hash(&mut hasher);
+            dom.inline_transitions(id).hash(&mut hasher);
+        });
         hasher.finish()
     };
     if state.last_digest == Some(digest) {
@@ -97,16 +124,11 @@ pub(crate) fn sync(dom: &ScriptDom, state: &mut AnimState) -> SyncReport {
         return report;
     }
     state.last_digest = Some(digest);
+    let mut changes = state.active.sample(times, provider);
     let sheets = style_texts(dom);
-    let mentions = |s: &str| {
-        let lower = s.to_ascii_lowercase();
-        lower.contains("animation") || lower.contains("transition")
-    };
-    if state.before.is_empty() && !sheets.iter().any(|s| mentions(s)) && !inline_mentions(dom) {
-        return report;
-    }
+    // 即使本次没有过渡声明也要记录样式。下一次变更可能同时添加过渡和目标值。
     let keyframes = keyframes_names(&sheets);
-    let rules = dom.compiled_stylesheet_rules();
+    let rules = dom.rules_for(provider);
     let mut cx = MatchContext::new();
     let mut hidden: HashSet<NodeId> = HashSet::new();
     let mut seen: HashSet<NodeHandle> = HashSet::new();
@@ -122,12 +144,14 @@ pub(crate) fn sync(dom: &ScriptDom, state: &mut AnimState) -> SyncReport {
         let map = if parent_hidden {
             BTreeMap::new()
         } else {
-            dom.computed_style_with(id, &rules, &mut cx, false)
+            dom.computed_style_with(id, &rules, &mut cx, true)
         };
+        let change = changes.element(handle, &map);
         if parent_hidden
-            || map
+            || (map
                 .get("display")
                 .is_some_and(|d| d.eq_ignore_ascii_case("none"))
+                && !change.exiting(state.before.get(&handle)))
         {
             hidden.insert(id);
             if state.before.remove(&handle).is_some() {
@@ -143,44 +167,11 @@ pub(crate) fn sync(dom: &ScriptDom, state: &mut AnimState) -> SyncReport {
         if !anims.is_empty() {
             report.elements.push(ElementAnimations { h: handle, anims });
         }
-        let values: BTreeMap<String, String> = map
-            .iter()
-            .filter(|(k, _)| !is_timing_property(k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut values = map;
+        values.retain(|k, _| !is_timing_property(k));
+        crate::shorthand::resolve_current_color(&mut values);
         if let Some(before) = state.before.get(&handle) {
-            for spec in transitions(&map) {
-                let props: Vec<&String> = if spec.property == "all" {
-                    values.keys().collect()
-                } else {
-                    values.keys().filter(|k| **k == spec.property).collect()
-                };
-                for prop in props {
-                    let (Some(from), Some(to)) = (before.get(prop), values.get(prop)) else {
-                        continue;
-                    };
-                    if from == to
-                        || spec.duration + spec.delay <= 0.0
-                        || spec.duration < 0.0
-                        || !interpolable(prop, from, to)
-                        || report
-                            .transitions
-                            .iter()
-                            .any(|t| t.h == handle && t.property == *prop)
-                    {
-                        continue;
-                    }
-                    report.transitions.push(TransitionStart {
-                        h: handle,
-                        property: prop.clone(),
-                        from: from.clone(),
-                        to: to.clone(),
-                        duration: spec.duration,
-                        delay: spec.delay,
-                        easing: spec.easing.clone(),
-                    });
-                }
-            }
+            change.update(before, &values, &mut state.active, &mut report);
         }
         state.before.insert(handle, values);
     }
@@ -212,17 +203,6 @@ fn style_texts(dom: &ScriptDom) -> Vec<String> {
         }
     });
     out
-}
-
-fn inline_mentions(dom: &ScriptDom) -> bool {
-    let mut found = false;
-    dom.walk_descendant_elements(dom.document, false, &mut |id| {
-        if let Some(s) = dom.attr(id, "style") {
-            let lower = s.to_ascii_lowercase();
-            found |= lower.contains("animation") || lower.contains("transition");
-        }
-    });
-    found
 }
 
 /// 文档里定义了的 `@keyframes` 名字（含嵌在 `@media` / `@supports` 里的）。
@@ -522,155 +502,91 @@ fn shorthand_item(item: &str) -> Option<ShorthandItem> {
     Some(out)
 }
 
-#[derive(Debug, Clone)]
-struct TransitionSpec {
-    property: String,
-    duration: f64,
-    delay: f64,
-    easing: String,
-}
-
-/// 元素上的过渡参数（CSS Transitions 1 §2；先简写后长写）。属性列表决定条数，其余循环补齐。
-fn transitions(map: &BTreeMap<String, String>) -> Vec<TransitionSpec> {
-    let mut props: Vec<String> = vec!["all".into()];
-    let mut durations = vec![0.0];
-    let mut delays = vec![0.0];
-    let mut easings = vec!["ease".to_owned()];
-    if let Some(short) = get(map, "transition") {
-        let mut p = Vec::new();
-        let (mut d, mut dl, mut e) = (Vec::new(), Vec::new(), Vec::new());
-        let mut ok = true;
-        for item in split_commas(short) {
-            let mut prop = None;
-            let mut times = Vec::new();
-            let mut easing = None;
-            for tok in split_ws(item) {
-                if let Some(t) = parse_time(tok) {
-                    times.push(t);
-                } else if easing.is_none() && is_easing(tok) {
-                    easing = Some(tok.to_owned());
-                } else if tok.eq_ignore_ascii_case("allow-discrete")
-                    || tok.eq_ignore_ascii_case("normal")
-                {
-                } else if prop.is_none() {
-                    prop = Some(tok.to_ascii_lowercase());
-                } else {
-                    ok = false;
-                }
-            }
-            if times.len() > 2 {
-                ok = false;
-            }
-            p.push(prop.unwrap_or_else(|| "all".into()));
-            d.push(times.first().copied().unwrap_or(0.0));
-            dl.push(times.get(1).copied().unwrap_or(0.0));
-            e.push(easing.unwrap_or_else(|| "ease".into()));
-        }
-        if ok {
-            (props, durations, delays, easings) = (p, d, dl, e);
-        }
-    }
-    let list = |key: &str| get(map, key).map(split_commas);
-    if let Some(v) = list("transition-property") {
-        props = v.into_iter().map(str::to_ascii_lowercase).collect();
-    }
-    if let Some(v) =
-        list("transition-duration").and_then(|v| v.into_iter().map(parse_time).collect())
-    {
-        durations = v;
-    }
-    if let Some(v) = list("transition-delay").and_then(|v| v.into_iter().map(parse_time).collect())
-    {
-        delays = v;
-    }
-    if let Some(v) = list("transition-timing-function") {
-        easings = v.into_iter().map(str::to_owned).collect();
-    }
-    let pick = |i: usize, len: usize| i % len.max(1);
-    // 同一属性出现多次时以最后一次为准（§2.1）。
-    let mut out: Vec<TransitionSpec> = Vec::new();
-    for (i, prop) in props.iter().enumerate() {
-        if prop == "none" {
-            return Vec::new();
-        }
-        out.retain(|t| t.property != *prop);
-        out.push(TransitionSpec {
-            property: prop.clone(),
-            duration: durations[pick(i, durations.len())],
-            delay: delays[pick(i, delays.len())],
-            easing: easings[pick(i, easings.len())].clone(),
-        });
-    }
-    out
-}
-
 /// 两个值能否插值（不能插值的属性值变化不触发过渡，CSS Transitions 1 §3）。
 ///
 /// 按记号结构判断：数值（含单位）互相配对、颜色互相配对（颜色类属性里的关键字视作命名颜色）、
-/// 同名函数递归、其余关键字须相同；变换 / 滤镜 / 阴影的 `none` 可与任意函数列表配对。
+/// 同名函数按括号结构配对、其余关键字须相同；变换 / 滤镜 / 阴影的 `none` 可与任意函数列表配对。
 fn interpolable(prop: &str, a: &str, b: &str) -> bool {
     let (la, lb) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
     match prop {
         "visibility" => return la == "visible" || lb == "visible",
-        "transform" | "filter" | "backdrop-filter" | "box-shadow" | "text-shadow" => {
-            return !la.is_empty() && !lb.is_empty()
-        }
+        "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
+        | "box-shadow" | "text-shadow" => return !la.is_empty() && !lb.is_empty(),
         _ => {}
     }
     let colorish = prop.contains("color") || matches!(prop, "fill" | "stroke");
-    let (sa, sb) = (shape(&la, colorish), shape(&lb, colorish));
-    sa == sb && !sa.contains('?')
+    shape(&la, colorish).is_some_and(|left| shape(&lb, colorish).as_ref() == Some(&left))
 }
 
-fn shape(v: &str, colorish: bool) -> String {
+/// 逐个记号比较函数边界。每个字节只经过常数次，括号深度不影响线程栈。
+fn shape(v: &str, colorish: bool) -> Option<String> {
     let mut out = String::new();
-    for tok in split_ws(v) {
-        for (i, part) in split_commas(tok).into_iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+    let mut depth = 0usize;
+    let mut color_at = None;
+    let mut start = 0;
+    let mut poll = crate::interrupt::Poller::new();
+    for (i, c) in v.char_indices() {
+        if poll.tick() {
+            return None;
+        }
+        if !c.is_ascii_whitespace() && !matches!(c, ',' | '(' | ')' | '/') {
+            continue;
+        }
+        let token = &v[start..i];
+        start = i + 1;
+        if c == '(' {
+            depth += 1;
+            if color_at.is_none() {
+                match token {
+                    "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch"
+                    | "color" | "color-mix" => {
+                        color_at = Some(depth);
+                        out.push_str("C ");
+                    }
+                    "url" | "var" | "env" => return None,
+                    _ => {
+                        out.push_str(token);
+                        out.push('(');
+                    }
+                }
             }
-            out.push_str(&token_shape(part, colorish));
-            out.push(' ');
+            continue;
+        }
+        if color_at.is_none() {
+            append_shape(&mut out, token, colorish);
+            if !c.is_ascii_whitespace() {
+                out.push(c);
+            }
+        } else if color_at == Some(depth) && c == ')' {
+            color_at = None;
+        }
+        if c == ')' {
+            depth = depth.checked_sub(1)?;
         }
     }
-    out
+    if depth != 0 {
+        return None;
+    }
+    append_shape(&mut out, &v[start..], colorish);
+    (!out.is_empty()).then_some(out)
 }
 
-fn token_shape(tok: &str, colorish: bool) -> String {
-    let first = tok.bytes().next().unwrap_or(b' ');
-    if first.is_ascii_digit()
-        || ((first == b'-' || first == b'+' || first == b'.')
-            && tok
-                .as_bytes()
-                .get(1)
-                .is_some_and(|&b| b.is_ascii_digit() || b == b'.'))
+fn append_shape(out: &mut String, token: &str, colorish: bool) {
+    if token.is_empty() {
+        return;
+    }
+    if crate::easing::number_end(token).is_some() {
+        out.push('N');
+    } else if token.starts_with('#')
+        || (colorish
+            && token.bytes().all(|b| b.is_ascii_alphabetic())
+            && !matches!(token, "auto" | "none" | "inherit" | "initial" | "unset"))
     {
-        return "N".into();
+        out.push('C');
+    } else {
+        out.push_str(token);
     }
-    if tok.starts_with('#') {
-        return "C".into();
-    }
-    if let Some(open) = tok.find('(') {
-        let name = &tok[..open];
-        if matches!(
-            name,
-            "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
-        ) {
-            return "C".into();
-        }
-        if matches!(name, "url" | "var") {
-            return "?".into();
-        }
-        let inner = tok.get(open + 1..tok.len().saturating_sub(1)).unwrap_or("");
-        return format!("{name}({})", shape(inner, colorish));
-    }
-    if colorish
-        && tok.bytes().all(|b| b.is_ascii_alphabetic())
-        && !matches!(tok, "auto" | "none" | "inherit" | "initial" | "unset")
-    {
-        return "C".into();
-    }
-    tok.to_owned()
+    out.push(' ');
 }
 
 /// 快照标记元素：`<meta name="{保留名}" content="{JSON}">`。名字带进程级随机后缀
@@ -781,6 +697,16 @@ mod tests {
         assert!(!interpolable("display", "none", "block"));
         assert!(!interpolable("width", "auto", "10px"));
         assert!(interpolable("transform", "none", "translateX(10px)"));
+    }
+
+    #[test]
+    fn transition_function_comparison_is_iterative() {
+        let value = |n| format!("{}{}px{}", "calc(".repeat(16_384), n, ")".repeat(16_384));
+        assert!(interpolable("width", &value(1), &value(2)));
+        assert!(!interpolable("width", "var(--A)", "var(--B)"));
+        assert!(!interpolable("width", "calc(1px", "calc(2px"));
+        assert!(!interpolable("width", "round(1px,1px)", "calc(2px)"));
+        assert!(interpolable("color", "rgb(1 2 3 / .3)", "#f00"));
     }
 
     #[test]

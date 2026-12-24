@@ -15,6 +15,7 @@
 
 mod anim;
 pub mod dom;
+pub mod easing;
 mod interrupt;
 pub mod layout_bridge;
 pub mod node_state;
@@ -23,6 +24,7 @@ pub mod scroll_view;
 pub mod selector;
 pub mod shorthand;
 mod steps;
+pub mod transition;
 
 /// 结算「定时器 → 静止」的轮数上限；排版引擎的容器查询多轮级联共用同一上限。
 pub use anim::REST_MAX_ROUNDS;

@@ -63,3 +63,42 @@ fn script_counts_require_an_executed_document() {
     assert_eq!(data["render_succeeded"], true);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn transition_support_does_not_hide_invalid_values_or_unknown_properties() {
+    let dir = std::env::temp_dir().join(format!("fl-transition-diag-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let html = dir.join("test.html");
+    let report = dir.join("report.json");
+    let out = dir.join("tree.json");
+    fs::write(
+        &html,
+        r#"<!doctype html><style>
+    p { transition: opacity .35s ease-out, filter .2s linear;
+        transition: opacity 2s, none; transition-duration: -100ms;
+        transition-mystery: 2s; transition-behavior: allow-discrete; }
+    @supports (transition:opacity .2s ease-out) {p { height: 19px; }}
+    @supports (transition:opacity .2s, none) {p { never-supported: no; }}
+    </style><p>ABC</p>"#,
+    )
+    .unwrap();
+    assert!(Command::new(env!("CARGO_BIN_EXE_fl-engine"))
+        .arg(&html)
+        .arg("--out")
+        .arg(&out)
+        .arg("--unsupported-out")
+        .arg(&report)
+        .status()
+        .unwrap()
+        .success());
+    let counts: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(
+        counts["unknown_properties"],
+        serde_json::json!({"transition-mystery":1})
+    );
+    assert_eq!(
+        counts["unsupported_values"],
+        serde_json::json!({"transition":1,"transition-duration":1})
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

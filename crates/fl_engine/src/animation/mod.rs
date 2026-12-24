@@ -360,6 +360,20 @@ fn property_value(
     blend(prop, a.value.as_deref(), b.value.as_deref(), p, cx)
 }
 
+/// 中断过渡时，当前值与画面共用颜色、变换和长度的插值。
+pub(crate) fn transition_value(
+    prop: &str,
+    from: &str,
+    to: &str,
+    p: f64,
+    color: Option<&str>,
+) -> Option<String> {
+    let cx = interp::Context {
+        current_color: color.and_then(super::parse_color).unwrap_or([0, 0, 0, 255]),
+    };
+    blend(prop, Some(from), Some(to), p, cx)
+}
+
 /// 两个关键帧值在距离 `p` 处的结果。
 fn blend(
     prop: &str,

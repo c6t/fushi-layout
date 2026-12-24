@@ -135,7 +135,7 @@ pub mod paint_color;
 mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
-mod supports;
+pub(crate) mod supports;
 #[path = "unsupported.rs"]
 pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /

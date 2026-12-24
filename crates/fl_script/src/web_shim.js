@@ -72,6 +72,8 @@ function installWebApis(api) {
   const objectSetProto = NativeObject.setPrototypeOf;
   const objectHasOwn = NativeObject.hasOwn;
   const jsonParse = NativeJSON.parse;
+  const jsonStringify = NativeJSON.stringify;
+  const styleBang = uncurry(NativeString.prototype.lastIndexOf);
   const mathRound = NativeMath.round;
   const mathMax = NativeMath.max;
   const mathMin = NativeMath.min;
@@ -447,16 +449,19 @@ function installWebApis(api) {
     return out;
   }
 
-  native.setAttr = function setAttr(id, name, value) {
+  native.setAttr = function setAttr(id, name, value, entries) {
     // 同值写入不改变排版快照，不置脏（jQuery 等库常反复写同一个 class / style）。
     const before = reflectApply(raw.getAttr, native, [id, name]);
-    if (before !== value) touch(id);
+    // 可见字符串相同的简写也可能来自不同的实时列表。直接写属性则清除旧列表。
+    if (before !== value || entries !== undefined ||
+        (asciiLower(name) === 'style' && before !== null && sIndexOf(before, 'transition') !== -1)) touch(id);
     let made = null;
     if (registrationCount > 0 && anyInterest(id, 'attributes', name)) {
       made = queueRecord('attributes', id, name, before, null, null, null, null);
     }
     try {
-      return reflectApply(raw.setAttr, native, [id, name, value]);
+      return reflectApply(raw.setAttr, native, entries === undefined ?
+        [id, name, value] : [id, name, value, entries]);
     } catch (err) {
       if (made !== null) retract(made);
       throw err;
@@ -1227,7 +1232,13 @@ function installWebApis(api) {
 
   function normalizeCssName(name) {
     const s = sTrim(str(name));
-    return sSlice(s, 0, 2) === '--' ? s : asciiLower(s);
+    if (sSlice(s, 0, 2) === '--') return s;
+    const key = asciiLower(s);
+    if (sSlice(key, 0, 8) === '-webkit-') {
+      const rest = sSlice(key, 8);
+      if (rest === 'transition' || (isTransitionField(rest) && rest !== 'transition-behavior')) return rest;
+    }
+    return key;
   }
 
   function isIndexKey(prop) {
@@ -1357,8 +1368,66 @@ function installWebApis(api) {
     return out;
   }
 
+  // 过渡按长属性保存。指定值保留毫秒，直到计算样式时才按秒表示。
+  const transitionFields = ['transition-property', 'transition-duration', 'transition-delay',
+    'transition-timing-function', 'transition-behavior'];
+
+  function isTransitionField(name) {
+    for (let i = 0; i < transitionFields.length; i++) if (transitionFields[i] === name) return true;
+    return false;
+  }
+
+  function putDeclared(decls, name, value, important, fromText, pending) {
+    if (fromText) {
+      const prev = mapGet(decls, name);
+      if (prev !== undefined && prev.important && !important) return;
+      if (prev !== undefined) mapDelete(decls, name);
+    }
+    mapSet(decls, name, { __proto__: null, value, important, pending });
+  }
+
+  function putInline(decls, name, value, important, fromText) {
+    if (name === 'transition' || isTransitionField(name)) {
+      const parts = jsonParse(native.transitionParts(name, value));
+      if (parts === null) return false;
+      const pending = name === 'transition' && sIndexOf(asciiLower(value), 'var(') !== -1;
+      for (let i = 0; i < parts.length; i++) {
+        putDeclared(decls, parts[i][0], parts[i][1], important, fromText, pending);
+      }
+    } else {
+      putDeclared(decls, name, native.specifiedValue(name, value), important, fromText, false);
+    }
+    return true;
+  }
+
+  function readInline(decls, name) {
+    if (name !== 'transition') return mapGet(decls, name);
+    const first = mapGet(decls, transitionFields[0]);
+    if (first === undefined) return undefined;
+    const values = list();
+    for (let i = 0; i < transitionFields.length; i++) {
+      const d = mapGet(decls, transitionFields[i]);
+      if (d === undefined || d.important !== first.important || d.pending !== first.pending) return undefined;
+      if (d.pending && d.value !== first.value) return undefined;
+      listPush(values, d.value);
+    }
+    const value = first.pending ? first.value :
+      native.transitionText(values[0], values[1], values[2], values[3], values[4]);
+    if (value === '') return undefined;
+    return { __proto__: null, value, important: first.important, pending: false };
+  }
+
+  function removeInline(decls, name) {
+    if (name !== 'transition') return mapDelete(decls, name);
+    let removed = false;
+    for (let i = 0; i < transitionFields.length; i++) {
+      if (mapDelete(decls, transitionFields[i])) removed = true;
+    }
+    return removed;
+  }
+
   // 解析为有序声明表：name → { value, important }；同名后者覆盖前者，但普通声明不覆盖 !important。
-  function parseStyleAttr(rawText) {
+  function parseStyleAttr(rawText, saved = null) {
     const decls = new NativeMap();
     if (rawText === null || rawText === '') return decls;
     const parts = splitDeclarations(str(rawText));
@@ -1369,40 +1438,72 @@ function installWebApis(api) {
       const name = normalizeCssName(sSlice(part, 0, colon));
       let value = sTrim(sSlice(part, colon + 1));
       let important = false;
-      const bang = value.length >= 10 ? asciiLower(sSlice(value, -10)) : '';
-      if (bang === '!important') {
-        value = sTrim(sSlice(value, 0, -10));
+      const bang = styleBang(value, '!');
+      if (bang >= 0 && asciiLower(sTrim(sSlice(value, bang + 1))) === 'important') {
+        value = sTrim(sSlice(value, 0, bang));
         important = true;
       }
       if (name === '' || value === '') continue;
-      value = native.specifiedValue(name, value);
-      const prev = mapGet(decls, name);
-      if (prev !== undefined && prev.important && !important) continue;
-      if (prev !== undefined) mapDelete(decls, name);
-      mapSet(decls, name, { __proto__: null, value, important });
+      if (saved !== null && (name === 'transition' || isTransitionField(name))) continue;
+      putInline(decls, name, value, important, true);
     }
-    return decls;
+    if (saved === null) return decls;
+    const live = new NativeMap();
+    let index = 0;
+    let next = 0;
+    function restore() {
+      while (next < saved.length && saved[next].index <= index) {
+        const entry = saved[next++];
+        mapSet(live, entry.name, entry);
+        index++;
+      }
+    }
+    mapForEach(decls, (d, name) => {
+      restore();
+      mapSet(live, name, d);
+      index++;
+    });
+    restore();
+    return live;
   }
 
   // Chromium 的序列化：`name: value;` 以空格连接，!important 写成 ` !important`。
-  function serializeDecls(decls) {
+  function serializeDecls(decls, entries) {
     const parts = list();
+    const combined = readInline(decls, 'transition');
+    let written = false;
+    let index = 0;
     mapForEach(decls, (d, name) => {
-      listPush(parts, name + ': ' + d.value + (d.important ? ' !important' : '') + ';');
+      if (entries !== undefined && isTransitionField(name)) {
+        listPush(entries, { __proto__: null, index, name, value: d.value,
+          important: d.important, pending: d.pending });
+      }
+      index++;
+      if (combined !== undefined && isTransitionField(name)) {
+        if (written) return;
+        written = true;
+        name = 'transition';
+        d = combined;
+      }
+      listPush(parts, name + ': ' + (d.pending ? '' : d.value) + (d.important ? ' !important' : '') + ';');
     });
     return arrayJoin(parts, ' ');
   }
 
   function createInlineStyle(nodeId) {
     function read() {
-      return parseStyleAttr(native.getAttr(nodeId, 'style'));
+      const raw = native.getAttr(nodeId, 'style');
+      const saved = raw !== null && sIndexOf(raw, 'transition') !== -1 ?
+        jsonParse(native.getAttr(nodeId, 'style', true)) : null;
+      return parseStyleAttr(raw, saved);
     }
     function write(decls) {
-      const s = serializeDecls(decls);
+      const entries = list();
+      const s = serializeDecls(decls, entries);
       if (s === '') {
         if (native.getAttr(nodeId, 'style') !== null) native.setAttr(nodeId, 'style', '');
       } else {
-        native.setAttr(nodeId, 'style', s);
+        native.setAttr(nodeId, 'style', s, entries.length ? jsonStringify(entries) : undefined);
       }
     }
     function names() {
@@ -1411,8 +1512,8 @@ function installWebApis(api) {
       return out;
     }
     function getPropertyValue(name) {
-      const d = mapGet(read(), normalizeCssName(name));
-      return d === undefined ? '' : d.value;
+      const d = readInline(read(), normalizeCssName(name));
+      return d === undefined || d.pending ? '' : d.value;
     }
     function setProperty(name, value, priority) {
       const key = normalizeCssName(name);
@@ -1422,24 +1523,18 @@ function installWebApis(api) {
       if (prio !== '' && prio !== 'important') return;
       const decls = read();
       if (v === '') {
-        if (!mapHas(decls, key)) return;
-        mapDelete(decls, key);
-      } else {
-        // 已有的属性原位更新（Chromium 的 MutableCSSPropertyValueSet 保持原有顺序）。
-        // 值按声明块的序列化保存（颜色写成 rgb() / rgba()，见 shorthand.rs 的 specified_value）。
-        const value = native.specifiedValue(key, v);
-        mapSet(decls, key, { __proto__: null, value, important: prio === 'important' });
+        if (!removeInline(decls, key)) return;
+      } else if (!putInline(decls, key, v, prio === 'important', false)) {
+        return;
       }
       write(decls);
     }
     function removeProperty(name) {
       const key = normalizeCssName(name);
       const decls = read();
-      const d = mapGet(decls, key);
-      if (d === undefined) return '';
-      mapDelete(decls, key);
-      write(decls);
-      return d.value;
+      const d = readInline(decls, key);
+      if (removeInline(decls, key)) write(decls);
+      return d === undefined || d.pending ? '' : d.value;
     }
     const target = {
       get cssText() {
@@ -1459,7 +1554,7 @@ function installWebApis(api) {
       },
       getPropertyValue,
       getPropertyPriority(name) {
-        const d = mapGet(read(), normalizeCssName(name));
+        const d = readInline(read(), normalizeCssName(name));
         return d !== undefined && d.important ? 'important' : '';
       },
       setProperty,

@@ -110,3 +110,68 @@ fn standalone_script_cascade_ignores_disabled_and_non_css_blocks() {
         .unwrap();
     assert_eq!(out, "rgb(0, 0, 255),rgb(255, 0, 0)");
 }
+
+#[test]
+fn transitions_observe_media_supports_and_disabled_sheets_in_source_order() {
+    let mut page = scripted(
+        r#"<!doctype html>
+        <style>#box {opacity:1;transition:opacity .1s} #box.on{opacity:0}</style>
+        <style id="effects" media="(min-width:300px)">
+            @media (width > 320px) {
+                @supports (transition: opacity .5s) {
+                    #box {transition-duration:.5s;}
+                }
+                @supports (transition-duration:-2s) {
+                    #box {transition-duration:10s;}
+                }
+            }
+            @media (max-width:200px) { #box {transition:none} }
+        </style>
+        <style media="print">#box {transition-duration:9s}</style>
+        <div id="box"></div>"#,
+    );
+    let actual = page
+        .eval_script(
+            r#"
+        const b=document.getElementById('box'),sheet=document.getElementById('effects');
+        const time=()=>getComputedStyle(b).transitionDuration;
+        const rows=[time()];
+        sheet.disabled=true;rows.push(time());
+        sheet.disabled=false;rows.push(time());
+        b.getAnimations();b.className='on';
+        rows.push(b.getAnimations()[0].effect.getTiming().duration);
+        rows.join('|')
+    "#,
+        )
+        .unwrap();
+    assert_eq!(actual, "0.5s|0.1s|0.5s|500");
+}
+
+#[test]
+fn changing_viewport_updates_transition_selection_without_a_dom_write() {
+    let mut page = scripted(
+        r#"<!doctype html><style>
+        #box{opacity:1;transition:opacity .25s linear}
+        @media (max-width:350px){#box{opacity:0;transition-duration:.45s}}
+        </style><div id="box"></div>"#,
+    );
+    assert_eq!(
+        page.eval_script("const b=document.getElementById('box');b.getAnimations().length")
+            .unwrap(),
+        "0"
+    );
+    let mut options = super::options();
+    options.viewport_width = 300.;
+    let provider = super::EngineLayout::new(std::path::PathBuf::from("."), options);
+    page.sync_layout(std::sync::Arc::new(provider), 1.).unwrap();
+    assert_eq!(
+        page.eval_script("getComputedStyle(b).transitionDuration")
+            .unwrap(),
+        "0.45s"
+    );
+    assert_eq!(
+        page.eval_script("b.getAnimations().map(a=>a.effect.getTiming().duration).join()")
+            .unwrap(),
+        "450"
+    );
+}
