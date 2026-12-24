@@ -209,13 +209,16 @@ final class FlSession {
   }
 
   void _remember(Object key, ui.Image image, int document, int? generation,
-      {Set<Object> visible = const {}, double? dpr, Uint8List? full}) {
+      {Set<Object> visible = const {},
+      double? dpr,
+      Uint8List? full,
+      int? delivered}) {
     if (generation == null ||
         generation != _generation ||
         document != _document) _clear();
     final int cost = image.width * image.height * 4;
     if (generation == null || cost > retainedBytes) {
-      _decoded.keep(full, image, document, retainedBytes);
+      _decoded.keep(full, image, document, retainedBytes, delivered);
       return;
     }
     _generation = generation;
@@ -245,7 +248,7 @@ final class FlSession {
     _frames[key] = image.clone();
     _bytes += cost;
     _decoded.keep(_frames.length == 1 ? full : null, image, document,
-        retainedBytes - _bytes);
+        retainedBytes - _bytes, delivered);
   }
 
   static Future<ui.Image> _decode(Object? encoded) async {
@@ -347,20 +350,28 @@ final class FlSession {
             ]
           };
         }
+        final offered = _decoded.offer(request);
+        if (offered != null) request['retained_views'] = offered;
         final Map<String, dynamic> data = await _send(request);
-        final full = request['op'] != 'scroll' && data['reuse'] == null
-            ? _DecodedImages.copy(data['png'], retainedBytes)
-            : null;
-        final ui.Image image = full == null
-            ? await _compose(data, sources)
-            : _decoded.find(full) ?? await _decode(full);
+        final restored = _decoded.restored(data, offered);
+        final full = restored?.png ??
+            (request['op'] != 'scroll' && data['reuse'] == null
+                ? _DecodedImages.copy(data['png'], retainedBytes)
+                : null);
+        final ui.Image image = restored?.image.clone() ??
+            (full == null
+                ? await _compose(data, sources)
+                : _decoded.find(full) ?? await _decode(full));
         try {
           final FlRaster page =
               FlRaster.fromFrame(_readVersion(data), image, data);
           validate?.call(page, data);
           _remember(page.offset, image, page.version.document,
               data['generation'] as int?,
-              dpr: page.dpr, full: full);
+              dpr: page.dpr,
+              full: full,
+              delivered:
+                  data['retain_view'] == true ? page.version.revision : null);
           if (page.offset == ui.Offset.zero &&
               data['page_origin'] == true &&
               data['reuse'] == null &&

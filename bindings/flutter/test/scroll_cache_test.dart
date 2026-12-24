@@ -113,6 +113,7 @@ Future<_Source> _exercise(double dpr, List<ui.Offset> positions,
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   _fullImages();
+  _retainedViews();
   for (final vertical in [false, true]) {
     test(vertical ? '负向竖排保留唯一的原点区域' : '横排连续滚动后可直接回到起点', () async {
       ui.Offset to(double n) => vertical ? ui.Offset(-n, 0) : ui.Offset(0, n);
@@ -281,6 +282,165 @@ void _fullImages() {
         a.image.dispose();
         b.image.dispose();
         await session.close();
+      }
+    }
+  });
+}
+
+// 交付的图像标识只用于省略完整 PNG。每次回复都带独立版本、动作和滚动范围。
+final class _ViewFrames implements FlTransport {
+  _ViewFrames(this.frame);
+  Map<String, dynamic> frame;
+  Object? offer;
+  int document = 0;
+
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> message) async {
+    final request = message['request'] as Map<String, dynamic>;
+    final operation = request['op'];
+    if (operation == 'close') return {'protocol': 1, 'closed': true};
+    final fresh = operation == 'load_interactive';
+    if (fresh) document++;
+    final revision = fresh ? 0 : (request['version']['revision'] as int) + 1;
+    offer = request['retained_views'];
+    return {
+      'protocol': 1,
+      'schema': 'fl-display/2',
+      'document': document,
+      'revision': revision,
+      'generation': revision,
+      'viewport': [4, 4],
+      'dpr': 1,
+      'scroll': [0, 0],
+      'limits': [
+        [0, 0],
+        [0, revision]
+      ],
+      if (operation == 'activate')
+        'action': {'kind': 'entry', 'target': 'press$revision'},
+      ...frame
+    };
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+void _retainedViews() {
+  const settings = FlSettings(size: ui.Size(4, 4));
+  const point = ui.Offset(1, 1);
+  test('交替原生和标准流回复只复用位图，动作、几何、版本与持有者各自独立', () async {
+    final red = await _color(4, 0xffff0000);
+    final blue = await _color(4, 0xff0000ff);
+    final source = _ViewFrames({'retain_view': true, 'png': red});
+    final session = FlSession(source);
+    addTearDown(session.close);
+    final front = await session.loadInteractive('甲', settings);
+    addTearDown(front.image.dispose);
+    expect(source.offer, isNull);
+    source.frame = {'retain_view': true, 'png': base64Encode(blue)};
+    final back = await session.activate(front.version, point);
+    addTearDown(back.page.image.dispose);
+    expect(source.offer, {'document': 1, 'latest': 0});
+    expect(back.page.image.isCloneOf(front.image), isFalse);
+    red.fillRange(0, red.length, 0);
+    var version = back.page.version;
+    for (int i = 2; i < 12; i++) {
+      source.frame = {'retain_view': true, 'reuse_view': i - 2};
+      final next = await session.activate(version, point);
+      try {
+        expect(
+            source.offer, {'document': 1, 'latest': i - 1, 'earlier': i - 2});
+        expect(next.action?.target, 'press$i');
+        expect(next.page.limits.bottom, i);
+        expect(
+            next.page.image.isCloneOf(i.isEven ? front.image : back.page.image),
+            isTrue);
+      } finally {
+        next.page.image.dispose();
+      }
+      version = next.page.version;
+    }
+    source.frame = {'retain_view': true, 'reuse_view': version.revision};
+    final current = await session.reflow(version, settings);
+    addTearDown(current.image.dispose);
+    expect(current.image.isCloneOf(back.page.image), isTrue);
+    source.frame = {'retain_view': true, 'png': blue};
+    final other = await session.loadInteractive('乙', settings);
+    other.image.dispose();
+    expect(source.offer, isNull);
+    source.frame = {'retain_view': true, 'reuse_view': 0};
+    final again = await session.activate(other.version, point);
+    again.page.image.dispose();
+    expect(source.offer, {'document': 2, 'latest': 0});
+    await session.close();
+    expect((await current.image.toByteData())!.buffer.asUint8List().take(4),
+        [0, 0, 255, 255]);
+  });
+
+  test('拒绝过期、矛盾、未协商和超范围的复用回复，失败不覆盖缓存', () async {
+    final red = await _color(4, 0xffff0000);
+    final source = _ViewFrames({'retain_view': true, 'png': red});
+    final session = FlSession(source);
+    addTearDown(session.close);
+    final first = await session.loadInteractive('甲', settings);
+    addTearDown(first.image.dispose);
+    for (final invalid in <Map<String, dynamic>>[
+      {'reuse_view': 1},
+      {'reuse_view': -1},
+      {'reuse_view': 0.0},
+      {'reuse_view': null},
+      {'document': 2},
+      {'revision': 0},
+      {'revision': 2},
+      {'retain_view': false},
+      {'png': red},
+      {'reuse': {}},
+      {
+        'origin_patch': [0, 0, 0, 0]
+      },
+      {
+        'viewport': [3, 4]
+      }
+    ]) {
+      source.frame = {'retain_view': true, 'reuse_view': 0, ...invalid};
+      await expectLater(
+          session.activate(first.version, point), throwsFormatException);
+      expect(source.offer, {'document': 1, 'latest': 0});
+    }
+    source.frame = {'retain_view': true, 'reuse_view': 0};
+    final next = await session.activate(first.version, point);
+    addTearDown(next.page.image.dispose);
+    expect(next.page.image.isCloneOf(first.image), isTrue);
+  });
+
+  test('不向旧宿主、错误文档或预算之外的整图发送修订号', () async {
+    final red = await _color(4, 0xffff0000);
+    final enough = red.length + 4 * 4 * 4 * 2;
+    for (final config in [
+      (false, enough),
+      (true, 0),
+      (true, enough - 1),
+      (true, enough)
+    ]) {
+      final source =
+          _ViewFrames({if (config.$1) 'retain_view': true, 'png': red});
+      final session = FlSession(source, retainedBytes: config.$2);
+      addTearDown(session.close);
+      final first = await session.loadInteractive('甲', settings);
+      first.image.dispose();
+      source.frame = {'retain_view': true, 'reuse_view': 0};
+      await expectLater(session.activate((document: 2, revision: 0), point),
+          throwsFormatException);
+      expect(source.offer, isNull);
+      if (config.$1 && config.$2 == enough) {
+        final next = await session.activate(first.version, point);
+        next.page.image.dispose();
+        expect(source.offer, {'document': 1, 'latest': 0});
+      } else {
+        await expectLater(
+            session.activate(first.version, point), throwsFormatException);
+        expect(source.offer, isNull);
       }
     }
   });

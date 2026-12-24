@@ -2,9 +2,11 @@
 //! 包资源每次重新授权，重载不继承旧文档号、脚本状态、页组或滚动补片。
 mod reflow;
 mod result;
+mod retained;
 use super::{Endpoint, Reply, Request, Scripts};
 use crate::{allocate_document, Error, Version, NEXT_DOCUMENT};
 use fl_engine::local_resource::{StaticLoad, StaticRecording};
+pub(super) use retained::RetainedViews;
 use serde_json::json;
 
 const PNG_LIMIT: usize = 4 * 1024 * 1024;

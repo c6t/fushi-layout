@@ -9,6 +9,8 @@ use std::{io, mem};
 pub(super) struct Contents {
     pub(super) resources: ReadHistory,
     pub(super) png: Vec<u8>,
+    /// 最近一次实际交付这张完整位图的文档与修订号，随版面一同离开或恢复。
+    pub(super) delivered: Option<Version>,
     fits: Option<bool>,
     pub(super) script: Option<Box<ParsedDocument>>,
 }
@@ -18,6 +20,7 @@ impl Contents {
         Self {
             resources,
             png: png.to_vec(),
+            delivered: None,
             fits: None,
             script: None,
         }

@@ -230,21 +230,25 @@ enum Request {
     },
     Tick {
         version: Version,
+        retained_views: Option<initial::RetainedViews>,
         elapsed_ms: u64,
     },
     Activate {
         version: Version,
+        retained_views: Option<initial::RetainedViews>,
         x: f64,
         y: f64,
     },
     SetValue {
         version: Version,
+        retained_views: Option<initial::RetainedViews>,
         x: f64,
         y: f64,
         value: String,
     },
     Reflow {
         version: Version,
+        retained_views: Option<initial::RetainedViews>,
         view: Settings,
     },
     PreviewScroll {
@@ -399,6 +403,7 @@ impl Endpoint {
     /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
     pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
         let cmd = Self::decode_request(protocol, request)?;
+        let delivery = cmd.view_delivery();
         let mut reply = match cmd {
             Request::Load { .. } | Request::LoadChapter { .. }
                 if !self.session.closed && self.root.dir.as_os_str().is_empty() =>
@@ -505,15 +510,17 @@ impl Endpoint {
             Request::Tick {
                 version,
                 elapsed_ms,
+                ..
             } => self.tick(version, elapsed_ms),
-            Request::Activate { version, x, y } => self.interact(version, x, y, None),
+            Request::Activate { version, x, y, .. } => self.interact(version, x, y, None),
             Request::SetValue {
                 version,
                 x,
                 y,
                 value,
+                ..
             } => self.interact(version, x, y, Some(value)),
-            Request::Reflow { version, view } => {
+            Request::Reflow { version, view, .. } => {
                 let view = view.checked()?;
                 if matches!(self.scripts, Scripts::Running(..)) {
                     self.reflow_interactive(version, view)
@@ -608,6 +615,7 @@ impl Endpoint {
         }
         // 缓存生命周期跟随成功发布的版本。零字节的整图复用和只含补片的回复同样要核对。
         self.session.discard_stale_record();
+        delivery.finish(&mut self.session, &mut reply);
         Ok(reply)
     }
 

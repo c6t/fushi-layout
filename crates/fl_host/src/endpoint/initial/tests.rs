@@ -619,3 +619,135 @@ fn unchanged_pixels_do_not_hide_new_actions_or_accessibility_labels() {
         last = current;
     }
 }
+
+fn retaining(page: &Reply, older: Option<u64>) -> Value {
+    let v = version(page);
+    json!({"op":"activate","x":12,"y":12,
+        "version":{"document":v.document,"revision":v.revision},
+        "retained_views":{"document":v.document,"latest":v.revision,"earlier":older}})
+}
+
+fn expect_view(page: &Reply, index: u64, source: Option<u64>) {
+    assert_eq!(page.metadata["retain_view"], true);
+    assert_eq!(page.metadata["revision"], index);
+    assert_eq!(page.metadata["action"]["target"], format!("press{index}"));
+    assert_eq!(
+        page.metadata.get("reuse_view"),
+        source.map(|n| json!(n)).as_ref()
+    );
+    assert_eq!(page.png.is_empty(), source.is_some());
+}
+
+#[test]
+fn alternating_views_reuse_only_the_image_and_recheck_every_grant() {
+    let book = Book::fixture();
+    let mut host = Endpoint::interactive(book.clone());
+    let mut frame = run(&mut host, &scripted_request()).unwrap();
+    let reference = book.take();
+    assert_eq!(reference.len(), 2);
+    assert_eq!(frame.metadata["retain_view"], true);
+    let initial = frame.png.clone();
+    let original = geometry(&host, &frame);
+    for i in 1_u64..=8 {
+        let prior = version(&frame);
+        let held = retaining(&frame, i.checked_sub(2));
+        frame = run(&mut host, &held).unwrap();
+        expect_view(&frame, i, i.checked_sub(2));
+        assert_eq!(book.take(), reference);
+        assert_eq!(geometry(&host, &frame) == original, i % 2 == 0);
+        assert!(matches!(host.session.current(prior), Err(Error::Stale)));
+        assert_eq!(
+            host.session.recorded.as_ref().unwrap().current.png == initial,
+            i % 2 == 0
+        );
+    }
+    *book.font.lock().unwrap() = false;
+    let denied = run(&mut host, &retaining(&frame, Some(7))).unwrap();
+    expect_view(&denied, 9, None);
+    assert_eq!(book.take(), reference);
+    *book.css.lock().unwrap() = Some("body{margin:0;background:blue}".into());
+    let changed = run(&mut host, &retaining(&denied, Some(8))).unwrap();
+    expect_view(&changed, 10, None);
+    assert_ne!(changed.png, initial);
+    assert_eq!(book.take(), reference[..1]);
+}
+
+#[test]
+fn missing_or_foreign_view_ids_keep_the_full_reply() {
+    let mut host = Endpoint::interactive(Book::fixture());
+    let first = run(&mut host, &scripted_request()).unwrap();
+    let other = run(&mut host, &scripted_request()).unwrap();
+    let mut last = tap(&mut host, &other, 1);
+    for i in 2..=5 {
+        let mut req = retaining(&last, Some(i - 2));
+        match i {
+            2 => req["retained_views"]["document"] = first.metadata["document"].clone(),
+            3 => req["retained_views"]["earlier"] = Value::Null,
+            4 => req["retained_views"]["earlier"] = json!(0),
+            _ => {
+                req.as_object_mut().unwrap().remove("retained_views");
+            }
+        }
+        last = run(&mut host, &req).unwrap();
+        expect_view(&last, i, None);
+        assert_eq!(last.png == first.png, i % 2 == 0);
+    }
+    let mut bad = retaining(&last, Some(4));
+    bad["retained_views"]["unexpected"] = json!(true);
+    assert!(matches!(run(&mut host, &bad), Err(Error::InvalidRequest)));
+    let next = run(&mut host, &retaining(&last, Some(4))).unwrap();
+    expect_view(&next, 6, Some(4));
+}
+
+#[test]
+fn same_layout_replays_actions_and_new_labels_create_new_images() {
+    let mut host = Endpoint::interactive(Book::fixture());
+    let mut req = scripted_request();
+    req["html"] = json!(
+        r#"<!doctype html><body style="margin:0">
+        <p id="tap" aria-label="old" style="margin:0;width:88px;height:64px;background:green"></p>
+        <script>
+          let n=0, el=document.getElementById("tap");
+          el.onclick=()=>{n++; if(n===2)el.setAttribute("aria-label","new");
+                           location.href="entry://press"+n;};
+        </script>"#
+    );
+    let original = run(&mut host, &req).unwrap();
+    let plain = run(&mut host, &retaining(&original, None)).unwrap();
+    expect_view(&plain, 1, Some(0));
+    let changed = run(&mut host, &retaining(&plain, None)).unwrap();
+    expect_view(&changed, 2, None);
+    assert_eq!(original.png, changed.png);
+    assert_eq!(original.metadata["semantics"][0]["label"], "old");
+    assert_eq!(plain.metadata["semantics"][0]["label"], "old");
+    assert_eq!(changed.metadata["semantics"][0]["label"], "new");
+    let same = run(&mut host, &retaining(&changed, None)).unwrap();
+    expect_view(&same, 3, Some(2));
+    assert_eq!(same.metadata["semantics"], changed.metadata["semantics"]);
+}
+
+#[test]
+fn reflow_restores_the_old_bitmap_with_the_new_geometry_revision() {
+    for chapter in [false, true] {
+        let mut host = Endpoint::package(Book::fixture());
+        let first = run(&mut host, &request(chapter)).unwrap();
+        let first_addr = geometry(&host, &first);
+        let larger = reflow(&mut host, &first, 241).unwrap();
+        let mut cmd = retaining(&larger, Some(0));
+        let v = cmd.as_object_mut().unwrap();
+        v.remove("x");
+        v.remove("y");
+        cmd["op"] = json!("reflow");
+        cmd["view"] = request(chapter)["view"].clone();
+        let restored = run(&mut host, &cmd).unwrap();
+        assert!(restored.png.is_empty());
+        assert_eq!(restored.metadata["reuse_view"], 0);
+        assert_eq!(restored.metadata["revision"], 2);
+        assert_eq!(restored.metadata["viewport"], first.metadata["viewport"]);
+        assert_eq!(geometry(&host, &restored), first_addr);
+        assert!(matches!(run(&mut host, &cmd), Err(Error::Stale)));
+        let legacy = reflow(&mut host, &restored, 241).unwrap();
+        assert_eq!(legacy.png, larger.png);
+        assert!(legacy.metadata.get("reuse_view").is_none());
+    }
+}
