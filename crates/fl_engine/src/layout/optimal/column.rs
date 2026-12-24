@@ -425,7 +425,7 @@ fn eligible_ends<'a>(
     let Some(&from) = starts.first() else {
         return &[];
     };
-    let (lo, hi) = guide.map_or((0, usize::MAX), |r| r.into_inner());
+    let (lo, hi) = guide.map_or((0, usize::MAX), std::ops::RangeInclusive::into_inner);
     let start = ends.partition_point(|&to| to <= from || to < lo);
     let stop = ends.partition_point(|&to| to <= hi);
     &ends[start.min(stop)..stop]

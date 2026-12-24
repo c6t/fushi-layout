@@ -205,6 +205,26 @@ function archiveAxis(a, b, old, n, key, id, rule) {
   }
 }
 
+function checkNodeRects(node, label) {
+  checkRect(node.rect, label);
+  for (const text of node.texts ?? []) {
+    for (const cluster of text.clusters) {
+      for (const rect of cluster.rects ?? []) checkRect(rect, label);
+    }
+  }
+}
+
+function checkChangedBox(a, b, old, n, keys, label, rule) {
+  if (n.tag === 'img' || (n.tag === 'span' && !fragments(n).length)) {
+    assert.equal(n.rect.width, old.rect.width, label);
+    assert.equal(n.rect.height, old.rect.height, label);
+    if (n.tag === 'img') checkImages(b);
+    else checkFloat(b, n);
+  } else {
+    for (const key of keys) archiveAxis(a, b, old, n, key, label + ' ' + key, rule);
+  }
+}
+
 export function verifyBoxes(before, after, id, rule = '') {
   const a = flatten(before);
   const b = flatten(after);
@@ -214,24 +234,12 @@ export function verifyBoxes(before, after, id, rule = '') {
     const old = a.get(path);
     assert.equal(n.tag, old.tag, id);
     assert.deepEqual(source(n), source(old), id + ' 字簇顺序或原文变化 ' + path);
-    for (const node of [n, old]) {
-      checkRect(node.rect, id + ' ' + path);
-      for (const t of node.texts ?? []) {
-        for (const c of t.clusters) for (const r of c.rects ?? []) checkRect(r, id + ' ' + path);
-      }
-    }
+    checkNodeRects(n, id + ' ' + path);
+    checkNodeRects(old, id + ' ' + path);
     const keys = ['x','y','width','height'].filter(k => n.rect[k] !== old.rect[k]);
     if (!keys.length) continue;
     changed++;
-    const label = [id,path,n.tag].join(' ');
-    if (n.tag === 'img' || (n.tag === 'span' && !fragments(n).length)) {
-      assert.equal(n.rect.width, old.rect.width, label);
-      assert.equal(n.rect.height, old.rect.height, label);
-      if (n.tag === 'img') checkImages(b);
-      else checkFloat(b, n);
-    } else {
-      for (const key of keys) archiveAxis(a, b, old, n, key, label + ' ' + key, rule);
-    }
+    checkChangedBox(a, b, old, n, keys, [id,path,n.tag].join(' '), rule);
   }
   return changed;
 }

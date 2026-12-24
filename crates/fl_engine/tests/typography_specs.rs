@@ -3822,47 +3822,65 @@ fn ruby_counts(node: &BoxNode, vertical: bool) -> Vec<usize> {
         .collect()
 }
 
+fn ruby_partition_cost(
+    lines: [&[usize]; 3],
+    px: usize,
+    extra: usize,
+    balance: bool,
+) -> (usize, usize, usize) {
+    // 以 1/64px 为单位，行尾空白、每行固定代价和三轨外包宽度均取整数。
+    let em = 16 * 64;
+    let steps = [em, 8 * 64 + 32, 9 * 64 + 16];
+    let width = px * 64;
+
+    let mut overflow = 0usize;
+    let mut cost = 0usize;
+    let n = lines[0].len();
+    for (row, _) in lines[0].iter().enumerate() {
+        let used = lines
+            .iter()
+            .zip(steps)
+            .map(|(v, w)| v[row] * w)
+            .max()
+            .unwrap();
+        let room = width + if row == 0 { extra * 64 } else { 0 };
+        overflow += used.saturating_sub(room).pow(2);
+        cost += width * (4 * em + 2 * used);
+        if balance || row + 1 < n {
+            cost += room.saturating_sub(used).pow(2);
+        }
+    }
+    (overflow, if balance { n } else { 0 }, cost)
+}
+
+/// 穷举只用于短例的独立对照。只比较三轨行数完全相同的切法。
+fn best_ruby_partition(
+    [base, primary, secondary]: [&[Vec<usize>]; 3],
+    px: usize,
+    extra: usize,
+    balance: bool,
+) -> (usize, usize, usize) {
+    let mut best = (usize::MAX, usize::MAX, usize::MAX);
+    for b in base {
+        for a in primary.iter().filter(|v| v.len() == b.len()) {
+            for c in secondary.iter().filter(|v| v.len() == b.len()) {
+                best = best.min(ruby_partition_cost([b, a, c], px, extra, balance));
+            }
+        }
+    }
+    best
+}
+
 #[test]
 fn three_ruby_tracks_match_exhaustive_multiline_cost() {
     let Some(fonts) = conformance_fonts_dir() else {
         return;
     };
     let [base, primary, secondary] = [5, 9, 8].map(partitions);
-    // 以 1/64px 为单位，行尾空白、每行固定代价和三轨外包宽度均取整数。
-    let em = 16 * 64;
-    let steps = [em, 8 * 64 + 32, 9 * 64 + 16];
     for mode in ["auto", "pretty", "balance"] {
         for (px, extra) in [(18, 0), (31, 0), (38, 0), (47, 0), (18, 27), (31, 35)] {
-            let width = px * 64;
             let balance = mode == "balance";
-            let score = |lines: [&[usize]; 3]| {
-                let mut overflow = 0usize;
-                let mut cost = 0usize;
-                let n = lines[0].len();
-                for (row, _) in lines[0].iter().enumerate() {
-                    let used = lines
-                        .iter()
-                        .zip(steps)
-                        .map(|(v, w)| v[row] * w)
-                        .max()
-                        .unwrap();
-                    let room = width + if row == 0 { extra * 64 } else { 0 };
-                    overflow += used.saturating_sub(room).pow(2);
-                    cost += width * (4 * em + 2 * used);
-                    if balance || row + 1 < n {
-                        cost += room.saturating_sub(used).pow(2);
-                    }
-                }
-                (overflow, if balance { n } else { 0 }, cost)
-            };
-            let mut best = (usize::MAX, usize::MAX, usize::MAX);
-            for b in &base {
-                for a in primary.iter().filter(|v| v.len() == b.len()) {
-                    for c in secondary.iter().filter(|v| v.len() == b.len()) {
-                        best = best.min(score([b, a, c]));
-                    }
-                }
-            }
+            let best = best_ruby_partition([&base, &primary, &secondary], px, extra, balance);
             for vertical in [false, true] {
                 let axis = if vertical {
                     format!("height:{px}px;writing-mode:vertical-rl")
@@ -3890,7 +3908,7 @@ fn three_ruby_tracks_match_exhaustive_multiline_cost() {
                 assert_eq!(rows.each_ref().map(|v| v.iter().sum::<usize>()), [5, 9, 8]);
                 assert!(rows.iter().all(|v| v.len() == rows[0].len()));
                 assert_eq!(
-                    score(rows.each_ref().map(Vec::as_slice)),
+                    ruby_partition_cost(rows.each_ref().map(Vec::as_slice), px, extra, balance),
                     best,
                     "{mode} {axis} {opening} {rows:?}"
                 );
@@ -4060,6 +4078,83 @@ fn float_clearance_across_a_column_boundary_stays_with_the_following_line() {
     assert!((last.y - (a.y + 20.796875 + 66. - 91.)).abs() < 1. / 64.);
 }
 
+fn check_transformed_first_line(fonts: &Path, wrap: &str, vertical: bool, axis: &str) {
+    let html = format!(
+        r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}
+            p{{margin:0;{axis};word-break:break-all;text-wrap-style:{wrap}}}
+            i{{float:left;width:20px;height:20px}}
+            p::first-line{{font-size:20px;text-transform:uppercase;color:#103050;background:#008888}}</style>
+            <body><p><i></i>{}</p></body>"#,
+        "ß".repeat(16)
+    );
+    let output = render_html(&html, fonts, &base_options("spec/first-transform.html")).unwrap();
+    let p = &output.layout_dump.root.children[1].children[0];
+    let cs = &p.texts[0].clusters;
+    assert_eq!(cs.len(), 16);
+    assert!(cs.iter().all(|c| c.rects.len() == 1 && c.text == "ß"));
+    let row = |c: &Cluster| if vertical { c.rects[0].x } else { c.rects[0].y };
+    let size = |c: &Cluster| {
+        if vertical {
+            c.rects[0].height
+        } else {
+            c.rects[0].width
+        }
+    };
+    let count = cs.iter().take_while(|c| row(c) == row(&cs[0])).count();
+    assert!(count > 0 && count < cs.len());
+    let color = [0x10, 0x30, 0x50, 255];
+    let first_glyphs = glyph_ids_with_color(&output.display_list, color);
+    assert_eq!(first_glyphs.len(), count * 2, "{axis} {wrap}");
+    // 每个原文字素的字偶距可能不同。显式排出同一行，对照实际字形和两端边界。
+    let rows = cs.chunk_by(|a, b| row(a) == row(b));
+    for (i, run) in rows.enumerate() {
+        let display = if i == 0 { "SS" } else { "ß" }.repeat(run.len());
+        let font = if i == 0 { 20 } else { 16 };
+        let prefix = if i == 0 { "<i></i>" } else { "" };
+        let reference = format!(
+            r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
+                    <style>body{{margin:0;font:{font}px/2 var(--fl-font-japanese)}}
+                    p{{margin:0;{axis};white-space:nowrap;color:#103050}}
+                    i{{float:left;width:20px;height:20px}}</style><body><p>{prefix}{display}</p></body>"#
+        );
+        let literal =
+            render_html(&reference, fonts, &base_options("spec/first-literal.html")).unwrap();
+        let expected = &literal.layout_dump.root.children[1].children[0].texts[0].clusters;
+        let pos = |c: &Cluster| if vertical { c.rects[0].y } else { c.rects[0].x };
+        let edges = |line: &[Cluster]| {
+            let last = line.last().unwrap();
+            (pos(&line[0]), pos(last) + size(last))
+        };
+        assert_eq!(edges(run), edges(expected), "{axis} {wrap} {i}");
+        if i == 0 {
+            assert_eq!(
+                first_glyphs,
+                glyph_ids_with_color(&literal.display_list, color)
+            );
+        }
+    }
+    let backgrounds: Vec<_> = output
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::FillRect { rect, color } if *color == [0, 0x88, 0x88, 255] => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(backgrounds.len(), 1);
+    let b = backgrounds[0];
+    assert_eq!(
+        if vertical {
+            (b.y, b.height)
+        } else {
+            (b.x, b.width)
+        },
+        (20., 80.)
+    );
+}
+
 #[test]
 fn transformed_first_line_preserves_source_clusters_and_switches_back_after_a_float() {
     let Some(fonts) = conformance_fonts_dir() else {
@@ -4073,84 +4168,7 @@ fn transformed_first_line_preserves_source_clusters_and_switches_back_after_a_fl
                 "height:100px;writing-mode:vertical-rl;text-orientation:upright",
             ),
         ] {
-            let html = format!(
-                r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
-            <style>body{{margin:0;font:16px/2 var(--fl-font-japanese)}}
-            p{{margin:0;{axis};word-break:break-all;text-wrap-style:{wrap}}}
-            i{{float:left;width:20px;height:20px}}
-            p::first-line{{font-size:20px;text-transform:uppercase;color:#103050;background:#008888}}</style>
-            <body><p><i></i>{}</p></body>"#,
-                "ß".repeat(16)
-            );
-            let output =
-                render_html(&html, &fonts, &base_options("spec/first-transform.html")).unwrap();
-            let p = &output.layout_dump.root.children[1].children[0];
-            let cs = &p.texts[0].clusters;
-            assert_eq!(cs.len(), 16);
-            assert!(cs.iter().all(|c| c.rects.len() == 1 && c.text == "ß"));
-            let row = |c: &Cluster| if vertical { c.rects[0].x } else { c.rects[0].y };
-            let size = |c: &Cluster| {
-                if vertical {
-                    c.rects[0].height
-                } else {
-                    c.rects[0].width
-                }
-            };
-            let count = cs.iter().take_while(|c| row(c) == row(&cs[0])).count();
-            assert!(count > 0 && count < cs.len());
-            let color = [0x10, 0x30, 0x50, 255];
-            let first_glyphs = glyph_ids_with_color(&output.display_list, color);
-            assert_eq!(first_glyphs.len(), count * 2, "{axis} {wrap}");
-            // 每个原文字素的字偶距可能不同。显式排出同一行，对照实际字形和两端边界。
-            let rows = cs.chunk_by(|a, b| row(a) == row(b));
-            for (i, run) in rows.enumerate() {
-                let display = if i == 0 { "SS" } else { "ß" }.repeat(run.len());
-                let font = if i == 0 { 20 } else { 16 };
-                let prefix = if i == 0 { "<i></i>" } else { "" };
-                let reference = format!(
-                    r#"<!doctype html><html lang="de"><link rel="stylesheet" href="fonts.css">
-                    <style>body{{margin:0;font:{font}px/2 var(--fl-font-japanese)}}
-                    p{{margin:0;{axis};white-space:nowrap;color:#103050}}
-                    i{{float:left;width:20px;height:20px}}</style><body><p>{prefix}{display}</p></body>"#
-                );
-                let literal =
-                    render_html(&reference, &fonts, &base_options("spec/first-literal.html"))
-                        .unwrap();
-                let expected = &literal.layout_dump.root.children[1].children[0].texts[0].clusters;
-                let pos = |c: &Cluster| if vertical { c.rects[0].y } else { c.rects[0].x };
-                let edges = |line: &[Cluster]| {
-                    let last = line.last().unwrap();
-                    (pos(&line[0]), pos(last) + size(last))
-                };
-                assert_eq!(edges(run), edges(expected), "{axis} {wrap} {i}");
-                if i == 0 {
-                    assert_eq!(
-                        first_glyphs,
-                        glyph_ids_with_color(&literal.display_list, color)
-                    );
-                }
-            }
-            let backgrounds: Vec<_> = output
-                .display_list
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    DisplayItem::FillRect { rect, color } if *color == [0, 0x88, 0x88, 255] => {
-                        Some(*rect)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(backgrounds.len(), 1);
-            let b = backgrounds[0];
-            assert_eq!(
-                if vertical {
-                    (b.y, b.height)
-                } else {
-                    (b.x, b.width)
-                },
-                (20., 80.)
-            );
+            check_transformed_first_line(&fonts, wrap, vertical, axis);
         }
     }
 }
@@ -4238,6 +4256,58 @@ fn long_adjacent_three_track_groups_keep_fractional_readings_and_first_line() {
     }
 }
 
+fn check_opening_ruby_tracks(
+    fonts: &Path,
+    mode: &str,
+    vertical: bool,
+    axis: &str,
+    [base, main, second]: [&str; 3],
+) {
+    for reverse in [false, true] {
+        let (regular, opening) = if reverse {
+            ("full-width", "none")
+        } else {
+            ("none", "full-width")
+        };
+        let html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+                        <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
+                        p{{margin:0;{axis};text-transform:{regular};text-wrap-style:{mode}}}
+                        rt,rtc{{font-size:8px}}
+                        p::first-line{{text-transform:{opening}}}</style>
+                        <body><p><ruby>{base}<rt>{main}</rt><rtc>{second}</rtc></ruby></p></body>"#
+        );
+        let dump = render_html(&html, fonts, &base_options("spec/first-ruby-cuts"))
+            .unwrap()
+            .layout_dump;
+        let ruby = &dump.root.children[1].children[0].children[0];
+        let size = if vertical {
+            ruby.rect.height
+        } else {
+            ruby.rect.width
+        };
+        let label = format!("{mode} {axis} {opening} {base}/{main}/{second}");
+        // 初始全角使三轨都有合法断点。反向样式使首行的拉丁字母
+        // 不可分，不能从下一行借用全角断点来消除溢出。
+        assert_eq!(size > 48., reverse, "{label} {size}");
+        for (node, original) in [
+            (ruby, base),
+            (&ruby.children[0], main),
+            (&ruby.children[1], second),
+        ] {
+            let c = &node.texts[0].clusters;
+            assert_eq!(
+                c.iter().map(|c| c.text.as_str()).collect::<String>(),
+                original
+            );
+            assert!(c.iter().all(|c| c.rects.len() == 1), "{label}");
+            let cross = |a: &Cluster| if vertical { a.rects[0].x } else { a.rects[0].y };
+            let rows = c.chunk_by(|a, b| cross(a) == cross(b)).count();
+            assert_eq!(rows, if reverse { 1 } else { 2 }, "{label} {original}");
+        }
+    }
+}
+
 #[test]
 fn opening_and_continuation_keep_distinct_breaks_on_every_ruby_track() {
     let Some(fonts) = conformance_fonts_dir() else {
@@ -4256,50 +4326,7 @@ fn opening_and_continuation_keep_distinct_breaks_on_every_ruby_track() {
                 ("東京大阪京都", "あいうえおか", "abcdef"),
                 ("ABCDEF", "abcdef", "abcdef"),
             ] {
-                for reverse in [false, true] {
-                    let (regular, opening) = if reverse {
-                        ("full-width", "none")
-                    } else {
-                        ("none", "full-width")
-                    };
-                    let html = format!(
-                        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
-                        <style>body{{margin:0;font:16px/3 var(--fl-font-japanese)}}
-                        p{{margin:0;{axis};text-transform:{regular};text-wrap-style:{mode}}}
-                        rt,rtc{{font-size:8px}}
-                        p::first-line{{text-transform:{opening}}}</style>
-                        <body><p><ruby>{base}<rt>{main}</rt><rtc>{second}</rtc></ruby></p></body>"#
-                    );
-                    let dump = render_html(&html, &fonts, &base_options("spec/first-ruby-cuts"))
-                        .unwrap()
-                        .layout_dump;
-                    let ruby = &dump.root.children[1].children[0].children[0];
-                    let size = if vertical {
-                        ruby.rect.height
-                    } else {
-                        ruby.rect.width
-                    };
-                    let label = format!("{mode} {axis} {opening} {base}/{main}/{second}");
-                    // 初始全角使三轨都有合法断点。反向样式使首行的拉丁字母
-                    // 不可分，不能从下一行借用全角断点来消除溢出。
-                    assert_eq!(size > 48., reverse, "{label} {size}");
-                    for (node, original) in [
-                        (ruby, base),
-                        (&ruby.children[0], main),
-                        (&ruby.children[1], second),
-                    ] {
-                        let c = &node.texts[0].clusters;
-                        assert_eq!(
-                            c.iter().map(|c| c.text.as_str()).collect::<String>(),
-                            original
-                        );
-                        assert!(c.iter().all(|c| c.rects.len() == 1), "{label}");
-                        let cross =
-                            |a: &Cluster| if vertical { a.rects[0].x } else { a.rects[0].y };
-                        let rows = c.chunk_by(|a, b| cross(a) == cross(b)).count();
-                        assert_eq!(rows, if reverse { 1 } else { 2 }, "{label} {original}");
-                    }
-                }
+                check_opening_ruby_tracks(&fonts, mode, vertical, axis, [base, main, second]);
             }
         }
     }

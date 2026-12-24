@@ -1,6 +1,9 @@
 //! 首行文字转换按原文字素项号连到正文的断点图。两种缓冲区各自求
 //! CSS Text 断点，大小写扩展和全角转换不能改动后续行或分页记号。
-use super::*;
+use super::{
+    ruby_fragment, BTreeMap, BTreeSet, BreakProbe, Graph, InlineItem, InlinePayload, LayoutContext,
+    LineInfo, NodeId, Paragraph, Point, RubyCut, RubyTracks,
+};
 use crate::layout::inline_lines::Collected;
 
 /// 基文与两条注音都可能因首行转换而获得或失去软断点。
