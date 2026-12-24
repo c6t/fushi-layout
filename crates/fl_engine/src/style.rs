@@ -2954,6 +2954,7 @@ impl StyleEngine {
         }
         style.gap = quantize(style.gap);
         style.row_gap = quantize(style.row_gap);
+        quotes::compute_parent(&mut style, parent_style, dom, id, pseudo.is_some());
 
         // 子元素继承计算值，实际字号等校正推迟到该元素出栈时。
         if pseudo.is_none() {

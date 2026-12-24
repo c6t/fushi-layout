@@ -1011,6 +1011,9 @@ fn knuth_plass_optimal_paragraph_breaking_supports_ruby_and_beats_greedy_varianc
     );
 }
 
+#[path = "typography_specs/auto_quotes.rs"]
+mod auto_quotes;
+
 #[test]
 fn clreq_taiwan_vertical_bopomofo_places_side_tone_column_and_top_neutral_dot() {
     let Some(fonts_dir) = conformance_fonts_dir() else {

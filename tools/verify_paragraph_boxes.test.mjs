@@ -8,6 +8,36 @@ function paragraph(height, y) {
   return {path:'', tag:'p', rect, texts:[{clusters:[cluster(0),cluster(y)]}]};
 }
 
+// 以单个全角字标定 em，两个生成的引号没有 DOM 字簇。
+function quoteRun(left, right) {
+  const rect = (x, width) => ({x,y:20,width,height:22});
+  const parts = [rect(10,left),rect(10+left,16),rect(26+left,right)];
+  return {path:'',tag:'q',rect:rect(10,left+16+right),fragments:parts,
+    texts:[{node_index:0,clusters:[{offset:0,text:'詞',rects:[{...parts[1]}]}]}]};
+}
+
+test('简繁引号换形后，原字与两侧生成片段完整且相邻', () => {
+  const a = quoteRun(7,7);
+  const b = quoteRun(8,16);
+  const check = current => verifyBoxes(a,current,'引号核验','自动引号');
+  assert.equal(check(b),1);
+  assert.throws(() => verifyBoxes(a,b,'普通','标准'),/普通/);
+  assert.throws(() => verifyBoxes({...a,tag:'b'},{...b,tag:'b'},'误用','自动引号'),/误用/);
+  assert.throws(() => check(quoteRun(16,8)),/引号核验/);
+  assert.throws(() => check(quoteRun(8,15)),/引号核验/);
+  for (const edit of [
+    q => q.fragments.pop(),
+    q => q.rect.width++,
+    q => q.fragments[2].x--,
+    q => q.fragments[0].height++,
+    q => q.texts[0].clusters[0].rects[0].x--,
+  ]) {
+    const bad = structuredClone(b);
+    edit(bad);
+    assert.throws(() => check(bad), /引号核验/);
+  }
+});
+
 test('行数增加时块高须按末行位移增长', () => {
   const a = paragraph(20,0);
   assert.equal(verifyBoxes(a,paragraph(40,20),'多行'),1);

@@ -149,6 +149,7 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
             let parts = super::split_top_level_ws(lower);
             (1..=4).contains(&parts.len()) && parts.into_iter().all(super::css_colors::is_color)
         }
+        "quotes" => super::quotes::supported(raw),
         "accent-color" => lower == "auto" || super::css_colors::is_color(lower),
         "color-scheme" => super::color_scheme::parse(lower).is_some(),
         "forced-color-adjust" => matches!(lower, "auto" | "none" | "preserve-parent-color"),

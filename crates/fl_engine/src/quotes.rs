@@ -1,7 +1,8 @@
-//! CSS Generated Content 3 §3：`quotes` 属性与 open-quote / close-quote 的引号深度。
+//! CSS Generated Content 3 §2.4：`quotes` 属性与 open-quote / close-quote 的引号深度。
 //! https://drafts.csswg.org/css-content-3/#quotes
 //!
-//! 对齐 Blink `LayoutQuote` 与 `LayoutLocale::GetQuotesData`：
+//! 出版模式按 CLREQ §5.2 与 KLREQ §6.1.3 选择东亚语种的外、内引号。
+//! 归档度量和其他语言对齐 Blink `LayoutQuote` 与 `LayoutLocale::GetQuotesData`：
 //! - `quotes: auto` 按元素的内容语言取 CLDR 引号；语言标签把 `-` 换成 `_` 后大小写不敏感地匹配，
 //!   匹配不到就逐段去掉末尾子标签再试（`zh_Hant_TW` → `zh_Hant` → `zh`），最终回退 “ ” ‘ ’；
 //! - 深度超过引号对数时用最后一对；深度为 0 的 close-quote 不输出也不减深度；
@@ -14,6 +15,7 @@ use super::ComputedStyle;
 pub(crate) enum Quotes {
     #[default]
     Auto,
+    MatchParent,
     None,
     Pairs(Vec<(String, String)>),
 }
@@ -51,6 +53,7 @@ pub(super) fn apply(
     }
     match val.trim().to_ascii_lowercase().as_str() {
         "auto" | "initial" => style.quotes = Quotes::Auto,
+        "match-parent" => style.quotes = Quotes::MatchParent,
         "none" => style.quotes = Quotes::None,
         "inherit" | "unset" => style.quotes = parent.quotes.clone(),
         _ => {
@@ -148,13 +151,119 @@ pub(crate) fn for_lang(lang: Option<&str>) -> [&'static str; 4] {
     }
 }
 
+pub(super) fn vertical(style: &ComputedStyle) -> bool {
+    style.writing_mode.is_vertical()
+        && !style.sideways
+        && style.text_orientation != crate::writing_modes::TextOrientation::Sideways
+}
+
+pub(super) fn supported(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "none" | "auto" | "match-parent"
+    ) || parse_pairs(value).is_some()
+}
+
+fn automatic(lang: Option<&str>, vertical: bool) -> [&'static str; 4] {
+    use crate::glyph_metrics::{backend, GlyphMetricsBackend};
+    use crate::text::east_asian::Locale;
+
+    if backend() == GlyphMetricsBackend::Exact {
+        match lang.and_then(Locale::parse) {
+            Some(Locale::Traditional | Locale::HongKong | Locale::Macao | Locale::Japanese) => {
+                return ["「", "」", "『", "』"]
+            }
+            Some(Locale::Simplified | Locale::Korean) => {
+                return if vertical {
+                    ["『", "』", "「", "」"]
+                } else {
+                    BASIC
+                }
+            }
+            None => {}
+        }
+    }
+    for_lang(lang)
+}
+
+// CSS Content 3 §2.4.1。match-parent 要冻结父元素实际使用的引号系统。
+// 后代继续继承这些引号，不应因后代改用另一语言或另一排版方向而再次选取。
+pub(super) fn compute_parent(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    dom: &crate::dom::DomTree,
+    id: crate::dom::NodeId,
+    pseudo: bool,
+) {
+    if style.quotes != Quotes::MatchParent {
+        return;
+    }
+    if parent.quotes != Quotes::Auto {
+        style.quotes = parent.quotes.clone();
+        return;
+    }
+    let origin = if pseudo || dom.document_element() == Some(id) {
+        id
+    } else {
+        dom.node(id).parent.unwrap_or(id)
+    };
+    let [outer, end_outer, inner, end_inner] =
+        automatic(dom.effective_lang(origin).as_deref(), vertical(parent));
+    style.quotes = Quotes::Pairs(vec![
+        (outer.to_owned(), end_outer.to_owned()),
+        (inner.to_owned(), end_inner.to_owned()),
+    ]);
+}
+
+impl Quotes {
+    pub(crate) fn serialize(&self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Auto => "auto".to_owned(),
+            Self::MatchParent => "match-parent".to_owned(),
+            Self::Pairs(pairs) => pairs
+                .iter()
+                .flat_map(|(open, close)| [open, close])
+                .map(|s| css_string(s))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
+fn css_string(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\0' => out.push('\u{fffd}'),
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\u{1}'..='\u{1f}' | '\u{7f}' => {
+                let _ = write!(out, "\\{:x} ", c as u32);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// 文档顺序上的引号深度（跨越整棵树，不随元素作用域恢复）。
 #[derive(Debug, Default)]
 pub(crate) struct QuoteDepth(usize);
 
 impl QuoteDepth {
     /// 输出一个引号关键字的文字并更新深度。
-    pub(crate) fn emit(&mut self, kind: QuoteKind, quotes: &Quotes, lang: Option<&str>) -> String {
+    pub(crate) fn emit(
+        &mut self,
+        kind: QuoteKind,
+        quotes: &Quotes,
+        lang: Option<&str>,
+        vertical: bool,
+    ) -> String {
         let pick = |index: usize, open: bool| -> String {
             match quotes {
                 Quotes::None => String::new(),
@@ -166,8 +275,8 @@ impl QuoteDepth {
                         pair.1.clone()
                     }
                 }
-                Quotes::Auto => {
-                    let q = for_lang(lang);
+                Quotes::Auto | Quotes::MatchParent => {
+                    let q = automatic(lang, vertical);
                     let level = if index == 0 { 0 } else { 2 };
                     q[level + usize::from(!open)].to_owned()
                 }
@@ -203,6 +312,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serialization_preserves_control_codes_backslashes_and_strings() {
+        let values = vec![
+            ("a\"b\n".to_owned(), "\\''".to_owned()),
+            ("".to_owned(), "\u{7f}".to_owned()),
+        ];
+        let css = Quotes::Pairs(values.clone()).serialize();
+        assert_eq!(css, r#""a\"b\a " "\\''" "" "\7f ""#);
+        assert_eq!(parse_pairs(&css), Some(values));
+    }
+
+    #[test]
     fn language_lookup_strips_subtags() {
         assert_eq!(for_lang(Some("ja-JP"))[0], "「");
         assert_eq!(for_lang(Some("zh-Hant-TW"))[0], "「");
@@ -218,17 +338,17 @@ mod tests {
     fn depth_rules() {
         let mut d = QuoteDepth::default();
         let q = Quotes::Auto;
-        assert_eq!(d.emit(QuoteKind::Close, &q, Some("ja")), "");
-        assert_eq!(d.emit(QuoteKind::Open, &q, Some("ja")), "「");
-        assert_eq!(d.emit(QuoteKind::Open, &q, Some("ja")), "『");
-        assert_eq!(d.emit(QuoteKind::Open, &q, Some("ja")), "『");
-        assert_eq!(d.emit(QuoteKind::NoClose, &q, Some("ja")), "");
-        assert_eq!(d.emit(QuoteKind::Close, &q, Some("ja")), "』");
-        assert_eq!(d.emit(QuoteKind::Close, &q, Some("ja")), "」");
+        assert_eq!(d.emit(QuoteKind::Close, &q, Some("ja"), false), "");
+        assert_eq!(d.emit(QuoteKind::Open, &q, Some("ja"), false), "「");
+        assert_eq!(d.emit(QuoteKind::Open, &q, Some("ja"), false), "『");
+        assert_eq!(d.emit(QuoteKind::Open, &q, Some("ja"), false), "『");
+        assert_eq!(d.emit(QuoteKind::NoClose, &q, Some("ja"), false), "");
+        assert_eq!(d.emit(QuoteKind::Close, &q, Some("ja"), false), "』");
+        assert_eq!(d.emit(QuoteKind::Close, &q, Some("ja"), false), "」");
         let pairs = Quotes::Pairs(vec![("<".into(), ">".into())]);
-        assert_eq!(d.emit(QuoteKind::NoOpen, &pairs, None), "");
-        assert_eq!(d.emit(QuoteKind::Open, &pairs, None), "<");
-        assert_eq!(d.emit(QuoteKind::Close, &Quotes::None, None), "");
+        assert_eq!(d.emit(QuoteKind::NoOpen, &pairs, None, false), "");
+        assert_eq!(d.emit(QuoteKind::Open, &pairs, None, false), "<");
+        assert_eq!(d.emit(QuoteKind::Close, &Quotes::None, None, false), "");
         assert!(parse_pairs("'a' 'b' 'c'").is_none());
         assert_eq!(
             parse_pairs(r#""«" "»" '\2039' '\203A'"#),

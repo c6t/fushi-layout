@@ -10,6 +10,7 @@
 mod burmese;
 pub(crate) mod cjk_spacing;
 mod dictbe;
+pub(crate) mod east_asian;
 mod khmer;
 mod lao;
 mod line_start;
@@ -4758,7 +4759,15 @@ fn collect_gpos_feature_lookups(
     };
     let lang_sys = lang
         .and_then(opentype_lang_tag)
-        .and_then(|tag| script.languages.find(tag))
+        .and_then(|tag| {
+            // 与整形器使用相同的澳门回退顺序。可变字体的字距余量
+            // 应读取实际生效的语言系统，而非无条件采用默认 GPOS。
+            script.languages.find(tag).or_else(|| {
+                (tag == Tag::from_bytes(b"ZHTM"))
+                    .then(|| script.languages.find(Tag::from_bytes(b"ZHH ")))
+                    .flatten()
+            })
+        })
         .or(script.default_language);
     let Some(lang_sys) = lang_sys else {
         return Vec::new();
@@ -4823,13 +4832,11 @@ fn opentype_script_tag(shaped_script: Script) -> Tag {
 }
 
 fn opentype_lang_tag(lang: &str) -> Option<Tag> {
+    if let Some(locale) = east_asian::Locale::parse(lang) {
+        return Some(Tag::from_bytes(locale.language_system()));
+    }
     let lower = lang.to_ascii_lowercase();
     let tag = match lower.as_str() {
-        "ja" | "ja-jp" => b"JAN ",
-        "zh-hk" | "zh-mo" => b"ZHH ",
-        "zh-tw" => b"ZHT ",
-        "zh" | "zh-cn" | "zh-sg" => b"ZHS ",
-        "ko" | "ko-kr" => b"KOR ",
         "tr" | "tr-tr" => b"TRK ",
         "ar" => b"ARA ",
         "th" => b"THA ",

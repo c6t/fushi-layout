@@ -99,6 +99,7 @@ struct Env<'a> {
     depth: &'a mut QuoteDepth,
     map: &'a CounterStyleMap,
     quotes: &'a Quotes,
+    vertical: bool,
     lang: Option<&'a str>,
 }
 
@@ -141,7 +142,7 @@ impl generated::Resolver for Env<'_> {
     }
 
     fn quote(&mut self, kind: QuoteKind) -> String {
-        self.depth.emit(kind, self.quotes, self.lang)
+        self.depth.emit(kind, self.quotes, self.lang, self.vertical)
     }
 }
 
@@ -195,6 +196,7 @@ pub(super) fn resolve(
                         depth: &mut w.depth,
                         map: w.map,
                         quotes: &child_style.quotes,
+                        vertical: super::quotes::vertical(child_style),
                         lang: lang.as_deref(),
                     };
                     *output = generated::text(&raw, w.dom, id, &mut env).unwrap_or_default();

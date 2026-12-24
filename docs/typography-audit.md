@@ -60,7 +60,7 @@
 | §2.1.3 Ruby 与着重号 | `ruby_overhang.rs` 限制本行邻字类别、可借宽度、同侧圈点与熟语兄弟柱余量。10px 注音居中单侧最多借 5px，双侧空间充足时各借 10px，肩付可向末端借 10px。以关闭探出的同字体段落核对实际位移。圈点在 `emphasis.rs` 取 0.5em，随注音偏移。 |
 | §2.1.4 混排与纵中横 | `autospace_inline_size` 从八分字宽改为精确模式四分字宽，旧后端保留原值，两种数值各有断言。`ruby.rs` 尝试 hwid、twid、qwid 并支持缩放。未验证所有窄字形组合的光学居中。 |
 | §2.1.5 禁则与行调整 | `text.rs` 和 `layout/breaking.rs` 保护不可分割对与音节边界。日文连数字按 Unicode 十进制数字及夹在数字间的全角或半角逗号、小数点识别，普通断行、应急断行和两端对齐均检查。作者指定逐字断行时尊重 `line-break:anywhere` 或 `word-break:break-all`。`compression_plan` 先挤约物，再缩和欧空隙与词间空格。候选与横竖排落位共享容量。横排含注音行与普通行共用悬挂边缘判定，横竖排均可在独立柱间分配余量，同一熟语内部禁止额外扩展。扩展按 `distribute_priority_justification` 分档分配，超过各档容量的剩余量按机会权重分摊。 |
-| §2.2.1 简繁及港台 | `layout/font_runs.rs` 在语言变化处分开整形，`text.rs` 传递 OpenType 语言。开明制按标点集合收窄。区域定位依赖字体提供的字形，缺字时未证明可重建地区专属标点位置。 |
+| §2.2.1 简繁及港台 | `layout/font_runs.rs` 在语言变化处分开整形，`text.rs` 传递 OpenType 语言。开明制按标点集合收窄。区域定位依赖字体提供的字形，缺字时未证明可重建地区专属标点位置。 CSS 自动引号的地区选择见下文。 |
 | §2.2.2 台湾注音与双轨 | `layout/ruby_line.rs` 与 `layout/vertical_line.rs` 共用注音专列，声调置侧列，轻声点置顶。横排按台湾语种或 `ruby-position:inter-character` 启用，显式 over、under 保留上下位置。双轨分割同时检查基文、rt、rtc。 |
 | §2.2.3 专名号及连贯标点 | 横竖排存在相邻名称断口处理。断行和扩展现共同保护破折号、省略号对；字形本身能否无缝相接依赖字体。 |
 | §2.2.4 中西混排 | 与 §2.1.4 共用度量、边界消重和作者关闭路径。压缩时自动空隙从四分之一字收至六分之一字，实际字位和断行使用同一份容量计算。 |
@@ -82,6 +82,25 @@
 - §5.4–5.6 的属性识别见 `style.rs` 和 `supports.rs`。含注音的段落与普通段落共用精确模式求解器。此次未改动冻结的光栅扩展。
 - §6 的 V1 检查具体几何不变量，V2 检查指定文本的排版指标。V3 的清单覆盖检查不等于逐页图像对照，V4 需要八路平台实测。单机测试不能验证后两项的全部要求。
 - §6.1 的语言和样式设置经过[宿主矩阵](../crates/fl_host/src/lib.rs)、[交互端点](../crates/fl_host/src/endpoint.rs)、[ABI 测试](../crates/fl_ffi/tests/c_abi.rs)与 [Flutter 设置](../bindings/flutter/lib/session.dart)。Rust 宿主与 Flutter 共用可空布尔值表达语种默认、开启与关闭，迁移见 [宿主接口](host-api.md)。行网格和字号协调仍由开关控制。
+
+### §2.2.1 和 §3.2 的自动引号与字体语言
+
+[CLREQ §5.2](https://www.w3.org/TR/clreq/)、[KLREQ §6.1.3](https://www.w3.org/TR/klreq/) 和 [CSS Content §2.4](https://www.w3.org/TR/css-content-3/#quotes) 分别约束引号形状、书写方向和引号嵌套。精确模式下，`q` 以及伪元素中的 `open-quote` 和 `close-quote` 根据有效语言和方向选择引号。下表每格依次给出外、内两层。
+
+| 行文环境 | 横排与整段侧排 | 竖排 |
+|---|---|---|
+| 简体中文、韩文 | “…”、‘…’ | 『…』、「…」 |
+| 繁体中文、台湾、香港、澳门、日文 | 「…」、『…』 | 「…」、『…』 |
+
+`quotes:match-parent` 保留父级使用的引号，即使后代切换语种。显式字符串对、`none` 和调整深度的两个无输出关键字各自按文档顺序生效。自动选形只针对生成的引号，保留作者手工输入的中文引文。归档后端保留原有的逐段回退查表。核对入口为 `tests/typography_specs/auto_quotes.rs`。
+
+`text/east_asian.rs` 分开识别语言、文字和地区，文字标签 `Hans` 优先于地区推断。按 [OpenType 的语言系统](https://learn.microsoft.com/en-us/typography/opentype/spec/languagetags) 选择 GPOS 可变字距余量。澳门优先查找 `ZHTM`，缺失时再查 `ZHH`。脚本读取的计算样式和 CSS 条件查询也覆盖自定义引号与父级匹配。
+
+#### 自动引号的对照增量
+
+以 #238 的 `653dc6a` 为起点，macOS 参考中的 `content-values.html` 有三组新增 L1，均对应同一处台湾引文。HTML 中的“截断到 zh”记录旧行为，原测试页及参考转储不变。冒号之后的直角开引号占半字，结尾的闭引号占一字。锁定字号为 16px，原文字簇“外”仍为一个全角。盒宽从 30.40625px 变成 40px，行高和行数不变。
+
+[逐项增量表](paragraph-auto-quotes.csv) 和 [原审查表](paragraph-review.csv) 一起输入下文的 `verify_paragraph_boxes.mjs`。脚本独立检查两个生成片段与原文字簇的顺序、宽度、邻接、纵向位置和包围盒。此分支实测 393 组，盒变化 113 组，原审查集仍为 65 组。对主线新增 L1 共 195 组，忽略测试归档共 308 组。原审查表的历史列未变。韩文 `features/hangul/counter-styles` 中的两层引号也改变字形和像素，未改变 L1。
 
 ## 本机实测
 

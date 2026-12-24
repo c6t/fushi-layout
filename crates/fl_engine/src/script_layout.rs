@@ -687,6 +687,7 @@ fn resolved_style(
     put("max-width", max_size(s.max_width));
     put("max-height", max_size(s.max_height));
     put("text-indent", length_percentage(&s.text_indent));
+    put("quotes", s.quotes.serialize());
     put(
         "text-transform",
         match s.text_transform {
@@ -983,6 +984,38 @@ fn resolved_style(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_resolve_for_scripts_and_feature_queries() {
+        let opts = RenderOptions {
+            case_id: "script-layout-quotes".to_owned(),
+            viewport_width: 360.0,
+            viewport_height: 640.0,
+            device_pixel_ratio: 1.0,
+            font_size_px: 16.0,
+            line_height: "normal".to_owned(),
+            matrix_injection: crate::style::MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: None,
+        };
+        let layout =
+            EngineLayout::new(PathBuf::from("."), opts).with_default_lang(Some("zh-TW".into()));
+        let html = r#"<!doctype html><style>
+           @supports (quotes:match-parent) and (quotes:auto) {
+              p { quotes:match-parent }
+           }
+           @supports (quotes:'single') { p { quotes:none } }
+           @supports (quotes:'A' 'B') { div { quotes:'A' 'B' } }
+           div i { quotes:match-parent }
+           span { quotes:none }
+        </style><body><p lang="en">a</p><span></span><div><i lang="ja">b</i></div>"#;
+        let snap = layout.layout(html).unwrap();
+        let value = |key: &str| snap.elements[key].style["quotes"].clone();
+        assert_eq!(value("1"), "auto");
+        assert_eq!(value("1/0"), r#""「" "」" "『" "』""#);
+        assert_eq!(value("1/1"), "none");
+        assert_eq!(value("1/2/0"), r#""A" "B""#);
+    }
 
     #[test]
     fn numbers_serialize_like_blink() {

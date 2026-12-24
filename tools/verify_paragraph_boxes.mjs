@@ -214,7 +214,40 @@ function checkNodeRects(node, label) {
   }
 }
 
+// 一字短引文的两个生成标点只有行内片段。以原文字簇而非引文盒宽标定全角，
+// 先检查各片段与原文的贴合，再检查 CLREQ 行内相邻全角标点的压缩。
+function quoteParts(node, id) {
+  const parts = node.fragments ?? [];
+  const text = fragments(node);
+  assert.equal(parts.length,3,id);
+  assert.equal(text.length,1,id);
+  assert.deepEqual(parts[1],text[0],id);
+  let x = node.rect.x;
+  for (const r of parts) {
+    assert.ok(r.width > 0 && r.height > 0,id);
+    assert.equal(r.x,x,id);
+    assert.equal(r.y,node.rect.y,id);
+    assert.equal(r.height,node.rect.height,id);
+    x += r.width;
+  }
+  assert.equal(x,node.rect.x + node.rect.width,id);
+  return parts.map(r => r.width);
+}
+
+function checkQuote(old, now, keys, id) {
+  assert.deepEqual(keys,['width'],id);
+  const [open, em, close] = quoteParts(old,id);
+  assert.equal(open,close,id);
+  assert.ok(open < em,id);
+  assert.deepEqual(quoteParts(now,id),[em/2,em,em],id);
+}
+
 function checkChangedBox(a, b, old, n, keys, label, rule) {
+  if (rule === '自动引号') {
+    assert.equal(n.tag,'q',label);
+    checkQuote(old,n,keys,label);
+    return;
+  }
   if (n.tag === 'img' || (n.tag === 'span' && !fragments(n).length)) {
     assert.equal(n.rect.width, old.rect.width, label);
     assert.equal(n.rect.height, old.rect.height, label);
@@ -286,7 +319,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [base, current, log] = process.argv.slice(2);
   const checks = dir => JSON.parse(readFileSync(join(dir, 'engine-checks.json'), 'utf8'));
   const measured = losses(checks(base), checks(current));
-  const lines = readFileSync(new URL('../docs/paragraph-review.csv', import.meta.url), 'utf8').trimEnd().split('\n');
+  const lines = ['paragraph-review.csv','paragraph-auto-quotes.csv'].flatMap(file =>
+    readFileSync(new URL('../docs/' + file, import.meta.url), 'utf8').trimEnd().split('\n').slice(1));
   const checked = new Set();
   const added = new Set();
   const archived = new Set();
@@ -294,7 +328,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const originalArchive = new Set();
   let changed = 0;
   let historicalChanges = 0;
-  for (const line of lines.slice(1)) {
+  for (const line of lines) {
     // 只读不含逗号的前九列，带引号的矩形样本不参与验证。
     const [name, variant, previous, former, now, diagnostic, rule, kind, reason] = line.split(',', 9);
     const id = name + '@' + variant;
@@ -302,7 +336,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     checked.add(id);
     const flags = [previous,former,now,diagnostic];
     assert.ok(flags.every(f => f === '1' || f === '0') && flags.includes('1'), id);
-    assert.ok(['标准','注音探出','生成计数器','竖排悬挂','竖排替换盒'].includes(rule), id);
+    assert.ok(['标准','注音探出','生成计数器','竖排悬挂','竖排替换盒','自动引号'].includes(rule), id);
     assert.ok(['美学选择','排版规范','其他缺陷已修复','平台度量','精确度量'].includes(kind) && reason?.trim(), id);
     if (previous === '1') {
       assert.equal(rule, '标准', id + ' 原有检查不可替换');
@@ -313,7 +347,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (diagnostic === '1') archived.add(id);
     const read = dir => JSON.parse(readFileSync(join(dir, name.includes('/') ? 'engine' : 'engine-regression',
       name.slice(0, -5), variant + '.json'), 'utf8')).root;
-    if (verifyBoxes(read(base), read(current), id, rule)) {
+    const boxCount = verifyBoxes(read(base), read(current), id, rule);
+    if (rule === '自动引号') assert.equal(boxCount,1,id);
+    if (boxCount) {
       changed++;
       if (previous === '1') historicalChanges++;
     }
