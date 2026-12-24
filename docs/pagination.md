@@ -159,7 +159,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
   - 绘制：每个片段各按完整的盒绘制背景、渐变、四角圆角、四边边框与阴影（Blink 对 clone 不按 image strip 接回），`slice` 仍把各行接回一条装饰带再裁剪。
   - 竖排的行内盒边在引擎里不占行进，竖排的 clone 只按片段绘制完整的盒。
 
-**逐段几何比对**使用 [#43](https://github.com/hajisensai/fushi-layout/issues/43) 已提供的 `fl-tree/2`。原生分页通过 `PagedOutput.output.layout_dump` 导出，单段以 `rect` 表示，多段按碎片顺序写入 `BoxNode.fragments`。调用 `fragment_rects()` 统一读取。跨页盒的外接矩形可能覆盖空白页，命中与逐段比较应使用各段矩形。`fl_conformance::diff::compare` 分别报告 `FragmentCount` 与 `FragmentRect`。回归测试将中间段平移 1px 并保留并集，验证能单独定位该段。
+**逐段比较**（#43）使用已发布的 `fl-tree/2`。多段盒通过 `BoxNode.fragments` 按序导出边框矩形，`rect` 保留并集。省略 `fragments` 时按单段解释。L1 的 `compare_fragments` 比较段数和各段矩形，字素簇几何另行比较。
 
 ## 页盒（分页上下文）
 
@@ -253,6 +253,8 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 ```
 
 每个检查项都是布尔值，缺项视为未测，不算通过。`conformance/hosts/reader/w3c.py --check-host` 输出这种格式。`rendition:flow` 与固定版式的检查项名在接入对应宿主时再登记进本文。
+
+原生分页通过 `PagedOutput.output.layout_dump` 导出，调用 `fragment_rects()` 统一读取。跨页盒的外接矩形可能覆盖空白页，命中与逐段比较应使用各段矩形。回归测试将中间段平移 1 px 并保留并集，要求 `fl_conformance` 单独报告片段位置变化。
 
 ## 实现清单
 

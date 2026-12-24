@@ -186,13 +186,14 @@ impl Tracks {
     }
 }
 
-/// 主书写模式取根的使用值。HTML 从第一个 body 传播书写模式和方向，
-/// 不修改继承所用的计算值（CSS Writing Modes 4 §8）。
-pub(super) fn principal_writing_mode(
+/// 文档的主书写模式与方向。根元素的使用值决定分页和脚本滚动的逻辑轴，
+/// 不改变子元素继承的计算值（CSS Writing Modes §8）。
+pub(crate) fn principal_writing_mode(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     root: NodeId,
 ) -> (WritingMode, Direction) {
+    // HTML 从第一个 body 传播书写模式和方向（CSS Writing Modes 4 §8）。
     let style = dom
         .node(root)
         .children

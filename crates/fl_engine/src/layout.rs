@@ -24,6 +24,7 @@ mod text_stroke;
 #[path = "vertical_decoration.rs"]
 mod vertical_decoration;
 
+pub(crate) use column_layout::first_page_key;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "aspect_ratio.rs"]
@@ -33,7 +34,7 @@ use aspect_ratio::InlineSpace;
 mod cjk_spacing_layout;
 #[path = "column_layout.rs"]
 mod column_layout;
-pub(crate) use column_layout::first_page_key;
+pub(crate) use column_layout::principal_writing_mode;
 #[path = "inline_clone.rs"]
 mod inline_clone;
 #[path = "page_margin_layout.rs"]

@@ -103,8 +103,7 @@ impl<'a> LayoutContext<'a> {
     /// 新的排版上下文。`tracks` 为是否记录行盒供碎片化使用。
     pub(super) fn new(env: &RunEnv<'a>, viewport: [f64; 2], tracks: bool) -> Self {
         let (dom, cfg) = (env.dom, env.cfg);
-        let (wm, direction) =
-            super::column_layout::principal_writing_mode(dom, env.styles, env.root);
+        let (wm, direction) = super::principal_writing_mode(dom, env.styles, env.root);
         let computed = &env.styles[&env.root];
         let principal =
             (wm != computed.writing_mode || direction != computed.direction).then(|| {
@@ -202,16 +201,16 @@ impl<'a> LayoutContext<'a> {
     }
 
     pub(super) fn style(&self, id: NodeId) -> &ComputedStyle {
+        // 主书写模式只覆盖根。首行样式优先，正文后续行仍从根的使用值开始。
+        if let Some((root, used)) = &self.principal {
+            if id == *root {
+                return self.lines.overlay.get(&id).unwrap_or(used);
+            }
+        }
         // 排版首行时，首行上的节点换用首行样式（inline_lines.rs）。
         self.lines
             .overlay
             .get(&id)
-            .or_else(|| {
-                self.principal
-                    .as_ref()
-                    .filter(|(root, _)| *root == id)
-                    .map(|(_, style)| style.as_ref())
-            })
             .unwrap_or_else(|| &self.styles[&id])
     }
 
