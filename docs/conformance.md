@@ -89,6 +89,20 @@ Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量�
 
 **锁定字体加载**：静态页面请求仓库的字体表时，先预热其直接引用的锁定字体文件。这个过程不向 DOM 或 document.fonts 注册新内容，作者样式表仍按原路径加载。包含脚本、iframe 或 object 的文档跳过预热。可用 conformance/reference/extract.stress.mjs 对比串行与并发的几何和截图。
 
+**静态图像的取样时刻**
+
+静态参考提取器和并发复测器共用 `launchReference`，用 Blink 的 [imageAnimationPolicy](https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/frame/settings.json5) 指定 [NoAnimation](https://github.com/chromium/chromium/blob/main/third_party/blink/public/mojom/webpreferences/web_preferences.mojom)。这让多帧图片停在首帧，与引擎静态解码的取样时刻一致。普通宿主启动、交互与计时保留原有浏览器设置。CSS、Web Animations 与脚本照常执行各自的时间模型。
+
+`images-webp.html` 有两处动画图像，每帧持续 100ms。原先在 360px、DPR 2 的同一页面连续抓帧，失败像素数在 0 和 1,406 之间切换。等待字体、脚本与布局稳定并不能确定图片的解码时钟。用 `CHROME="$CHROME" node --test conformance/reference/extract.browser.test.mjs` 核验。测试从原有语料取动画图像，用独立的 Canvas 静帧作对照，跨多个播放周期逐次比较截图字节。
+
+用下列命令在 360px 条件下比较 4 路并发与串行的 L1 和 PNG。动画样本只含图片，字体延迟由后面的日文和韩文压力测试覆盖。指定回归目录时必须提供其中的用例，输出仍在独立临时目录内。
+
+```sh
+root=crates/fl_engine/tests/corpus
+node conformance/reference/extract.stress.mjs --case-root "$root" --rounds 12 --concurrency 4 \
+  --viewport 360x640 --dpr 2 --font-size 16 --line-height normal --font-delay-ms 0 "$root/images-webp.html"
+```
+
 **并发提取与串行逐字节一致（#41）**：参考答案取设备模拟（`Emulation.setDeviceMetricsOverride`）下 Chrome 的渲染结果。模拟对导航后的新文档是异步补发的；若它晚于用例文档的首次布局落地，设备像素比变化即页面缩放变化，全部元素重算样式，Chromium 在首次布局之后的样式重算里会丢掉纵中横在行内的居中偏移（`smoke/japanese/vertical.html` 在 dpr3 下曾见 3.5px 偏移）。所以 `extractCase` 在 about:blank 上先设好模拟，用 `waitEmulatedMetrics` 逐帧等到设备像素比与视口都等于矩阵取值再导航，不符直接判失败。不用 `--force-device-scale-factor` 固定原生设备像素比：实测 Linux CfT 158 在原生 DSF 2 下的字形前进量与行高和模拟 DSF 2 不同，换用它等于换了参考设置（原生 DSF 的保真度另行立项）。截图前 `repaintWholeView` 让整个视图重新光栅化，L2 只取决于最终 DOM，与此前渲染过哪些中间帧无关。另外每个页面开焦点模拟（`Emulation.setFocusEmulationEnabled`），别的用例开关窗口不再改变本页的激活 / 焦点状态。所以 `extract.mjs` 及其上层（`batch.mjs`、`crates/fl_engine/scripts/conformance.mjs`、CI 的基线提取）可以放心用 `--concurrency N` 并发提取，结果与 `--concurrency 1` 逐字节一致；改动参考端的浏览器驱动后，用 `extract.stress.mjs --rounds 8 --concurrency 4` 复核。网页字体到达引起的重排不会丢掉这个偏移，字体预热不是 #41 的修复，只是让首次布局尽量直接用锁定字体。
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。行盒的支柱（strut）与行内盒度量取自元素的**主字体**（`font-family` 的第一个族），与行里实际画了哪些字形无关：没有文字的行（只有行内块、图片）或主族是系统字体、字形却落到锁定后备族的行，行高都取决于平台的系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），所以凡是含行内级内容的元素，其主族也必须是已加载的锁定族（`common.mjs` 的 `PRIMARY_FONT_ERRORS_JS`，两个参考端共用）。

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { matrixVariant } from './common.mjs';
+import { caseIdFor, corpusRoot, matrixVariant } from './common.mjs';
 import { differentFiles, parseStressArgs } from './extract.stress.mjs';
 
 test('压力测试使用报告中的变体，七维可覆盖，禁止空跑或改写参考目录', () => {
@@ -17,6 +17,17 @@ test('压力测试使用报告中的变体，七维可覆盖，禁止空跑或�
   assert.throws(() => parse('--rounds', '0'), /rounds/);
   assert.throws(() => parse('--concurrency', '1.5'), /concurrency/);
   assert.throws(() => parse('--out', 'conformance/out/reference'), /未知参数/);
+});
+
+test('回归语料可指定根目录，用例仍须在根内且不能空跑', () => {
+  const root = join(corpusRoot, '..', '..', 'crates', 'fl_engine', 'tests', 'corpus');
+  const file = join(root, 'images-webp.html');
+  const argv = ['--chrome', 'chrome', '--case-root', root];
+  const opt = parseStressArgs([...argv, file]);
+  assert.equal(caseIdFor(file, opt), 'images-webp.html');
+  assert.throws(() => caseIdFor(join(root, '..', 'other.html'), opt), /不在/);
+  assert.throws(() => caseIdFor(file, parseStressArgs(['--chrome', 'chrome'])), /不在/);
+  assert.throws(() => parseStressArgs(argv), /必须提供用例/);
 });
 
 test('并发结果同时检查 L1、PNG 与交互步骤的增删', (t) => {

@@ -189,13 +189,23 @@ export class PipeTransport extends EventTarget {
 }
 
 /**
+ * 只在静态参考和复测中让图像解码器停在首帧。宿主交互和计时仍使用普通的 launch。
+ * @param {string} chrome
+ * @param {number} timeoutMs
+ */
+export function launchReference(chrome, timeoutMs) {
+  return launch(chrome, timeoutMs, { staticImages: true });
+}
+
+/**
  * 启动无头 Chromium，返回进程与 CDP 管道传输（首条命令有回应才算就绪）。
  * 启动失败（spawn 出错、提前退出、超时）时杀掉子进程并删掉临时用户目录再抛错。
  * @param {string} chrome
  * @param {number} timeoutMs
+ * @param {{staticImages?:boolean}} [options]
  * @returns {Promise<{ proc: import('node:child_process').ChildProcess, transport: PipeTransport, profile: string }>}
  */
-export async function launch(chrome, timeoutMs) {
+export async function launch(chrome, timeoutMs, { staticImages = false } = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'fl-chrome-'));
   const proc = spawn(
     chrome,
@@ -208,6 +218,9 @@ export async function launch(chrome, timeoutMs) {
       '--disable-extensions',
       '--disable-gpu',
       '--hide-scrollbars',
+      // 与引擎的静态取样一致。Blink 的 ImageAnimationPolicy 第三项为 NoAnimation，
+      // 按 WebP 等格式的首帧绘制。CSS、Web Animations 和脚本仍由各自的时钟结算。
+      ...(staticImages ? ['--blink-settings=imageAnimationPolicy=2'] : []),
       '--font-render-hinting=none',
       '--allow-file-access-from-files',
       // 子框架必须与主框架同进程渲染。Chromium 默认把沙箱（不透明源）子框架放进独立进程
@@ -891,7 +904,7 @@ async function main() {
   let pointers = '';
   if (pointerFlag >= 0) rmSync(pointerFile, { force: true });
   const injectScript = buildMatrixInjectScript(opt);
-  const { proc, transport, profile } = await launch(opt.chrome, opt.timeout);
+  const { proc, transport, profile } = await launchReference(opt.chrome, opt.timeout);
   /** @type {Array<{ ok: boolean, message: string }>} */
   const results = new Array(cases.length);
   let failures = 0;

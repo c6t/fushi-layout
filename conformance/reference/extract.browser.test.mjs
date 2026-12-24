@@ -2,10 +2,11 @@
 // 需要无头 Chromium：CHROME=<可执行文件> node --test conformance/reference/extract.browser.test.mjs
 // 未设置 CHROME 时跳过（纯函数部分见 extract.test.mjs）。
 import assert from 'node:assert/strict';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { after, before, test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 
-import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch, navigateAndWaitLoad } from './extract.mjs';
+import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launchReference, navigateAndWaitLoad } from './extract.mjs';
 import { SETTLE_JS } from './steps.mjs';
 
 const chrome = process.env.CHROME ?? '';
@@ -23,7 +24,7 @@ let cdp;
 
 before(async () => {
   if (skip) return;
-  const launched = await launch(chrome, 30000);
+  const launched = await launchReference(chrome, 30000);
   browser = launched;
   cdp = await Cdp.connect(launched.transport, 30000);
 });
@@ -109,6 +110,47 @@ test('EXTRACT_JS 输出 fl-tree/2 逐段矩形：跨栏的块与跨行的行内�
     assert.equal(span.fragments.length, 3);
     assert.ok(span.fragments[0].y < span.fragments[1].y && span.fragments[1].y < span.fragments[2].y);
     assert.deepEqual(Object.keys(span), ['path', 'tag', 'rect', 'fragments', 'texts']);
+  } finally {
+    await c.send('Target.closeTarget', { targetId }).catch(() => {});
+  }
+});
+
+// Canvas 的 drawImage 对动画图像取默认静帧，本例 WebP 的默认静帧是首帧。
+// 左右两块使用同一张非零偏移的图，不依赖引擎产物、浏览器启动时间或机器速度。
+test('动画 WebP 在加载后与多轮截图中都停在首帧', { skip }, async () => {
+  const c = /** @type {Cdp} */ (cdp);
+  const input = new URL('../../crates/fl_engine/tests/corpus/images-webp.html', import.meta.url);
+  const urls = readFileSync(input, 'utf8').match(/data:image\/webp;base64,[A-Za-z0-9+/=]+/g) ?? [];
+  const src = urls.find((s) => Buffer.from(s.split(',')[1], 'base64').includes('ANIM'));
+  assert.ok(src, '缺少动画 WebP 样本');
+  const html = '<!doctype html><style>body{margin:0;display:flex}img,canvas{width:60px;height:50px;image-rendering:pixelated}</style>' +
+    `<img src="${src}" alt=""><canvas width="6" height="5"></canvas>`;
+  const targetId = await createPageTarget(c);
+  try {
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+    const sid = /** @type {string} */ (sessionId);
+    await c.send('Page.enable', {}, sid);
+    await navigateAndWaitLoad(c, sid, `data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    const ready = await evaluateString(c, sid, `(async () => {
+      const img = document.images[0];
+      await img.decode();
+      const ctx = document.querySelector('canvas').getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const bytes = ctx.getImageData(0, 0, 6, 5).data;
+      return [img.naturalWidth, img.naturalHeight, bytes.some(v => v !== 0)].join(',');
+    })()`, { awaitPromise: true });
+    assert.equal(ready, '6,5,true');
+    const tile = async (/** @type {number} */ x) => {
+      const clip = { x, y: 0, width: 60, height: 50, scale: 1 };
+      return (await c.send('Page.captureScreenshot', { format: 'png', clip }, sid)).data;
+    };
+    const expected = await tile(60);
+    assert.ok(expected?.length);
+    // 两帧各持续 100ms。交替使用不同间隔，覆盖多次循环。
+    for (const ms of [0, 53, 81, 37, 111, 63, 42, 89]) {
+      await wait(ms);
+      assert.ok((await tile(0)) === expected, '动画图像与首帧不同');
+    }
   } finally {
     await c.send('Target.closeTarget', { targetId }).catch(() => {});
   }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // #41：用真实提取器比较串行、并发与字体请求延迟时的 L1 JSON、PNG 编码字节。
 // CHROME=<路径> node conformance/reference/extract.stress.mjs [--rounds 8] [--concurrency 4]
-//     [--font-delay-ms 250] [提取器的矩阵参数] [用例路径 ...]
+//     [--font-delay-ms 250] [--case-root <目录>] [提取器的矩阵参数] [用例路径 ...]
 // 退出码：0 本轮一致，1 发现差异（保留每份原始输出），2 前置条件或提取出错。
 // 默认只重跑报告中的两份语料。每次都在 target 下建空目录，不覆盖或挑选参考答案。
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -10,7 +10,7 @@ import {
   caseIdFor, collectCases, corpusRoot, isEntryPoint, matrixCliDefaults, matrixSetters,
   matrixVariant, outputBase, parseCli, validateMatrixCli,
 } from './common.mjs';
-import { Cdp, extractCase, launch } from './extract.mjs';
+import { Cdp, extractCase, launchReference } from './extract.mjs';
 import { buildMatrixInjectScript } from './matrix_inject.mjs';
 
 /** @param {string[]} argv */
@@ -18,6 +18,7 @@ export function parseStressArgs(argv) {
   const opt = {
     ...matrixCliDefaults(resolve(corpusRoot, '../../target')),
     viewport: '390x844', dpr: 3, fontSize: 20, lineHeight: '1.5',
+    caseRoot: corpusRoot, caseRootExplicit: true,
     chrome: process.env.CHROME, rounds: 8, concurrency: 4, delay: 250,
   };
   const setters = matrixSetters(opt);
@@ -25,11 +26,13 @@ export function parseStressArgs(argv) {
   parseCli(argv, opt, {
     ...setters,
     '--chrome': (v) => { opt.chrome = v; },
+    '--case-root': (v) => { opt.caseRoot = resolve(v); },
     '--rounds': (v) => { opt.rounds = Number(v); },
     '--concurrency': (v) => { opt.concurrency = Number(v); },
     '--font-delay-ms': (v) => { opt.delay = Number(v); },
   });
   if (!opt.inputs.length) {
+    if (opt.caseRoot !== corpusRoot) throw new Error('自定 --case-root 时必须提供用例');
     opt.inputs.push(join(corpusRoot, 'smoke/japanese/vertical.html'), join(corpusRoot, 'features/hangul/vertical.html'));
   }
   validateMatrixCli(opt);
@@ -76,11 +79,11 @@ async function main(argv) {
   const opt = parseStressArgs(argv);
   const files = [...new Set(collectCases(opt.inputs))];
   if (!files.length) throw new Error('无 HTML 用例');
-  const cases = files.map((file) => ({ file, caseId: caseIdFor(file, { caseRoot: corpusRoot, caseRootExplicit: true }) }));
+  const cases = files.map((file) => ({ file, caseId: caseIdFor(file, opt) }));
   mkdirSync(opt.out, { recursive: true });
   const root = mkdtempSync(join(opt.out, 'extract-stress-'));
   console.log('原始输出目录', root);
-  const { proc, transport, profile } = await launch(opt.chrome, 30000);
+  const { proc, transport, profile } = await launchReference(opt.chrome, 30000);
   const cdp = new StressCdp(transport, 30000);
   try {
     const { product } = await cdp.send('Browser.getVersion');
