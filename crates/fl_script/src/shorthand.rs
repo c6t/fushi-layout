@@ -270,72 +270,84 @@ pub(crate) fn serialize_for_script(map: &mut BTreeMap<String, String>, limit: us
         if let Some(v) = serialize_radius(&get) {
             out.push(("border-radius", v));
         }
-        if let (Some(x), Some(y)) = (get("overflow-x"), get("overflow-y")) {
-            out.push((
-                "overflow",
-                if x == y {
-                    x.to_owned()
-                } else {
-                    format!("{x} {y}")
-                },
-            ));
-        }
-        if let (Some(r), Some(c)) = (get("row-gap"), get("column-gap")) {
-            let v = if r == c {
-                r.to_owned()
-            } else {
-                format!("{r} {c}")
-            };
-            out.push(("gap", v.clone()));
-            out.push(("grid-gap", v));
-        }
-        if let (Some(g), Some(s), Some(b)) =
-            (get("flex-grow"), get("flex-shrink"), get("flex-basis"))
-        {
-            out.push(("flex", format!("{g} {s} {b}")));
-        }
-        if let (Some(d), Some(w)) = (get("flex-direction"), get("flex-wrap")) {
-            out.push(("flex-flow", format!("{d} {w}")));
-        }
-        out.push(("font", serialize_font(&get).unwrap_or_default()));
-        if let Some(v) = serialize_background_position(&get) {
-            out.push(("background-position", v));
-        }
-        if let Some(v) = serialize_background(&get) {
-            out.push(("background", v));
-        }
-        // Blink `outlineShorthand` 的长属性顺序：颜色、样式、宽度。
-        if let (Some(c), Some(s), Some(w)) = (
-            get("outline-color"),
-            get("outline-style"),
-            get("outline-width"),
-        ) {
-            out.push(("outline", format!("{c} {s} {w}")));
-        }
-        if let (Some(p), Some(i), Some(t)) = (
-            get("list-style-position"),
-            get("list-style-image"),
-            get("list-style-type"),
-        ) {
-            out.push(("list-style", format!("{p} {i} {t}")));
-        }
-        if let (Some(l), Some(s), Some(c)) = (
-            get("text-decoration-line"),
-            get("text-decoration-style"),
-            get("text-decoration-color"),
-        ) {
-            let thickness = get("text-decoration-thickness").filter(|t| *t != "auto");
-            let v = match thickness {
-                Some(t) => format!("{l} {t} {s} {c}"),
-                None => format!("{l} {s} {c}"),
-            };
-            out.push(("text-decoration", v));
-        }
+        serialize_layout_pairs(&get, &mut out);
+        serialize_paint_and_text(&get, &mut out);
     }
     for (k, v) in out {
         map.insert(k.to_owned(), v);
     }
     Some(())
+}
+
+fn serialize_layout_pairs<'a>(
+    get: &dyn Fn(&str) -> Option<&'a str>,
+    out: &mut Vec<(&'static str, String)>,
+) {
+    if let (Some(x), Some(y)) = (get("overflow-x"), get("overflow-y")) {
+        out.push((
+            "overflow",
+            if x == y {
+                x.to_owned()
+            } else {
+                format!("{x} {y}")
+            },
+        ));
+    }
+    if let (Some(r), Some(c)) = (get("row-gap"), get("column-gap")) {
+        let v = if r == c {
+            r.to_owned()
+        } else {
+            format!("{r} {c}")
+        };
+        out.push(("gap", v.clone()));
+        out.push(("grid-gap", v));
+    }
+    if let (Some(g), Some(s), Some(b)) = (get("flex-grow"), get("flex-shrink"), get("flex-basis")) {
+        out.push(("flex", format!("{g} {s} {b}")));
+    }
+    if let (Some(d), Some(w)) = (get("flex-direction"), get("flex-wrap")) {
+        out.push(("flex-flow", format!("{d} {w}")));
+    }
+}
+
+fn serialize_paint_and_text<'a>(
+    get: &dyn Fn(&str) -> Option<&'a str>,
+    out: &mut Vec<(&'static str, String)>,
+) {
+    out.push(("font", serialize_font(get).unwrap_or_default()));
+    if let Some(v) = serialize_background_position(get) {
+        out.push(("background-position", v));
+    }
+    if let Some(v) = serialize_background(get) {
+        out.push(("background", v));
+    }
+    // Blink `outlineShorthand` 的长属性顺序：颜色、样式、宽度。
+    if let (Some(c), Some(s), Some(w)) = (
+        get("outline-color"),
+        get("outline-style"),
+        get("outline-width"),
+    ) {
+        out.push(("outline", format!("{c} {s} {w}")));
+    }
+    if let (Some(p), Some(i), Some(t)) = (
+        get("list-style-position"),
+        get("list-style-image"),
+        get("list-style-type"),
+    ) {
+        out.push(("list-style", format!("{p} {i} {t}")));
+    }
+    if let (Some(l), Some(s), Some(c)) = (
+        get("text-decoration-line"),
+        get("text-decoration-style"),
+        get("text-decoration-color"),
+    ) {
+        let thickness = get("text-decoration-thickness").filter(|t| *t != "auto");
+        let v = match thickness {
+            Some(t) => format!("{l} {t} {s} {c}"),
+            None => format!("{l} {s} {c}"),
+        };
+        out.push(("text-decoration", v));
+    }
 }
 
 /// Blink `CSSQuadValue`（`kSerializeAsQuad`）的折叠：左右相同省左、上下相同省下、四边相同只留一个。

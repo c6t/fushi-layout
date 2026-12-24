@@ -40,6 +40,7 @@ function installAnimations(global, native, hooks) {
   const stringCharCodeAt = String.prototype.charCodeAt;
   const stringFromCharCode = String.fromCharCode;
   const isArray = Array.isArray;
+  const arrayForEach = Array.prototype.forEach;
   const NativePromise = Promise;
   const promiseThen = Promise.prototype.then;
   const NativeWeakMap = WeakMap;
@@ -962,16 +963,16 @@ function installAnimations(global, native, hooks) {
     }
 
     // 改了属性列表、目标值或组合时长时，不能把同元素的其他过渡一起取消。
-    for (let i = 0; i < report.stopped.length; i++) {
-      const t = report.stopped[i];
+    // 原生报告不能交给页面替换过的迭代器。
+    reflectApply(arrayForEach, report.stopped, [(t) => {
       const map = mget(transitionsByHandle, t.h);
-      if (map === undefined) continue;
+      if (map === undefined) return;
       const anim = mget(map, t.property);
       if (anim !== undefined) {
         doCancel(anim);
         mdel(map, t.property);
       }
-    }
+    }]);
 
     // 新触发的过渡：同一属性上正在跑的过渡先取消（CSS Transitions 1 §3 的替换）。
     for (let i = 0; i < report.transitions.length; i++) {

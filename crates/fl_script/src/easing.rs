@@ -148,6 +148,37 @@ fn steps(count: u32, position: StepPosition, input: f64, before_flag: bool) -> f
     current / jumps
 }
 
+/// 每个停点的数字只能在百分比组之前或之后，不能把两个百分比拆开。
+fn append_linear_stop(raw: &mut Vec<(f64, Option<f64>)>, stop: &str) -> Option<()> {
+    let mut parts = stop.split_ascii_whitespace();
+    let first = parts.next()?;
+    let second = parts.next();
+    let third = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let pct = |part: &str| parse_number(part.strip_suffix('%')?).map(|v| v / 100.);
+    let (value, left, right) = match (first.ends_with('%'), second, third) {
+        (false, None, None) => (parse_number(first)?, None, None),
+        (false, Some(b), c) => (
+            parse_number(first)?,
+            Some(pct(b)?),
+            match c {
+                Some(c) => Some(pct(c)?),
+                None => None,
+            },
+        ),
+        (true, Some(b), None) => (parse_number(b)?, Some(pct(first)?), None),
+        (true, Some(b), Some(c)) => (parse_number(c)?, Some(pct(first)?), Some(pct(b)?)),
+        _ => return None,
+    };
+    raw.push((value, left));
+    if let Some(pos) = right {
+        raw.push((value, Some(pos)));
+    }
+    Some(())
+}
+
 /// CSS Easing 2 §2.1：`linear()` 的控制点表。每项是 `<number>` 加 0–2 个百分比位置。
 fn parse_linear_points(inner: &str) -> Option<Vec<(f64, f64)>> {
     // 至少两项，不可将同一项的两个百分比当成两个独立的停点。
@@ -156,31 +187,7 @@ fn parse_linear_points(inner: &str) -> Option<Vec<(f64, f64)>> {
     }
     let mut raw: Vec<(f64, Option<f64>)> = Vec::new();
     for stop in inner.split(',') {
-        let mut output = None;
-        let mut inputs: Vec<f64> = Vec::new();
-        for tok in stop.split_ascii_whitespace() {
-            if let Some(pct) = tok.strip_suffix('%') {
-                inputs.push(parse_number(pct)? / 100.0);
-            } else if output.is_none() {
-                // <number> && <percentage>{1,2} 中两个百分比若都有，必须相邻。
-                if inputs.len() == 1 && stop.split_ascii_whitespace().count() > 2 {
-                    return None;
-                }
-                output = Some(parse_number(tok)?);
-            } else {
-                return None;
-            }
-        }
-        let output = output?;
-        if inputs.len() > 2 {
-            return None;
-        }
-        if inputs.is_empty() {
-            raw.push((output, None));
-        }
-        for input in inputs {
-            raw.push((output, Some(input)));
-        }
+        append_linear_stop(&mut raw, stop)?;
     }
     if raw.len() < 2 {
         return None;
@@ -410,4 +417,37 @@ pub fn parse_number(s: &str) -> Option<f64> {
 
 fn parse_integer(s: &str) -> Option<u32> {
     s.parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Easing;
+
+    #[test]
+    fn linear_stops_keep_both_positions_together_and_require_two_items() {
+        let expected = Easing::Points(vec![(0., 0.), (0.3, 0.), (1., 1.)]);
+        for stops in ["0 0% 30%,1", "0% 30% 0,1"] {
+            assert_eq!(
+                Easing::parse(&format!("linear({stops})")),
+                Some(expected.clone()),
+                "{stops}"
+            );
+        }
+        for stops in [
+            "0% 0 30%,1",
+            "0 0% 30%",
+            "0,1 100%,",
+            "0 25% 40% 60%, 1",
+            "0 30% junk, 1",
+        ] {
+            assert!(
+                Easing::parse(&format!("linear({stops})")).is_none(),
+                "{stops}"
+            );
+        }
+        assert_eq!(
+            Easing::parse("linear(1% 0,90% 1)"),
+            Some(Easing::Points(vec![(0.01, 0.), (0.9, 1.)]))
+        );
+    }
 }

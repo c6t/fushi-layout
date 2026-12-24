@@ -99,6 +99,10 @@ function installWebApis(api) {
   const nToString = uncurry(numberProto.toString);
   const bigintToString = NativeBigInt ? uncurry(NativeBigInt.prototype.toString) : null;
   const arrayJoin = uncurry(NativeArray.prototype.join);
+  // 页面可以改写迭代协议。访问内部声明表时只调用加载页面前保存的内建方法。
+  const arrayIncludes = uncurry(NativeArray.prototype.includes);
+  const arrayEvery = uncurry(NativeArray.prototype.every);
+  const arrayEach = uncurry(NativeArray.prototype.forEach);
   const arrayValues = NativeArray.prototype.values;
   const arrayEntries = NativeArray.prototype.entries;
   const arrayKeys = NativeArray.prototype.keys;
@@ -1343,8 +1347,7 @@ function installWebApis(api) {
   // 4. 行内 style：CSSStyleDeclaration（优先级、cssText、item / length、厂商前缀）
   // =====================================================================================
   // 按分号切分声明，引号与括号内的分号不切（`url("data:…;base64,…")`）。
-  function splitDeclarations(s) {
-    const out = list();
+  function eachDeclaration(s, accept) {
     let start = 0;
     let depth = 0;
     let quote = 0;
@@ -1360,12 +1363,11 @@ function installWebApis(api) {
       } else if (c === 41) {
         if (depth > 0) depth--;
       } else if (c === 59 && depth === 0) {
-        listPush(out, sSlice(s, start, i));
+        accept(sSlice(s, start, i));
         start = i + 1;
       }
     }
-    listPush(out, sSlice(s, start));
-    return out;
+    accept(sSlice(s, start));
   }
 
   // 过渡按长属性保存。指定值保留毫秒，直到计算样式时才按秒表示。
@@ -1373,8 +1375,7 @@ function installWebApis(api) {
     'transition-timing-function', 'transition-behavior'];
 
   function isTransitionField(name) {
-    for (let i = 0; i < transitionFields.length; i++) if (transitionFields[i] === name) return true;
-    return false;
+    return arrayIncludes(transitionFields, name);
   }
 
   function putDeclared(decls, name, value, important, fromText, pending) {
@@ -1405,12 +1406,14 @@ function installWebApis(api) {
     const first = mapGet(decls, transitionFields[0]);
     if (first === undefined) return undefined;
     const values = list();
-    for (let i = 0; i < transitionFields.length; i++) {
-      const d = mapGet(decls, transitionFields[i]);
-      if (d === undefined || d.important !== first.important || d.pending !== first.pending) return undefined;
-      if (d.pending && d.value !== first.value) return undefined;
+    const compatible = arrayEvery(transitionFields, (key) => {
+      const d = mapGet(decls, key);
+      if (d === undefined || d.important !== first.important || d.pending !== first.pending) return false;
+      if (d.pending && d.value !== first.value) return false;
       listPush(values, d.value);
-    }
+      return true;
+    });
+    if (!compatible) return undefined;
     const value = first.pending ? first.value :
       native.transitionText(values[0], values[1], values[2], values[3], values[4]);
     if (value === '') return undefined;
@@ -1420,9 +1423,9 @@ function installWebApis(api) {
   function removeInline(decls, name) {
     if (name !== 'transition') return mapDelete(decls, name);
     let removed = false;
-    for (let i = 0; i < transitionFields.length; i++) {
-      if (mapDelete(decls, transitionFields[i])) removed = true;
-    }
+    arrayEach(transitionFields, (key) => {
+      if (mapDelete(decls, key)) removed = true;
+    });
     return removed;
   }
 
@@ -1430,11 +1433,9 @@ function installWebApis(api) {
   function parseStyleAttr(rawText, saved = null) {
     const decls = new NativeMap();
     if (rawText === null || rawText === '') return decls;
-    const parts = splitDeclarations(str(rawText));
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
+    eachDeclaration(str(rawText), (part) => {
       const colon = sIndexOf(part, ':');
-      if (colon <= 0) continue;
+      if (colon <= 0) return;
       const name = normalizeCssName(sSlice(part, 0, colon));
       let value = sTrim(sSlice(part, colon + 1));
       let important = false;
@@ -1443,10 +1444,10 @@ function installWebApis(api) {
         value = sTrim(sSlice(value, 0, bang));
         important = true;
       }
-      if (name === '' || value === '') continue;
-      if (saved !== null && (name === 'transition' || isTransitionField(name))) continue;
+      if (name === '' || value === '') return;
+      if (saved !== null && (name === 'transition' || isTransitionField(name))) return;
       putInline(decls, name, value, important, true);
-    }
+    });
     if (saved === null) return decls;
     const live = new NativeMap();
     let index = 0;

@@ -26,7 +26,7 @@
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
 | `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8、P13、P14 |
-| `quickjs/quickjs.c` | P1–P16 |
+| `quickjs/quickjs.c` | P1–P17 |
 | `quickjs/quickjs.h` | P12 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
 | `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
@@ -466,6 +466,14 @@
 页面脚本用 rquickjs 的默认文件名 `eval_script` 求值，页面里的 `eval` / `Function` 用 `<input>`，都不受影响；文件名只能由宿主经 `EvalOptions::filename` 指定，fl_script 只对垫片使用（`runtime.rs` 的 `SHIM_FILENAME`，两处必须一致）。不改 `quickjs.h`、不改公开结构体，预生成绑定不变。
 
 **结果**：垫片的编译与常驻都不再有随注释 / 空白变化的分配（注释不产生词法单元；局部标识符是共享 atom，88 字节以下的名字都按 128 规范字节计）。空文档会话装完垫片后的规范堆由 2 709 416 字节降到 2 215 056 字节（`js_func_size` 少了 338 429 字节源码，行号表少 14 953 字节，其余是这 961 个函数各两次分配的规范开销）。自动 GC 阈值与内存余量随之变化，`p14_*` 的期望值相应更新（x86_64 与 `--target i686-pc-windows-msvc` 相同）。回归测试 `gc_schedule_does_not_depend_on_shim_source_text` 在 DOM 垫片三处（只属外层闭包、常驻的嵌套函数开头、`installDom` 末尾）注入 6.5 万 / 78.6 万字符的注释与换行，断言 GC 探针、16 MiB 下链表的触顶长度与调用栈文本逐字不变；去掉本补丁时 GC 探针为 `3064,6374,9733`（无填充 `6787,10112,13870`）、触顶长度为 51445（无填充 51716）。
+
+## P17 `quickjs/quickjs.c` 主框架安装结束时隔离首个轮询区间
+
+主框架安装内建脚本有独立的执行步上限。原先归还页面额度时只恢复 Rust 的剩余步数，QuickJS 上下文仍沿用安装阶段的 `interrupt_counter`。在同一个空文档上连续求值同一段 107 次迭代的循环，仅切换宿主选项，首笔 1000 步就可能落在第 1 次或第 4 次调用。初始化的最后一个不完整区间也可能让下一段按块计费的原生工作多算一次轮询。
+
+主框架安装成功后，宿主在执行页面脚本前重绑同一个守卫。仅当运行时空闲、仅有一个上下文且用非空回调替换已有回调时，`JS_SetInterruptHandler` 把该上下文的轮询计数器恢复到新建时的 0。第一次可轮询操作立即检查守卫，之后仍每 1000 步检查一次。安装上限、剩余页面额度、墙钟、取消与累计计费不变。首次注册和卸载均不重置计数器。子框架复用运行时，安装开销从页面扣除，不重绑回调。
+
+`cargo test -p fl_script --test budget_boundary` 覆盖三项宿主开关的八种组合、跨多次脚本求值的累计序列和子框架安装前后的父框架进度。原有的计数排序、脚本耗尽、超时、回收与内存上限测试继续使用原断言。
 
 ## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
 

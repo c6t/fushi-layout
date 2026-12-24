@@ -398,3 +398,31 @@ fn reversal_at_zero_progress_returns_immediately_to_the_displayed_value() {
         "0"
     );
 }
+
+#[test]
+fn page_array_hooks_cannot_intercept_internal_transition_fields_or_cancellations() {
+    let mut s = live_with_timers(
+        "",
+        r#"
+    let exposed = 0;
+    const trap = () => { exposed++; throw Error('页面钩子不应拿到内部数据'); };
+    function replace(key) {
+      Object.defineProperty(Array.prototype,key,{configurable:true,get:trap});
+    }
+    setTimeout(()=>{
+      replace(Symbol.iterator);replace('every');replace('includes');replace('forEach');
+      const d=box.style;
+      d.cssText='transition: opacity 1s linear, color 2s linear; --sample:"a;b"';
+      if (d.getPropertyValue('transition') === '') throw Error('读取简写失败');
+      d.removeProperty('transition');
+      d.transitionProperty='color';
+    },110);
+    "#,
+    );
+    s.advance_frame(110).unwrap();
+    assert_eq!(
+        s.eval_script("exposed + ':' + names() + ':' + log.join(',')")
+            .unwrap(),
+        "0:color:opacity"
+    );
+}

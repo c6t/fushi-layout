@@ -2236,9 +2236,18 @@ void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold)
 #define malloc(s) malloc_is_forbidden(s)
 #define free(p) free_is_forbidden(p)
 #define realloc(p,s) realloc_is_forbidden(p,s)
-
+/* fushi-layout patch (PATCHES.md P17): replacing the handler on an
+   idle single-context runtime starts the page budget after bootstrap.
+   Poll at the first opportunity, as in a fresh zeroed JSContext.
+   Never reset counters in executing or multi-realm runtimes. */
 void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
 {
+    if (cb && rt->interrupt_handler && !rt->current_stack_frame &&
+        !list_empty(&rt->context_list) &&
+        rt->context_list.next == rt->context_list.prev) {
+        JSContext *ctx = list_entry(rt->context_list.next, JSContext, link);
+        ctx->interrupt_counter = 0;
+    }
     rt->interrupt_handler = cb;
     rt->interrupt_opaque = opaque;
 }
