@@ -40,6 +40,30 @@ fn escaped(chars: &mut Chars<'_>) -> Option<char> {
     )
 }
 
+/// 属性名允许转义和 CSS 全局关键字。只读开头的 ident，余下的类型单独验证。
+pub(super) fn leading_ident(value: &str) -> Option<(String, &str)> {
+    let mut chars = value.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.clone().next() {
+        if c == '\\' {
+            chars.next();
+            if matches!(chars.clone().next()?, '\n' | '\r' | '\x0c') {
+                return None;
+            }
+            out.push(escaped(&mut chars)?);
+        } else if c.is_ascii_alphabetic()
+            || matches!(c, '-' | '_')
+            || !c.is_ascii()
+            || c.is_ascii_digit() && !out.is_empty() && out != "-"
+        {
+            out.push(chars.next()?);
+        } else {
+            break;
+        }
+    }
+    (!out.is_empty() && out != "-").then_some((out, chars.as_str()))
+}
+
 /// 读开头的一个 CSS 字符串，返回内容和未消费的后缀。
 pub(super) fn leading_string(value: &str) -> Option<(String, &str)> {
     let mut chars = value.chars();

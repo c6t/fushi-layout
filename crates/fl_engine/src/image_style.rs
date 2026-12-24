@@ -176,6 +176,8 @@ impl Default for BorderImage {
 /// 计算样式里的图片相关属性。只有 `image-rendering` 继承。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImageStyle {
+    /// content 的匿名替换盒由渐变直接生成，无外部文件与自然比例。
+    pub generated_gradient: bool,
     pub fit: ObjectFit,
     pub position: Option<Position>,
     pub rendering: Interpolation,
@@ -230,6 +232,18 @@ fn descriptors(rest: &[&str]) -> Option<(f64, bool)> {
 
 pub(crate) fn parse_image(token: &str) -> Option<ImageValue> {
     parse_with_context(token, None)
+}
+
+/// 生成内容的独立渐变与 image-set 里的渐变使用相同的选图与布局流程。
+pub(super) fn parse_generated(token: &str, ctx: LengthContext) -> Option<ImageValue> {
+    if let Some(gradient) = super::gradient::Gradient::parse_image(token, ctx) {
+        Some(ImageValue {
+            options: vec![(Candidate::Gradient(Box::new(gradient)), 1.)],
+            source: Default::default(),
+        })
+    } else {
+        parse_with_context(token, Some(ctx))
+    }
 }
 
 /// 背景和形状提供长度上下文，以便为渐变候选计算相对长度。相同密度按声明顺序取首项。

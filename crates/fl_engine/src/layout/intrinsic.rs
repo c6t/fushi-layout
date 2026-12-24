@@ -877,21 +877,8 @@ impl<'a> LayoutContext<'a> {
         marker_width: Option<f64>,
     ) -> (f64, f64) {
         let container_style = self.style(container_id).clone();
-        let mut items: Vec<InlineItem> = Vec::new();
-        let mut buf = String::new();
+        let (mut items, mut buf) = InlineItem::with_marker(container_id, marker_width);
         let mut prev_ws = true;
-        if let Some(mw) = marker_width {
-            let buf_start = buf.len();
-            buf.push('\u{FFFC}');
-            items.push(InlineItem {
-                edges: Vec::new(),
-                owner_elem: container_id,
-                shaped_text: "\u{FFFC}".to_owned(),
-                buf_start,
-                buf_end: buf.len(),
-                payload: InlinePayload::ListMarker { width: mw },
-            });
-        }
         self.collect_inline_children(
             container_id,
             children,

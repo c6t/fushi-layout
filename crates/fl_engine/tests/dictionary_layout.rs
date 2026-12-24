@@ -52,6 +52,54 @@ fn generated_blocks_have_geometry_but_no_dom_indices() {
 }
 
 #[test]
+fn generated_attribute_content_resolves_at_the_element_and_keeps_the_cascade() {
+    let sample = |content: &str, attrs: &str| {
+        let css = format!(
+            r#"div{{display:inline-block;white-space:nowrap}}div::before{{content:"X";content:{content}}}"#
+        );
+        let node = render(&css, &format!(r#"<div {attrs}><span>z</span></div>"#));
+        let target = &node.children[0];
+        assert_eq!(target.children.len(), 1);
+        assert!(target.texts.is_empty());
+        (target.rect.width, target.children[0].rect.x)
+    };
+    for (content, attrs, expected) in [
+        (
+            r#"attr(DATA-N raw-string, "bad") / "description""#,
+            r#"data-n="ab""#,
+            "ab",
+        ),
+        (r#"a\74 tr(data\2d n) 'x'"#, r#"data-n="ab""#, "abx"),
+        (r#"attr(data-n, "fallback")"#, "", "fallback"),
+        (r#"attr(data-n, "fallback")"#, r#"data-n="""#, ""),
+        ("attr(data-n unknown)", "", "X"),
+        (r#"'lost' / url(bad.svg)"#, "", "X"),
+        (r#"'lost' / 'one' / 'two'"#, "", "X"),
+    ] {
+        assert_eq!(
+            sample(content, attrs),
+            sample(&format!("'{expected}'"), ""),
+            "{content} {attrs}"
+        );
+    }
+    assert!(sample("'AB'", "").0 > sample("'A'", "").0);
+}
+
+#[test]
+fn generated_gradients_follow_the_available_inline_size_without_an_intrinsic_ratio() {
+    for (size, expected) in [
+        ("width:80px;height:50px", 50.),
+        ("width:80px", 640.),
+        ("height:37px", 37.),
+        ("", 640.),
+    ] {
+        let css=format!("section{{width:170px;line-height:0}}section::before{{display:block;content:linear-gradient(red,blue);{size}}}");
+        let node = render(&css, "<section><div></div></section>");
+        assert_eq!(node.children[0].children[0].rect.y, expected, "{size}");
+    }
+}
+
+#[test]
 fn generated_content_can_be_cancelled_by_cascade() {
     let body = render(
         "div::before{display:block;content:'x';height:50px}div::before{content:none}",

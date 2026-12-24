@@ -53,6 +53,8 @@ pub(crate) use host_images::Loader as CssImageLoader;
 pub(crate) mod image_style;
 #[path = "list_ordinal.rs"]
 mod list_ordinal;
+#[path = "list_style.rs"]
+mod list_style;
 #[path = "media.rs"]
 pub(crate) mod media;
 #[path = "overflow_style.rs"]
@@ -890,6 +892,8 @@ pub struct ComputedStyle {
     /// 四边含百分比的外边距（上、右、下、左）；布局时按包含块行内尺寸解析，不继承。
     pub(crate) margin_pct: [Option<LengthPercentage>; 4],
     generated: Vec<(Pseudo, generated::Text, ComputedStyle)>,
+    /// 只在宿主终排完成后填入，绝不参与继承、级联或源文本索引。
+    speech: Option<Box<generated::speech::Labels>>,
     /// `::first-letter` 的 `initial-letter`（非继承，见 pseudo_style.rs）。
     pub(crate) initial_letter: Option<InitialLetter>,
     counters: counters::Counters,
@@ -1092,6 +1096,7 @@ impl ComputedStyle {
             padding_pct: [const { None }; 4],
             margin_pct: [const { None }; 4],
             generated: Vec::new(),
+            speech: None,
             initial_letter: None,
             counters: Default::default(),
             counter_content: None,
@@ -1276,6 +1281,7 @@ impl ComputedStyle {
             padding_pct: [const { None }; 4],
             margin_pct: [const { None }; 4],
             generated: Vec::new(),
+            speech: None,
             initial_letter: None,
             counters: Default::default(),
             counter_content: None,
@@ -2905,7 +2911,10 @@ impl StyleEngine {
             // 影子按钮没有生成内容，文字由 forms 影子展开写入。
             return Some((generated::Text::default(), style));
         }
-        let content = decl_stream.iter().rev().find(|(_, k, _)| *k == "content");
+        let content = decl_stream
+            .iter()
+            .rev()
+            .find(|(_, k, raw)| *k == "content" && generated::supported(raw));
         let raw = resolve_vars(
             content.map_or("normal", |(_, _, v)| *v),
             &style.custom_props,
@@ -2936,20 +2945,20 @@ impl StyleEngine {
                     generated::Text::default()
                 }
                 _ => {
-                    let content = generated::text(&raw, dom, id, &mut generated::Pending)?;
+                    let content = generated::compute(&raw, dom, id, len_ctx)?;
                     style.marker_override = true;
                     content
                 }
             }
         } else {
-            generated::text(&raw, dom, id, &mut generated::Pending)?
+            generated::compute(&raw, dom, id, len_ctx)?
         };
         if let Some(((_, _, _, _, order, _), _, _)) = content {
             for image in text.images_mut() {
                 image.source = self.image_source(*order);
             }
         }
-        if generated::needs_resolution(&raw) {
+        if text.deferred {
             style.counter_content = Some(raw.into_owned());
         }
         Some((text, style))
@@ -3375,6 +3384,7 @@ fn apply_declaration(
     image_style::apply(style, parent, key, val, ctx)
         || table_style::apply(style, parent, key, val, ctx)
         || visibility::apply(style, parent, key, val)
+        || list_style::apply(style, parent, key, val, ctx)
         || apply_display_declaration(style, parent, key, val)
         || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
@@ -3405,7 +3415,7 @@ fn apply_declaration(
         || apply_transform_declaration(style, key, val, ctx)
 }
 
-/// `display`、`box-sizing` 与列表标记（CSS Display 3、CSS Box Sizing 3、CSS Lists 3）。返回 `key` 是否属于本类。
+/// `display`、`box-sizing`（CSS Display 3、CSS Box Sizing 3）。返回 `key` 是否属于本类。
 fn apply_display_declaration(
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
@@ -3484,63 +3494,6 @@ fn apply_display_declaration(
                 "inherit" => parent.column_span_all,
                 _ => return true,
             };
-        }
-        "list-style" | "list-style-type" => {
-            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
-                style.list_style_type = parent.list_style_type.clone();
-                style.marker_string.clone_from(&parent.marker_string);
-                if key == "list-style" {
-                    style.list_style_position = parent.list_style_position;
-                    style.list_style_image.clone_from(&parent.list_style_image);
-                }
-            } else {
-                if key == "list-style" {
-                    // 简写把未出现的子属性重置为初始值（disc / outside / none）。
-                    style.list_style_type = ListStyleType::Disc;
-                    style.marker_string = None;
-                    style.list_style_position = ListStylePosition::Outside;
-                    style.list_style_image = None;
-                }
-                for token in split_top_level_ws(val) {
-                    if key == "list-style" {
-                        if let Some(p) = parse_list_style_position(token) {
-                            style.list_style_position = p;
-                            continue;
-                        }
-                        if !token.eq_ignore_ascii_case("none") {
-                            if let Some(url) = parse_list_style_image(token) {
-                                style.list_style_image = url;
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(t) = parse_list_style_type(token) {
-                        style.list_style_type = t;
-                        style.marker_string = None;
-                    } else if token.starts_with(['\'', '"']) {
-                        if let Some(text) = generated::literal(token) {
-                            style.marker_string = Some(text);
-                            style.list_style_type = ListStyleType::None;
-                        }
-                    }
-                }
-            }
-        }
-        "list-style-image" => {
-            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
-                style.list_style_image.clone_from(&parent.list_style_image);
-            } else if val.eq_ignore_ascii_case("initial") {
-                style.list_style_image = None;
-            } else if let Some(url) = parse_list_style_image(val) {
-                style.list_style_image = url;
-            }
-        }
-        "list-style-position" => {
-            if let Some(p) = parse_list_style_position(val) {
-                style.list_style_position = p;
-            } else if val.eq_ignore_ascii_case("inherit") {
-                style.list_style_position = parent.list_style_position;
-            }
         }
         _ => return false,
     }
@@ -5505,44 +5458,6 @@ fn apply_transform_origin(style: &mut ComputedStyle, val: &str, ctx: LengthConte
         }
     };
     style.transform_origin = [ox, oy];
-}
-
-fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
-    let val = val.trim();
-    match val.to_ascii_lowercase().as_str() {
-        "none" => Some(ListStyleType::None),
-        "disc" => Some(ListStyleType::Disc),
-        "circle" => Some(ListStyleType::Circle),
-        "square" => Some(ListStyleType::Square),
-        "disclosure-closed" => Some(ListStyleType::DisclosureClosed),
-        "disclosure-open" => Some(ListStyleType::DisclosureOpen),
-        "initial" => Some(ListStyleType::Disc),
-        // `symbols()` 匿名样式与任意 `<counter-style-name>`；未定义的名字在生成时按 decimal。
-        lower if lower.starts_with("symbols(") => {
-            crate::counter_style::anonymous(val).map(|_| ListStyleType::Counter(val.to_owned()))
-        }
-        _ if crate::counter_style::is_custom_ident(val) => Some(ListStyleType::Counter(
-            crate::counter_style::normalize_name(val).into_owned(),
-        )),
-        _ => None,
-    }
-}
-
-/// `list-style-image`：`none`、`url()` 或 `image-set()`。返回 `Some(None)` 表示 none。
-fn parse_list_style_image(val: &str) -> Option<Option<std::sync::Arc<image_style::ImageValue>>> {
-    let val = val.trim();
-    if val.eq_ignore_ascii_case("none") {
-        return Some(None);
-    }
-    image_style::parse_image(val).map(|image| Some(std::sync::Arc::new(image)))
-}
-
-fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "outside" => Some(ListStylePosition::Outside),
-        "inside" => Some(ListStylePosition::Inside),
-        _ => None,
-    }
 }
 
 /// 解析 `text-wrap-style` 关键字（Blink `css_properties.json5`：auto / balance / pretty / stable）。

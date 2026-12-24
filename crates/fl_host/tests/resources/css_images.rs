@@ -490,3 +490,65 @@ fn css_images_queries_share_layout_reads_but_skip_transient_paint() {
         ]
     );
 }
+
+#[test]
+fn css_images_generated_gradients_use_the_pseudo_box_and_only_the_chosen_resource() {
+    let body = "<div></div>";
+    for dpr in [1., 2.] {
+        let render = |value: &str| {
+            css_images(
+                &[(
+                    "paint/main.css",
+                    &format!(r#"div::before{{display:block;width:32px;height:16px;{value}}}"#),
+                )],
+                body,
+                dpr,
+            )
+        };
+        let gradient = render("content:linear-gradient(red,blue) / '色板'");
+        let background = render(r#"content:"";background:linear-gradient(red,blue)"#);
+        assert!(gradient.0.is_empty());
+        assert!(gradient.1 == background.1, "渐变应当铺满伪元素 {dpr}");
+        assert!(gradient.1 != render("content:none").1);
+        let selected = render("content:image-set(url(low.svg) 1x,linear-gradient(red,blue) 2x)");
+        if dpr == 1. {
+            assert_eq!(selected.0, ["paint/low.svg"]);
+            assert!(selected.1 == render("content:url(low.svg)").1);
+        } else {
+            assert!(selected.0.is_empty());
+            assert!(selected.1 == gradient.1);
+        }
+        let invalid = render("content:url(before.svg);content:url(after.svg) / url(high.svg)");
+        assert_eq!(invalid.0, ["paint/before.svg"]);
+    }
+}
+
+#[test]
+fn css_images_marker_gradients_use_the_marker_slot_and_correct_density() {
+    let body = "<ul><li>x</li></ul>";
+    for dpr in [1., 2.] {
+        let render = |css: &str| {
+            css_images(&[("paint/main.css",&format!("ul{{margin:0;padding-inline-start:23px}}li{{font-size:24px;line-height:32px}}{css}"))],body,dpr)
+        };
+        let gradient = render("li{list-style-image:linear-gradient(red,blue)}");
+        let custom = render(
+            "li{list-style-image:url(list.svg)}li::marker{content:linear-gradient(red,blue)}",
+        );
+        let shorthand = render("li{list-style:outside linear-gradient(red,blue)}");
+        assert!(gradient.0.is_empty() && custom.0.is_empty());
+        // CSS Lists 3 §3.2。默认图片后有间隙，作者的 content 不追加默认分隔符。
+        assert!(gradient.1 == shorthand.1);
+        assert!(custom.1 == render("li::marker{content:linear-gradient(red,blue)}").1);
+        assert!(custom.1 != gradient.1);
+        assert!(custom.1 != render("li{list-style:none}").1);
+        let chosen =
+            render("li::marker{content:image-set(url(high.svg) 2x,linear-gradient(red,blue) 1x)}");
+        if dpr == 1. {
+            assert!(chosen.0.is_empty() && chosen.1 == custom.1);
+        } else {
+            assert_eq!(chosen.0, ["paint/high.svg"]);
+            assert!(chosen.1 == render("li::marker{content:image-set(url(high.svg) 2x)}").1);
+            assert!(chosen.1 != render("li{list-style-image:image-set(url(high.svg) 2x)}").1);
+        }
+    }
+}

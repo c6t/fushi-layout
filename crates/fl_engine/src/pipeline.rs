@@ -972,6 +972,7 @@ impl<'a> FrameEnv<'a> {
                 }),
             )?
         };
+        crate::style::generated::speech::attach(std::mem::take(&mut scene.speech), styles);
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
             font_registry.adopt(&key, &font);
         }

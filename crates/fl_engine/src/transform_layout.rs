@@ -263,6 +263,7 @@ impl LayoutContext<'_> {
         root: NodeId,
         paint_order: &[NodeId],
         source_len: usize,
+        speech: &mut crate::style::generated::speech::Map,
     ) -> HitMap {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = Vec::new();
@@ -271,10 +272,14 @@ impl LayoutContext<'_> {
         for id in paint_order {
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
-            if !style.pointer_events || !style.visibility.paints() {
-                continue;
-            }
             if let Some((shape, m, clips)) = regions.remove(id) {
+                // 标记没有独立 DOM 盒，和列表项共用平面。朗读与 pointer-events 无关。
+                if let Some(label) = speech.get_mut(id) {
+                    label.transform_marker(&m);
+                }
+                if !style.pointer_events || !style.visibility.paints() {
+                    continue;
+                }
                 // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
                 // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。
                 let mut target = Some(*id);

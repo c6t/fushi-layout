@@ -45,6 +45,13 @@ impl<'a> LayoutContext<'a> {
         buf: &mut String,
         prev_was_space: &mut bool,
     ) {
+        // 竖排的内在尺寸和实际排版、首行样式和正文样式都由此处收集。
+        // 先放占位再记录浮动锚点，确保各次收集的字节位置和项目序号一致。
+        if vertical && self.starts_vertical_list(elem_id, children) {
+            if let Some(width) = self.inside_marker_width(elem_id) {
+                (*items, *buf) = InlineItem::with_marker(elem_id, Some(width));
+            }
+        }
         self.collect_inline_children_raw(elem_id, children, vertical, items, buf, prev_was_space);
         if vertical {
             self.combine_vertical_digits(items);

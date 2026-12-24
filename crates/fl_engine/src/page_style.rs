@@ -397,14 +397,24 @@ fn margin_box(
     decls: &[PageDecl<'_>],
     page_size: [f64; 2],
 ) -> Option<MarginBoxSpec> {
-    let ((_, _, _, order, _), d) = decls.iter().rev().find(|(_, d)| d.key == "content")?;
+    let ((_, _, _, order, _), d) = decls
+        .iter()
+        .rev()
+        .find(|(_, d)| d.key == "content" && super::generated::supported(&d.value))?;
     let mut style = engine.page_base(page_style, decls);
     let value = resolve_vars(&d.value, &style.custom_props);
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("normal") {
         return None;
     }
-    let content = super::generated::PageContent::new(trimmed, engine.image_source(*order))?;
+    let ctx = LengthContext {
+        em: style.font_size,
+        root_fs: page_style.font_size,
+        viewport_w: page_size[0],
+        viewport_h: page_size[1],
+        percent_base: None,
+    };
+    let content = super::generated::PageContent::new(trimmed, engine.image_source(*order), ctx)?;
     let (ua_text_align, ua_vertical_align) = slot.ua_alignment();
     if let Some(align) = super::parse_text_align(ua_text_align) {
         style.text_align = align;

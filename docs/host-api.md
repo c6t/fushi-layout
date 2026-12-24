@@ -161,6 +161,16 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 - [CSS Syntax 3 §4.3.6](https://www.w3.org/TR/css-syntax-3/#consume-url-token) 与 [CSS Backgrounds 3 §2.10](https://www.w3.org/TR/css-backgrounds-3/#background) 要求完整解析。未加引号的 URL 含未转义的内部空白，或背景简写在位置缺失时写了斜杠与尺寸，都会使整条声明无效，原来的图层和底色保持不变。
 - [宿主回归](../crates/fl_host/tests/resources/css_images.rs) 同时核对资源用途、包内键、文件系统与内存包的帧和 PNG、页码墨迹、未选地址零请求及重排后的密度选择。
 
+### 生成内容、列表标记和朗读
+
+[CSS Content 3 §1.2](https://www.w3.org/TR/css-content-3/#alt) 允许在内容列表后写斜杠和替代文字。显式空串让装饰保持静音，省略斜杠时使用实际生成的文字。属性读取与计数器计算沿用同一元素、同一伪元素顺序和相同的计数器作用域。引号控制符和图片不能放进替代文字。
+
+- 宿主按[可访问名称计算 §4.3.2](https://www.w3.org/TR/accname-1.2/#computation-steps) 的内容顺序收集列表标记、前置内容、源子节点和后置内容。图片标记加载成功时不再读备用序号；显式标记可为图片提供替代文字。隐藏子树、显式命名的标题和链接沿用已有的朗读分组规则。
+- 图片与字素采用终排矩形，分页按页盒裁切，拆出的首字母只读一次。朗读片段附在来源元素上，不新增 DOM 路径，不参与搜索、选区与旧书签的 UTF-16 偏移。页眉、页脚独立于章节正文。
+- [CSS Lists 3 §3](https://www.w3.org/TR/css-lists-3/#markers) 规定标记盒来自列表项。内置图片与显式生成图片分别处理间隔。竖排时图片用物理高度作行进量，宽度参与首列伸展；侧排须计入字面中线相对字母基线的偏移。方向、首行缩进、双向重排和网格均由正文的行列布局决定。
+
+[标记几何](../crates/fl_engine/tests/markers.rs)、[朗读顺序](../crates/fl_host/tests/semantics.rs)和[分页裁切](../crates/fl_host/tests/chapter.rs)分别检查绘制结果、语义与源文本。宿主输出仍须交由具体平台核查辅助技术的实际播报。
+
 ## 容错首帧与加载诊断（X3 原型）
 
 协议 1 的 `load_resilient` 需要 html、view 和布尔值 scripts；包模式静态加载（`scripts: false`）可选传包内条目路径 `entry`（不可与交互子文档的 `frame_document` 同传，且目录模式拒绝 `entry`），使 `OEBPS/Text/*.xhtml` 等子目录章节可按自身目录解析 `../Styles/*.css` 与 `../Images/*`；脚本开启但回退静态排版时同样优先沿用 `frame_document` 或 `entry` 的包内父目录。Dart 的 `loadResilient` 默认关闭脚本。只有显式允许脚本的包端点才能传 true。脚本执行或快照提取失败时，销毁临时脚本会话，从未修改的 HTML 静态排版，丢弃动作与事件处理器。替换图片、背景与边框在选图时额外校验可解码性，重排沿用该策略。无效请求、超出脚本预算、布局或最终绘制失败仍会拒绝换页并保留旧帧。原有三种 load 行为不变。

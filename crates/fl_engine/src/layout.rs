@@ -212,7 +212,7 @@ enum InlinePayload {
     },
     /// 原子行内盒（`display: inline-block` / `inline-flex` / `<svg>`）。
     Atomic { elem_id: NodeId },
-    /// 行内列表标记（`display: list-item` + `list-style-position: inside` 的 disclosure marker）。
+    /// 行内列表标记（`display: list-item` + `list-style-position: inside` 的标记）。
     ListMarker { width: f64 },
 }
 
@@ -286,6 +286,23 @@ struct InlineEdge {
 }
 
 impl InlineItem {
+    /// 行内标记在断行、双向重排和内在尺寸计算中都占用一个对象替换字符。
+    fn with_marker(owner_elem: NodeId, marker: Option<f64>) -> (Vec<Self>, String) {
+        let Some(width) = marker else {
+            return (Vec::new(), String::new());
+        };
+        let text = "\u{fffc}".to_owned();
+        let item = Self {
+            edges: Vec::new(),
+            owner_elem,
+            buf_start: 0,
+            buf_end: text.len(),
+            shaped_text: text.clone(),
+            payload: InlinePayload::ListMarker { width },
+        };
+        (vec![item], text)
+    }
+
     fn edge_width(&self, side: usize) -> f64 {
         self.edges
             .iter()
@@ -369,7 +386,7 @@ struct LayoutContext<'a> {
     resolved_insets: BTreeMap<NodeId, ([f64; 4], [f64; 4])>,
     /// 变换子树独立保留绘制盒。L1 使用未对齐像素的布局矩形。
     paint_boxes: BTreeMap<NodeId, Rect>,
-    // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
+    // 标记相对内容盒行进起点的偏移与首行基线（竖排为距内容块起点的列中线）。外边距折叠或 flex 平移后仍相对同一盒。
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
     vector_images: BTreeMap<NodeId, String>,
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
@@ -931,6 +948,17 @@ fn layout_scene_pass(
     )?
     .expect("不分页的排版没有接续起点");
     let mut scene = run.scene;
+    crate::style::generated::speech::collect(
+        &mut scene.speech,
+        env.dom,
+        env.styles,
+        env.source_len,
+        crate::style::generated::speech::Geometry {
+            box_rects: &run.box_rects,
+            box_fragments: &run.fragments,
+            text_clusters: &run.text_clusters,
+        },
+    );
     let display_list = DisplayList {
         width: run.doc_size.0,
         height: run.doc_size.1,
@@ -1116,6 +1144,7 @@ fn layout_run(
         root_id,
         &std::mem::take(&mut scene.paint_order),
         env.source_len,
+        &mut scene.speech,
     );
     // 生成内容节点接在源 DOM 之后编号，脚本几何只保留源 DOM 的节点。逐片段矩形与 fl-tree/2 的
     // `fragments` 是同一份（client_rects.rs，已经过一般变换映射），这里只复制一份给脚本按节点查。
@@ -1154,11 +1183,7 @@ fn layout_run(
         principal_writing_mode: root_wm,
     };
     // 首字母拆出的片段并回源文本节点，导出仍按原文逐簇对应。
-    crate::style::first_letter::merge_clusters(
-        &mut ctx.text_clusters,
-        env.letter_splits,
-        env.source_len,
-    );
+    crate::style::first_letter::merge_clusters(&mut ctx.text_clusters, env.letter_splits);
     let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
         cut,

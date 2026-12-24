@@ -73,6 +73,21 @@ impl<'a> Context<'a> {
         next
     }
 
+    /// 只补充朗读片段，正文、选区、搜索与书签继续使用原 DOM 的偏移。
+    pub fn append_generated<'b>(
+        self,
+        model: &mut crate::text::Model,
+        pieces: impl Iterator<Item = (&'b str, &'b [fl_engine::fragments::Rect])>,
+    ) {
+        if self.hidden {
+            return;
+        }
+        for (text, boxes) in pieces {
+            let rects: Vec<Rect> = boxes.iter().copied().map(Into::into).collect();
+            self.append(model, text, &rects);
+        }
+    }
+
     pub fn append(self, model: &mut crate::text::Model, text: &str, rects: &[Rect]) {
         if self.hidden || text.is_empty() {
             return;

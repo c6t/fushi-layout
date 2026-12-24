@@ -1177,6 +1177,20 @@ impl LayoutContext<'_> {
         let aspect = ratio.map(|r| Aspect::new(r, ax.vertical, border_box, ip, bp));
         // `ComputeNormalizedNaturalSize`：缺失的自然尺寸在没有比例时取默认 300×150（物理）。
         let [mut nw, mut nh] = natural.size();
+        if style.image.generated_gradient {
+            // 行内轴大小取包含块，块轴没有确定的百分比基准时取初始包含块。
+            // 与自然尺寸为零的失效图片区分开，也不能强加默认的 300×150 比例。
+            nw = Some(if ax.vertical {
+                self.viewport_width
+            } else {
+                containing
+            });
+            nh = Some(if ax.vertical {
+                containing
+            } else {
+                self.viewport_height
+            });
+        }
         if aspect.is_none() {
             nw = nw.or(Some(300.));
             nh = nh.or(Some(150.));
