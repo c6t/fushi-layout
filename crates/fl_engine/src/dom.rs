@@ -58,7 +58,7 @@ pub struct DomTree {
 }
 
 /// 保存解析器判定的文档模式；既有 DomTree 字面构造和节点编号保持不变。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedDocument {
     pub dom: DomTree,
     pub(crate) mode: QuirksMode,

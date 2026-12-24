@@ -9,6 +9,7 @@ use std::{ops::Range, path::Path};
 
 pub(crate) mod chapter;
 mod frames;
+pub(crate) mod initial;
 mod interactive;
 mod patch;
 use interactive::Scripts;
@@ -399,6 +400,11 @@ impl Endpoint {
     pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
         let cmd = Self::decode_request(protocol, request)?;
         let mut reply = match cmd {
+            Request::Load { .. } | Request::LoadChapter { .. }
+                if !self.session.closed && self.root.dir.as_os_str().is_empty() =>
+            {
+                self.static_request(request, cmd)
+            }
             Request::LoadChapter {
                 html,
                 view,
@@ -512,7 +518,7 @@ impl Endpoint {
                 if matches!(self.scripts, Scripts::Running(..)) {
                     self.reflow_interactive(version, view)
                 } else {
-                    self.session.reflow_with(version, view, Self::frame)
+                    self.reflow_static(version, view)
                 }
             }
             Request::Scroll {
@@ -600,6 +606,8 @@ impl Endpoint {
         if !reply.png.is_empty() {
             self.scripts.annotate(&mut reply);
         }
+        // 缓存生命周期跟随成功发布的版本。零字节的整图复用和只含补片的回复同样要核对。
+        self.session.discard_stale_record();
         Ok(reply)
     }
 
