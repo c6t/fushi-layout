@@ -247,7 +247,7 @@ impl Endpoint {
         } else {
             None
         };
-        let parsed = page.snapshot(root, None)?.ok_or(Error::InvalidRequest)?;
+        let parsed = page.capture()?.snapshot(root)?;
         Ok((parsed, Scripts::Running(Box::new(page), timeline), reads))
     }
 
@@ -509,6 +509,12 @@ fn publish(
         revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
         ..version
     };
+    let page = page.capture()?;
+    if let Some(input) = scroll.filter(|input| page.matches_scroll(input.to)) {
+        return session.scroll_with(version, input.to, |snapshot| {
+            Endpoint::scrolled(snapshot, input.retained)
+        });
+    }
     // 旧子树保留到新帧提交。只复制资源句柄，避免再克隆一次所有子文档。
     let mut root = crate::Resources {
         dir: doc.root.dir.clone(),
@@ -516,12 +522,7 @@ fn publish(
         frames: None,
         frame_access: Default::default(),
     };
-    let Some(mut parsed) = page.snapshot(&mut root, scroll.map(|input| input.to))? else {
-        let input = scroll.ok_or(Error::InvalidRequest)?;
-        return session.scroll_with(version, input.to, |snapshot| {
-            Endpoint::scrolled(snapshot, input.retained)
-        });
-    };
+    let mut parsed = page.snapshot(&mut root)?;
     let snapshot = crate::render(
         &parsed,
         &root,

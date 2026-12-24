@@ -104,6 +104,39 @@ pub(super) struct Page {
     layout: Option<std::sync::Arc<EngineLayout>>,
 }
 
+/// 借用本次脚本会话直至提交，不允许在检查滚动和解析之间再次派发事件。
+pub(super) struct Publication<'a> {
+    page: &'a mut Page,
+    source: fl_script::dom::SerializedDocument,
+    remaining: usize,
+}
+
+impl Publication<'_> {
+    pub(super) fn matches_scroll(&self, to: [f64; 2]) -> bool {
+        self.page
+            .published_content
+            .as_deref()
+            .is_some_and(|old| self.source.is_scroll_of(old, to))
+    }
+
+    pub(super) fn snapshot(self, root: &mut Resources) -> Result<ParsedDocument, Error> {
+        let Self {
+            page,
+            source,
+            mut remaining,
+        } = self;
+        root.frames = if page.enabled {
+            Some(page.children(0, &mut remaining)?)
+        } else {
+            None
+        };
+        root.frame_access = page.access(0);
+        let parsed = DomTree::parse_document_scripting(source.html(), true);
+        page.published_content = (!page.enabled).then(|| source.into_content());
+        Ok(parsed)
+    }
+}
+
 impl Page {
     pub(super) fn new(
         html: &str,
@@ -373,34 +406,20 @@ impl Page {
         self.published_content.is_some()
     }
 
-    /// 返回 None 只表示已在分发全部事件后验证过：目标正是请求的位置，且没有任何
-    /// 其他排版输入变化。无论能否复用，都用同一次动画采样和同一份文档做判断。
-    pub(super) fn snapshot(
-        &mut self,
-        root: &mut Resources,
-        to: Option<[f64; 2]>,
-    ) -> Result<Option<ParsedDocument>, Error> {
+    /// 先冻结主文档。检查滚动和建立新布局都消费同一份动画采样，不会重跑脚本。
+    pub(super) fn capture(&mut self) -> Result<Publication<'_>, Error> {
         let source = self
             .main()
             .serialize_snapshot()
             .map_err(super::interactive::failed)?;
-        let mut left = MAX_BYTES
+        let remaining = MAX_BYTES
             .checked_sub(source.html().len())
             .ok_or(Error::InvalidRequest)?;
-        if let (Some(to), Some(previous)) = (to, &self.published_content) {
-            if source.is_scroll_of(previous, to) {
-                return Ok(None);
-            }
-        }
-        root.frames = if self.enabled {
-            Some(self.children(0, &mut left)?)
-        } else {
-            None
-        };
-        root.frame_access = self.access(0);
-        let parsed = DomTree::parse_document_scripting(source.html(), true);
-        self.published_content = (!self.enabled).then(|| source.into_content());
-        Ok(Some(parsed))
+        Ok(Publication {
+            page: self,
+            source,
+            remaining,
+        })
     }
 
     fn access(&self, i: usize) -> crate::semantics::FrameAccess {
