@@ -222,61 +222,91 @@ fn icon_list(mode: &str, position: &str, dir: &str, content: &str) -> (LayoutOut
     ))
 }
 
+const MODES: [&str; 5] = [
+    "horizontal-tb",
+    "vertical-rl",
+    "vertical-lr",
+    "sideways-rl",
+    "sideways-lr",
+];
+
+/// 从固定 120px 列表项的逻辑起点量到图像、字形原点或正文。与排版代码独立。
+struct ListAxis {
+    horizontal: bool,
+    reversed: bool,
+    origin: f64,
+}
+
+impl ListAxis {
+    fn new(mode: &str, dir: &str, item: fl_tree::Rect) -> Self {
+        let horizontal = mode == "horizontal-tb";
+        Self {
+            horizontal,
+            reversed: (dir == "rtl") != (mode == "sideways-lr"),
+            origin: if horizontal { item.x } else { item.y },
+        }
+    }
+
+    fn offset(&self, x: f64, y: f64, width: f64, height: f64) -> f64 {
+        let (start, size) = if self.horizontal {
+            (x, width)
+        } else {
+            (y, height)
+        };
+        if self.reversed {
+            self.origin + 120. - start - size
+        } else {
+            start - self.origin
+        }
+    }
+
+    fn body(&self, text: fl_tree::Rect) -> f64 {
+        self.offset(text.x, text.y, text.width, text.height)
+    }
+
+    fn advance(&self) -> f64 {
+        if self.horizontal {
+            12.
+        } else {
+            15.
+        }
+    }
+}
+
+fn check_image_marker(mode: &str, dir: &str, position: &str, content: &str, gap: f64) {
+    let label = format!("{mode} {dir} {position} {content}");
+    let (out, frame) = icon_list(mode, position, dir, content);
+    let item = out.layout_dump.root.children[1].children.last().unwrap();
+    let axis = ListAxis::new(mode, dir, item.rect);
+    let text = item.texts[0].clusters[0].rects[0];
+    let images: Vec<_> = frame
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::Image { rect, .. } => Some(rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 1, "{label}");
+    let img = images[0];
+    assert_eq!((img.width, img.height), (12., 15.), "{label}");
+    let mark = axis.offset(img.x, img.y, img.width, img.height);
+    let occupied = axis.advance() + gap;
+    let expected = if position == "inside" {
+        (0., occupied)
+    } else {
+        (-occupied, 0.)
+    };
+    assert_eq!((mark, axis.body(text)), expected, "{label}");
+}
+
 #[test]
 fn image_markers_obey_logical_axes_and_separate_content_from_the_default_gap() {
-    for mode in [
-        "horizontal-tb",
-        "vertical-rl",
-        "vertical-lr",
-        "sideways-rl",
-        "sideways-lr",
-    ] {
-        let vertical = mode != "horizontal-tb";
-        let advance = if vertical { 15. } else { 12. };
+    for mode in MODES {
         for dir in ["ltr", "rtl"] {
-            let reversed = (dir == "rtl") != (mode == "sideways-lr");
             for position in ["inside", "outside"] {
-                for (content, gap) in [("normal", 7.), (ICON, 0.)] {
-                    let label = format!("{mode} {dir} {position} {content}");
-                    let (out, frame) = icon_list(mode, position, dir, content);
-                    let item = out.layout_dump.root.children[1].children.last().unwrap();
-                    let text = item.texts[0].clusters[0].rects[0];
-                    let images: Vec<_> = frame
-                        .commands
-                        .iter()
-                        .filter_map(|c| match c {
-                            Command::Image { rect, .. } => Some(rect),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(images.len(), 1, "{label}");
-                    let img = images[0];
-                    assert_eq!((img.width, img.height), (12., 15.), "{label}");
-                    let from_start = |start: f64, size: f64| {
-                        let origin = if vertical { item.rect.y } else { item.rect.x };
-                        if reversed {
-                            origin + 120. - start - size
-                        } else {
-                            start - origin
-                        }
-                    };
-                    let mark = if vertical {
-                        from_start(img.y, img.height)
-                    } else {
-                        from_start(img.x, img.width)
-                    };
-                    let body = if vertical {
-                        from_start(text.y, text.height)
-                    } else {
-                        from_start(text.x, text.width)
-                    };
-                    let (expected_mark, expected_body) = if position == "inside" {
-                        (0., advance + gap)
-                    } else {
-                        (-advance - gap, 0.)
-                    };
-                    assert_eq!((mark, body), (expected_mark, expected_body), "{label}");
-                }
+                check_image_marker(mode, dir, position, "normal", 7.);
+                check_image_marker(mode, dir, position, ICON, 0.);
             }
         }
     }
@@ -285,69 +315,41 @@ fn image_markers_obey_logical_axes_and_separate_content_from_the_default_gap() {
 #[test]
 fn mixed_marker_paints_all_fragments_without_synthetic_text_nodes() {
     let content = format!(r#""A" {ICON} "B" {ICON} "C""#);
-    for mode in [
-        "horizontal-tb",
-        "vertical-rl",
-        "vertical-lr",
-        "sideways-rl",
-        "sideways-lr",
-    ] {
+    for mode in MODES {
         let (out, frame) = icon_list(mode, "inside", "ltr", &content);
         let item = out.layout_dump.root.children[1].children.last().unwrap();
         assert_eq!(item.texts.len(), 1);
         assert_eq!(item.texts[0].clusters.len(), 1);
         let text = item.texts[0].clusters[0].rects[0];
+        let axis = ListAxis::new(mode, "ltr", item.rect);
+        let expected = match mode {
+            "horizontal-tb" => [1., 0., 0., 1.],
+            "sideways-lr" => [0., -1., 1., 0.],
+            _ => [0., 1., -1., 0.],
+        };
         let mut images = Vec::new();
         let mut markers = Vec::new();
-        let horizontal = mode == "horizontal-tb";
-        let reverse = mode == "sideways-lr";
         for cmd in &frame.commands {
             match cmd {
-                Command::Image { rect, .. } => images.push(if horizontal {
-                    rect.x - item.rect.x
-                } else if reverse {
-                    item.rect.y + 120. - rect.y - rect.height
-                } else {
-                    rect.y - item.rect.y
-                }),
+                Command::Image { rect, .. } => {
+                    images.push(axis.offset(rect.x, rect.y, rect.width, rect.height))
+                }
                 Command::GlyphRun {
                     color: [255, 0, 0, 255],
                     linear,
                     glyphs,
                     ..
                 } => {
-                    let expected = if horizontal {
-                        [1., 0., 0., 1.]
-                    } else if reverse {
-                        [0., -1., 1., 0.]
-                    } else {
-                        [0., 1., -1., 0.]
-                    };
                     assert_eq!(linear, &expected, "{mode}");
-                    for g in glyphs {
-                        markers.push(if horizontal {
-                            g.x - item.rect.x
-                        } else if reverse {
-                            item.rect.y + 120. - g.y
-                        } else {
-                            g.y - item.rect.y
-                        });
-                    }
+                    markers.extend(glyphs.iter().map(|g| axis.offset(g.x, g.y, 0., 0.)));
                 }
                 _ => {}
             }
         }
-        let step = if horizontal { 22. } else { 25. };
+        let step = 10. + axis.advance();
         assert_eq!(markers, [0., step, step * 2.], "{mode}");
         assert_eq!(images, [10., 10. + step], "{mode}");
-        let body = if horizontal {
-            text.x - item.rect.x
-        } else if reverse {
-            item.rect.y + 120. - text.y - text.height
-        } else {
-            text.y - item.rect.y
-        };
-        assert_eq!(body, 10. + step * 2., "{mode}");
+        assert_eq!(axis.body(text), 10. + step * 2., "{mode}");
     }
 }
 
