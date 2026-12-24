@@ -464,7 +464,9 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
-            let col_items = merged.as_ref();
+            let cloned =
+                self.clone_line_edges(container_id, &items, range.clone(), merged.as_ref(), true);
+            let col_items = cloned.as_deref().unwrap_or(merged.as_ref());
             let central_x = col_x + left_half_leading + font_box_width / 2.0;
             let central = if is_lr {
                 central_x - content_x

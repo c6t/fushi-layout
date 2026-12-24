@@ -2,7 +2,7 @@
 use super::*;
 
 /// 固定溢出最小且余白最少的前片宽度，按后片宽度递增扫描。
-/// 每轨只需记住已入场的最早断点以及其中恰好达到前片宽度的最早断点。
+/// 每轨只需记住已入场的首选断点以及其中恰好达到前片宽度的首选断点。
 /// 这样即使注音有负字距或重复前进量，也不必遍历三轨断点直积。
 fn best_ruby_prefix(
     tracks: [&[(usize, f64)]; 3],
@@ -55,6 +55,23 @@ fn best_ruby_prefix(
         tracks[0][b].1,
         used,
     ))
+}
+
+/// 顺序断行在前片宽度、后片代价都相等时，优先使各轨按整柱的同一比例前进。
+/// 直接按断点顺序破平局会把短轨的大半注音挤到最后一行。仅给单轨候选排序，
+/// 不展开轨道组合。等距时维持源顺序，也适用于负字距使宽度不单调的情况。
+fn aligned_ruby_prefix(
+    mut tracks: [Vec<(usize, f64)>; 3],
+    full: [f64; 3],
+    next_width: f64,
+) -> Option<(usize, usize, usize, f64, f64)> {
+    let used = tracks.iter().flatten().map(|cut| cut.1).reduce(f64::max)?;
+    let size = full.into_iter().fold(0., f64::max);
+    for (row, width) in tracks.iter_mut().zip(full) {
+        let gap = |part: f64| (part * size - used * width).abs();
+        row.sort_by(|a, b| gap(a.1).total_cmp(&gap(b.1)));
+    }
+    best_ruby_prefix(tracks.each_ref().map(Vec::as_slice), full, next_width)
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +128,18 @@ impl<'a> LayoutContext<'a> {
         prev_was_space: &mut bool,
     ) {
         self.collect_inline_children_raw(elem_id, children, vertical, items, buf, prev_was_space);
+        // 所有调用者都会折叠块尾空白。先把仍属于正文的结束边交给最后的行内项，
+        // 让固有尺寸、正交测量与正式排版取到同一份边界。
+        let end = trim_trailing_spaces(items, 0, items.len());
+        if end > 0 && end < items.len() {
+            let (ink, tail) = items.split_at_mut(end);
+            let last = &mut ink[end - 1];
+            for edge in tail.iter().flat_map(|item| &item.edges) {
+                if !edge.start && self.item_inside(last, edge.elem, elem_id) {
+                    last.edges.push(*edge);
+                }
+            }
+        }
         if vertical {
             self.combine_vertical_digits(items);
         }
@@ -162,26 +191,12 @@ impl<'a> LayoutContext<'a> {
                 NodeKind::Element { tag, .. } => {
                     let is_br = tag == "br";
                     let is_replaced = crate::images::is_replaced(Some(tag.as_str()));
-                    let (
-                        c_display,
-                        c_tcu,
-                        c_horiz_typo,
-                        c_pass_sides,
-                        c_dir,
-                        c_margin,
-                        c_padding,
-                        c_border,
-                    ) = {
+                    let (c_display, c_tcu, c_horiz_typo) = {
                         let cs = self.style(child);
                         (
                             cs.display,
                             cs.text_combine_upright,
                             crate::writing_modes::is_horizontal_typographic(cs),
-                            vertical_pass_sides(cs),
-                            cs.direction,
-                            cs.margin,
-                            cs.padding,
-                            cs.border_width,
                         )
                     };
                     if c_display == Display::None {
@@ -279,44 +294,14 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         let before = items.len();
                         self.collect_inline_items_raw(child, vertical, items, buf, prev_was_space);
-                        if vertical && c_display == Display::Inline && items.len() > before {
-                            // 竖排行内盒的行内轴边缘（物理上下边）：与横排相同按盒的方向分到
-                            // 逻辑首末片段——排版时的上边（行左）对 LTR 盒是起始边、对 RTL 盒是
-                            // 结束边；`sideways-lr` 先自上而下排再镜像，排版时的上边是物理下边。
-                            // 双向重排后再挂到盒在列内视觉范围的两端（`place_vertical_edges_visually`）。
+                        if c_display == Display::Inline && items.len() > before {
+                            let style = self.style(child);
                             let end = items.len() - 1;
-                            let [pass_top, pass_bottom] = c_pass_sides;
-                            let (first, last) = if c_dir == Direction::Ltr {
-                                (before, end)
-                            } else {
-                                (end, before)
-                            };
-                            for (side, at) in [(pass_top, first), (pass_bottom, last)] {
-                                let advance = c_margin[side] + c_padding[side] + c_border[side];
-                                if advance != 0.0 {
-                                    items[at].edges.push(InlineEdge {
-                                        elem: child,
-                                        side,
-                                        advance,
-                                    });
-                                }
-                            }
-                        }
-                        if !vertical && c_display == Display::Inline && items.len() > before {
-                            // CSS Inline §2：外边距参与行进，边框与内边距另计入 getBoundingClientRect。
-                            // 这里按逻辑方向分配，后续 bidi 重排时盒边与对应字素一起排列。
-                            let end = items.len() - 1;
-                            for side in [3, 1] {
-                                let advance = c_margin[side] + c_padding[side] + c_border[side];
-                                if advance != 0.0 || c_margin[side] != 0.0 {
-                                    let first = (side == 3) == (c_dir == Direction::Ltr);
-                                    items[if first { before } else { end }].edges.push(
-                                        InlineEdge {
-                                            elem: child,
-                                            side,
-                                            advance,
-                                        },
-                                    );
+                            for edge in inline_clone::logical_edges(child, style, vertical) {
+                                if edge.advance != 0. || style.margin[edge.side] != 0. {
+                                    items[if edge.start { before } else { end }]
+                                        .edges
+                                        .push(edge);
                                 }
                             }
                         }
@@ -560,13 +545,71 @@ impl<'a> LayoutContext<'a> {
             return lines;
         }
         let is_ruby = |item: &InlineItem| matches!(item.payload, InlinePayload::RubyColumn { .. });
+        if !items.iter().any(is_ruby) {
+            return lines;
+        }
+        let mut clones = self.clone_widths(container, items, vertical);
         let mut i = 0;
         while i < lines.len() {
             let line = lines[i].range.clone();
             // Blink `AvailableWidthToFit()`：可用宽度另加 1 个 LayoutUnit 的容差。
             let indent = line_indent(style, indent_base, line.start == 0);
-            let tab_origin = if vertical { 0.0 } else { indent };
-            let available = (self.line_width_at(i, width) - indent).max(0.0) + 1.0 / 64.0;
+            let opening = clones.opening(line.start, false);
+            let tab_origin = indent
+                + opening
+                + if vertical {
+                    0.
+                } else {
+                    self.line_float_offset(i, width, style.direction == Direction::Rtl)
+                };
+            let available = (self.line_width_at(i, width) - indent - opening).max(0.0) + 1.0 / 64.0;
+            // 柱内断点保留柱前的原始起始边，并在柱的内部补上祖先的结束边。
+            // 柱后的原始结束边只属于最后一片。
+            let column_room = |at: usize| {
+                let start: f64 = items[at]
+                    .edges
+                    .iter()
+                    .filter(|e| e.start)
+                    .map(|e| e.advance)
+                    .sum();
+                available - start - clones.closing(at, true)
+            };
+            let next_room = |at: usize| {
+                let end_edge = items[at]
+                    .edges
+                    .iter()
+                    .filter(|e| !e.start)
+                    .map(|e| e.advance)
+                    .sum::<f64>();
+                let width = self.line_width_at(i + 1, width) - end_edge;
+                let whole = width
+                    - clones.opening(at, false)
+                    - clones.closing(at + 1, false)
+                    - items[at]
+                        .edges
+                        .iter()
+                        .filter(|e| e.start)
+                        .map(|e| e.advance)
+                        .sum::<f64>();
+                // 保持顺序断行的局部性。若后片能和试排的后文共用一行，计算余额时
+                // 要给这些正文留位，否则会主动扩大注音后片，把同一行的正文挤出去。
+                let bound = if items[line.end - 1].is_forced_break() {
+                    line.end
+                } else {
+                    lines.get(i + 1).map_or(line.end, |l| l.range.end)
+                };
+                let end = trim_trailing_spaces(items, at + 1, bound);
+                let suffix = self.measure_line_inline_size(
+                    &items[at + 1..end],
+                    vertical,
+                    ParagraphContext::around(items, at + 1, end),
+                );
+                let tail = width
+                    - clones.opening(at, true)
+                    - clones.ending(items, end, bound, false)
+                    - suffix;
+                (whole, tail)
+            };
             let mut split: Option<(usize, InlineItem, InlineItem)> = None;
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
             if is_ruby(&items[line.start]) {
@@ -579,10 +622,10 @@ impl<'a> LayoutContext<'a> {
                 split = self
                     .split_ruby_column(
                         &items[line.start],
-                        available,
+                        column_room(line.start),
                         0.0,
-                        self.line_width_at(i + 1, width),
-                        used > available,
+                        next_room(line.start),
+                        used + clones.ending(items, end, line.end, false) > available,
                         true,
                         vertical,
                     )
@@ -598,7 +641,7 @@ impl<'a> LayoutContext<'a> {
                 && !items[line.end - 1].ends_line_in_ruby()
             {
                 // Blink `RemainingAvailableWidth()`：行内已有内容（含其后的空格）之后的剩余宽度。
-                let remaining = available
+                let remaining = column_room(line.end)
                     - self.measure_line_inline_size_at(
                         &items[line.clone()],
                         vertical,
@@ -616,7 +659,7 @@ impl<'a> LayoutContext<'a> {
                             &items[line.end],
                             remaining,
                             start_overhang,
-                            self.line_width_at(i + 1, width),
+                            next_room(line.end),
                             true,
                             false,
                             vertical,
@@ -637,6 +680,7 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 lines = layout(items);
+                clones = self.clone_widths(container, items, vertical);
             }
             i += 1;
         }
@@ -658,7 +702,7 @@ impl<'a> LayoutContext<'a> {
         item: &InlineItem,
         available: f64,
         start_overhang: f64,
-        next_width: f64,
+        (next_width, tail_room): (f64, f64),
         pushed: bool,
         first_on_line: bool,
         vertical: bool,
@@ -816,10 +860,10 @@ impl<'a> LayoutContext<'a> {
             let bases = feasible(bases);
             let readings = feasible(readings);
             let secondary = feasible(secondary);
-            best_ruby_prefix(
-                [&bases, &readings, &secondary],
+            aligned_ruby_prefix(
+                [bases, readings, secondary],
                 [base_size, ann_size, rtc_size],
-                next_width,
+                tail_room,
             )
         } else if ruby_size <= available + start_overhang {
             if !pushed {
@@ -864,6 +908,8 @@ impl<'a> LayoutContext<'a> {
         }
         let mut left = item.clone();
         let mut right = item.clone();
+        left.edges.retain(|edge| edge.start);
+        right.edges.retain(|edge| !edge.start);
         right.shaped_text = left.shaped_text.split_off(byte);
         left.buf_end = left.buf_start + byte;
         right.buf_start = left.buf_end;
@@ -1993,6 +2039,47 @@ impl<'a> LayoutContext<'a> {
 #[cfg(test)]
 mod ruby_prefix_tests {
     use super::best_ruby_prefix;
+
+    #[test]
+    fn correspondence_never_trades_width_or_waste_for_alignment() {
+        let rows = [
+            vec![(1, 2.), (2, 4.), (3, 3.), (4, 6.)],
+            vec![(1, 1.), (2, 2.), (3, 3.), (4, 4.)],
+            vec![(1, 2.), (2, 5.), (3, 4.), (4, 5.)],
+        ];
+        for n in 1..=4 {
+            for next in 0..=15 {
+                let mut cuts = rows.clone();
+                cuts[0].truncate(n);
+                let full = [12., 8., 10.];
+                let mut best = None;
+                for &(i, x) in &cuts[0] {
+                    for &(j, y) in &cuts[1] {
+                        for &(k, z) in &cuts[2] {
+                            let used = f64::max(x, y).max(z);
+                            let rest = (12. - x).max(8. - y).max(10. - z);
+                            let waste = (used + rest - 12.).max(0.);
+                            let tail = (next as f64 - rest).max(0.);
+                            let gap = |n: f64, w: f64| (n * 12. - used * w).abs();
+                            let score = (
+                                -used,
+                                tail * tail + waste * waste,
+                                ((gap(x, 12.), i), (gap(y, 8.), j), (gap(z, 10.), k)),
+                                (i, j, k, x, used),
+                            );
+                            if best.is_none_or(|old| score < old) {
+                                best = Some(score);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    super::aligned_ruby_prefix(cuts, full, next as f64),
+                    best.map(|s| s.3)
+                );
+            }
+        }
+    }
 
     #[test]
     fn sweep_matches_all_prefix_triples() {

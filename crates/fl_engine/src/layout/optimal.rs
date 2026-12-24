@@ -89,6 +89,7 @@ pub(super) struct BreakPlan<'a> {
 
 #[derive(Clone, Copy)]
 struct Paragraph<'a> {
+    clones: &'a super::inline_clone::CloneWidths,
     container: NodeId,
     items: &'a [InlineItem],
     text: &'a str,
@@ -479,7 +480,9 @@ impl LayoutContext<'_> {
         let indent = line_indent(self.style(para.container), para.width, para.base == 0);
         self.lines.continuation.is_none()
             && indent >= 0.
-            && (para.vertical || self.cloned_start_size(para.container, para.items, at) >= 0.)
+            && para.clones.opening(at, false) >= 0.
+            && para.clones.opening(at, true) >= 0.
+            && para.clones.closing(at, true) >= 0.
             && self
                 .line_slots
                 .iter()
@@ -904,7 +907,6 @@ impl LayoutContext<'_> {
         let Paragraph {
             container,
             items,
-            vertical,
             slots,
             base,
             balance,
@@ -932,11 +934,7 @@ impl LayoutContext<'_> {
         search.arrivals[i].clear();
         let incoming = std::mem::take(&mut gaps[i]);
         let trim = self.line_start_trim(items, start);
-        let cloned = if vertical {
-            0.
-        } else {
-            self.cloned_start_size(container, items, start)
-        };
+        let cloned = para.clones.opening(start, from.is_some());
         let protect_last = style.hyphenate.limit_last == HyphenateLimitLast::Always;
         let forbid_last = prev_hyphen.is_some() && protect_last;
         // 到达节点后再删除被支配的路径，此时还没有后继引用它的下标。
@@ -1093,7 +1091,10 @@ impl LayoutContext<'_> {
             measure()
         };
         let used = natural + hyphen.map_or(0., |h| self.hyphen_advance(h));
-        let fits = used <= avail + 1. / 64.
+        let closing = para
+            .clones
+            .ending(items, fit, edge.boundary, until.is_some());
+        let fits = used + closing <= avail + 1. / 64.
             || (prefix_width.is_none() || fit > start + 1)
                 && self.fits_adjusted_end(
                     if original { items } else { slice },
@@ -1105,13 +1106,13 @@ impl LayoutContext<'_> {
                     origin,
                     trim,
                     used,
-                    avail,
+                    avail - closing,
                     hyphen,
                     forced,
                     true,
                     false,
                 );
-        (natural, used, fits)
+        (natural + closing, used + closing, fits)
     }
     /// 纯横排西文在同一文字段内的视觉次序等于逻辑次序。只计算相邻行
     /// 需要的词距区间，不为每个未选候选行重建全部绘制片段。
@@ -1769,6 +1770,7 @@ impl LayoutContext<'_> {
                 continue;
             }
             let para = Paragraph {
+                clones: &probe.clones,
                 items,
                 text,
                 container,
@@ -2099,7 +2101,13 @@ fn ruby_slice(item: &InlineItem, from: Option<[usize; 3]>, to: Option<[usize; 3]
         edges: item
             .edges
             .iter()
-            .filter(|e| (from.is_none() || e.side != 3) && (to.is_none() || e.side != 1))
+            .filter(|e| {
+                if e.start {
+                    from.is_none()
+                } else {
+                    to.is_none()
+                }
+            })
             .cloned()
             .collect(),
         owner_elem: item.owner_elem,

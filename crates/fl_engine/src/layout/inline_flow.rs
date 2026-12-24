@@ -264,8 +264,13 @@ impl<'a> LayoutContext<'a> {
             let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             // `box-decoration-break: clone` 的行内盒在本行断开的一侧也有完整的盒边。
-            let cloned =
-                self.clone_line_edges(container_id, &items, line.range.clone(), merged.as_ref());
+            let cloned = self.clone_line_edges(
+                container_id,
+                &items,
+                line.range.clone(),
+                merged.as_ref(),
+                false,
+            );
             let line_items = cloned.as_deref().unwrap_or(merged.as_ref());
             if line_items.is_empty() {
                 line_edges.push((origin_x, origin_x));

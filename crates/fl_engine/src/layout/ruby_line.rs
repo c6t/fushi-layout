@@ -2,6 +2,27 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
+    /// 注音行的正文、控制项、原子盒与柱共用普通行的祖先边框计算。柱自身
+    /// 的几何由基文和注音决定，挂在柱项上的边属于包裹它的行内祖先。
+    fn record_ruby_line_edges(
+        &self,
+        bounds: &mut BTreeMap<NodeId, Rect>,
+        item: &InlineItem,
+        container: NodeId,
+        range: [f64; 2],
+        geom: LineGeom,
+    ) {
+        if item.edges.is_empty() {
+            return;
+        }
+        let owner = if matches!(item.payload, InlinePayload::RubyColumn { .. }) {
+            self.box_parent(item.owner_elem).unwrap_or(container)
+        } else {
+            item.owner_elem
+        };
+        self.record_inline_ancestors(bounds, owner, container, range, geom, &item.edges);
+    }
+
     /// 排布包含 `<ruby>` 列的水平行（依次处理普通文本片段、原子盒、盒边与 Ruby 列，支持 overhang 与连字符）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn place_single_line_with_ruby(
@@ -18,6 +39,15 @@ impl<'a> LayoutContext<'a> {
         hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
+        let relocated = line_items
+            .iter()
+            .any(|item| !item.edges.is_empty())
+            .then(|| {
+                let order = self.line_visual_runs(line_items, container_id, container_style);
+                self.edges_at_visual_extremes(line_items, &order, container_id)
+            })
+            .flatten();
+        let line_items = relocated.as_deref().unwrap_or(line_items);
         let mut line_width = self.measure_line_inline_size_at(line_items, false, para, trim_start);
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);
         let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner)));
@@ -110,35 +140,33 @@ impl<'a> LayoutContext<'a> {
                     false,
                     inline_elem_bounds,
                 );
-                cursor_x = ceil_layout_unit(end) + line_items[i].edge_width(1);
+                let item = &line_items[i];
+                self.record_ruby_line_edges(
+                    inline_elem_bounds,
+                    item,
+                    container_id,
+                    [cursor_x, end],
+                    geom,
+                );
+                cursor_x = ceil_layout_unit(end) + item.edge_width(1);
                 i += 1;
                 continue;
             }
             match &line_items[i].payload {
                 InlinePayload::Text { .. } => {
+                    // 盒边改变相邻正文的起笔位置，必须在这一处推进，不能等到整段文字排完才合计。
                     let start = i;
+                    i += 1;
                     while i < line_items.len()
                         && line_items[i].is_plain_text()
                         && !tab_stops::is_preserved_tab(&line_items[i])
+                        && line_items[i - 1].edge_width(1) == 0.
+                        && line_items[i].edge_width(3) == 0.
                     {
                         i += 1;
                     }
                     let slice = &line_items[start..i];
-                    let lead_edge: f64 = slice.first().map_or(0.0, |it| it.edge_width(3));
-                    let tail_edge: f64 = slice.last().map_or(0.0, |it| it.edge_width(1));
-                    let inner_edges: f64 = slice
-                        .iter()
-                        .enumerate()
-                        .map(|(k, it)| {
-                            (if k > 0 { it.edge_width(3) } else { 0.0 })
-                                + (if k + 1 < slice.len() {
-                                    it.edge_width(1)
-                                } else {
-                                    0.0
-                                })
-                        })
-                        .sum();
-                    cursor_x += lead_edge;
+                    cursor_x += slice[0].edge_width(3);
                     let mut run =
                         self.shape_ruby_run_with_trim(slice, false, trim_start && start == 0);
                     for (k, &(before, after)) in spacing[start..i].iter().enumerate() {
@@ -159,7 +187,21 @@ impl<'a> LayoutContext<'a> {
                         inline_elem_bounds,
                     );
                     self.paint_ruby_emphasis(slice, &run, &origins, geom.baseline, false, 0.0, 0.0);
-                    cursor_x = ceil_layout_unit(end + inner_edges) + tail_edge;
+                    for (k, item) in slice
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| !it.edges.is_empty())
+                    {
+                        let x = origins[k];
+                        self.record_ruby_line_edges(
+                            inline_elem_bounds,
+                            item,
+                            container_id,
+                            [x, x + run.advances[k]],
+                            geom,
+                        );
+                    }
+                    cursor_x = ceil_layout_unit(end) + slice[slice.len() - 1].edge_width(1);
                 }
                 InlinePayload::RubyColumn { .. } => {
                     cursor_x += line_items[i].edge_width(3) + spacing[i].0;
@@ -173,9 +215,16 @@ impl<'a> LayoutContext<'a> {
                         metrics,
                         inline_elem_bounds,
                     );
-                    cursor_x = snap_layout_unit(
-                        cursor_x + m.advance + line_items[i].edge_width(1) + spacing[i].1,
+                    let item = &line_items[i];
+                    self.record_ruby_line_edges(
+                        inline_elem_bounds,
+                        item,
+                        container_id,
+                        [cursor_x, cursor_x + m.advance],
+                        geom,
                     );
+                    cursor_x =
+                        snap_layout_unit(cursor_x + m.advance + item.edge_width(1) + spacing[i].1);
                     i += 1;
                 }
                 InlinePayload::ListMarker { width } => {
@@ -183,6 +232,8 @@ impl<'a> LayoutContext<'a> {
                     i += 1;
                 }
                 InlinePayload::ForcedBreak { .. } => {
+                    let item = &line_items[i];
+                    cursor_x += item.edge_width(3);
                     self.place_horizontal_break(
                         line_items,
                         i,
@@ -191,6 +242,14 @@ impl<'a> LayoutContext<'a> {
                         geom,
                         cursor_x,
                     );
+                    self.record_ruby_line_edges(
+                        inline_elem_bounds,
+                        item,
+                        container_id,
+                        [cursor_x; 2],
+                        geom,
+                    );
+                    cursor_x += item.edge_width(1);
                     i += 1;
                 }
                 InlinePayload::Atomic { elem_id } => {
@@ -218,6 +277,14 @@ impl<'a> LayoutContext<'a> {
                                 self.shift_subtree_y(*elem_id, dy);
                             }
                         }
+                        let item = &line_items[i];
+                        self.record_ruby_line_edges(
+                            inline_elem_bounds,
+                            item,
+                            container_id,
+                            [cursor_x, cursor_x + atom.margin_width],
+                            geom,
+                        );
                         cursor_x = snap_layout_unit(
                             cursor_x
                                 + atom.margin_width

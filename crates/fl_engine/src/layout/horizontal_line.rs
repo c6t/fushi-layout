@@ -1110,6 +1110,19 @@ impl<'a> LayoutContext<'a> {
                         geom,
                         piece_start_x,
                     );
+                    // 换行符的光标仍为零宽。它携带的边框和内边距属于外层行内盒。
+                    if !line_items[li].edges.is_empty() {
+                        self.record_line_ancestors(
+                            inline_elem_bounds,
+                            line_frags,
+                            slot_owner,
+                            container_id,
+                            [piece_start_x; 2],
+                            geom,
+                            &line_items[li].edges,
+                        );
+                    }
+                    cursor_x = piece_start_x + piece.edges[1];
                     continue;
                 }
                 PieceKind::ListMarker => {

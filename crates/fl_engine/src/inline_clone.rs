@@ -1,48 +1,116 @@
-//! 行内盒的 `box-decoration-break: clone`（CSS Fragmentation 3 §5.4），对齐 Blink：
-//!
-//! - **断行**（`LineBreaker::RecalcClonedBoxDecorations`）：续行开头仍开着的 clone 行内盒，
-//!   其行内起始侧的外边距、边框与内边距（`ComputeOpenTagResult`）计入行首位置，占用本行的可用宽度。
-//!   行内结束侧不参与断行：减去结束侧的 `BoxDecorationBreakCloneLineBreaking` 在 Chrome 158 里
-//!   只是测试特性（`status: "test"`），稳定版不启用。
-//! - **排版**（`InlineLayoutStateStack::OnBeginPlaceItems` / `OnEndPlaceItems`）：续行上的盒片段有
-//!   起始边，在行尾断开的盒片段有结束边。两侧的盒边都占行内空间（行宽另加结束侧，影响 `text-align`），
-//!   片段矩形包含两侧的边框与内边距。
-//! - **绘制**（`InlineBoxFragmentPainter`）：每个片段各按完整的盒绘制背景、渐变、圆角、边框与阴影，
-//!   不像 `slice` 那样把各行接回一条装饰带再裁剪。
-//!
-//! 引擎里行内盒的水平盒边挂在首尾行内项上（`InlineItem::edges`），这里给续行的首项、断开行的
-//! 末项补上 clone 盒的盒边，后续的排版、片段矩形与 bidi 重排都按普通盒边处理。竖排的行内盒边
-//! 不占行进（引擎的竖排行内排版不计盒边），竖排只按片段绘制完整的盒。
+//! CSS Fragmentation 3 §5.4。断行和放置使用同一组逻辑盒边。行内盒的外边距只占行进，
+//! 边框和内边距还进入片段矩形。断开的 clone 行内盒在行首和行尾各有完整的一侧。
+//! 横排、竖排和侧向排版共用此规则，双向重排只改变片段在行内的物理位置。
 use super::{
-    BoxScale, ComputedStyle, Direction, Display, InlineEdge, InlineItem, LayoutContext, NodeId,
-    Rect, Scene,
+    vertical_pass_sides, BoxScale, ComputedStyle, Direction, Display, InlineEdge, InlineItem,
+    LayoutContext, NodeId, Rect, Scene,
 };
 use crate::style::BoxDecorationBreak;
 
-/// 行内起始侧（逻辑）对应的物理边：`direction: ltr` 时为左（3），rtl 时为右（1）。
-fn start_side(style: &ComputedStyle) -> usize {
-    if style.direction == Direction::Ltr {
-        3
+/// 原始边与续行边均在双向重排及 sideways-lr 镜像之前绑定到逻辑首尾。
+pub(super) fn logical_edges(
+    elem: NodeId,
+    style: &ComputedStyle,
+    vertical: bool,
+) -> [InlineEdge; 2] {
+    let mut sides = if vertical {
+        vertical_pass_sides(style)
     } else {
-        1
+        [3, 1]
+    };
+    if style.direction == Direction::Rtl {
+        sides.reverse();
     }
+    let edge = |side: usize, start| InlineEdge {
+        elem,
+        side,
+        start,
+        advance: style.margin[side] + style.padding[side] + style.border_width[side],
+    };
+    [edge(sides[0], true), edge(sides[1], false)]
 }
 
-/// 行内结束侧对应的物理边。
-fn end_side(style: &ComputedStyle) -> usize {
-    if style.direction == Direction::Ltr {
-        1
-    } else {
-        3
-    }
+#[derive(Default)]
+pub(super) struct CloneWidths {
+    // 每项之前的普通断点及项内（注音柱）的断点分别占一格。
+    widths: Vec<[f64; 2]>,
 }
 
-/// 某一侧的外边距、边框与内边距之和（Blink `ComputeOpenTagResult` / `ComputeInlineEndSize`）。
-fn edge_advance(style: &ComputedStyle, side: usize) -> f64 {
-    style.margin[side] + style.padding[side] + style.border_width[side]
+impl CloneWidths {
+    fn sides(&self, at: usize, inner: bool) -> [f64; 2] {
+        self.widths
+            .get(2 * at + usize::from(inner))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn opening(&self, at: usize, inner: bool) -> f64 {
+        self.sides(at, inner)[0]
+    }
+
+    pub(super) fn closing(&self, at: usize, inner: bool) -> f64 {
+        self.sides(at, inner)[1]
+    }
+
+    // 行尾空白可以折叠或悬挂，附在这些项上的真实盒边仍然占位。
+    pub(super) fn ending(&self, items: &[InlineItem], fit: usize, at: usize, inner: bool) -> f64 {
+        let natural = if fit < at {
+            items[fit..at]
+                .iter()
+                .flat_map(|item| &item.edges)
+                .map(|e| e.advance)
+                .sum()
+        } else {
+            0.
+        };
+        self.closing(at, inner) + natural
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.widths.is_empty()
+    }
 }
 
 impl LayoutContext<'_> {
+    /// 同一个断点可能被多条路径、多个连字符状态和多次试排访问。按相邻行内项
+    /// 的共同祖先累计两侧的增量。正文没有克隆边时不分配表，也不遍历祖先。
+    pub(super) fn clone_widths(
+        &self,
+        container: NodeId,
+        items: &[InlineItem],
+        vertical: bool,
+    ) -> CloneWidths {
+        if !items
+            .iter()
+            .flat_map(|item| &item.edges)
+            .any(|e| self.style(e.elem).columns.decoration == BoxDecorationBreak::Clone)
+        {
+            return CloneWidths::default();
+        }
+        let mut widths = Vec::with_capacity(items.len() * 2);
+        let mut prev: Option<&InlineItem> = None;
+        let mut inner = [0.; 2];
+        for item in items {
+            if prev.is_some_and(|it| it.owner_elem == item.owner_elem) {
+                widths.extend([inner, inner]);
+            } else {
+                let mut open = [0.; 2];
+                inner = [0.; 2];
+                for e in self.cloned_inline_ancestors(item.owner_elem, container) {
+                    let active = prev.is_some_and(|it| self.item_inside(it, e, container));
+                    for (i, edge) in logical_edges(e, self.style(e), vertical).iter().enumerate() {
+                        inner[i] += edge.advance;
+                        if active {
+                            open[i] += edge.advance;
+                        }
+                    }
+                }
+                widths.extend([open, inner]);
+            }
+            prev = Some(item);
+        }
+        CloneWidths { widths }
+    }
     /// 从 `owner` 起向上到 `container`（不含）为止的 clone 行内盒，由内向外。
     fn cloned_inline_ancestors(&self, owner: NodeId, container: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
@@ -78,24 +146,6 @@ impl LayoutContext<'_> {
         false
     }
 
-    /// 从第 `at` 个行内项开始的续行上，仍开着的 clone 行内盒的起始边之和。
-    /// 盒的行内项在逻辑顺序上连续，所以前一项也在盒内时盒在前一行就已开始。
-    pub(super) fn cloned_start_size(
-        &self,
-        container: NodeId,
-        items: &[InlineItem],
-        at: usize,
-    ) -> f64 {
-        if at == 0 || at >= items.len() {
-            return 0.;
-        }
-        self.cloned_inline_ancestors(items[at].owner_elem, container)
-            .into_iter()
-            .filter(|&e| self.item_inside(&items[at - 1], e, container))
-            .map(|e| edge_advance(&self.styles[&e], start_side(&self.styles[&e])))
-            .sum()
-    }
-
     /// 给一行（`line` 是该行在 `items` 里的范围，`line_items` 是去掉行尾空白并合并字素簇后的
     /// 行内项）补上 clone 行内盒在断开处的盒边：在本行之前已开始的盒，首项补起始边；在本行之后
     /// 仍继续的盒，末项补结束边。没有需要补的盒边时返回 `None`。
@@ -105,31 +155,29 @@ impl LayoutContext<'_> {
         items: &[InlineItem],
         line: std::ops::Range<usize>,
         line_items: &[InlineItem],
+        vertical: bool,
     ) -> Option<Vec<InlineItem>> {
         let (first, last) = (line_items.first()?, line_items.last()?);
         let mut starts = Vec::new();
         if line.start > 0 {
             for e in self.cloned_inline_ancestors(first.owner_elem, container) {
                 if self.item_inside(&items[line.start - 1], e, container) {
-                    let style = &self.styles[&e];
-                    starts.push(InlineEdge {
-                        elem: e,
-                        side: start_side(style),
-                        advance: edge_advance(style, start_side(style)),
-                    });
+                    starts.push(logical_edges(e, self.style(e), vertical)[0]);
                 }
             }
         }
         let mut ends = Vec::new();
+        // 放置阶段不再有被折叠的空白项。它所携带的结束边随该盒最后的可见项移动。
+        let trimmed = super::trim_trailing_spaces(items, line.start, line.end);
+        for edge in items[trimmed..line.end].iter().flat_map(|item| &item.edges) {
+            if !edge.start && self.item_inside(last, edge.elem, container) {
+                ends.push(*edge);
+            }
+        }
         if let Some(next) = items.get(line.end) {
             for e in self.cloned_inline_ancestors(last.owner_elem, container) {
                 if self.item_inside(next, e, container) {
-                    let style = &self.styles[&e];
-                    ends.push(InlineEdge {
-                        elem: e,
-                        side: end_side(style),
-                        advance: edge_advance(style, end_side(style)),
-                    });
+                    ends.push(logical_edges(e, self.style(e), vertical)[1]);
                 }
             }
         }

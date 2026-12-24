@@ -123,20 +123,13 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 - **绘制**（`paint_block_fragments`）：`slice` 把各段在块轴上接回一个未断开的整盒，背景色、渐变与圆角按整盒求值后裁剪到本段；首段之外去掉起始侧边框与对应圆角，末段之外去掉结束侧边框与对应圆角。`clone` 每段各按完整的盒绘制背景、渐变、圆角、边框与阴影。竖排时块轴两端是左右两侧。
 - **`slice` 的盒阴影**（`shadow.rs::enqueue_sides`）：照 Blink `PaintNormalBoxShadow` / `PaintInsetBoxShadow` 的 `sides_to_include`，断开处的边不属于本段：该边两端的圆角去掉；投影形状越过断开的边延伸（`AdjustRectForSideClipping`：外阴影在起始侧延伸 max(偏移, 0) + 模糊半径，结束侧延伸模糊半径 − min(偏移, 0)），断口处看不到阴影的边缘与衰减；外阴影再裁到「属于本段的边向外留足阴影范围、断开的边贴着盒边」的矩形（`ClipToSides`），内阴影裁到本段的内边距盒。`clone` 每段各是完整的盒，阴影不裁。
 - **只有高度、没有内容的块**照 Blink 的 consumed block size 按块向尺寸拆开：块的子盒排完后，若块没有内容或块向尺寸不是 `auto`，剩余的块向尺寸像一串可断开的空间逐个碎片容器消耗（断点吸引力按 `break-inside` 计）。`break-inside: avoid` 的空块放不下时整体移到下一个碎片容器。
-- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，首段保留行内起始侧（上侧，`direction: rtl` 时下侧）的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
-- **行内盒的 `clone`**（`inline_clone.rs`）照 Blink：
-  - 断行：续行开头仍开着的 clone 行内盒，其行内起始侧的外边距、边框与内边距计入行首位置（`LineBreaker::RecalcClonedBoxDecorations` 把 `ComputeOpenTagResult` 的尺寸加到 position_），占用本行的可用宽度。行内结束侧不参与断行：按结束侧收窄可用宽度的 `BoxDecorationBreakCloneLineBreaking` 在 Chrome 158 里是 `status: "test"`，稳定版不启用。
-  - 排版：续行上的盒片段有起始边，在行尾断开的片段有结束边（`InlineLayoutStateStack::OnBeginPlaceItems` / `OnEndPlaceItems`），两侧盒边都占行内空间，行宽另加结束侧（影响 `text-align`）。引擎把这些盒边补到续行首项、断开行末项的 `InlineItem::edges` 上，片段矩形与 bidi 重排按普通盒边处理。
-  - 绘制：每个片段各按完整的盒绘制背景、渐变、四角圆角、四边边框与阴影（Blink 对 clone 不按 image strip 接回），`slice` 仍把各行接回一条装饰带再裁剪。
-  - 竖排的行内盒边在引擎里不占行进，竖排的 clone 只按片段绘制完整的盒。
+- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，`slice` 首段保留行内起始侧的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
+- **行内盒的 `clone`** 按 [CSS Fragmentation 3 §5.4](https://www.w3.org/TR/css-break-3/#break-decoration) 处理。行内方向由 [CSS Writing Modes 4](https://www.w3.org/TR/css-writing-modes-4/#logical-directions) 的书写模式和方向共同决定。
+  - `inline_clone.rs` 记录普通断点两侧共同的行内祖先。注音柱内的断点取柱本身的行内祖先。原始首尾边只出现一次，续行的起始边和本行的结束边分别占位。首行缩进、浮动可用空间、制表位和候选行宽都按这一组盒边计算。
+  - 横排按左右两侧、竖排与侧向排版按上下两侧计入外边距、边框和内边距。外边距影响断行，片段矩形取边框盒。双向重排把边移到对应的视觉端点，`sideways-lr` 按镜像前的行进方向定位。
+  - 自动折行、强制换行、行尾空白折叠和注音分片共用这一规则。绘制时 `clone` 逐段生成完整的背景、渐变、圆角、边框与阴影。`slice` 只在自然起止处保留相应盒边，连续装饰按片段裁剪。
 
-**依赖 #43**：逐段矩形属于公共契约（`fl-tree/2` 的 `BoxNode.fragments`），由 swarm/displist 一线负责，接口尚未发布。本线只消费该接口，不自行扩展 `fl_tree`。引擎内部已经保存逐段矩形（`column_layout.rs` 的 `Tracks::fragments`）。接口发布后由导出层填写，比对器逐段比较。逐段比较至少需要以下信息，具体字段以 #43 定稿为准：
-
-- 段所在的碎片容器序号；
-- 段的 border box；
-- 段是否为首段 / 末段（决定 `slice` 下哪条边有边框）。
-
-在此之前，L1 只比较各段的并集，以及每个字素簇的矩形。字素簇不会跨段，所以丢字、重字和行的错位仍然能查出来。
+**逐段比较**（#43）使用已发布的 `fl-tree/2`。多段盒通过 `BoxNode.fragments` 按序导出边框矩形，`rect` 保留并集。省略 `fragments` 时按单段解释。L1 的 `compare_fragments` 比较段数和各段矩形，字素簇几何另行比较。
 
 ## 页盒（分页上下文）
 
@@ -254,7 +247,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 | `@page` 页面选择器（Blink 语法：页名加至多一个 `:first` / `:left` / `:right`）、命名页、逐页不同的页面区域 | 本次 | `page_style.rs`、`paged.rs::PageModel`、`column_layout.rs::PageChain` |
 | 左右页按根元素的 `direction`（Blink `IsLeftPage`） | 本次 | `paged.rs::first_page_left`、`is_left_page` |
 | 行内尺寸不同的页逐页重排（断点记号、前导区、续排窗口、拼接） | 本次 | `page_reflow.rs`、`column_layout.rs::Resume`、`frame.rs::Scene::append_clipped` |
-| 行内盒的 `box-decoration-break: clone` | 本次 | `inline_clone.rs`、`layout.rs::compute_line_breaks`、`paint_inline_surface` |
+| 行内盒的 `box-decoration-break: clone` | 本次 | `inline_clone.rs`、`layout/breaking.rs`、`layout/optimal.rs`、`paint_inline_surface` |
 | 页边距盒（16 个位置） | 本次 | `page_margins.rs`、`page_margin_layout.rs` |
 | 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 本次 | `column_layout.rs::principal_writing_mode`、`fragment_pages` |
 | 只有高度的空块按块向尺寸拆开 | 本次 | `column_layout.rs::fragment_block` |

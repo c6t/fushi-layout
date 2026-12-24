@@ -13,7 +13,7 @@ use super::{
     InlinePayload, LayoutContext, NodeId, ParagraphContext, RubyPosition,
 };
 use crate::ruby::{compute_ruby_overhang, ruby_expansion_gap};
-use crate::style::{ComputedStyle, Direction, RubyAlign, RubyOverhang, TextSpacingTrim};
+use crate::style::{ComputedStyle, RubyAlign, RubyOverhang, TextSpacingTrim};
 use crate::text::{
     can_trim_han_kerning_close, can_trim_han_kerning_open, is_space_for_ruby_overhang,
     maybe_han_kerning_middle,
@@ -404,11 +404,10 @@ impl LayoutContext<'_> {
             Some(elem) => (a, elem, false),
             None => (b, b.owner_elem, true),
         };
-        let ltr = self.style(elem).direction == Direction::Ltr;
         Some(
             item.edges
                 .iter()
-                .filter(|e| e.elem == elem && ((e.side == 3) == ltr) == start_side)
+                .filter(|e| e.elem == elem && e.start == start_side)
                 .map(|e| e.advance)
                 .sum(),
         )

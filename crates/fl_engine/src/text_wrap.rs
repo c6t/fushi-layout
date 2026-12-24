@@ -33,6 +33,7 @@ const MIN_CANDIDATES: usize = 3;
 /// 出版模式直接记录整段的候选。浏览器兼容模式旁路记录贪心断行经过的候选和溢出。
 #[derive(Default)]
 pub(super) struct BreakProbe {
+    pub(super) clones: super::inline_clone::CloneWidths,
     pub(super) shape: Option<super::breaking::ParagraphShapeData>,
     /// 全部软断行机会：键是断点之后第一项的下标，值是在此断开时插入连字符的样式元素
     /// （断字点，Blink `LineBreakCandidate::is_hyphenated`）。

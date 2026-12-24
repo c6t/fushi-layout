@@ -182,6 +182,7 @@ impl<'a> LayoutContext<'a> {
         } else {
             self.hyphenation_opportunities(items, logical_buf, &break_bytes)
         };
+        let clones = self.clone_widths(container_id, items, vertical);
         let shape_data = (!for_min_content && max_inline_size.is_finite())
             .then(|| self.paragraph_shape_data(items, vertical));
         // 末行检查只查找本强制区间的尾端，不对每个断字点重复扫描整段。
@@ -238,13 +239,9 @@ impl<'a> LayoutContext<'a> {
                         return false;
                     }
                     // 后续元素可换字号、字距，不能用断字处的字号推算剩余行数。
-                    let cloned = if vertical {
-                        0.
-                    } else {
-                        self.cloned_start_size(container_id, items, next_start)
-                    };
+                    let cloned = clones.opening(next_start, false);
                     let origin = if vertical {
-                        0.
+                        cloned
                     } else {
                         cloned
                             + self.line_float_offset(
@@ -253,7 +250,8 @@ impl<'a> LayoutContext<'a> {
                                 container_style.direction == Direction::Rtl,
                             )
                     };
-                    let avail = (self.line_width_at(next_line, max_inline_size) - cloned).max(0.);
+                    let avail = (self.line_width_at(next_line, max_inline_size) - cloned).max(0.)
+                        - clones.ending(items, tail_end, para_end, false);
                     let trim = self.line_start_trim(items, next_start);
                     let rem_w = shape_data
                         .as_ref()
@@ -458,13 +456,8 @@ impl<'a> LayoutContext<'a> {
                 )
             };
             let max_inline_size = (line_size - indent).max(0.);
-            // `box-decoration-break: clone`：续行开头先放下仍开着的行内盒的起始边
-            // （Blink `RecalcClonedBoxDecorations` 把它计入 position_）。
-            let cloned_start = if vertical || lines.is_empty() {
-                0.
-            } else {
-                self.cloned_start_size(container_id, items, line_start)
-            };
+            // 续行先占用起始边，结束边取决于候选断点。制表位也从实际行首计算。
+            let cloned_start = clones.opening(line_start, false);
             let max_inline_size = (max_inline_size - cloned_start).max(0.);
             let tab_origin = indent + float_offset + cloned_start;
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
@@ -498,10 +491,9 @@ impl<'a> LayoutContext<'a> {
             let prev_line_forced = lines
                 .last()
                 .is_some_and(|l| l.range.end > 0 && items[l.range.end - 1].is_forced_break());
-            if let Some(shape_data) = shape_data
-                .as_ref()
-                .filter(|_| !vertical && !lines.is_empty() && !prev_line_forced)
-            {
+            if let Some(shape_data) = shape_data.as_ref().filter(|_| {
+                clones.is_empty() && !vertical && !lines.is_empty() && !prev_line_forced
+            }) {
                 if let Some(bo) = self.unsafe_line_start_break(
                     items,
                     shape_data,
@@ -545,6 +537,8 @@ impl<'a> LayoutContext<'a> {
             let evaluate_candidate =
                 |next_idx: usize, forced: bool, hyphen: Option<NodeId>| -> bool {
                     let fit_end = compute_fit_end(next_idx, forced);
+                    let max_inline_size =
+                        max_inline_size - clones.ending(items, fit_end, next_idx, false);
                     let mut w = self.measure_line_inline_size_at(
                         &items[line_start..fit_end],
                         vertical,
@@ -555,7 +549,7 @@ impl<'a> LayoutContext<'a> {
                     if let Some(owner) = hyphen {
                         w += self.hyphen_advance(owner);
                     }
-                    let mut candidate_fits = fits(w);
+                    let mut candidate_fits = w <= max_inline_size + 1. / 64.;
                     // 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行尾重整形校验：
                     // 断点落在同一文本节点内部且后一项带 `unsafe_to_break` 时，回退到前一个安全点，
                     // 检查 `safe_width(LayoutUnit) + reshaped_tail(f32) <= available_space`。
@@ -636,6 +630,7 @@ impl<'a> LayoutContext<'a> {
             };
             let mut known_overflow: Option<usize> = None;
             if best.is_none()
+                && clones.is_empty()
                 && container_style.line_break != crate::style::LineBreak::Anywhere
                 && items.len().saturating_sub(line_start) > 2
             {
@@ -890,7 +885,7 @@ impl<'a> LayoutContext<'a> {
                                     .with_tab_origin(tab_origin),
                                 trim_start,
                             );
-                            if fits(w) {
+                            if fits(w + clones.closing(next_end, false)) {
                                 fit_end = next_end;
                             } else {
                                 break;
@@ -915,6 +910,7 @@ impl<'a> LayoutContext<'a> {
             line_start = end;
         }
         if let Some(record) = publication {
+            record.clones = clones;
             record.shape = shape_data;
         }
         lines

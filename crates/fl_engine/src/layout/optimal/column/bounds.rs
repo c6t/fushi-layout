@@ -129,12 +129,9 @@ impl Bounds {
         variable: bool,
     ) -> Self {
         let item = &para.items[at];
-        let cloned = if para.vertical {
-            0.
-        } else {
-            ctx.cloned_start_size(para.container, para.items, at)
-        };
-        let simple = item.edges.is_empty() && cloned >= 0.;
+        let cloned = para.clones.opening(at, true);
+        let closing = para.clones.closing(at, true);
+        let simple = item.edges.is_empty() && cloned >= 0. && closing >= 0.;
         let widest = if variable {
             ctx.line_slots
                 .iter()
@@ -159,7 +156,7 @@ impl Bounds {
             } else {
                 0.
             },
-            regular: simple && !variable && cloned == 0.,
+            regular: simple && !variable && cloned == 0. && closing == 0.,
             special: column.special && (para.vertical || inter),
         }
     }

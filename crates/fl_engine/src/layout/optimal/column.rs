@@ -194,13 +194,8 @@ impl Planner {
                 at: edge.start,
                 from: edge.from,
                 until: edge.until.filter(|_| is_inner),
-                alone: middle.is_some()
-                    || alone
-                    || (is_inner
-                        && para.items[edge.start]
-                            .edges
-                            .iter()
-                            .all(|e| e.side == 1 || e.side == 3)),
+                // 柱的内部片段没有原始首尾边，克隆边由行级测量统一计入。
+                alone: middle.is_some() || alone || is_inner,
                 trailing: alone
                     || para.items[edge.start + 1..edge.fit]
                         .iter()

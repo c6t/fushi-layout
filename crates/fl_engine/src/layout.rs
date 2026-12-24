@@ -219,7 +219,7 @@ enum InlinePayload {
 /// 逻辑行内格式化流里的单个可见项（字素簇、Ruby 列或纵中横单元）。
 #[derive(Debug, Clone, PartialEq)]
 struct InlineItem {
-    /// 附着在首尾可见项上的水平盒边。断成多行后只在元素的真正首尾占宽。
+    /// 行内盒的物理边。跨行断开时按逻辑方向补全 clone 片段的首尾。
     edges: Vec<InlineEdge>,
     /// 所属直接父元素（用于行内元素 `getBoundingClientRect` 合并与样式读取）。
     owner_elem: NodeId,
@@ -281,6 +281,8 @@ fn rejoin_cluster_fragments(items: &[InlineItem]) -> std::borrow::Cow<'_, [Inlin
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct InlineEdge {
     elem: NodeId,
+    /// 原文逻辑起始侧，独立于横竖排、基方向和视觉重排。
+    start: bool,
     side: usize,
     advance: f64,
 }
