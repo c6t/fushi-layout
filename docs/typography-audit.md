@@ -226,11 +226,17 @@ JLREQ 追込按标点、中西间距、西文词距三组保存可压缩边界�
 
 `rendered_tracks_share_states_with_neighbours_and_variable_widths` 使用锁定字体执行真实布局。对 80 字首行变字号与缩进、250 字浮动夹引号、250 字 32 px 窄栏三组输入逐一组合横竖排与三种断行模式，分别约束主轨放松图和联合图节点数，并检查各轮保留路径的峰值。另测两组各 250 字的三轨注音由汉字隔开的情况。测试中的路径数量上限只用于回归断言，生产求解器没有相应的截断。
 
+### 无盒元素与布局顺序
+
+按 [CSS Display 3 §2.5](https://www.w3.org/TR/css-display-3/#box-generation) 及[附录 B](https://www.w3.org/TR/css-display-3/#unbox)，`display:contents` 的普通元素保留 DOM 身份、继承和文本定位。生成盒时使用子节点与伪元素的顺序，元素自身没有行片段、边框、裁切或堆叠上下文。行高、内在尺寸和定位都要使用生成的盒关系，避免行内包装元素抬高行或挤宽竖列。根元素及特殊元素分别按规范处理。
+
+[行内片段测试](../crates/fl_engine/tests/inline_fragments.rs) 覆盖横排、两种竖排、嵌套、继承、定位与绘制，对照移除包装后的尺寸、片段和像素。另用实际 DOM 路径复核布局树，保留来源节点。对原审查集重新执行断行与几何核验，计数见下。
+
 ### #238 修订后的验证范围
 
-下列数据只对应本分支的 `fl_engine`（`377ec39`）。后续宿主修改不改变该引擎的输入、参考页或输出。历史轮次保留，用于追踪差异原因。
+本节复测 `a4fd070`，包含跨节点光标、局部选区和无盒元素三次修复。前文的历史轮次保留，便于追踪差异原因。
 
-- Rust 1.95 发布模式通过工作区 1,761 项测试。另设 `FL_BROWSER_DIAGNOSTIC=1`、`FL_GLYPH_METRICS=exact`，提供 Chrome 159、参考转储、断字词典、测试引擎及目标 glibc 的 tanh 样本，补跑的 63 项默认忽略测试全部通过。浏览器诊断允许记录差异，原始对照计数仍然保留。
+- Rust 1.95 发布模式通过工作区 1,766 项测试。另设 `FL_BROWSER_DIAGNOSTIC=1`、`FL_GLYPH_METRICS=exact`，提供 Chrome 159、参考转储、断字词典、测试引擎及目标 glibc 的 tanh 样本，补跑的 63 项默认忽略测试全部通过。浏览器诊断允许记录差异，原始对照计数仍然保留。
 - 用主线和修订版的转储、上述诊断日志复跑 `verify_paragraph_boxes.mjs`，核对 390 组，盒矩形变化 110 组，原审查集内 65 组。当前新增 L1 为 192 组，当前归档为 305 组。原始 191 和 307 组仍能按 CSV 中的历史列独立提取。
 - [#237](https://github.com/hajisensai/fushi-layout/pull/237) 的两处正交流参考页补丁在独立目录验证。单独运行时自绘 WPT 为 97/99，带该补丁为 99/99。本分支不改参考页。正式基线的同步和重跑取决于该 PR 的处理结果。
 - [性能记录](performance.md#238-全段断行复测) 分列本机、Windows 虚拟机、长段及带前后邻字的注音。各项剩余增量单列，未修改验收门槛。
@@ -241,14 +247,14 @@ JLREQ 追込按标点、中西间距、西文词距三组保存可压缩边界�
 
 | 环境 | 架构 | V1 | V2 | V4 比对文件 | 渲染耗时（秒） |
 | --- | --- | ---: | ---: | ---: | ---: |
-| macOS | arm64 | 76/76 | 3/3 | 11,574 | 23.8 |
-| Linux 虚拟机 | aarch64 | 76/76 | 3/3 | 11,574 | 33.1 |
-| Linux 容器 | x86_64 | 76/76 | 3/3 | 11,574 | 384.7 |
-| Linux 容器 | i686 | 76/76 | 3/3 | 11,574 | 818.7 |
-| Windows 11 ARM 虚拟机，GNU | x86_64 | 76/76 | 3/3 | 11,574 | 303.0 |
-| Windows 11 ARM 虚拟机，GNU | i686 | 76/76 | 3/3 | 11,574 | 534.8 |
-| Android 模拟器 | arm64 | 76/76 | 3/3 | 11,574 | 93.5 |
-| Android 模拟器 | x86_64 | 76/76 | 3/3 | 11,574 | 3682.2 |
+| macOS | arm64 | 76/76 | 3/3 | 11,574 | 25.1 |
+| Linux 虚拟机 | aarch64 | 76/76 | 3/3 | 11,574 | 21.7 |
+| Linux 容器 | x86_64 | 76/76 | 3/3 | 11,574 | 310.3 |
+| Linux 容器 | i686 | 76/76 | 3/3 | 11,574 | 424.6 |
+| Windows 11 ARM 虚拟机，GNU | x86_64 | 76/76 | 3/3 | 11,574 | 86.1 |
+| Windows 11 ARM 虚拟机，GNU | i686 | 76/76 | 3/3 | 11,574 | 180.5 |
+| Android 模拟器 | arm64 | 76/76 | 3/3 | 11,574 | 86.5 |
+| Android 模拟器 | x86_64 | 76/76 | 3/3 | 11,574 | 4356.4 |
 
 各路转储与 macOS 逐文件比对，另以 `compare-manifests` 同时核对 8 份清单。清单 SHA-256 均为 `4afe50be4b36780547b56dc37887db704e8d23c39556e3ec7adb30a3be81d50c`。Windows GNU 与模拟器只覆盖表中环境。Windows MSVC x86_64、i686、MSVC Skia 和仓库必需检查仍需维护者批准正式 CI。真机上的六类产品验收另行记录。
 
@@ -258,7 +264,7 @@ JLREQ 追込按标点、中西间距、西文词距三组保存可压缩边界�
 cargo build --locked --release -p fl_engine --bin fl-engine -p fl_conformance --bin fl-conformance
 cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark
 script=crates/fl_engine/scripts/determinism_dump.mjs
-out=conformance/out/review238b-matrix
+out=conformance/out/review238c-matrix
 node "$script" dump --out "$out/rev-macos-arm64"
 node "$script" manifest "$out/rev-macos-arm64" "$out/rev-macos-arm64.json"
 node "$script" compare-manifests "$out"/rev-*.json
