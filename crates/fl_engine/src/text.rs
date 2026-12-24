@@ -174,33 +174,61 @@ const HALFWIDTH_KATAKANA_TO_FULLWIDTH: [char; 63] = [
     '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー',
     'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
     'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
-    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '\u{3099}',
+    '\u{309A}',
 ];
 
-/// CSS Text 3 §2.1 `text-transform: full-width` 单字符全角映射。
+/// CSS Text 3 §2.1.1 / UAX #44，按 (窄端起点、窄端终点、宽端起点)
+/// 列举连续段。正逆变换使用同一张表，不作 NFKC 等其他兼容分解。
+const WIDTH_RANGES: &[(char, char, char)] = &[
+    (' ', ' ', '\u{3000}'),
+    ('!', '~', '\u{FF01}'),
+    ('¢', '£', '\u{FFE0}'),
+    ('¬', '¬', '\u{FFE2}'),
+    ('¯', '¯', '\u{FFE3}'),
+    ('¦', '¦', '\u{FFE4}'),
+    ('¥', '¥', '\u{FFE5}'),
+    ('₩', '₩', '\u{FFE6}'),
+    ('\u{2985}', '\u{2986}', '\u{FF5F}'),
+    ('\u{FFA0}', '\u{FFA0}', '\u{3164}'),
+    ('\u{FFA1}', '\u{FFBE}', '\u{3131}'),
+    ('\u{FFC2}', '\u{FFC7}', '\u{314F}'),
+    ('\u{FFCA}', '\u{FFCF}', '\u{3155}'),
+    ('\u{FFD2}', '\u{FFD7}', '\u{315B}'),
+    ('\u{FFDA}', '\u{FFDC}', '\u{3161}'),
+    ('\u{FFE8}', '\u{FFE8}', '│'),
+    ('\u{FFE9}', '\u{FFEC}', '←'),
+    ('\u{FFED}', '\u{FFED}', '■'),
+    ('\u{FFEE}', '\u{FFEE}', '○'),
+];
+
 fn to_full_width_char(ch: char) -> char {
-    match ch {
-        ' ' => '\u{3000}',
-        '\u{0021}'..='\u{007E}' => char::from_u32(ch as u32 + 0xFEE0).unwrap_or(ch),
-        '\u{FF61}'..='\u{FF9F}' => HALFWIDTH_KATAKANA_TO_FULLWIDTH[(ch as usize) - 0xFF61],
-        '\u{00A2}' => '\u{FFE0}',
-        '\u{00A3}' => '\u{FFE1}',
-        '\u{00AC}' => '\u{FFE2}',
-        '\u{00AF}' => '\u{FFE3}',
-        '\u{00A6}' => '\u{FFE4}',
-        '\u{00A5}' => '\u{FFE5}',
-        '\u{20A9}' => '\u{FFE6}',
-        '\u{2985}' => '\u{FF5F}',
-        '\u{2986}' => '\u{FF60}',
-        '\u{FFE8}' => '│',
-        '\u{FFE9}' => '←',
-        '\u{FFEA}' => '↑',
-        '\u{FFEB}' => '→',
-        '\u{FFEC}' => '↓',
-        '\u{FFED}' => '■',
-        '\u{FFEE}' => '○',
-        _ => ch,
+    if ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+        return HALFWIDTH_KATAKANA_TO_FULLWIDTH[(ch as usize) - 0xFF61];
     }
+    for &(start, end, wide) in WIDTH_RANGES {
+        if (start..=end).contains(&ch) {
+            return char::from_u32(wide as u32 + (ch as u32 - start as u32)).unwrap_or(ch);
+        }
+    }
+    ch
+}
+
+pub(crate) fn to_non_full_width_char(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch;
+    }
+    for &(start, end, wide) in WIDTH_RANGES {
+        let offset = (ch as u32).wrapping_sub(wide as u32);
+        if offset <= end as u32 - start as u32 {
+            return char::from_u32(start as u32 + offset).unwrap_or(ch);
+        }
+    }
+    HALFWIDTH_KATAKANA_TO_FULLWIDTH
+        .iter()
+        .position(|&c| c == ch)
+        .and_then(|i| char::from_u32(0xFF61 + i as u32))
+        .unwrap_or(ch)
 }
 
 /// 片假名语音扩展 `U+31F0..=U+31FF` 对应的大字片假名表（CSS Text 3 §2.1）。
@@ -1260,6 +1288,62 @@ fn is_css_white_space(ch: char, lb: UaxLb) -> bool {
 /// `line-break: anywhere` 下都不悬挂、其前可断，这里按参考端取 U+3000。
 const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 
+/// JLREQ 连数字包含全角、半角及混合形式。普通 UAX #14 会将全角数字按 ID 处理。
+pub(crate) fn decimal_digit(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_digit()
+    } else {
+        maps::general_category().get(c) == GeneralCategory::DecimalNumber
+    }
+}
+
+pub(crate) fn decimal_separator(c: char) -> bool {
+    matches!(c, ',' | '.' | '，' | '．')
+}
+
+/// 只有两边都是数字的逗号、小数点才属于连数字。句末标点仍可按禁则定位。
+pub(crate) fn numeric_boundary(
+    mut before: impl Iterator<Item = char>,
+    mut after: impl Iterator<Item = char>,
+) -> bool {
+    let (Some(left), Some(right)) = (before.next(), after.next()) else {
+        return false;
+    };
+    if decimal_digit(left) {
+        decimal_digit(right)
+            || (decimal_separator(right) && after.next().is_some_and(decimal_digit))
+    } else {
+        decimal_separator(left) && decimal_digit(right) && before.next().is_some_and(decimal_digit)
+    }
+}
+
+pub(crate) fn keep_japanese_digits(lang: Option<&str>, line: LineBreak, word: WordBreak) -> bool {
+    line != LineBreak::Anywhere
+        && word != WordBreak::BreakAll
+        && lang.is_some_and(|l| {
+            l.split(['-', '_'])
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ja"))
+        })
+        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+}
+
+/// 普通软换行与溢出应急换行都必须尊重的文字边界。调用方已检查字节与音节边界。
+pub(crate) fn protected_script_boundary(text: &str, pos: usize, loose: bool) -> bool {
+    let (Some(left), Some(right)) = (text[..pos].chars().next_back(), text[pos..].chars().next())
+    else {
+        return false;
+    };
+    (!loose
+        && ((left == right
+            && cjk_spacing::jlreq_char_class(left)
+                == cjk_spacing::JlreqCharClass::Cl08Inseparable)
+            || matches!((left, right), ('〳' | '〴', '〵'))))
+        || crate::akshara::mongolian_forbids_break_or_spacing(left, right)
+        || ((matches!(left, '\u{0F00}'..='\u{0FFF}') || matches!(right, '\u{0F00}'..='\u{0FFF}'))
+            && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false))
+}
+
 /// `Exact` 度量后端下的多语种规范断行边界守卫（W3C ILREQ / SEALREQ / TLREQ / MLREQ）。
 ///
 /// 仅对文本内部偏移 `0 < pos < text.len()` 生效，且始终保留 UAX #14 强制换行（`BK/CR/LF/NL`）：
@@ -1268,7 +1352,7 @@ const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 /// 2. 保护传统蒙古文 `NNBS` / `MVS` / `FVS1..4` 词格后缀粘连不断行；
 /// 3. 邻接藏文区（`U+0F00..=U+0FFF`）时执行 TLREQ 断行禁则（`NB-tsek` 两侧、`shad` 前、
 ///    音节内部均禁断）。
-fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
+fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>, loose: bool) {
     if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
         || text.is_ascii()
         || breaks.is_empty()
@@ -1284,27 +1368,10 @@ fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>) {
         if !text.is_char_boundary(pos) {
             return false;
         }
-        let (Some(prev_ch), Some(next_ch)) =
-            (text[..pos].chars().next_back(), text[pos..].chars().next())
-        else {
-            return false;
-        };
-        if is_uax14_mandatory_break(lb_map.get(prev_ch)) {
-            return true;
-        }
-        if akshara_bounds.binary_search(&pos).is_err() {
-            return false;
-        }
-        if crate::akshara::mongolian_forbids_break_or_spacing(prev_ch, next_ch) {
-            return false;
-        }
-        if (matches!(prev_ch, '\u{0F00}'..='\u{0FFF}')
-            || matches!(next_ch, '\u{0F00}'..='\u{0FFF}'))
-            && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false)
-        {
-            return false;
-        }
-        true
+        let prev_ch = text[..pos].chars().next_back().unwrap();
+        is_uax14_mandatory_break(lb_map.get(prev_ch))
+            || (akshara_bounds.binary_search(&pos).is_ok()
+                && !protected_script_boundary(text, pos, loose))
     });
 }
 
@@ -1368,7 +1435,7 @@ fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTr
             }
         })
         .collect();
-    filter_exact_script_line_breaks(text, &mut breaks);
+    filter_exact_script_line_breaks(text, &mut breaks, false);
     breaks
 }
 
@@ -1705,6 +1772,39 @@ mod tests {
     }
 
     #[test]
+    fn width_mapping_round_trips_unicode_wide_and_narrow_pairs() {
+        use super::{to_full_width_char, to_non_full_width_char};
+        let mut count = 0;
+        for c in '\0'..='\u{FFFF}' {
+            let wide = to_full_width_char(c);
+            if wide != c {
+                assert_eq!(to_non_full_width_char(wide), c);
+                assert_eq!(to_full_width_char(wide), wide);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 226);
+        assert_eq!(
+            "\u{FFA0}\u{FFA1}\u{FFC2}\u{FFDC}"
+                .chars()
+                .map(to_full_width_char)
+                .collect::<String>(),
+            "\u{3164}ㄱㅏㅣ"
+        );
+        assert_eq!(
+            "ｶﾞﾊﾟ".chars().map(to_full_width_char).collect::<String>(),
+            "カ\u{3099}ハ\u{309A}"
+        );
+        assert_eq!(
+            "①㍍ﬃ"
+                .chars()
+                .map(to_non_full_width_char)
+                .collect::<String>(),
+            "①㍍ﬃ"
+        );
+    }
+
+    #[test]
     fn full_width_and_full_size_kana_transforms() {
         use super::apply_text_transform;
         use crate::style::TextTransform;
@@ -1717,7 +1817,7 @@ mod tests {
         // 半角标点、半角片假名、浊音半浊音记号。
         assert_eq!(
             apply_text_transform("｡｢｣､･ｦｧｨｩｪｫｬｭｮｯｰｱｶﾀﾅﾊﾏﾔﾗﾜﾝﾞﾟ", TextTransform::FullWidth, None),
-            "。「」、・ヲァィゥェォャュョッーアカタナハマヤラワン゛゜"
+            "。「」、・ヲァィゥェォャュョッーアカタナハマヤラワン\u{3099}\u{309A}"
         );
         // 半角货币/符号与框线箭头图形。
         assert_eq!(
@@ -1935,6 +2035,18 @@ mod tests {
                 assert!(complex_break_offsets("स्ते").is_empty());
             },
         );
+    }
+
+    #[test]
+    fn exact_inseparable_pairs_survive_break_all_and_anywhere() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+        for pair in ["——", "――", "……", "‥‥"] {
+            for mode in [LineBreak::Auto, LineBreak::Strict, LineBreak::Anywhere] {
+                let breaks =
+                    line_break_opportunities_for_lang(pair, mode, WordBreak::BreakAll, Some("zh"));
+                assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [pair.len()]);
+            }
+        }
     }
 
     /// `Exact` 模式下 `break-all` 与 `line-break: anywhere` 严格保护 ILREQ / SEALREQ 音节簇完整性。
@@ -2593,7 +2705,10 @@ pub fn line_break_opportunities_with_white_space(
             start = end;
         }
     }
-    filter_exact_script_line_breaks(text, &mut breaks);
+    filter_exact_script_line_breaks(text, &mut breaks, line_break == LineBreak::Loose);
+    if keep_japanese_digits(lang, line_break, word_break) {
+        breaks.retain(|&pos| !numeric_boundary(text[..pos].chars().rev(), text[pos..].chars()));
+    }
     breaks
 }
 
@@ -2622,7 +2737,7 @@ pub fn resegment_dictionary_at_line_start(
     }
     let changed = dictbe::resegment_from(text, line_start, breaks);
     if changed.is_some() {
-        filter_exact_script_line_breaks(text, breaks);
+        filter_exact_script_line_breaks(text, breaks, line_break == LineBreak::Loose);
     }
     changed
 }
@@ -2646,6 +2761,25 @@ pub struct ShapedGlyph {
 }
 
 impl ShapedGlyph {
+    /// 竖排无 VORG 的 TrueType 字体用实例化墨迹上界修正原点。正文与列表标记共用。
+    pub(crate) fn vertical_origin(
+        &self,
+        face: Option<&rustybuzz::ttf_parser::Face<'_>>,
+        glyph_size: f64,
+    ) -> f64 {
+        face.and_then(|face| {
+            let id = rustybuzz::ttf_parser::GlyphId(self.glyph_id);
+            let design = face.tables().glyf?.bbox(id)?;
+            let instance = face.glyph_bounding_box(id)?;
+            let scale = glyph_size / f64::from(face.units_per_em());
+            // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
+            // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
+            let offset = (-self.y_offset / scale).round() - f64::from(design.y_max);
+            Some((f64::from(instance.y_max) * scale).ceil() + offset * scale)
+        })
+        .unwrap_or(-self.y_offset)
+    }
+
     /// 取当前排版行进轴上的正向前进距离（水平取 `x_advance`，竖排取 `-y_advance`）。
     #[inline]
     pub fn inline_advance(&self, vertical: bool) -> f64 {

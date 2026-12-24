@@ -1,6 +1,104 @@
 //! 上下文初始化、盒树分类、尺寸约束与视觉变换。
 use super::*;
 
+/// CSS Display 3 §2.5。只有含无盒元素的父节点才需要展开，普通段落沿用 DOM。
+/// 布局、分页试排和各绘制阶段共享同一份顺序，不改动继承、脚本及源位置使用的树。
+#[derive(Default)]
+pub(super) struct BoxRelations {
+    parents: BTreeMap<NodeId, NodeId>,
+    children: BTreeMap<NodeId, Vec<NodeId>>,
+    adjacent: BTreeMap<NodeId, PositionedSiblings>,
+}
+
+#[derive(Default)]
+struct PositionedSiblings {
+    before: Vec<NodeId>,
+    after: Vec<NodeId>,
+}
+
+impl BoxRelations {
+    pub(super) fn new(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>) -> Self {
+        let transparent = |n| {
+            styles
+                .get(&n)
+                .is_some_and(|s| s.display == Display::Contents)
+        };
+        let mut out = Self::default();
+        let mut positioned = BTreeSet::new();
+        for (&id, style) in styles {
+            if style.display != Display::Contents {
+                if style.position.out_of_flow() {
+                    positioned.insert(id);
+                }
+                continue;
+            }
+            let Some(parent) = dom.node(id).parent else {
+                continue;
+            };
+            // 嵌套的 contents 必须由最近的实体父盒统一展开。
+            if transparent(parent) || out.children.contains_key(&parent) {
+                continue;
+            }
+            let direct = &dom.node(parent).children;
+            let mut flattened = Vec::with_capacity(direct.len());
+            let mut stack: Vec<_> = direct.iter().rev().copied().collect();
+            while let Some(child) = stack.pop() {
+                if dom.node(child).parent != Some(parent) {
+                    out.parents.insert(child, parent);
+                }
+                if transparent(child) {
+                    stack.extend(dom.node(child).children.iter().rev().copied());
+                } else {
+                    flattened.push(child);
+                }
+            }
+            out.children.insert(parent, flattened);
+        }
+        out.index_positioned(dom, &positioned);
+        out
+    }
+
+    /// 同一父盒最多扫描一次。以相邻的流内节点为键，无定位后代时不分配索引。
+    fn index_positioned(&mut self, dom: &DomTree, positioned: &BTreeSet<NodeId>) {
+        let mut indexed = BTreeSet::new();
+        for &id in positioned {
+            let Some(parent) = self
+                .parents
+                .get(&id)
+                .copied()
+                .or_else(|| dom.node(id).parent)
+            else {
+                continue;
+            };
+            if !indexed.insert(parent) {
+                continue;
+            }
+            let siblings = self
+                .children
+                .get(&parent)
+                .unwrap_or(&dom.node(parent).children);
+            let mut previous = None;
+            let mut first = 0;
+            for (i, &child) in siblings.iter().enumerate() {
+                if positioned.contains(&child) {
+                    continue;
+                }
+                if first < i {
+                    self.adjacent.entry(child).or_default().before = siblings[first..i].to_vec();
+                    if let Some(prev) = previous {
+                        self.adjacent.entry(prev).or_default().after = siblings[first..i].to_vec();
+                    }
+                }
+                previous = Some(child);
+                first = i + 1;
+            }
+            if let Some(prev) = previous.filter(|_| first < siblings.len()) {
+                self.adjacent.entry(prev).or_default().after = siblings[first..].to_vec();
+            }
+        }
+    }
+}
+
 impl<'a> LayoutContext<'a> {
     /// 新的排版上下文。`tracks` 为是否记录行盒供碎片化使用。
     pub(super) fn new(env: &RunEnv<'a>, viewport: [f64; 2], tracks: bool) -> Self {
@@ -9,6 +107,7 @@ impl<'a> LayoutContext<'a> {
             ink: decoration_paint::InkSource::new(env.mode),
             dom,
             styles: env.styles,
+            boxes: env.boxes,
             fonts: env.fonts,
             face_pool: crate::text::FacePool::default(),
             hyphenation: env.hyphenation,
@@ -40,6 +139,7 @@ impl<'a> LayoutContext<'a> {
                     viewport,
                 },
                 env.resources.map(|r| (r.root, r.dir)),
+                env.generated_images,
             ),
             rotated: BTreeMap::new(),
             general: BTreeMap::new(),
@@ -55,6 +155,10 @@ impl<'a> LayoutContext<'a> {
             collapse_log: None,
             oof_static: BTreeMap::new(),
             ruby_base_depth: 0,
+            caret_mirrors: Default::default(),
+            ruby_fragments: Default::default(),
+            caret_runs: Default::default(),
+            placing_horizontal_line: false,
             cluster_caret_end: BTreeMap::new(),
             vertical_caret_start: BTreeMap::new(),
             horizontal_annotation_space: Default::default(),
@@ -480,6 +584,22 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    pub(super) fn box_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.boxes
+            .parents
+            .get(&id)
+            .copied()
+            .or_else(|| self.dom.node(id).parent)
+    }
+
+    /// 保留脱离常规流的后代，供绘制次序、浮动及绝对定位使用。
+    pub(super) fn box_children(&self, id: NodeId) -> &[NodeId] {
+        self.boxes
+            .children
+            .get(&id)
+            .unwrap_or(&self.dom.node(id).children)
+    }
+
     /// 展平 `display: contents` 子元素（CSS Display 3 §2.1：自身不生成盒，子节点直接参与父级流）。
     pub(super) fn flatten_display_contents(&mut self, children: &[NodeId]) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::with_capacity(children.len());
@@ -502,47 +622,25 @@ impl<'a> LayoutContext<'a> {
 
     /// 把与行内内容相邻的脱流兄弟放回到行内序列中（Blink `GetInlineRun`：紧挨行内内容的
     /// 浮动与定位对象归入同一匿名块），供行内收集记下它们的静态位置。
-    pub(super) fn with_adjacent_oof(&self, children: &[NodeId]) -> Vec<NodeId> {
-        let mut out: Vec<NodeId> = Vec::with_capacity(children.len());
-        let siblings_oof = |id: NodeId, forward: bool| -> Vec<NodeId> {
-            let Some(parent) = self.dom.node(id).parent else {
-                return Vec::new();
-            };
-            let sibs = &self.dom.node(parent).children;
-            let Some(at) = sibs.iter().position(|&c| c == id) else {
-                return Vec::new();
-            };
-            let mut found: Vec<NodeId> = Vec::new();
-            if forward {
-                for &c in &sibs[at + 1..] {
-                    if !self.is_out_of_flow(c) {
-                        break;
-                    }
-                    found.push(c);
-                }
-            } else {
-                for &c in sibs[..at].iter().rev() {
-                    if !self.is_out_of_flow(c) {
-                        break;
-                    }
-                    found.push(c);
-                }
-                found.reverse();
-            }
-            found
-        };
-        for &c in children {
-            for o in siblings_oof(c, false) {
-                if !out.contains(&o) {
-                    out.push(o);
-                }
-            }
-            out.push(c);
+    pub(super) fn with_adjacent_oof<'c>(
+        &self,
+        children: &'c [NodeId],
+    ) -> std::borrow::Cow<'c, [NodeId]> {
+        let adjacent = &self.boxes.adjacent;
+        if adjacent.is_empty() {
+            return std::borrow::Cow::Borrowed(children);
         }
-        if let Some(&last) = children.last() {
-            out.extend(siblings_oof(last, true));
+        let mut out = Vec::with_capacity(children.len());
+        for &child in children {
+            if let Some(siblings) = adjacent.get(&child) {
+                out.extend_from_slice(&siblings.before);
+            }
+            out.push(child);
         }
-        out
+        if let Some(siblings) = children.last().and_then(|c| adjacent.get(c)) {
+            out.extend_from_slice(&siblings.after);
+        }
+        std::borrow::Cow::Owned(out)
     }
 
     /// 只读版 `display: contents` 展平（用于不修改 `box_rects` 的场景）。
@@ -907,6 +1005,24 @@ impl<'a> LayoutContext<'a> {
         self.transform_subtree(id, sx, sy, page_tx, page_ty, [dx, (1. - sy) * dy]);
     }
 
+    fn transform_text(&mut self, c: NodeId, [sx, sy, tx, ty]: [f64; 4], paint_delta: [f64; 2]) {
+        self.display_items
+            .transform(c, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
+        if let Some(tc) = self.text_clusters.get_mut(&c) {
+            // 只累计实际摊平到字素矩形的变换。一般变换已在逆投影中处理。
+            if sx < 0. || sy < 0. {
+                let flip = self.caret_mirrors.entry(c).or_default();
+                flip[0] ^= sx < 0.;
+                flip[1] ^= sy < 0.;
+            }
+            for rect_list in &mut tc.rects {
+                for r in rect_list {
+                    apply_affine_to_rect(r, sx, sy, tx, ty);
+                }
+            }
+        }
+    }
+
     /// 对整棵可见子树的 `box_rects` 与 `text_clusters` 应用轴对齐仿射变换 `(x' = sx*x + tx, y' = sy*y + ty)`。
     pub(super) fn transform_subtree(
         &mut self,
@@ -957,22 +1073,7 @@ impl<'a> LayoutContext<'a> {
         for c in children {
             match self.dom.node(c).kind {
                 NodeKind::Element { .. } => self.transform_subtree(c, sx, sy, tx, ty, paint_delta),
-                NodeKind::Text(_) => {
-                    self.display_items.transform(
-                        c,
-                        sx,
-                        sy,
-                        tx + paint_delta[0],
-                        ty + paint_delta[1],
-                    );
-                    if let Some(tc) = self.text_clusters.get_mut(&c) {
-                        for rect_list in &mut tc.rects {
-                            for r in rect_list {
-                                apply_affine_to_rect(r, sx, sy, tx, ty);
-                            }
-                        }
-                    }
-                }
+                NodeKind::Text(_) => self.transform_text(c, [sx, sy, tx, ty], paint_delta),
                 _ => {}
             }
         }

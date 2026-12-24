@@ -405,7 +405,7 @@ impl LayoutContext<'_> {
             .glyphs
             .iter()
             .filter(|(_, ch)| !skip.excludes(*ch))
-            .filter_map(|(glyph, _)| {
+            .flat_map(|(glyph, _)| {
                 if span.sideways {
                     // 侧转字形：局部 x 为物理 y，局部向下为物理 -x。
                     let local = PositionedGlyph {

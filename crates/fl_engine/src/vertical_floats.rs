@@ -12,15 +12,15 @@
 //! 块级浮动、`clear`、行内浮动与列（竖排的行盒）的逐列可用高度都在这里处理；
 //! 列宽的逐列区间与横排一样经由 `line_width_at` 交给断行。
 
-use super::floats::{anchor_on_line, first_segment_end, ExclusionSpace, LineSlot};
+use super::floats::{
+    anchor_on_line, first_segment_end, line_capacity, ExclusionSpace, LineSlot, SlotRounds,
+};
 use super::{line_indent, rejoin_cluster_fragments, trim_trailing_spaces};
-use super::{ComputedStyle, InlineItem, InlinePayload, LayoutContext, LengthOrAuto, LineInfo};
+use super::{ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo};
 use crate::dom::NodeId;
 use crate::style::{FloatSide, WritingMode};
 
 const EPS: f64 = 1e-9;
-/// 断列与逐列区间互相依赖，迭代到不动点的最大轮数（同横排）。
-const MAX_COLUMN_ROUNDS: usize = 6;
 
 /// 进入竖排块容器前保存的外层排除区与块向基准。
 pub(super) struct SavedVerticalSpace(Option<(ExclusionSpace, f64)>);
@@ -30,7 +30,7 @@ pub(super) struct SavedVerticalSpace(Option<(ExclusionSpace, f64)>);
 pub(super) type PlacedVerticalFloats = Vec<(NodeId, f64, f64)>;
 
 /// 由已排的列求各列（列前注解间隙, 列宽）。
-type ColumnWidthsFn<'a, T> = &'a dyn Fn(&T, &[LineInfo]) -> Vec<(f64, f64)>;
+type ColumnWidthsFn<'a, T> = &'a dyn Fn(&mut T, &[LineInfo], &[InlineItem]) -> Vec<(f64, f64)>;
 
 impl LayoutContext<'_> {
     /// 建立独立格式化上下文的竖排盒子使用自己的排除区，块向基准归零；返回外层状态。
@@ -146,7 +146,7 @@ impl LayoutContext<'_> {
     pub(super) fn break_columns_around_floats(
         &mut self,
         container: NodeId,
-        items: &[InlineItem],
+        items: &mut Vec<InlineItem>,
         text: &str,
         style: &ComputedStyle,
         content_y: f64,
@@ -154,6 +154,7 @@ impl LayoutContext<'_> {
         default_width: f64,
         writing_mode: WritingMode,
         anchors: &[(NodeId, usize)],
+        first_line: Option<&super::inline_lines::FirstLine>,
         column_width: ColumnWidthsFn<'_, Self>,
     ) -> (Vec<LineInfo>, Vec<LineSlot>, PlacedVerticalFloats) {
         let base = self.vertical_flow_base;
@@ -171,23 +172,33 @@ impl LayoutContext<'_> {
         }
         // 外推的假设列宽（与横排的支柱行高同理），至少一个 LayoutUnit 以保证前进。
         let column = default_width.max(1. / 64.);
-        let floats_end = |this: &Self, b: f64| this.vertical_exclusions.max_bottom().unwrap_or(b);
-        let end = floats_end(self, base);
+        let mut rounds = SlotRounds::default();
+        let capacity = line_capacity(items);
         let mut slots = self.vertical_exclusions.extrapolate_slots(
             Vec::new(),
             base,
             column,
-            0.,
-            max_height,
-            end,
+            0.0..max_height,
+            capacity,
+            &rounds,
         );
-        let mut result = Vec::new();
-        for round in 0..MAX_COLUMN_ROUNDS {
+        let original = items.clone();
+        loop {
             self.line_slots = Some(slots.clone());
-            let lines =
-                self.compute_line_breaks(container, items, text, style, max_height, true, false);
+            let lines = self.with_first_line(first_line, |ctx| {
+                ctx.wrap_inline_lines(
+                    container,
+                    items,
+                    text,
+                    max_height,
+                    true,
+                    &mut [],
+                    Some(max_height),
+                )
+            });
             self.line_slots = None;
-            let widths = column_width(self, &lines);
+            let anchors = super::floats::remap_float_anchors(anchors, &original, items);
+            let widths = column_width(self, &lines, items);
             let first_ends = self.first_segment_ends(container, items, text, style, true);
             if anchors.len() > leading {
                 // 撤销上一轮放下的段内浮动，按本轮的列重新放置。
@@ -206,10 +217,17 @@ impl LayoutContext<'_> {
                 b += gap;
                 let indent = line_indent(style, max_height, i == 0);
                 let first_end = first_segment_end(&first_ends, line);
-                let used = self.column_content_height(items, line.range.start, first_end) + indent;
+                let prefix = |ctx: &mut Self, end| {
+                    ctx.with_line_style(first_line.filter(|_| i == 0), |ctx| {
+                        ctx.column_content_height(items, line.range.start, end) + indent
+                    })
+                };
+                let used = prefix(self, first_end);
+                let skip = rounds.clearance(i, b, &self.vertical_exclusions);
                 let mut slot =
                     self.vertical_exclusions
-                        .line_slot(b, width, 0., max_height, Some(used));
+                        .line_slot(b + skip, width, 0., max_height, Some(used));
+                slot.skip += skip;
                 let col_b = b + slot.skip;
                 let is_last = i + 1 == lines.len();
                 let mut deferred = Vec::new();
@@ -217,10 +235,11 @@ impl LayoutContext<'_> {
                     let (f, k) = anchors[a];
                     a += 1;
                     let k = k.clamp(line.range.start, line.range.end);
-                    let before = self.column_content_height(items, line.range.start, k) + indent;
+                    let before = prefix(self, k);
                     let (_, outer) = self.vertical_float_sizes(f, max_height);
                     let clear = self.style(f).clear;
-                    let fits = deferred.is_empty()
+                    let fits = !rounds.clears(i)
+                        && deferred.is_empty()
                         && before + outer <= slot.width + 1. / 64.
                         && self
                             .vertical_exclusions
@@ -243,7 +262,7 @@ impl LayoutContext<'_> {
                         deferred.push(f);
                     }
                 }
-                next.push(slot);
+                next.push(rounds.constrain(i, slot, used));
                 b = col_b + width;
                 for f in deferred {
                     place(self, f, b, &mut placed);
@@ -252,18 +271,19 @@ impl LayoutContext<'_> {
             for &(f, _) in &anchors[a.min(anchors.len())..] {
                 place(self, f, b, &mut placed);
             }
-            let end = floats_end(self, b);
-            let next = self
-                .vertical_exclusions
-                .extrapolate_slots(next, b, column, 0., max_height, end);
-            let converged = next == slots;
-            result = lines;
-            if converged || round + 1 == MAX_COLUMN_ROUNDS {
-                break;
+            let next = self.vertical_exclusions.extrapolate_slots(
+                next,
+                b,
+                column,
+                0.0..max_height,
+                capacity,
+                &rounds,
+            );
+            if !rounds.advance(&mut slots, next, max_height) {
+                return (lines, slots, placed);
             }
-            slots = next;
+            items.clone_from(&original);
         }
-        (result, slots, placed)
     }
 
     /// 行内项 [start, end) 去掉列尾可折叠空格后的竖排行内尺寸。
@@ -275,29 +295,5 @@ impl LayoutContext<'_> {
         let merged = rejoin_cluster_fragments(&items[start..trim_end]);
         let para = super::ParagraphContext::around(items, start, trim_end);
         self.measure_line_inline_size(merged.as_ref(), true, para)
-    }
-
-    /// 各列的块向尺寸：支柱列宽与列内原子盒外边距盒宽度取大（与 `layout_inline_vertical`
-    /// 定位列时一致）。
-    pub(super) fn vertical_column_widths(
-        &self,
-        lines: &[LineInfo],
-        items: &[InlineItem],
-        line_height: f64,
-    ) -> Vec<f64> {
-        lines
-            .iter()
-            .map(|line| {
-                items[line.range.clone()]
-                    .iter()
-                    .filter_map(|it| match it.payload {
-                        InlinePayload::Atomic { elem_id } => {
-                            self.atomic_boxes.get(&elem_id).map(|b| b.margin_width)
-                        }
-                        _ => None,
-                    })
-                    .fold(line_height, f64::max)
-            })
-            .collect()
     }
 }

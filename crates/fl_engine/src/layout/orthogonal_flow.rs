@@ -182,14 +182,19 @@ impl<'a> LayoutContext<'a> {
         }
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
-                && matches!(self.style(c).display, Display::Block | Display::Flex)
+                && !self.is_float_box(c)
+                && matches!(
+                    self.style(c).display,
+                    Display::Block | Display::ListItem | Display::Flex
+                )
         });
         if !has_block_child {
             return self.vertical_inline_intrinsic(id, &children);
         }
         let mut min_h: f64 = 0.0;
         let mut max_h: f64 = 0.0;
-        for entry in self.flow_entries(&children) {
+        let (entries, _) = self.flow_with_marker(id, &children);
+        for entry in entries {
             let (mn, mx) = match entry {
                 FlowEntry::Block(c) => self.vertical_outer_intrinsic_contribution(c),
                 FlowEntry::Anonymous(nodes) => self.vertical_inline_intrinsic(id, &nodes),
@@ -691,6 +696,7 @@ impl<'a> LayoutContext<'a> {
         let content_x = origin_x + bl + pl + scrollbar[3];
 
         // 本盒自身的竖排基线由行内排版或竖排弹性布局写入；块级子盒分支在查询时递归求取。
+        self.marker_edges.remove(&id);
         self.vertical_baselines.remove(&id);
         let is_vertical_flex =
             matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active;
@@ -912,20 +918,22 @@ impl<'a> LayoutContext<'a> {
 
         // 与横排 `layout_block_children` 及 `vertical_intrinsic_content_heights` 一致：
         // 将混合块级容器内的连续直接文本 / 行内子节点编组为匿名竖排行内流，绝不静默丢弃裸文本。
-        for entry in self.flow_entries(children) {
+        let (entries, mut marker) = self.flow_with_marker(parent, children);
+        for entry in entries {
             let child = match entry {
                 FlowEntry::Block(c) => c,
                 FlowEntry::Anonymous(nodes) => {
-                    let has_visible = nodes.iter().any(|&n| match &self.dom.node(n).kind {
-                        NodeKind::Text(t) => !t.trim().is_empty(),
-                        NodeKind::Element { .. } => {
-                            let s = self.style(n);
-                            s.display != Display::None
-                                && !s.position.out_of_flow()
-                                && !self.is_float_box(n)
-                        }
-                        _ => false,
-                    });
+                    let has_visible = marker.take().is_some()
+                        || nodes.iter().any(|&n| match &self.dom.node(n).kind {
+                            NodeKind::Text(t) => !t.trim().is_empty(),
+                            NodeKind::Element { .. } => {
+                                let s = self.style(n);
+                                s.display != Display::None
+                                    && !s.position.out_of_flow()
+                                    && !self.is_float_box(n)
+                            }
+                            _ => false,
+                        });
                     if !has_visible {
                         for &n in &nodes {
                             if matches!(self.dom.node(n).kind, NodeKind::Element { .. })

@@ -214,6 +214,31 @@ fn arabic_cursive_and_devanagari_akshara_overlays_preserve_shaping_and_slice_lig
     assert_eq!(lam_alef_hamza[0].len(), 2);
     let la_hamza_first = lam_alef_hamza[0].start..(lam_alef_hamza[0].start + 1);
     let la_hamza_second = (lam_alef_hamza[0].start + 1)..lam_alef_hamza[0].end;
+    let ink = session
+        .ink_highlighted_frame(
+            version,
+            &[Highlight {
+                track: Track::Body,
+                ranges: vec![la_hamza_first.clone()],
+                color: [12, 34, 56, 220],
+            }],
+        )
+        .unwrap();
+    let extra = &ink.commands[base_frame.commands.len()..];
+    assert!(extra.iter().any(|c| matches!(c, Command::PushPath { .. })));
+    assert!(!extra.iter().any(|c| matches!(c, Command::Box { .. })));
+    assert!(extra.iter().any(|c| matches!(
+        c,
+        Command::GlyphRun {
+            color: [12, 34, 56, _],
+            ..
+        }
+    )));
+    let ids = glyph_ids(&base_frame);
+    assert_eq!(glyph_ids(&ink), [ids.as_slice(), ids.as_slice()].concat());
+    let painted = fl_engine::rasterize(&ink, &snapshot.fonts).unwrap();
+    let before = fl_engine::rasterize(&base_frame, &snapshot.fonts).unwrap();
+    assert_ne!(painted.data(), before.data());
 
     let lam_alef = body.find_ranges("لا");
     assert_eq!(lam_alef.len(), 1);
@@ -352,7 +377,7 @@ fn host_typography_controls_apply_kihon_hanmen_kaiming_and_yield_to_author_css()
     // 1. `kihon_hanmen: true`：210px 视口 + 20px 全角字宽下，`body` 内段落行长精确收敛至
     //    `10 * 20 = 200px`，左右对称留出 `5px` 基本版面余白；
     // 2. `punctuation_style: Some("kaiming")`：开明制下句末「。」收窄为半宽，逗号「，」保持全宽；
-    // 3. `hanging_punctuation: true`：普通段落启用段首/行末悬挂，作者显式 `style="hanging-punctuation: none"`
+    // 3. `hanging_punctuation: Some(true)`：普通段落启用段首/行末悬挂，作者显式 `style="hanging-punctuation: none"`
     //    优先按标准 CSS 层叠退回不悬挂。
     let html = concat!(
         r#"<!doctype html><html lang="zh-Hans"><link rel="stylesheet" href="fonts.css"><style>"#,
@@ -396,7 +421,7 @@ fn host_typography_controls_apply_kihon_hanmen_kaiming_and_yield_to_author_css()
         height: 640.0,
         font_size: 20.0,
         kihon_hanmen: true,
-        hanging_punctuation: true,
+        hanging_punctuation: Some(true),
         harmonize_fonts: true,
         punctuation_style: Some("kaiming".into()),
         ..View::default()

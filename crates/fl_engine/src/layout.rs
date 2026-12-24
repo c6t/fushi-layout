@@ -172,7 +172,7 @@ pub struct LayoutConfig {
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum InlinePayload {
     /// 普通 DOM 文本字素簇。
     Text {
@@ -212,12 +212,12 @@ enum InlinePayload {
     },
     /// 原子行内盒（`display: inline-block` / `inline-flex` / `<svg>`）。
     Atomic { elem_id: NodeId },
-    /// 行内列表标记（`display: list-item` + `list-style-position: inside` 的 disclosure marker）。
+    /// 行内列表标记（`display: list-item` + `list-style-position: inside` 的标记）。
     ListMarker { width: f64 },
 }
 
 /// 逻辑行内格式化流里的单个可见项（字素簇、Ruby 列或纵中横单元）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct InlineItem {
     /// 附着在首尾可见项上的水平盒边。断成多行后只在元素的真正首尾占宽。
     edges: Vec<InlineEdge>,
@@ -278,7 +278,7 @@ fn rejoin_cluster_fragments(items: &[InlineItem]) -> std::borrow::Cow<'_, [Inlin
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct InlineEdge {
     elem: NodeId,
     side: usize,
@@ -286,6 +286,23 @@ struct InlineEdge {
 }
 
 impl InlineItem {
+    /// 行内标记在断行、双向重排和内在尺寸计算中都占用一个对象替换字符。
+    fn with_marker(owner_elem: NodeId, marker: Option<f64>) -> (Vec<Self>, String) {
+        let Some(width) = marker else {
+            return (Vec::new(), String::new());
+        };
+        let text = "\u{fffc}".to_owned();
+        let item = Self {
+            edges: Vec::new(),
+            owner_elem,
+            buf_start: 0,
+            buf_end: text.len(),
+            shaped_text: text.clone(),
+            payload: InlinePayload::ListMarker { width },
+        };
+        (vec![item], text)
+    }
+
     fn edge_width(&self, side: usize) -> f64 {
         self.edges
             .iter()
@@ -346,6 +363,7 @@ struct LayoutContext<'a> {
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'a context::BoxRelations,
     fonts: &'a FontRegistry,
     face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
@@ -371,7 +389,7 @@ struct LayoutContext<'a> {
     item_styles: BTreeMap<NodeId, Box<ComputedStyle>>,
     /// 变换子树独立保留绘制盒。L1 使用未对齐像素的布局矩形。
     paint_boxes: BTreeMap<NodeId, Rect>,
-    // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
+    // 标记相对内容盒行进起点的偏移与首行基线（竖排为距内容块起点的列中线）。外边距折叠或 flex 平移后仍相对同一盒。
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
     vector_images: BTreeMap<NodeId, String>,
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
@@ -408,6 +426,13 @@ struct LayoutContext<'a> {
     /// 正在收集横排 ruby 基文（`<rb>` 等）的嵌套层数。基文里的流内块（block-in-inline）按 Blink
     /// 的行为像原子行内盒一样参与基文行（下外边距边落在基线上、按宽度参与列宽与对齐）。
     ruby_base_depth: usize,
+    /// 记录实际视觉段方向及直接改写矩形时丢失的两轴镜像符号。
+    caret_mirrors: BTreeMap<NodeId, [bool; 2]>,
+    /// 当前注音轨中被其他元素分隔的行内盒。提交行片段时取走。
+    ruby_fragments: BTreeMap<NodeId, Vec<Rect>>,
+    caret_runs: std::cell::RefCell<CaretRuns>,
+    /// 仅最后的横排行排布可以发布视觉方向，候选断点试排不得写入。
+    placing_horizontal_line: bool,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
     /// 竖排字素簇的逻辑起始光标位置（排版时的 y）：RTL 段的字素簇起始在行右（下边），
@@ -899,16 +924,18 @@ fn layout_scene_pass(
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
 
     // 生成内容使用独立的排版树；FragmentTree 继续引用未扩充的源 DOM。
-    let generated = crate::style::generated::expand(source_dom, source_styles);
+    let generated =
+        crate::style::generated::expand(source_dom, source_styles, cfg.device_pixel_ratio);
     let (dom, styles) = generated
         .as_ref()
-        .map_or((source_dom, source_styles), |(d, s, _)| (d, s));
+        .map_or((source_dom, source_styles), |g| (&g.dom, &g.styles));
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let mixed = page.and_then(|_| page_anon::expand(dom, styles));
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
+        boxes: &context::BoxRelations::new(dom, styles),
         resources,
         dom,
         styles,
@@ -920,9 +947,8 @@ fn layout_scene_pass(
         mode,
         root: root_id,
         source_len: source_dom.nodes.len(),
-        letter_splits: generated
-            .as_ref()
-            .map_or(&[], |(_, _, splits)| splits.as_slice()),
+        letter_splits: generated.as_ref().map_or(&[], |g| g.splits.as_slice()),
+        generated_images: generated.as_ref().map(|g| &g.images),
     };
     if let Some(model) = page {
         // 各页行内尺寸不同时逐段重排后拼接（Blink 每页按自己的页面区域排版）。
@@ -937,6 +963,17 @@ fn layout_scene_pass(
     )?
     .expect("不分页的排版没有接续起点");
     let mut scene = run.scene;
+    crate::style::generated::speech::collect(
+        &mut scene.speech,
+        env.dom,
+        env.styles,
+        env.source_len,
+        crate::style::generated::speech::Geometry {
+            box_rects: &run.box_rects,
+            box_fragments: &run.fragments,
+            text_clusters: &run.text_clusters,
+        },
+    );
     let display_list = DisplayList {
         width: run.doc_size.0,
         height: run.doc_size.1,
@@ -972,6 +1009,7 @@ pub(super) struct RunEnv<'e> {
     resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'e context::BoxRelations,
     fonts: &'e FontRegistry,
     hyphenation: &'e HyphenationRegistry,
     cfg: &'e LayoutConfig,
@@ -983,6 +1021,7 @@ pub(super) struct RunEnv<'e> {
     source_len: usize,
     /// `::first-letter` 从源文本节点拆出的片段（排版后并回源节点的字素簇）。
     letter_splits: &'e [crate::style::first_letter::Split],
+    generated_images: Option<&'e BTreeMap<NodeId, crate::images::srcset::Selected>>,
 }
 
 /// 一次排版（分页时可能是从某一页起的接续排版）的产物。
@@ -1121,6 +1160,7 @@ fn layout_run(
         root_id,
         &std::mem::take(&mut scene.paint_order),
         env.source_len,
+        &mut scene.speech,
     );
     // 生成内容节点接在源 DOM 之后编号，脚本几何只保留源 DOM 的节点。逐片段矩形与 fl-tree/2 的
     // `fragments` 是同一份（client_rects.rs，已经过一般变换映射），这里只复制一份给脚本按节点查。
@@ -1159,11 +1199,7 @@ fn layout_run(
         principal_writing_mode: root_wm,
     };
     // 首字母拆出的片段并回源文本节点，导出仍按原文逐簇对应。
-    crate::style::first_letter::merge_clusters(
-        &mut ctx.text_clusters,
-        env.letter_splits,
-        env.source_len,
-    );
+    crate::style::first_letter::merge_clusters(&mut ctx.text_clusters, env.letter_splits);
     let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
         cut,
@@ -1189,8 +1225,11 @@ mod horizontal_line;
 mod inline_flow;
 mod inline_items;
 mod intrinsic;
+mod korean;
+mod optimal;
 mod orthogonal_flow;
 mod paint;
+mod ruby_bidi;
 mod ruby_line;
 mod shaping;
 mod vertical_flow;
@@ -1281,6 +1320,51 @@ struct LineVisualOrder {
     has_rtl: bool,
 }
 
+#[derive(Default)]
+struct CaretRuns {
+    directions: BTreeMap<(NodeId, u32), bool>,
+    starts: BTreeSet<(NodeId, usize)>,
+}
+
+impl LayoutContext<'_> {
+    /// 保留最终视觉段的奇偶性。数字、孤立段与覆盖方向不能从字素自身推断。
+    fn record_caret_runs(&self, items: &[InlineItem], order: &LineVisualOrder) {
+        let mut record = self.caret_runs.borrow_mut();
+        for run in &order.runs {
+            for &i in &run.items {
+                let item = &items[i];
+                let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = item.payload
+                else {
+                    continue;
+                };
+                let Some(slice) = self
+                    .text_clusters
+                    .get(&text_node_id)
+                    .and_then(|v| v.slices.get(cluster_idx))
+                else {
+                    continue;
+                };
+                let start = (text_node_id, cluster_idx);
+                if order.runs.len() > 1 && run.items.first() == Some(&i) {
+                    record.starts.insert(start);
+                } else if !record.starts.is_empty() {
+                    record.starts.remove(&start);
+                }
+                let key = (text_node_id, slice.utf16_offset);
+                if run.rtl != (self.style(item.owner_elem).direction == Direction::Rtl) {
+                    record.directions.insert(key, run.rtl);
+                } else if !record.directions.is_empty() {
+                    record.directions.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 impl LineVisualOrder {
     /// 按视觉顺序（行左到行右）列出 `(项下标, 视觉段下标)`：RTL 段内逻辑倒序。
     fn visual_items(&self) -> Vec<(usize, usize)> {
@@ -1334,6 +1418,7 @@ fn parse_vertical_bopomofo(
 
 #[derive(Default)]
 struct RubyRun {
+    visual: Option<ruby_bidi::VisualTrack>,
     advances: Vec<f64>,
     inset: f64,
     shaped: Vec<(StyledFontSubrun, crate::text::ShapedRun)>,
@@ -1341,12 +1426,13 @@ struct RubyRun {
 
 impl RubyRun {
     /// `inset_cap`：注音（`JustificationTarget::kRubyText`）首尾合计内缩的上限，基文为 `None`。
-    fn justify(
+    fn justify_in_visual_order(
         &mut self,
         items: &[InlineItem],
         size: f64,
         align: crate::style::RubyAlign,
         inset_cap: Option<f64>,
+        slots: &[usize],
     ) {
         use crate::style::RubyAlign;
         if items.is_empty() {
@@ -1363,15 +1449,11 @@ impl RubyRun {
             self.advances[last] += extra;
             return;
         }
-        let gaps: Vec<_> = items
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, pair)| {
-                ruby_expansion_gap(&pair[0].shaped_text, &pair[1].shaped_text).then_some(i)
-            })
+        let at = |i| &items[slots.get(i).copied().unwrap_or(i)];
+        let gaps: Vec<_> = (0..items.len() - 1)
+            .filter(|&i| ruby_expansion_gap(&at(i).shaped_text, &at(i + 1).shaped_text))
             .collect();
-        // Blink 的 ApplyJustificationInternal 先按 LayoutUnit 整除得到首尾的合计
-        // 内缩，再分给两侧。奇数余量不能转移给末字，否则会把后续整行向后推。
+        // 先按 LayoutUnit 整除得到首尾的合计内缩，再分给两侧。
         let outer = if gaps.is_empty() || align == RubyAlign::Center {
             extra
         } else if align == RubyAlign::SpaceBetween {
@@ -1382,7 +1464,17 @@ impl RubyRun {
         };
         self.inset = floor_layout_unit(outer / 2.0);
         self.advances[0] += self.inset;
-        self.advances[items.len() - 1] += self.inset;
+        // Exact 按三轨最大宽度占位，末端补足奇数个布局单位的余量，
+        // 保持选择范围、占用框和后文的起点一致。首字笔尖和字间距不变。
+        // 平台对照模式沿用 Blink 两端分别向下取整的行为。
+        let trailing = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            outer - self.inset
+        } else {
+            self.inset
+        };
+        self.advances[items.len() - 1] += trailing;
         if !gaps.is_empty() {
             let step = (extra - outer) / gaps.len() as f64;
             for i in gaps {
@@ -1401,6 +1493,7 @@ struct RubySubLine {
     /// `breaks[j]`：第 `lead + j` 项之后是否为合法断点。
     breaks: Vec<bool>,
     glyphs: usize,
+    independent: bool,
 }
 
 impl RubySubLine {
@@ -1788,9 +1881,12 @@ fn distribute_glyph_advances(
 }
 
 fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usize> {
+    // 子段按逻辑次序追加，空项与上一项共用末端。按上界找首个覆盖字节的项。
+    let index = ranges.partition_point(|&(_, end)| end <= byte);
     ranges
-        .iter()
-        .position(|&(s, e)| s < e && byte >= s && byte < e)
+        .get(index)
+        .filter(|&&(start, _)| start <= byte)
+        .map(|_| index)
         .or_else(|| ranges.iter().rposition(|&(s, e)| s < e))
 }
 

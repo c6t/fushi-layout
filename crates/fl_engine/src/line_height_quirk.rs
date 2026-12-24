@@ -111,7 +111,7 @@ impl LayoutContext<'_> {
                 struts.seen.insert(e);
                 ext.unite(self.shifted_strut(e, container_id));
             }
-            cur = self.dom.node(e).parent;
+            cur = self.box_parent(e);
         }
         let ensure = match source {
             StrutSource::Text => true,
@@ -301,7 +301,7 @@ impl LayoutContext<'_> {
             if e == container_id {
                 break;
             }
-            cur = self.dom.node(e).parent;
+            cur = self.box_parent(e);
         }
     }
 }

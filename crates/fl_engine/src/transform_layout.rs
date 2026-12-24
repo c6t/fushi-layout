@@ -11,7 +11,7 @@
 //! 展平规则（Blink `TransformState` / cc `TransformTree`）：从父元素进入子元素时，
 //! 父元素的 `transform-style` 用值不是 `preserve-3d`，则把累积矩阵展平到 z = 0 平面再继续。
 //! 同一 3D 渲染上下文内的平面按树序绘制，不做 cc 的 BSP 深度排序与平面切分。
-use super::LayoutContext;
+use super::{BoxScale, LayoutContext};
 use crate::{
     dom::{NodeId, NodeKind},
     fragments::Rect,
@@ -77,6 +77,13 @@ fn composited(
 enum HitShape {
     Single(Rect),
     Fragments(Vec<Rect>),
+}
+
+#[derive(Default)]
+struct ClipStack {
+    scale: Option<BoxScale>,
+    mask: Option<usize>,
+    boxes: Vec<(Projective, Rect)>,
 }
 
 type GeometryRegions = BTreeMap<NodeId, (HitShape, Projective, Vec<(Projective, Rect)>)>;
@@ -263,12 +270,29 @@ impl LayoutContext<'_> {
         root: NodeId,
         paint_order: &[NodeId],
         source_len: usize,
+        speech: &mut crate::style::generated::speech::Map,
     ) -> HitMap {
         let mut regions: GeometryRegions = BTreeMap::new();
-        let mut clips = Vec::new();
-        self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
+        let mut clips = ClipStack::default();
         let mut map = HitMap::default();
+        map.directions = self.caret_runs.take().directions;
+        map.mirrors = std::mem::take(&mut self.caret_mirrors);
+        self.walk_geometry(
+            root,
+            Matrix4::IDENTITY,
+            false,
+            &mut clips,
+            &mut regions,
+            &mut map,
+        );
         for id in paint_order {
+            // 标记没有独立 DOM 盒。先用列表项的平面定位朗读区域，
+            // 后续的 pointer-events 过滤只决定交互目标。
+            if let Some(label) = speech.get_mut(id) {
+                if let Some((_, matrix, _)) = regions.get(id) {
+                    label.transform_marker(matrix);
+                }
+            }
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
             if !style.pointer_events || !style.visibility.paints() {
@@ -305,8 +329,9 @@ impl LayoutContext<'_> {
         id: NodeId,
         parent: Matrix4,
         parent_preserves: bool,
-        clips: &mut Vec<(Projective, Rect)>,
+        clips: &mut ClipStack,
         regions: &mut GeometryRegions,
+        map: &mut HitMap,
     ) {
         // 样式表与 DOM 是外部借用，取出引用后可以同时改写本上下文的几何表。
         let (styles, dom) = (self.styles, self.dom);
@@ -327,7 +352,21 @@ impl LayoutContext<'_> {
         };
         let screen = acc.projective();
         let identity = acc.is_identity();
-        let mut pushed_clip = false;
+        let (parent_scale, parent_mask, depth) = (clips.scale, clips.mask, clips.boxes.len());
+        let ops = if self.transformable(id) {
+            style.transforms.as_slice()
+        } else {
+            &[]
+        };
+        let scale = BoxScale::descend(parent_scale, ops);
+        clips.scale = Some(scale);
+        if scale.invertible() && style.has_clip_path() {
+            if let Some(command) = self.clip_command(id, style, scale) {
+                clips.mask = Some(map.add_mask(clips.mask, screen, command));
+            }
+        }
+        // clip-path 裁自己和后代，overflow 仅裁自己的内容和后代。
+        map.assign_mask(id, clips.mask);
         if let Some(local) = self.box_rects.get(&id).copied() {
             // 旋转矢量表面的 L1 已是包围盒，命中改用表面自己的局部矩形与仿射。
             let region = match self.rotated.get(&id) {
@@ -343,29 +382,13 @@ impl LayoutContext<'_> {
                     (shape, screen)
                 }
             };
-            regions.insert(id, (region.0, region.1, clips.clone()));
+            regions.insert(id, (region.0, region.1, clips.boxes.clone()));
+            if let Some(clip) = self.overflow_clip(id, scale) {
+                clips.boxes.push((screen, clip.rect));
+                clips.mask = Some(map.add_overflow(clips.mask, screen, clip));
+            }
             if !identity {
                 self.map_client_box(id, |rect| acc.map_rect_bounds(rect));
-            }
-            let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
-            if cx || cy {
-                let mut pad = crate::inline_svg::content_box(local, style);
-                let [pt, pr, pb, pl] = style.padding;
-                pad.x -= pl;
-                pad.y -= pt;
-                pad.width += pl + pr;
-                pad.height += pt + pb;
-                // 只裁一个轴时另一轴不受限。
-                if !cx {
-                    pad.x = -1e9;
-                    pad.width = 2e9;
-                }
-                if !cy {
-                    pad.y = -1e9;
-                    pad.height = 2e9;
-                }
-                clips.push((screen, pad));
-                pushed_clip = true;
             }
         }
         let preserves = style.used_preserve_3d()
@@ -374,10 +397,15 @@ impl LayoutContext<'_> {
         for &c in &dom.node(id).children {
             match dom.node(c).kind {
                 NodeKind::Element { .. } => {
-                    self.walk_geometry(c, acc, preserves, clips, regions);
+                    self.walk_geometry(c, acc, preserves, clips, regions, map);
                 }
-                NodeKind::Text(_) if !identity => {
+                NodeKind::Text(_) => {
+                    map.assign_mask(c, clips.mask);
+                    if identity {
+                        continue;
+                    }
                     if let Some(tc) = self.text_clusters.get_mut(&c) {
+                        map.retain_plane(c, &screen, tc);
                         for list in &mut tc.rects {
                             for r in list {
                                 if let Some(mapped) = acc.map_rect_bounds(*r) {
@@ -390,8 +418,8 @@ impl LayoutContext<'_> {
                 _ => {}
             }
         }
-        if pushed_clip {
-            clips.pop();
-        }
+        clips.mask = parent_mask;
+        clips.scale = parent_scale;
+        clips.boxes.truncate(depth);
     }
 }

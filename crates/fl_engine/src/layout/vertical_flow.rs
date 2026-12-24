@@ -1,7 +1,207 @@
 //! 竖排行布局与空白矩形。
 use super::*;
 
+struct VerticalMeasures {
+    extents: Vec<vertical_line_box::ColumnExtent>,
+    annotations: Vec<LineAnnotations>,
+    end: f64,
+}
+
 impl<'a> LayoutContext<'a> {
+    /// 试排浮动与最终摆放都使用这里的列盒、注音避让和网格吸附结果。
+    fn vertical_measures(
+        &mut self,
+        container_id: NodeId,
+        lines: &[LineInfo],
+        items: &[InlineItem],
+        is_lr: bool,
+        first: Option<&inline_lines::FirstLine>,
+    ) -> VerticalMeasures {
+        let container_style = self.style(container_id).clone();
+        let col_count = lines.len();
+        let (mut annotations, mut annot_end) =
+            self.line_annotations(container_id, lines, items, Some(is_lr), false, first);
+        // 每列的行盒伸展（Blink `InlineBoxState` 行盒度量，见 vertical_line_box.rs）：
+        // 主基线 central 或 alphabetic，计入各层行内盒的字号与行高、`line-height: normal`
+        // 时实际用到的字体，以及原子行内盒。
+        let mut column_extents: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                self.with_line_style(first.filter(|_| i == 0), |ctx| {
+                    let style = ctx.style(container_id);
+                    let row = &items[line.range.clone()];
+                    let strut =
+                        ctx.vertical_column_strut(row, style, ctx.resolve_line_height(style));
+                    ctx.vertical_column_extent(row, container_id, style, strut > 0.)
+                })
+            })
+            .collect();
+        // CSS Line Grid 1 / JLREQ §3.3.3：竖排列盒吸附至行网格，使含注音 / 着重号列的
+        // 列中心基线步进与普通正文列完全一致，消除竖排行間ムラ。
+        if container_style.line_snap != crate::style::LineSnap::None {
+            let grid_step = self.resolve_line_grid_step(container_id, &container_style);
+            if grid_step > 0.0 {
+                let mut shifts = Vec::with_capacity(col_count);
+                for (col_idx, line) in lines.iter().enumerate() {
+                    let (nat_over, nat_under, ann_over, ann_under) = self
+                        .with_line_style(first.filter(|_| col_idx == 0), |ctx| {
+                            ctx.vertical_grid_ink(container_id, &items[line.range.clone()])
+                        });
+                    let (snapped_over, snapped_under) = crate::line_grid::snap_line_box_to_grid(
+                        nat_over,
+                        nat_under,
+                        ann_over,
+                        ann_under,
+                        grid_step,
+                        container_style.line_snap,
+                    );
+                    // 网格已按两侧注音总宽取整。记录基线在格内可移动的范围，
+                    // 不把半行留白以外的注音再次加到列宽上。
+                    let min_shift = nat_over + ann_over - snapped_over;
+                    let max_shift = (snapped_under - nat_under - ann_under).max(min_shift);
+                    shifts.push((min_shift, max_shift));
+                    column_extents[col_idx] = vertical_line_box::ColumnExtent {
+                        over: snapped_over,
+                        under: snapped_under,
+                    };
+                    annotations[col_idx].fragment_lead = 0.0;
+                    annotations[col_idx].gap_before = 0.0;
+                }
+                // 整段共用离居中最近的偏移，令有注音和无注音的列保持等距。
+                // 两侧约束不可兼容时才分别调整，保证每列的字面与注音都在格内。
+                if container_style.line_snap == crate::style::LineSnap::Baseline {
+                    let lower = shifts.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+                    let upper = shifts.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+                    let common = if lower <= upper {
+                        0.0_f64.clamp(lower, upper)
+                    } else {
+                        0.0
+                    };
+                    for (extent, (lo, hi)) in column_extents.iter_mut().zip(shifts) {
+                        let shift = common.clamp(lo, hi);
+                        extent.over += shift;
+                        extent.under -= shift;
+                    }
+                }
+                if let Some(last) = annotations.get_mut(col_count) {
+                    last.gap_before = 0.0;
+                    last.fragment_lead = 0.0;
+                }
+                annot_end = 0.0;
+            }
+        }
+        VerticalMeasures {
+            extents: column_extents,
+            annotations,
+            end: annot_end,
+        }
+    }
+
+    fn vertical_grid_ink(
+        &self,
+        container_id: NodeId,
+        items: &[InlineItem],
+    ) -> (f64, f64, f64, f64) {
+        let container_style = self.style(container_id);
+        let ifc_baseline = crate::writing_modes::font_baseline(container_style);
+        // 竖排中央基线下，表意文字字面高即 `font_size`（`±0.5em`）；`hhea` 的额外升/降部
+        // 属于内置行间留白而非实心字面，`<rt>` 应落入该行间空白（JLREQ §3.3.3）。
+        let text_em_extent = |st: &ComputedStyle| match ifc_baseline {
+            crate::writing_modes::FontBaseline::Central => (st.font_size * 0.5, st.font_size * 0.5),
+            crate::writing_modes::FontBaseline::Alphabetic => {
+                self.vertical_text_height(st, ifc_baseline)
+            }
+        };
+        let (mut nat_over, mut nat_under) = text_em_extent(container_style);
+        let mut ann_over = 0.0_f64;
+        let mut ann_under = 0.0_f64;
+        let mut seen_boxes = BTreeSet::new();
+        // 基文和正文都要合并其行内祖先的字面尺寸。每个祖先只计一次。
+        let mut text_ancestors = |item: &InlineItem| {
+            let mut cur = item.owner_elem;
+            while cur != container_id && seen_boxes.insert(cur) {
+                let (o, u) = text_em_extent(self.style(cur));
+                nat_over = nat_over.max(o);
+                nat_under = nat_under.max(u);
+                let Some(p) = self.box_parent(cur) else {
+                    break;
+                };
+                cur = p;
+            }
+        };
+        for it in items {
+            match &it.payload {
+                InlinePayload::Text {
+                    is_space: false, ..
+                } if !it.shaped_text.is_empty() => text_ancestors(it),
+                InlinePayload::RubyColumn { base_items, .. } => {
+                    for base in base_items
+                        .iter()
+                        .filter(|v| v.is_plain_text() && !v.shaped_text.is_empty())
+                    {
+                        text_ancestors(base);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for it in items {
+            let [over, under] = self.vertical_marks(it, true);
+            ann_over = ann_over.max(over);
+            ann_under = ann_under.max(under);
+            match &it.payload {
+                InlinePayload::RubyColumn {
+                    ruby_elem: elem_id, ..
+                }
+                | InlinePayload::TextCombine { elem_id, .. } => {
+                    let (o, u) = text_em_extent(self.style(*elem_id));
+                    nat_over = nat_over.max(o);
+                    nat_under = nat_under.max(u);
+                }
+                InlinePayload::Atomic { elem_id } => {
+                    if let Some(atom) = self.atomic_boxes.get(elem_id) {
+                        let w = atom.margin_width;
+                        let (o, u) = match ifc_baseline {
+                            crate::writing_modes::FontBaseline::Central => {
+                                let o = self.vertical_atomic_over(
+                                    *elem_id,
+                                    w,
+                                    container_style.writing_mode,
+                                );
+                                (o, w - o)
+                            }
+                            crate::writing_modes::FontBaseline::Alphabetic => (w, 0.0),
+                        };
+                        nat_over = nat_over.max(o);
+                        nat_under = nat_under.max(u);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (nat_over, nat_under, ann_over, ann_under)
+    }
+
+    fn column_root_metrics(&self, style: &ComputedStyle) -> (f64, f64, f64, f64) {
+        let line_height = self.resolve_line_height(style);
+        let font_metrics = self.resolve_font_metrics(style);
+        let font_box_width = font_metrics.line_height_normal;
+        // 行距按 `CalculateLeadingSpace` 分配：over 侧取向下取整的半行距，余数（包括不足
+        // 1px 的部分）给 under 侧。over 侧通常在右（左侧是 under 半行距）；`sideways-lr` 的
+        // over 侧在左。
+        let leading = line_height - font_box_width;
+        let left_half_leading = if crate::writing_modes::sideways_over_is_right(style) {
+            leading - (leading / 2.0).floor()
+        } else {
+            (leading / 2.0).floor()
+        };
+
+        let (over, under) =
+            self.vertical_box_height(style, crate::writing_modes::font_baseline(style));
+        (font_box_width, left_half_leading, over, under)
+    }
+
     /// 在 `vertical-rl` 行内格式化上下文中排版元素 `container_id` 的所有列，返回自然总宽度。
     /// 竖排（`vertical-rl` / `vertical-lr`）行内格式化上下文排版，返回内容自然总宽度。
     pub(super) fn layout_inline_vertical(
@@ -42,31 +242,15 @@ impl<'a> LayoutContext<'a> {
         writing_mode: WritingMode,
     ) -> f64 {
         let container_style = self.style(container_id).clone();
-        let mut items: Vec<InlineItem> = Vec::new();
-        let mut logical_buf = String::new();
-        let mut prev_was_space = true;
-
-        let saved_anchors = self.inline_float_anchors.replace(Vec::new());
-        self.collect_inline_children(
-            container_id,
-            children,
-            true,
-            &mut items,
-            &mut logical_buf,
-            &mut prev_was_space,
-        );
-        let mut float_anchors =
-            std::mem::replace(&mut self.inline_float_anchors, saved_anchors).unwrap_or_default();
-
-        while items.last().is_some_and(InlineItem::is_space) {
-            if let Some(popped) = items.pop() {
-                logical_buf.truncate(popped.buf_start);
-            }
-        }
-        for anchor in &mut float_anchors {
-            anchor.1 = anchor.1.min(items.len());
-        }
+        let mut first_line = self.first_line_for(container_id, children);
+        let inline_lines::Collected {
+            mut items,
+            buf: logical_buf,
+            anchors: float_anchors,
+            ..
+        } = self.collect_paragraph(container_id, children, None, true, first_line.as_mut());
         let is_lr = writing_mode == WritingMode::VerticalLr;
+        let marker_origin = content_y;
         if items.is_empty() {
             // 只有浮动：都是前导浮动，从本容器的块起始边放置。
             let base = self.vertical_flow_base;
@@ -127,17 +311,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         let line_height = self.resolve_line_height(&container_style);
-        let font_metrics = self.resolve_font_metrics(&container_style);
-        let font_box_width = font_metrics.line_height_normal;
-        // 行距按 `CalculateLeadingSpace` 分配：over 侧取向下取整的半行距，余数（包括不足
-        // 1px 的部分）给 under 侧。over 侧通常在右（左侧是 under 半行距）；`sideways-lr` 的
-        // over 侧在左。
-        let leading = line_height - font_box_width;
-        let left_half_leading = if crate::writing_modes::sideways_over_is_right(&container_style) {
-            leading - (leading / 2.0).floor()
-        } else {
-            (leading / 2.0).floor()
-        };
+        let first = first_line.as_ref();
 
         // 与竖排 BFC 中的浮动相交，或行内内容中间有浮动时，逐列求可用高度断列。
         let base = self.vertical_flow_base;
@@ -145,18 +319,17 @@ impl<'a> LayoutContext<'a> {
             && (!float_anchors.is_empty()
                 || self.vertical_floats_extent().is_some_and(|end| end > base))
         {
-            let widths = |this: &Self, lines: &[LineInfo]| -> Vec<(f64, f64)> {
-                let (annotations, _) =
-                    this.line_annotations(container_id, lines, &items, true, is_lr, false);
-                this.vertical_column_widths(lines, &items, line_height)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, w)| (annotations.get(i).map_or(0., |a| a.gap_before), w))
+            let widths = |this: &mut Self, lines: &[LineInfo], items: &[InlineItem]| {
+                let grid = this.vertical_measures(container_id, lines, items, is_lr, first);
+                grid.extents
+                    .iter()
+                    .zip(grid.annotations)
+                    .map(|(extent, ann)| (ann.gap_before, extent.width()))
                     .collect()
             };
             self.break_columns_around_floats(
                 container_id,
-                &items,
+                &mut items,
                 &logical_buf,
                 &container_style,
                 content_y,
@@ -164,20 +337,23 @@ impl<'a> LayoutContext<'a> {
                 line_height,
                 writing_mode,
                 &float_anchors,
+                first,
                 &widths,
             )
         } else {
             // 竖排与横排共用同一套断行：贪心断行、Blink `HandleRuby` 的 ruby 柱跨行拆分与
             // `text-wrap-style` 重排。竖排没有折叠空白标记。
-            let lines = self.wrap_inline_lines(
-                container_id,
-                &mut items,
-                &logical_buf,
-                max_height,
-                true,
-                &mut [],
-                None,
-            );
+            let lines = self.with_first_line(first, |ctx| {
+                ctx.wrap_inline_lines(
+                    container_id,
+                    &mut items,
+                    &logical_buf,
+                    max_height,
+                    true,
+                    &mut [],
+                    None,
+                )
+            });
             // 行内向尺寸不定时没有逐列区间可言：段内浮动都从本容器的块起始边放置。
             let mut floats = Vec::new();
             for &(f, _) in &float_anchors {
@@ -188,243 +364,16 @@ impl<'a> LayoutContext<'a> {
             (lines, Vec::new(), floats)
         };
         let col_count = lines.len();
-        let (mut annotations, annot_end) =
-            self.line_annotations(container_id, &lines, &items, true, is_lr, false);
-        self.vertical_annotation_end = annot_end;
+        let VerticalMeasures {
+            annotations,
+            extents: column_extents,
+            end,
+        } = self.vertical_measures(container_id, &lines, &items, is_lr, first);
+        self.vertical_annotation_end = end;
         let mut extra = 0.0;
-        // 每列的行盒伸展（Blink `InlineBoxState` 行盒度量，见 vertical_line_box.rs）：
-        // 主基线 central 或 alphabetic，计入各层行内盒的字号与行高、`line-height: normal`
-        // 时实际用到的字体，以及原子行内盒。
-        let ifc_baseline = crate::writing_modes::font_baseline(&container_style);
         let over_is_right = crate::writing_modes::sideways_over_is_right(&container_style);
-        let mut column_extents: Vec<vertical_line_box::ColumnExtent> = lines
-            .iter()
-            .map(|line| {
-                // 行高 quirk：只含原子盒的列不放根盒支柱（line_height_quirk.rs）。
-                let strut_size = self.vertical_column_strut(
-                    &items[line.range.clone()],
-                    &container_style,
-                    line_height,
-                );
-                self.vertical_column_extent(
-                    &items[line.range.clone()],
-                    container_id,
-                    &container_style,
-                    strut_size > 0.0,
-                )
-            })
-            .collect();
-        // CSS Line Grid 1 / JLREQ §3.3.3：竖排列盒吸附至行网格，使含注音 / 着重号列的
-        // 列中心基线步进与普通正文列完全一致，消除竖排行間ムラ。
-        if container_style.line_snap != crate::style::LineSnap::None {
-            let grid_step = self.resolve_line_grid_step(container_id, &container_style);
-            if grid_step > 0.0 {
-                // 竖排中央基线下，表意文字字面高即 `font_size`（`±0.5em`）；`hhea` 的额外升/降部
-                // 属于内置行间留白而非实心字面，`<rt>` 应落入该行间空白（JLREQ §3.3.3）。
-                let text_em_extent = |st: &ComputedStyle| match ifc_baseline {
-                    crate::writing_modes::FontBaseline::Central => {
-                        (st.font_size * 0.5, st.font_size * 0.5)
-                    }
-                    crate::writing_modes::FontBaseline::Alphabetic => {
-                        self.vertical_text_height(st, ifc_baseline)
-                    }
-                };
-                let mut shifts = Vec::with_capacity(col_count);
-                for (col_idx, line) in lines.iter().enumerate() {
-                    let (mut nat_over, mut nat_under) = text_em_extent(&container_style);
-                    let mut ann_over = 0.0_f64;
-                    let mut ann_under = 0.0_f64;
-                    let mut seen_boxes: BTreeSet<NodeId> = BTreeSet::new();
-                    for it in &items[line.range.clone()] {
-                        match &it.payload {
-                            InlinePayload::Text { is_space, .. } => {
-                                if *is_space || it.shaped_text.is_empty() {
-                                    continue;
-                                }
-                                let mut cur = it.owner_elem;
-                                while cur != container_id {
-                                    if seen_boxes.insert(cur) {
-                                        let (o, u) = text_em_extent(self.style(cur));
-                                        nat_over = nat_over.max(o);
-                                        nat_under = nat_under.max(u);
-                                    }
-                                    match self.dom.node(cur).parent {
-                                        Some(p) => cur = p,
-                                        None => break,
-                                    }
-                                }
-                                let base = self.style(it.owner_elem);
-                                if base.emphasis_mark().is_some()
-                                    && it.shaped_text.chars().next().is_some_and(
-                                        crate::style::emphasis_style::can_receive_emphasis,
-                                    )
-                                {
-                                    let em_span = base.font_size * 0.5;
-                                    if base.emphasis_left {
-                                        ann_under = ann_under.max(em_span);
-                                    } else {
-                                        ann_over = ann_over.max(em_span);
-                                    }
-                                }
-                            }
-                            InlinePayload::RubyColumn {
-                                ruby_elem,
-                                base_items,
-                                rt_elem,
-                                rt_items,
-                                rtc_elem,
-                                rtc_items,
-                                ..
-                            } => {
-                                let (ro, ru) = text_em_extent(self.style(*ruby_elem));
-                                nat_over = nat_over.max(ro);
-                                nat_under = nat_under.max(ru);
-                                let (rt_under, rtc_side) =
-                                    self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
-                                // 计入基文自身字号与同侧着重号，与 `vertical_annotation_overflow` 保持一致。
-                                let mut base_emp_over = 0.0_f64;
-                                let mut base_emp_under = 0.0_f64;
-                                for base in base_items {
-                                    if !base.is_plain_text() || base.shaped_text.is_empty() {
-                                        continue;
-                                    }
-                                    let mut cur = base.owner_elem;
-                                    while cur != container_id {
-                                        if seen_boxes.insert(cur) {
-                                            let (o, u) = text_em_extent(self.style(cur));
-                                            nat_over = nat_over.max(o);
-                                            nat_under = nat_under.max(u);
-                                        }
-                                        match self.dom.node(cur).parent {
-                                            Some(p) => cur = p,
-                                            None => break,
-                                        }
-                                    }
-                                    let bs = self.style(base.owner_elem);
-                                    if bs.emphasis_mark().is_some()
-                                        && base.shaped_text.chars().next().is_some_and(
-                                            crate::style::emphasis_style::can_receive_emphasis,
-                                        )
-                                    {
-                                        let em_span = bs.font_size * 0.5;
-                                        if bs.emphasis_left {
-                                            base_emp_under = base_emp_under.max(em_span);
-                                        } else {
-                                            base_emp_over = base_emp_over.max(em_span);
-                                        }
-                                    }
-                                }
-                                let ann_span = |elem: NodeId, ann_items: &[InlineItem]| -> f64 {
-                                    let vis = visible_ruby_text(ann_items);
-                                    if vis.is_empty() {
-                                        return 0.0;
-                                    }
-                                    let ann_style = self.style(elem);
-                                    let mut span = ann_style.font_size;
-                                    if let Some(syl) = parse_vertical_bopomofo(base_items, vis) {
-                                        if syl
-                                            .tone
-                                            .is_some_and(crate::ruby::BopomofoTone::is_side_column)
-                                        {
-                                            span *=
-                                                1.0 + crate::ruby::BOPOMOFO_SIDE_TONE_WIDTH_RATIO;
-                                        }
-                                    }
-                                    span
-                                };
-                                let mut col_over = base_emp_over;
-                                let mut col_under = base_emp_under;
-                                if let Some(rt) = rt_elem {
-                                    let span = ann_span(*rt, rt_items);
-                                    if rt_under {
-                                        col_under += span;
-                                    } else {
-                                        col_over += span;
-                                    }
-                                }
-                                if let (Some(rtc), Some((rtc_under, _))) = (rtc_elem, rtc_side) {
-                                    let span = ann_span(*rtc, rtc_items);
-                                    if rtc_under {
-                                        col_under += span;
-                                    } else {
-                                        col_over += span;
-                                    }
-                                }
-                                ann_over = ann_over.max(col_over);
-                                ann_under = ann_under.max(col_under);
-                            }
-                            InlinePayload::TextCombine { elem_id, .. } => {
-                                let (o, u) = text_em_extent(self.style(*elem_id));
-                                nat_over = nat_over.max(o);
-                                nat_under = nat_under.max(u);
-                            }
-                            InlinePayload::Atomic { elem_id } => {
-                                if let Some(atom) = self.atomic_boxes.get(elem_id) {
-                                    let w = atom.margin_width;
-                                    let (o, u) = match ifc_baseline {
-                                        crate::writing_modes::FontBaseline::Central => {
-                                            let o = self.vertical_atomic_over(
-                                                *elem_id,
-                                                w,
-                                                container_style.writing_mode,
-                                            );
-                                            (o, w - o)
-                                        }
-                                        crate::writing_modes::FontBaseline::Alphabetic => (w, 0.0),
-                                    };
-                                    nat_over = nat_over.max(o);
-                                    nat_under = nat_under.max(u);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let (snapped_over, snapped_under) = crate::line_grid::snap_line_box_to_grid(
-                        nat_over,
-                        nat_under,
-                        ann_over,
-                        ann_under,
-                        grid_step,
-                        container_style.line_snap,
-                    );
-                    // 网格已按两侧注音总宽取整。记录基线在格内可移动的范围，
-                    // 不把半行留白以外的注音再次加到列宽上。
-                    let min_shift = nat_over + ann_over - snapped_over;
-                    let max_shift = (snapped_under - nat_under - ann_under).max(min_shift);
-                    shifts.push((min_shift, max_shift));
-                    column_extents[col_idx] = vertical_line_box::ColumnExtent {
-                        over: snapped_over,
-                        under: snapped_under,
-                    };
-                    annotations[col_idx].fragment_lead = 0.0;
-                    annotations[col_idx].gap_before = 0.0;
-                }
-                // 整段共用离居中最近的偏移，令有注音和无注音的列保持等距。
-                // 两侧约束不可兼容时才分别调整，保证每列的字面与注音都在格内。
-                if container_style.line_snap == crate::style::LineSnap::Baseline {
-                    let lower = shifts.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
-                    let upper = shifts.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
-                    let common = if lower <= upper {
-                        0.0_f64.clamp(lower, upper)
-                    } else {
-                        0.0
-                    };
-                    for (extent, (lo, hi)) in column_extents.iter_mut().zip(shifts) {
-                        let shift = common.clamp(lo, hi);
-                        extent.over += shift;
-                        extent.under -= shift;
-                    }
-                }
-                if let Some(last) = annotations.get_mut(col_count) {
-                    last.gap_before = 0.0;
-                    last.fragment_lead = 0.0;
-                }
-                self.vertical_annotation_end = 0.0;
-            }
-        }
         let column_widths: Vec<f64> = column_extents.iter().map(|e| e.width()).collect();
-        // 容器自身（根行内盒）的伸展：列内容以它的行高盒为参照定位（`col_x`）。
-        let (root_over, root_under) = self.vertical_box_height(&container_style, ifc_baseline);
+        let normal_metrics = self.column_root_metrics(&container_style);
         // `sideways-lr` 的行内方向自下而上：先按自上而下排，最后整体沿 y 轴镜像。
         let reversed = crate::writing_modes::is_inline_reversed(&container_style);
         let mirror_sum = 2.0 * content_y + max_height;
@@ -443,6 +392,9 @@ impl<'a> LayoutContext<'a> {
         } else {
             Vec::new()
         };
+        // 网格已把正文与注音对齐。标记作为独立原子盒参与首列的最终边界。
+        let (column_extents, column_widths) =
+            self.fit_marker_to_grid(container_id, &items, column_extents, column_widths);
         // 浮动逐列区间：列被推过浮动时的块向下移量也计入自然宽度。
         let natural_w = column_widths.iter().sum::<f64>()
             + annotations.iter().map(|a| a.gap_before).sum::<f64>()
@@ -474,6 +426,16 @@ impl<'a> LayoutContext<'a> {
             } else {
                 total_w - extra
             };
+            let first_style = first.filter(|_| col_idx == 0);
+            let container_style = first_style
+                .and_then(|f| f.overlay.get(&container_id))
+                .unwrap_or(&container_style);
+            let (font_box_width, left_half_leading, root_over, root_under) =
+                if first_style.is_some() {
+                    self.column_root_metrics(container_style)
+                } else {
+                    normal_metrics
+                };
             // 列主基线距 over 侧为本列 over 伸展；`col_x` 是根行内盒行高盒的左边。
             let extent = column_extents[col_idx];
             let col_x = if over_is_right {
@@ -482,11 +444,31 @@ impl<'a> LayoutContext<'a> {
                 content_x + col_offset + extent.over - root_over
             };
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
-            let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
-            let col_items = merged.as_ref();
-            if col_items.is_empty() {
+            let mut merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
+            if merged.is_empty() {
                 continue;
             }
+            let saved = first_style.map(|f| {
+                let paint = self.lines.paint.replace((container_id, f.pseudo.clone()));
+                (
+                    std::mem::replace(&mut self.lines.overlay, f.overlay.clone()),
+                    paint,
+                )
+            });
+            // 断字仅修改当前列的整形副本，保留原文、命中簇及续排位置。
+            if let Some(owner) = line.hyphen_owner {
+                let mark = self.hyphen_text(self.style(owner)).0;
+                if let Some(last) = merged.to_mut().last_mut() {
+                    if let InlinePayload::Text { is_soft_hyphen, .. } = &mut last.payload {
+                        if *is_soft_hyphen {
+                            last.shaped_text.clear();
+                            *is_soft_hyphen = false;
+                        }
+                        last.shaped_text.push_str(mark);
+                    }
+                }
+            }
+            let col_items = merged.as_ref();
             let central_x = col_x + left_half_leading + font_box_width / 2.0;
             let central = if is_lr {
                 central_x - content_x
@@ -505,12 +487,29 @@ impl<'a> LayoutContext<'a> {
             } else {
                 container_style.text_align
             };
-            let indent = line_indent(&container_style, max_height, col_idx == 0);
+            let indent = line_indent(container_style, max_height, col_idx == 0);
             // 浮动逐列排除区：本列在自己的可用高度内对齐。
             let (content_y, max_height) = match slot {
                 Some(s) => (content_y + s.offset, s.width),
                 None => (content_y, max_height),
             };
+            if let Some(f) = first_style {
+                let color = f.pseudo.background_color;
+                if f.own_box && color[3] > 0 && max_height > 0. && max_height.is_finite() {
+                    self.display_items.push((
+                        col_items[0].paint_owner(),
+                        crate::display_list::DisplayItem::FillRect {
+                            rect: Rect {
+                                x: col_x + left_half_leading,
+                                y: content_y,
+                                width: font_box_width,
+                                height: max_height,
+                            },
+                            color,
+                        },
+                    ));
+                }
+            }
             let content_y = if container_style.direction == Direction::Ltr {
                 content_y + indent
             } else {
@@ -518,13 +517,14 @@ impl<'a> LayoutContext<'a> {
             };
             let max_height = (max_height - indent).max(0.);
             // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
-            let visual = self.line_visual_runs(col_items, container_id, &container_style);
+            let visual = self.line_visual_runs(col_items, container_id, container_style);
             let relocated = self.place_vertical_edges_visually(
                 col_items,
                 &visual,
                 container_id,
-                vertical_pass_sides(&container_style)[0],
+                vertical_pass_sides(container_style)[0],
             );
+            self.record_caret_runs(col_items, &visual);
             let col_items = relocated.as_ref();
             // 竖排同样两端对齐与悬挂标点：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
             // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。
@@ -714,8 +714,17 @@ impl<'a> LayoutContext<'a> {
                 &justify_slots,
                 justify_extra,
                 col_items.len(),
+                container_style.font_size,
                 &|li| visual_rank[li],
             );
+            let compression = effective_col_height - max_height;
+            let plan = self.compression_plan(col_items, container_style, compression);
+            let justify_extra = if plan.is_some() {
+                -compression
+            } else {
+                justify_extra
+            };
+            let justify_space = plan.unwrap_or(justify_space);
             let visual_hang_top = if container_style.direction == Direction::Rtl {
                 hang_end
             } else {
@@ -739,10 +748,10 @@ impl<'a> LayoutContext<'a> {
             let paint_start = self.display_items.len();
             let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
             let before = self.cluster_rect_counts(col_items);
-            let col_end = self.place_single_vertical_column(
+            let (col_end, marker_slot) = self.place_single_vertical_column(
                 col_items,
                 ParagraphContext::around(&items, range.start, trim_end),
-                &container_style,
+                container_style,
                 col_x,
                 col_y,
                 font_box_width,
@@ -753,6 +762,23 @@ impl<'a> LayoutContext<'a> {
                 &visual,
                 &mut inline_elem_bounds,
             );
+            // 占位与正文一起经历缩进、对齐、双向重排和自下而上的镜像。
+            // 记录相对内容盒的物理上缘和距块起点的列中线，后续移动父盒时不积累误差。
+            if let Some((y, advance)) = marker_slot {
+                let top = if reversed {
+                    mirror_sum - y - advance
+                } else {
+                    y
+                };
+                self.marker_edges
+                    .insert(container_id, (top - marker_origin, central));
+            } else if container_style.display == Display::ListItem
+                && container_style.list_style_position == ListStylePosition::Outside
+            {
+                self.marker_edges
+                    .entry(container_id)
+                    .or_insert((0., central));
+            }
             if visual.has_rtl {
                 self.display_items.record_visual_line(paint_start);
             }
@@ -762,7 +788,7 @@ impl<'a> LayoutContext<'a> {
             let col_left = content_x + col_offset;
             self.finish_line_overflow(overflow_layout::LineOverflow {
                 container_id,
-                style: &container_style,
+                style: container_style,
                 paint_start,
                 line_left: content_y,
                 line_width: max_height,
@@ -782,7 +808,7 @@ impl<'a> LayoutContext<'a> {
                 self.display_items
                     .record_vertical_column(paint_start, col_y);
             }
-            for (elem_id, rect) in inline_elem_bounds {
+            for (elem_id, rect) in self.visual_box_parts(inline_elem_bounds) {
                 if elem_id != container_id {
                     // 行内方向自下而上时，片段沿列方向镜像（与绘制项的 mirror_inline_axis 同一镜像和）。
                     let rect = if reversed {
@@ -816,9 +842,15 @@ impl<'a> LayoutContext<'a> {
                     column_parts.entry(elem_id).or_default().push(rect);
                 }
             }
+            if let Some((overlay, paint)) = saved {
+                self.lines.overlay = overlay;
+                self.lines.paint = paint;
+            }
         }
         if !track.is_empty() {
             track.push((natural_w, self.display_items.len()));
+            self.tracks
+                .record_float_gaps(container_id, &slots, lines.len());
             self.tracks.record_leads(
                 container_id,
                 &mut track,
@@ -827,6 +859,7 @@ impl<'a> LayoutContext<'a> {
                     .take(col_count)
                     .map(|a| (a.fragment_lead, a.gap_before)),
             );
+            self.record_hyphen_ends(container_id, &lines);
             self.tracks.lines.insert(container_id, track);
             self.tracks.line_starts.insert(container_id, track_starts);
         }

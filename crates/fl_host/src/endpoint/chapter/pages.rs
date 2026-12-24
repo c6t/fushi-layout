@@ -2,7 +2,7 @@
 use super::{Anchor, Index};
 use crate::{
     endpoint::{Endpoint, Reply},
-    text::{Hit, Model, Position, Text},
+    text::{Hit, Model},
     Document, Error, Version,
 };
 use fl_engine::{
@@ -72,6 +72,21 @@ fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
 }
 
 impl Deck {
+    pub(crate) fn caret_at(
+        &self,
+        page: usize,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<crate::text::Position>, Error> {
+        let b = self
+            .book
+            .pages()
+            .get(page)
+            .ok_or(Error::InvalidRange)?
+            .page_box;
+        self.text.nearest(&self.hits, b.into(), [x, y], true)
+    }
+
     fn build(doc: &Document, index: &Index) -> Result<Self, Error> {
         let s = &doc.snapshot;
         let (opts, axes) = s.view.layout_options(s.version.document);
@@ -272,10 +287,6 @@ pub(crate) struct Point {
     y: f64,
 }
 
-fn position(p: &Position) -> Value {
-    json!({"path":p.path,"node_index":p.node_index,"offset":p.offset})
-}
-
 impl Deck {
     fn hit<'a>(&'a self, dom: &'a DomTree, p: &Point) -> Result<Option<Hit<'a>>, Error> {
         let b = self
@@ -290,14 +301,6 @@ impl Deck {
         Ok(self
             .text
             .hit(dom, &self.hits, b.x + p.x, b.y + p.y, Some(b.into())))
-    }
-
-    fn track(&self, p: &Position) -> Option<(&Text, usize, bool)> {
-        let m = &self.text;
-        if let Some(n) = m.body.offset(p) {
-            return Some((&m.body, n, false));
-        }
-        m.ruby.offset(p).map(|n| (&m.ruby, n, true))
     }
 }
 
@@ -332,18 +335,20 @@ impl Endpoint {
             metadata["href"] = json!(h.href);
             metadata["image"] = json!(h.image);
             if let Some(pos) = h.position {
-                metadata["position"] = position(pos);
-                metadata["caret"] = json!(h.caret.as_ref().map(position));
-                if let Some((text, a, ruby)) = deck.track(pos) {
+                if let Some((text, span, ruby)) = deck.text.track(pos) {
+                    metadata["position"] = json!(span.source);
+                    metadata["cluster_end"] = json!(text.cluster_end(span));
+                    metadata["caret"] = json!(h.caret);
+                    let a = span.range.start;
                     let other = if focus.is_some() {
                         let (_, z, other_ruby) = tip
                             .and_then(|t| t.position)
-                            .and_then(|p| deck.track(p))
+                            .and_then(|p| deck.text.track(p))
                             .ok_or(Error::InvalidRange)?;
                         if ruby != other_ruby {
                             return Err(Error::InvalidRange);
                         }
-                        Some(z)
+                        Some(z.range.start)
                     } else {
                         None
                     };
@@ -353,6 +358,7 @@ impl Endpoint {
                             metadata["anchor"] = json!(index.at(&deck.text, pos));
                         }
                         metadata["selection"] = super::selection(
+                            &deck.hits,
                             text,
                             &ranges,
                             b.into(),

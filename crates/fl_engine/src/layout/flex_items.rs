@@ -51,7 +51,7 @@ impl<'a> LayoutContext<'a> {
         // flex / grid 等标准显示类型），行内级子元素与相邻文本一起进入匿名块项目。
         let legacy = flat
             .first()
-            .and_then(|&c| self.dom.node(c).parent)
+            .and_then(|&c| self.box_parent(c))
             .is_some_and(|p| self.style(p).overflow_ext.legacy_flex);
         let flush = |run: &mut Vec<NodeId>, out: &mut Vec<FlexItem>, dom: &DomTree| {
             let has_text = run.iter().any(|&n| match &dom.node(n).kind {

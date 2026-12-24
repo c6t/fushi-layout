@@ -49,7 +49,8 @@ impl<'a> LayoutContext<'a> {
         justify_space: &[(f64, f64)],
         visual: &LineVisualOrder,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
-    ) -> f64 {
+    ) -> (f64, Option<(f64, f64)>) {
+        let mut marker_slot = None;
         let text_x = snap_layout_unit(col_x + half_leading);
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
         let box_w = snap_layout_unit(font_box_width);
@@ -146,6 +147,8 @@ impl<'a> LayoutContext<'a> {
                     k += 1;
                 }
                 InlinePayload::RubyColumn { .. } => {
+                    let (before, after) = justify_at(i);
+                    cursor_y += before;
                     let m = self.measure_ruby_column(col_items, i, true, para.after);
                     self.place_ruby_column_vertical(
                         &col_items[i],
@@ -156,7 +159,7 @@ impl<'a> LayoutContext<'a> {
                         cursor_y,
                         inline_elem_bounds,
                     );
-                    cursor_y += m.advance;
+                    cursor_y += m.advance + after;
                     k += 1;
                 }
                 InlinePayload::ForcedBreak { elem_id, cluster } => {
@@ -208,7 +211,12 @@ impl<'a> LayoutContext<'a> {
                     cursor_y += a.margin_height + after;
                     k += 1;
                 }
-                InlinePayload::ListMarker { .. } => k += 1,
+                InlinePayload::ListMarker { width } => {
+                    let (before, after) = justify_at(i);
+                    marker_slot = Some((cursor_y + before, *width));
+                    cursor_y += before + width + after;
+                    k += 1;
+                }
             }
             if let Some(si) = single {
                 cursor_y = self.vertical_inline_edges(
@@ -222,7 +230,7 @@ impl<'a> LayoutContext<'a> {
         }
         self.vertical_alphabetic_baseline = saved_baseline;
         // 列内容在行内轴（y）上的结束位置，供 text-overflow 判断溢出。
-        cursor_y
+        (cursor_y, marker_slot)
     }
 
     /// `sideways-lr`：行内轴自下而上。整个行内格式化上下文按自上而下排完后，把本次产生的
@@ -237,6 +245,8 @@ impl<'a> LayoutContext<'a> {
     ) {
         self.display_items.mirror_y_from(paint_start, sum);
         for (node, lens) in before {
+            // 按实际镜像记录行进方向。后续 CSS 变换若再次翻转 y 轴，两次翻转相消。
+            self.caret_mirrors.entry(*node).or_default()[1] = true;
             if let Some(tc) = self.text_clusters.get_mut(node) {
                 for (rects, &keep) in tc.rects.iter_mut().zip(lens.iter()) {
                     for r in rects.iter_mut().skip(keep) {
@@ -276,6 +286,7 @@ impl<'a> LayoutContext<'a> {
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> f64 {
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
+        let emphasis_starts = self.emphasis_starts(col_items);
         let visual_items: Vec<usize> = if rtl {
             indices.iter().rev().copied().collect()
         } else {
@@ -464,7 +475,9 @@ impl<'a> LayoutContext<'a> {
                         width: box_w,
                         height: snap_layout_unit((y1 - y0).max(0.0)),
                     };
-                    self.paint_emphasis(it, rect, true);
+                    if emphasis_starts.get(li) == Some(&true) {
+                        self.paint_emphasis(it, rect, true);
+                    }
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                         tc.rects[cluster_idx].push(rect);
                     }
@@ -510,7 +523,9 @@ impl<'a> LayoutContext<'a> {
         col_text_x: f64,
         col_box_w: f64,
     ) {
-        record_inline_bound(bounds, owner, rect);
+        if self.style(owner).display != Display::Contents {
+            record_inline_bound(bounds, owner, rect);
+        }
         let mut cur = self.dom.node(owner).parent;
         while let Some(elem) = cur {
             let Some(style) = self.styles.get(&elem) else {
@@ -732,6 +747,26 @@ impl<'a> LayoutContext<'a> {
             let size = crate::fonts::cached_font_size(effective_font_size);
             (over_is_right, baseline_x, size, style.font_weight)
         };
+        // 蒙古文横向整形后侧转。用实际字体 Nirugu 的墨迹中线定位，不让回退字体的
+        // ascender / descender 差异在同列造成中脊横移。缺字时保留通用基线。
+        let nirugu = (!shape_vert
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+            && sub
+                .text
+                .chars()
+                .any(|c| matches!(c, '\u{1800}'..='\u{18AF}')))
+        .then(|| {
+            let face = font.ttf_face(font_weight)?;
+            let ink = face.glyph_bounding_box(face.glyph_index('\u{180A}')?)?;
+            Some(
+                (f64::from(ink.y_min) + f64::from(ink.y_max)) * 0.5 * size
+                    / f64::from(face.units_per_em()),
+            )
+        })
+        .flatten();
+        let baseline_x = nirugu.map_or(baseline_x, |dy| {
+            center_x + if over_is_right { -dy } else { dy }
+        });
         let vertical_face = (shape_vert && size > 0.0)
             .then(|| font.ttf_face(font_weight))
             .flatten()
@@ -843,19 +878,7 @@ impl<'a> LayoutContext<'a> {
             let adv = g.inline_advance(shape_vert);
             // 合成小型大写的字形按缩小后的字号计算竖排原点。
             let glyph_size = g.synthetic_size.unwrap_or(size);
-            let vertical_origin = vertical_face
-                .as_ref()
-                .and_then(|face| {
-                    let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id);
-                    let design = face.tables().glyf?.bbox(id)?;
-                    let instance = face.glyph_bounding_box(id)?;
-                    let scale = glyph_size / f64::from(face.units_per_em());
-                    // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
-                    // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
-                    let offset = (-g.y_offset / scale).round() - f64::from(design.y_max);
-                    Some((f64::from(instance.y_max) * scale).ceil() + offset * scale)
-                })
-                .unwrap_or(-g.y_offset);
+            let vertical_origin = g.vertical_origin(vertical_face.as_ref(), glyph_size);
             abs_glyphs.push(PositionedGlyph {
                 glyph_id: g.glyph_id,
                 // 直立字形的横向偏移为半个水平 advance，可能紧邻设备像素相位边界。
@@ -1060,7 +1083,9 @@ impl<'a> LayoutContext<'a> {
         // 从文本段的父元素到声明纵中横的元素，每层行内盒都包含这个组合盒。
         let mut owner = *elem_id;
         loop {
-            record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            if self.style(owner).display != Display::Contents {
+                record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            }
             if owner == *root {
                 break;
             }
@@ -1387,7 +1412,7 @@ impl<'a> LayoutContext<'a> {
     /// 竖排放置单条注音轨道（主 `<rt>` 或副 `<rtc>`，自动识别台湾直排注音符号 Bopomofo 专列与四声副列），
     /// 返回 `(轨道盒矩形, 该侧占用的横向厚度)`。
     #[allow(clippy::too_many_arguments)]
-    fn place_vertical_annotation_track(
+    pub(super) fn place_vertical_annotation_track(
         &mut self,
         ann_id: NodeId,
         base_items: &[InlineItem],

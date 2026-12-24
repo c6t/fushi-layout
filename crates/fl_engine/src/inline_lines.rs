@@ -1,25 +1,18 @@
 //! 行内格式化上下文的逐行规划：`::first-line` 首行样式与首字下沉交给行内内容的状态。
 //!
-//! 对齐 Blink LayoutNG 的做法：
-//! - 首行（`InlineNode` 的 first-line items）用首行样式收集、整形并断行，第二行起用普通样式
-//!   从首行断点继续断行（Blink `LineBreaker` 对 `is_first_formatted_line_` 的处理）；
-//! - 每一行按其块方向范围在本 BFC 的排除区（floats.rs 的 `ExclusionSpace`，浮动与首字下沉
-//!   共用）里取布局机会，放好后若行高使重叠范围变化，按新的可用宽度重断这一行；
-//! - 首字下沉（`initial-letter`）的盒在块布局阶段放置并登记排除区，向紧随其后的行内格式化
-//!   上下文交出首行下移量（见 initial_letter.rs）。
-//!
-//! 没有首行样式的段落走 layout.rs / floats.rs 的常规断行。
-use super::floats::LineSlot;
+//! 首行与正文按同一份原文字素和占位符收集，统一送入段落图。出边选择
+//! 对应的样式和断点，浮动与首字下沉的排除区由 floats.rs 逐轮重排。
 use super::{
-    decoration_scope, trim_trailing_spaces, CollapsedMark, ComputedStyle, InlineItem,
-    InlinePayload, LayoutContext, LineInfo, NodeId,
+    decoration_scope, AtomicBox, CollapsedMark, ComputedStyle, InlineItem, InlinePayload,
+    LayoutContext, LineInfo, NodeId, Rect,
 };
 use crate::dom::NodeKind;
 use crate::style::Display;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// 收集完毕、尚未断行的一段行内内容。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Collected {
     pub(super) items: Vec<InlineItem>,
     pub(super) buf: String,
@@ -32,6 +25,8 @@ pub(super) struct Collected {
 #[derive(Clone)]
 pub(super) struct FirstLine {
     pub(super) overlay: BTreeMap<NodeId, ComputedStyle>,
+    /// 字形文本和断点机会可随 text-transform 改变，原文项号保持不变。
+    pub(super) alternate: Option<Rc<Collected>>,
     /// 只有块自身的 `::first-line`（而不是祖先传下来的首行）才绘制首行盒背景。
     pub(super) own_box: bool,
     /// 首行盒样式（`::first-line` 本身），用于背景与装饰线。
@@ -41,8 +36,16 @@ pub(super) struct FirstLine {
 /// 贯穿排版的行级状态。
 #[derive(Default)]
 pub(super) struct LineState {
+    /// 字号改变后由零变为非零的空行内盒，两份收集共用一个原文位置。
+    pub(super) reserved: BTreeSet<NodeId>,
+    /// 空行内盒的 em 边距和字体高度随首行变化，独立于正文的预排结果。
+    pub(super) opening_boxes: BTreeMap<NodeId, (AtomicBox, Rect)>,
+    /// 首行断点出边使用伪元素样式，后续出边恢复正文，不能把首行字号延续到整段。
+    pub(super) continuation: Option<BTreeMap<NodeId, ComputedStyle>>,
     /// 当前生效的样式替换（`LayoutContext::style` 先查这里）。
     pub(super) overlay: BTreeMap<NodeId, ComputedStyle>,
+    /// 字形文本和断点机会可随 text-transform 改变，原文项号保持不变。
+    pub(super) alternate: Option<Rc<Collected>>,
     /// 正在放置首行时的首行盒样式，供装饰线链加入首行盒一层。
     pub(super) paint: Option<(NodeId, ComputedStyle)>,
     /// 首字下沉交给紧随其后的行内格式化上下文的状态：首行下移的量。有值时首字下沉占据了
@@ -51,13 +54,10 @@ pub(super) struct LineState {
     pub(super) initial_letter: Option<f64>,
 }
 
-/// 首行样式的逐行规划结果。
-pub(super) struct Plan {
-    pub(super) collected: Collected,
-    pub(super) lines: Vec<LineInfo>,
-    /// 每行相对内容区行首的可用区间。
-    pub(super) slots: Vec<LineSlot>,
-    pub(super) first_line: FirstLine,
+pub(super) fn has_edges(s: &ComputedStyle) -> bool {
+    [1, 3]
+        .iter()
+        .any(|&side| s.margin[side] != 0. || s.padding[side] != 0. || s.border_width[side] != 0.)
 }
 
 /// 行内项在不同样式收集结果之间的对应键。
@@ -68,12 +68,57 @@ fn item_key(item: &InlineItem) -> (u8, NodeId, usize) {
             cluster_idx,
             ..
         } => (0, *text_node_id, *cluster_idx),
-        InlinePayload::RubyColumn { ruby_elem, .. } => (1, *ruby_elem, 0),
+        InlinePayload::RubyColumn {
+            ruby_elem,
+            base_items,
+            ..
+        } => base_items.first().map_or((1, *ruby_elem, 0), item_key),
         InlinePayload::TextCombine { elem_id, .. } => (2, *elem_id, 0),
         InlinePayload::ForcedBreak { elem_id, .. } => (3, *elem_id, 0),
         InlinePayload::Atomic { elem_id } => (4, *elem_id, 0),
         InlinePayload::ListMarker { .. } => (5, 0, 0),
     }
+}
+
+/// 大小写转换可以让单个原文字素输出多个字符。只有同一来源的项和
+/// 注音轨才能按项号切换，不能把 UTF-8 字节位置当成另一份文字的下标。
+fn same_sources(normal: &[InlineItem], first: &[InlineItem]) -> bool {
+    normal.len() == first.len()
+        && normal
+            .iter()
+            .zip(first)
+            .all(|(a, b)| match (&a.payload, &b.payload) {
+                (
+                    InlinePayload::RubyColumn {
+                        base_items: x,
+                        rt_items: y,
+                        rtc_items: z,
+                        ..
+                    },
+                    InlinePayload::RubyColumn {
+                        base_items: u,
+                        rt_items: v,
+                        rtc_items: w,
+                        ..
+                    },
+                ) => same_sources(x, u) && same_sources(y, v) && same_sources(z, w),
+                (
+                    InlinePayload::TextCombine {
+                        children: a,
+                        root: x,
+                        ..
+                    },
+                    InlinePayload::TextCombine {
+                        children: b,
+                        root: y,
+                        ..
+                    },
+                ) => x == y && same_sources(a, b),
+                (InlinePayload::RubyColumn { .. }, _) | (_, InlinePayload::RubyColumn { .. }) => {
+                    false
+                }
+                _ => item_key(a) == item_key(b),
+            })
 }
 
 fn mark_after(mark: &CollapsedMark) -> Option<usize> {
@@ -92,78 +137,6 @@ fn set_mark_after(mark: &mut CollapsedMark, value: Option<usize>) {
     }
 }
 
-impl Collected {
-    /// 从第 `k` 项起的后缀，缓冲区与折叠标记一并改为相对后缀起点。
-    fn suffix(&self, k: usize) -> Collected {
-        let base = self.items.get(k).map_or(self.buf.len(), |it| it.buf_start);
-        let items = self.items[k..]
-            .iter()
-            .cloned()
-            .map(|mut it| {
-                it.buf_start -= base;
-                it.buf_end -= base;
-                it
-            })
-            .collect();
-        // 落在第 k 项之前的折叠标记（含恰在其前、属于上一行行尾的）留在前缀。
-        let collapsed = self
-            .collapsed
-            .iter()
-            .filter(|m| match mark_after(m) {
-                Some(a) => a >= k,
-                None => k == 0,
-            })
-            .map(|m| {
-                let mut m = *m;
-                let after = mark_after(&m).map(|a| a - k);
-                set_mark_after(&mut m, after);
-                m
-            })
-            .collect();
-        Collected {
-            items,
-            buf: self.buf[base..].to_owned(),
-            collapsed,
-            anchors: Vec::new(),
-        }
-    }
-
-    /// 把 `part` 的前 `end` 项（及属于它们的折叠标记）接到末尾。
-    fn append(&mut self, part: &Collected, end: usize) {
-        let offset = self.items.len();
-        let shift = self.buf.len();
-        let end_byte = part
-            .items
-            .get(end)
-            .map_or(part.buf.len(), |it| it.buf_start);
-        self.buf.push_str(&part.buf[..end_byte]);
-        for it in &part.items[..end] {
-            let mut it = it.clone();
-            it.buf_start += shift;
-            it.buf_end += shift;
-            self.items.push(it);
-        }
-        for mark in &part.collapsed {
-            let after = mark_after(mark);
-            let belongs = match after {
-                None => true,
-                Some(a) => a < end,
-            };
-            if belongs {
-                let mut m = *mark;
-                set_mark_after(
-                    &mut m,
-                    match after {
-                        Some(a) => Some(a + offset),
-                        None => offset.checked_sub(1),
-                    },
-                );
-                self.collapsed.push(m);
-            }
-        }
-    }
-}
-
 impl LayoutContext<'_> {
     /// 收集行内项并折叠块首尾空白：行内格式化上下文的第一步（行内标记、相邻脱流盒与
     /// 段内浮动的锚点一并收集，锚点不越过块尾折叠后的最后一项）。
@@ -173,20 +146,8 @@ impl LayoutContext<'_> {
         children: &[NodeId],
         marker_width: Option<f64>,
     ) -> Collected {
-        let mut items: Vec<InlineItem> = Vec::new();
-        let mut buf = String::new();
-        let mut prev_was_space = true; // CSS Text 3：块首空白折叠。
-        if let Some(width) = marker_width {
-            buf.push('\u{FFFC}');
-            items.push(InlineItem {
-                edges: Vec::new(),
-                owner_elem: container_id,
-                shaped_text: "\u{FFFC}".to_owned(),
-                buf_start: 0,
-                buf_end: buf.len(),
-                payload: InlinePayload::ListMarker { width },
-            });
-        }
+        let (mut items, mut buf) = InlineItem::with_marker(container_id, marker_width);
+        let mut prev_was_space = true;
         let saved_log = self.collapse_log.replace(Vec::new());
         let children_with_oof = self.with_adjacent_oof(children);
         let saved_anchors = self.inline_float_anchors.replace(Vec::new());
@@ -315,6 +276,7 @@ impl LayoutContext<'_> {
         }
         Some(FirstLine {
             overlay,
+            alternate: None,
             own_box,
             pseudo: owner_line.clone(),
         })
@@ -332,6 +294,192 @@ impl LayoutContext<'_> {
         result
     }
 
+    /// 已确定断点后的样式替换。只影响本行度量或绘制，不改变后续断行状态。
+    pub(super) fn with_line_style<R>(
+        &mut self,
+        first: Option<&FirstLine>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match first {
+            Some(line) => self.with_overlay(line.overlay.clone(), f),
+            None => f(self),
+        }
+    }
+
+    /// 首行和正文使用相同的原文项号。不同的字形文本只影响首行出边。
+    /// 断行、浮动重排和回溯共享整段路径，避免第二次断行丢失上行状态。
+    pub(super) fn with_first_line<R>(
+        &mut self,
+        first: Option<&FirstLine>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(first) = first else { return f(self) };
+        let saved = self.lines.continuation.replace(self.lines.overlay.clone());
+        let previous = std::mem::replace(&mut self.lines.alternate, first.alternate.clone());
+        let result = self.with_overlay(first.overlay.clone(), f);
+        self.lines.alternate = previous;
+        self.lines.continuation = saved;
+        result
+    }
+
+    pub(super) fn collect_vertical_items(
+        &mut self,
+        container_id: NodeId,
+        children: &[NodeId],
+    ) -> Collected {
+        let mut items: Vec<InlineItem> = Vec::new();
+        let mut logical_buf = String::new();
+        let mut prev_was_space = true;
+
+        let saved_anchors = self.inline_float_anchors.replace(Vec::new());
+        self.collect_inline_children(
+            container_id,
+            children,
+            true,
+            &mut items,
+            &mut logical_buf,
+            &mut prev_was_space,
+        );
+        let mut float_anchors =
+            std::mem::replace(&mut self.inline_float_anchors, saved_anchors).unwrap_or_default();
+
+        while items.last().is_some_and(InlineItem::is_space) {
+            if let Some(popped) = items.pop() {
+                logical_buf.truncate(popped.buf_start);
+            }
+        }
+        for anchor in &mut float_anchors {
+            anchor.1 = anchor.1.min(items.len());
+        }
+        Collected {
+            items,
+            buf: logical_buf,
+            collapsed: Vec::new(),
+            anchors: float_anchors,
+        }
+    }
+
+    /// 两份文字共享 DOM 拓扑。CSS Pseudo §2.1.3 允许后代从首行继承字号，
+    /// 因而 calc(1em - 16px) 等边距可能只在其中一份产生实体边缘。
+    pub(super) fn collect_paragraph(
+        &mut self,
+        container: NodeId,
+        children: &[NodeId],
+        marker: Option<f64>,
+        vertical: bool,
+        first: Option<&mut FirstLine>,
+    ) -> Collected {
+        let collect = |ctx: &mut Self| {
+            if vertical {
+                ctx.collect_vertical_items(container, children)
+            } else {
+                ctx.collect_line_items(container, children, marker)
+            }
+        };
+        let Some(first) = first else {
+            return collect(self);
+        };
+        let saved = std::mem::take(&mut self.lines.reserved);
+        if !vertical {
+            for (&id, style) in &first.overlay {
+                if style.display == Display::Inline && has_edges(style) != has_edges(self.style(id))
+                {
+                    self.lines.reserved.insert(id);
+                }
+            }
+        }
+        let normal = collect(self);
+        let opening = self.with_overlay(first.overlay.clone(), collect);
+        self.lines.reserved = saved;
+        debug_assert_eq!(normal.anchors, opening.anchors);
+        debug_assert!(same_sources(&normal.items, &opening.items));
+        if normal.items != opening.items {
+            first.alternate = Some(Rc::new(opening));
+        }
+        normal
+    }
+
+    /// 作者选择 stable、禁止折行或使用旧度量后端时，仍须在实际首行
+    /// 结束处切回正文字形、字号和缩进。区间从下一行继续，原文字节位置不重置。
+    pub(super) fn wrap_unscored_first(
+        &mut self,
+        container: NodeId,
+        items: &mut Vec<InlineItem>,
+        text: &str,
+        width: f64,
+        vertical: bool,
+        collapsed: &mut [CollapsedMark],
+    ) -> Vec<LineInfo> {
+        let normal = self.lines.continuation.take().expect("首行保存了正文样式");
+        let source = self.lines.alternate.take();
+        let (mut head, buf) = source.as_ref().map_or_else(
+            || (items.clone(), text),
+            |s| (s.items.clone(), s.buf.as_str()),
+        );
+        let first = self
+            .break_ruby_lines(container, &mut head, buf, width, width, vertical, &mut [])
+            .into_iter()
+            .next();
+        let Some(line) = first else {
+            return Vec::new();
+        };
+        let end = line.range.end;
+        if let Some(offsets) = super::page_reflow::line_start_offset(&head, end).ruby {
+            if let Some((left, right)) = super::optimal::resume_ruby(&items[end - 1], offsets) {
+                items.splice(end - 1..end, [left, right]);
+                for mark in collapsed.iter_mut() {
+                    if let Some(i) = mark_after(mark).filter(|&i| i + 1 >= end) {
+                        set_mark_after(mark, Some(i + 1));
+                    }
+                }
+            }
+        }
+        let mut tail = items.split_off(end);
+        for (slot, mut styled) in items.iter_mut().zip(head) {
+            styled.buf_start = slot.buf_start;
+            styled.buf_end = slot.buf_end;
+            *slot = styled;
+        }
+        let mut out = vec![line];
+        if tail.is_empty() {
+            return out;
+        }
+        let mut tail_marks = Vec::new();
+        let mut indices = Vec::new();
+        for (idx, &mark) in collapsed.iter().enumerate() {
+            if let Some(at) = mark_after(&mark).and_then(|v| v.checked_sub(end)) {
+                let mut relative = mark;
+                set_mark_after(&mut relative, Some(at));
+                tail_marks.push(relative);
+                indices.push(idx);
+            }
+        }
+        self.lines.overlay = normal;
+        let slots = self.line_slots.take();
+        self.line_slots = slots.as_ref().map(|v| v.iter().skip(1).copied().collect());
+        let rest = self.with_overlay(self.without_indent(container), |ctx| {
+            ctx.wrap_inline_lines(
+                container,
+                &mut tail,
+                text,
+                width,
+                vertical,
+                &mut tail_marks,
+                slots.as_ref().map(|_| width),
+            )
+        });
+        self.line_slots = slots;
+        for (index, mark) in indices.into_iter().zip(tail_marks) {
+            set_mark_after(&mut collapsed[index], mark_after(&mark).map(|v| v + end));
+        }
+        out.extend(rest.into_iter().map(|line| LineInfo {
+            range: line.range.start + end..line.range.end + end,
+            ..line
+        }));
+        items.extend(tail);
+        out
+    }
+
     /// 非首行断行：容器的 text-indent 不适用。
     fn without_indent(&self, container_id: NodeId) -> BTreeMap<NodeId, ComputedStyle> {
         let mut style = self.style(container_id).clone();
@@ -339,191 +487,6 @@ impl LayoutContext<'_> {
         let mut overlay = self.lines.overlay.clone();
         overlay.insert(container_id, style);
         overlay
-    }
-
-    /// 只贪心断出一行（首行按 `overlay` 的样式替换，否则不计 text-indent）。
-    fn break_one(
-        &mut self,
-        container_id: NodeId,
-        part: &mut Collected,
-        width: f64,
-        overlay: Option<BTreeMap<NodeId, ComputedStyle>>,
-    ) -> Option<LineInfo> {
-        let overlay = overlay.unwrap_or_else(|| self.without_indent(container_id));
-        let lines = self.with_overlay(overlay, |ctx| {
-            ctx.break_ruby_lines(
-                container_id,
-                &mut part.items,
-                &part.buf,
-                width,
-                width,
-                false,
-                &mut part.collapsed,
-            )
-        });
-        lines.into_iter().next()
-    }
-
-    /// 一行的块方向高度（与正式放置时的行高求法相同，不含 ruby 注解空白）。
-    fn planned_height(&self, container_id: NodeId, part: &Collected, line: &LineInfo) -> f64 {
-        let trim_end = trim_trailing_spaces(&part.items, line.range.start, line.range.end);
-        let merged = super::rejoin_cluster_fragments(&part.items[line.range.start..trim_end]);
-        let style = self.style(container_id).clone();
-        let ext = self.line_extent(merged.as_ref(), container_id, &style, line.hyphen_owner);
-        ext.ascent + ext.descent
-    }
-
-    /// 行 `[top, top + height)` 在本 BFC 排除区里的可用区间（Blink `LineLayoutOpportunity`），
-    /// 偏移相对内容区行首。与浮动、首字下沉重叠时让开。
-    fn plan_slot(&self, (left, top, width): (f64, f64, f64), height: f64) -> LineSlot {
-        let (l, r) = self
-            .exclusions
-            .line_band(top, top + height.max(0.), left, left + width);
-        LineSlot {
-            offset: l - left,
-            width: (r - l).max(0.),
-            skip: 0.,
-        }
-    }
-
-    /// `::first-line` 的逐行规划：首行用首行样式重新收集、整形并断行，第二行起用普通样式
-    /// 从首行断点继续断行（Blink `LineBreaker` 对 `is_first_formatted_line_` 的处理）。
-    /// 每一行按其块方向范围在本 BFC 的排除区里取可用区间（与浮动、首字下沉共用，floats.rs）；
-    /// 放好后若行高使重叠范围变化，按新的可用宽度重断这一行。`normal` 为普通样式收集的
-    /// 行内项（已量好原子行内盒），`area` 为 `(行首, 首行顶边, 内容区宽度)`。
-    /// 首行样式改变了无法对应的结构时返回 `None`，由调用方按普通样式排版全部行。
-    pub(super) fn plan_first_line(
-        &mut self,
-        container_id: NodeId,
-        children: &[NodeId],
-        marker_width: Option<f64>,
-        normal: (&[InlineItem], &str, &[CollapsedMark]),
-        area: (f64, f64, f64),
-        line_style: FirstLine,
-    ) -> Option<Plan> {
-        let (_, top, max_width) = area;
-        let below_exclusions = |ctx: &Self, y: f64| {
-            ctx.exclusions
-                .max_bottom()
-                .is_none_or(|bottom| top + y >= bottom)
-        };
-        let at = |y: f64| (area.0, top + y, max_width);
-        let strut = {
-            let style = self.style(container_id).clone();
-            self.resolve_line_height(&style)
-        };
-        let overlay = line_style.overlay.clone();
-        let collect = |ctx: &mut Self| {
-            ctx.with_overlay(overlay.clone(), |ctx| {
-                let collected = ctx.collect_line_items(container_id, children, marker_width);
-                ctx.measure_atomics(&collected.items, max_width);
-                collected
-            })
-        };
-
-        // 首行。
-        let mut first = collect(self);
-        let width = self.plan_slot(at(0.), strut).width;
-        let mut line0 = self.break_one(container_id, &mut first, width, Some(overlay.clone()))?;
-        let height = self.with_overlay(overlay.clone(), |ctx| {
-            ctx.planned_height(container_id, &first, &line0)
-        });
-        let width2 = self.plan_slot(at(0.), height).width;
-        if (width2 - width).abs() > 1e-9 {
-            first = collect(self);
-            line0 = self.break_one(container_id, &mut first, width2, Some(overlay.clone()))?;
-        }
-        if first.items.is_empty() {
-            return None;
-        }
-        let height = self.with_overlay(overlay.clone(), |ctx| {
-            ctx.planned_height(container_id, &first, &line0)
-        });
-        let mut out = Collected::default();
-        let end = line0.range.end.max(1).min(first.items.len());
-        out.append(&first, end);
-        let mut lines = vec![LineInfo {
-            range: 0..end,
-            ..line0
-        }];
-        let mut slots = vec![self.plan_slot(at(0.), height)];
-        let mut y = height;
-        let mut rest = Collected {
-            items: normal.0.to_vec(),
-            buf: normal.1.to_owned(),
-            collapsed: normal.2.to_vec(),
-            anchors: Vec::new(),
-        };
-        if end >= first.items.len() {
-            rest = Collected::default();
-        } else {
-            let key = item_key(&first.items[end]);
-            let k = rest.items.iter().position(|it| item_key(it) == key)?;
-            rest = rest.suffix(k);
-        }
-
-        // 其余各行：与排除区重叠时逐行断，越过全部排除区后按普通样式一次断完
-        // （`text-wrap-style` 的重排同样适用）。
-        while !rest.items.is_empty() {
-            if below_exclusions(self, y) {
-                let mut tail = rest;
-                let overlay = self.without_indent(container_id);
-                let all = self.with_overlay(overlay, |ctx| {
-                    ctx.wrap_inline_lines(
-                        container_id,
-                        &mut tail.items,
-                        &tail.buf,
-                        max_width,
-                        false,
-                        &mut tail.collapsed,
-                        None,
-                    )
-                });
-                let base = out.items.len();
-                out.append(&tail, tail.items.len());
-                for line in all {
-                    slots.push(LineSlot {
-                        offset: 0.,
-                        width: max_width,
-                        skip: 0.,
-                    });
-                    lines.push(LineInfo {
-                        range: line.range.start + base..line.range.end + base,
-                        ..line
-                    });
-                }
-                break;
-            }
-            let width = self.plan_slot(at(y), strut).width;
-            let mut part = rest;
-            let Some(mut line) = self.break_one(container_id, &mut part, width, None) else {
-                break;
-            };
-            let height = self.planned_height(container_id, &part, &line);
-            let width2 = self.plan_slot(at(y), height).width;
-            if (width2 - width).abs() > 1e-9 {
-                if let Some(again) = self.break_one(container_id, &mut part, width2, None) {
-                    line = again;
-                }
-            }
-            let height = self.planned_height(container_id, &part, &line);
-            let end = line.range.end.max(1).min(part.items.len());
-            let base = out.items.len();
-            out.append(&part, end);
-            lines.push(LineInfo {
-                range: base..base + end,
-                ..line
-            });
-            slots.push(self.plan_slot(at(y), height));
-            y += height;
-            rest = part.suffix(end);
-        }
-        Some(Plan {
-            collected: out,
-            lines,
-            slots,
-            first_line: line_style,
-        })
     }
 
     /// 首行盒背景（Blink `LineBoxFragmentPainter::PaintBackgroundBorderShadow`）：横向取行盒，

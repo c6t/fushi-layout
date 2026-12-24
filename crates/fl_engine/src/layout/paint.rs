@@ -1002,7 +1002,7 @@ impl<'a> LayoutContext<'a> {
         } else if !self.vector_images.contains_key(&id) && !self.skips_contents(id) {
             // 内联 SVG 的图形由同一张图片绘制，不能重复作为 HTML 盒绘制。
             // 块级后代背景与浮动已在上面的阶段绘制，这里只剩前景。
-            for &child in children {
+            for &child in self.box_children(id) {
                 self.paint_node(
                     child,
                     canvas,
@@ -1057,19 +1057,27 @@ impl<'a> LayoutContext<'a> {
         scale: BoxScale,
         scene: &mut Scene,
     ) -> bool {
+        let Some(command) = self.clip_command(id, style, scale) else {
+            return false;
+        };
+        scene.commands.push(command);
+        true
+    }
+
+    /// 绘制、命中和高亮使用同一条裁剪轮廓，路径的局部原点和镜像只计算一次。
+    pub(super) fn clip_command(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        scale: BoxScale,
+    ) -> Option<Command> {
         use crate::{frame::PathVerb, style::clip_path::Resolved};
-        let Some(&rect) = self
+        let &rect = self
             .paint_boxes
             .get(&id)
-            .or_else(|| self.box_rects.get(&id))
-        else {
-            return false;
-        };
+            .or_else(|| self.box_rects.get(&id))?;
         let [sx, sy] = scale.factors();
-        let Some(shape) = style.resolved_clip_path(rect.width / sx.abs(), rect.height / sy.abs())
-        else {
-            return false;
-        };
+        let shape = style.resolved_clip_path(rect.width / sx.abs(), rect.height / sy.abs())?;
         // 比例为负时，局部原点落在映射后矩形的另一端。
         let ox = if sx < 0. { rect.x + rect.width } else { rect.x };
         let oy = if sy < 0. {
@@ -1094,7 +1102,7 @@ impl<'a> LayoutContext<'a> {
                     corners.swap(0, 3);
                     corners.swap(1, 2);
                 }
-                scene.commands.push(Command::Push {
+                Some(Command::Push {
                     opacity: 1.,
                     clip: Some(Clip {
                         rect: Rect {
@@ -1108,7 +1116,7 @@ impl<'a> LayoutContext<'a> {
                     }),
                     fold: false,
                     transformed: false,
-                });
+                })
             }
             Resolved::Path { rule, verbs } => {
                 let path = verbs
@@ -1127,14 +1135,13 @@ impl<'a> LayoutContext<'a> {
                         PathVerb::Close => PathVerb::Close,
                     })
                     .collect();
-                scene.commands.push(Command::PushPath {
+                Some(Command::PushPath {
                     fill_rule: rule,
                     path,
                     antialias: true,
-                });
+                })
             }
         }
-        true
     }
 
     /// 水平平移可见子树（跳过 `display: none` 节点），用于竖排右对齐与水平外边距折叠对齐。

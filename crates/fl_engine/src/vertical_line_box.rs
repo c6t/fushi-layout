@@ -256,6 +256,9 @@ impl LayoutContext<'_> {
         let mut used: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for it in items {
             match &it.payload {
+                InlinePayload::ListMarker { .. } => {
+                    ext.unite(self.vertical_marker_extent(container_id, baseline));
+                }
                 InlinePayload::Text { is_space, .. } => {
                     if *is_space || it.shaped_text.is_empty() {
                         continue;
@@ -266,7 +269,7 @@ impl LayoutContext<'_> {
                         if boxes.insert(cur) {
                             ext.unite(self.vertical_box_height(self.style(cur), baseline));
                         }
-                        match self.dom.node(cur).parent {
+                        match self.box_parent(cur) {
                             Some(p) => cur = p,
                             None => break,
                         }

@@ -16,6 +16,44 @@ void main() {
   final exe = Platform.environment['FL_TEST_EXE'] ??
       '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}';
   final out = Platform.environment['FL_READER_CASES'];
+
+  test('连续流和分页保留跨节点音节的两端', () async {
+    final fonts =
+        Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts';
+    final session = FlSession(
+        await PreviewTransport.start(executable: exe, resourceRoot: fonts));
+    addTearDown(session.close);
+    const html =
+        '<!doctype html><html data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-devanagari);margin:0}p{margin:0;line-height:2}</style><p>क्<span>ष</span></p>';
+    const start = (path: '1/0', nodeIndex: 0, offset: 0);
+    const end = (path: '1/0/0', nodeIndex: 0, offset: 1);
+    for (final mode in ['horizontal-tb', 'vertical-rl']) {
+      final view =
+          FlSettings(size: const ui.Size(240, 150), fontSize: 32, mode: mode);
+      final raster =
+          await session.loadChapter(html, view, chapter: 'test', units: 2);
+      addTearDown(raster.image.dispose);
+      final point = (await session.chapterPoints(raster.version, [0])).single;
+      final page = await session.pageAt(raster.version, 0);
+      addTearDown(page.image.dispose);
+      for (final f in [0.25, 0.75]) {
+        ui.Offset probe(ui.Rect r) => mode == 'horizontal-tb'
+            ? ui.Offset(r.left + r.width * f, r.center.dy)
+            : ui.Offset(r.center.dx, r.top + r.height * f);
+        final mark = await session.hit(raster.version, probe(point.rect));
+        final hit = await session.pickPage(page, probe(page.first!.rect));
+        final edge = f < 0.5 ? start : end;
+        expect(
+            (mark.position, mark.clusterEnd, mark.caret), (start, end, edge));
+        expect(mark.offset, edge.offset);
+        expect((hit.position, hit.clusterEnd, hit.caret), (start, end, edge));
+        expect(mark.anchor?.unit, 0);
+        expect(hit.anchor?.unit, 0);
+        expect(hit.selection?.text, 'क्ष');
+      }
+    }
+  });
+
   test('原生分页逐页查验正文首尾，翻回和改变视图后仍找回原锚', () async {
     final manifest = readMap('$out/manifest.json');
     final batch = manifest['run'] as String;

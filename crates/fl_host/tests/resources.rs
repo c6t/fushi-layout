@@ -20,6 +20,9 @@ impl ResourceProvider for Book {
     }
 }
 
+#[path = "resources/css_images.rs"]
+mod css_images;
+
 const HTML: &str = r#"<!doctype html><link rel="stylesheet" href="css/book.css">
 <body>ABC<img srcset="art/red%20box.svg?v 1x, unused.svg 2x">
 <iframe src="sub/doc.html" width="90" height="60"></iframe>"#;

@@ -301,6 +301,42 @@ final class FlSession {
         }
       });
 
+  /// 查最近的编辑边界。点击链接和表单仍须使用精确命中，行外文字不能触发动作。
+  Future<FlDomPosition?> caretAt(FlVersion version, ui.Offset point) =>
+      _caret(version, point, null);
+
+  /// 坐标相对于指定页的左上角，查找始终限定在该页。
+  Future<FlDomPosition?> pageCaret(FlNativePage page, ui.Offset point) {
+    if (page._owner != _owner) throw StateError('分页不属于当前会话');
+    return _caret(page.version, point, page.index);
+  }
+
+  Future<FlDomPosition?> _caret(
+          FlVersion version, ui.Offset point, int? page) =>
+      _serial(() async {
+        if (!point.isFinite) throw ArgumentError('光标坐标不是有限数');
+        final data = await _send({
+          'op': 'caret',
+          'version': _version(version),
+          if (page != null) 'page': page,
+          'x': point.dx,
+          'y': point.dy
+        });
+        if (_readVersion(data) != version || data['page'] != page)
+          throw StateError('光标回复与视图不符');
+        if (!data.containsKey('caret')) throw const FormatException('缺少光标');
+        return switch (data['caret']) {
+          null => null,
+          {'path': String path, 'node_index': int node, 'offset': int offset}
+              when node >= 0 &&
+                  node <= 0xffffffff &&
+                  offset >= 0 &&
+                  offset <= 0xffffffff =>
+            (path: path, nodeIndex: node, offset: offset),
+          _ => throw const FormatException('光标端点无效'),
+        };
+      });
+
   /// 单击返回光标、学习单位和句子。链接与图片地址仅作数据。
   Future<FlPagePick> pickPage(FlNativePage page, ui.Offset point) {
     if (!(ui.Offset.zero & page.size).contains(point))
@@ -852,14 +888,18 @@ final class FlSession {
         final Map<String, dynamic> data =
             await _send({...request, 'version': _version(version)});
         if (_readVersion(data) != version) throw StateError('已过期的宿主回复');
+        final (pos, caret, end) = _hitBounds(data, continuous: true);
         return FlMark(
             FlOverlay.fromCommands(version, data['overlay'] as List<dynamic>),
             data['matches'] as int,
-            data['caret']?['offset'] as int?,
+            caret?.offset,
             data['field'] as String?,
             data['anchor'] == null
                 ? null
-                : FlChapterAnchor.fromJson(data['anchor']));
+                : FlChapterAnchor.fromJson(data['anchor']),
+            pos,
+            caret,
+            end);
       });
 
   Future<FlMark> hit(FlVersion v, ui.Offset point) =>
@@ -890,16 +930,69 @@ final class FlSession {
 typedef FlPageLocation = ({int page, ui.Offset point});
 typedef FlDomPosition = ({String path, int nodeIndex, int offset});
 
+// 同时校验两种阅读方式。旧协议的连续流只给出 caret，分页只允许同节点。
+(FlDomPosition?, FlDomPosition?, FlDomPosition?) _hitBounds(
+    Map<String, dynamic> data,
+    {bool continuous = false}) {
+  const error = FormatException('命中字素端点无效');
+  FlDomPosition? dom(dynamic p) {
+    if (p == null) return null;
+    if (p
+        case {'path': String path, 'node_index': int node, 'offset': int offset}
+        when node >= 0 &&
+            node <= 0xffffffff &&
+            offset >= 0 &&
+            offset <= 0xffffffff) {
+      return (path: path, nodeIndex: node, offset: offset);
+    }
+    throw error;
+  }
+
+  bool same(FlDomPosition a, FlDomPosition b) =>
+      a.path == b.path && a.nodeIndex == b.nodeIndex;
+
+  final pos = dom(data['position']), caret = dom(data['caret']);
+  if (!data.containsKey('cluster_end')) {
+    if (continuous && !data.containsKey('position')) return (null, caret, null);
+    if ((pos == null) != (caret == null) ||
+        (pos != null && (!same(pos, caret!) || caret.offset < pos.offset))) {
+      throw error;
+    }
+    return (pos, caret, null);
+  }
+  final end = dom(data['cluster_end']);
+  if (pos == null ||
+      end == null ||
+      end.offset == 0 ||
+      (same(pos, end) && end.offset <= pos.offset) ||
+      (caret != pos && caret != end)) {
+    throw error;
+  }
+  return (pos, caret, end);
+}
+
 typedef FlPageSelection = FlTextSelection;
 
 /// 范围按本次排版的 UTF-16 正文或注音偏移计数，可能因不可选内容而分段。
 final class FlTextSelection {
   const FlTextSelection._(
-      this.text, this.ruby, this.backward, this.ranges, this.rects);
+      this.text, this.ruby, this.backward, this.ranges, this.rects, this._path);
   final String text;
   final bool ruby, backward;
   final List<({int start, int end})> ranges;
   final List<ui.Rect> rects;
+  final ui.Path? _path;
+
+  /// rects 只适合定位，实际着色需要使用经过变换和祖先裁剪的路径。
+  ui.Path get path {
+    if (_path != null) return ui.Path.from(_path);
+    final p = ui.Path();
+    for (final rect in rects) {
+      p.addRect(rect);
+    }
+    return p;
+  }
+
   static FlTextSelection _read(Object? value, ui.Size size) {
     const error = FormatException('选区回复无效');
     if (value
@@ -943,8 +1036,17 @@ final class FlTextSelection {
           throw error;
         }
       }
+      ui.Path? path;
+      if (value.containsKey('overlay')) {
+        final overlay = value['overlay'];
+        if (overlay is! List) throw error;
+        path = ui.Path.combine(
+            ui.PathOperation.intersect,
+            FlOverlay.selectionPath(overlay),
+            ui.Path()..addRect(ui.Offset.zero & size));
+      }
       return FlTextSelection._(text, ruby, backward, List.unmodifiable(ranges),
-          List.unmodifiable(rects));
+          List.unmodifiable(rects), path);
     }
     throw error;
   }
@@ -962,6 +1064,7 @@ final class FlPagePick {
       this.image,
       this.position,
       this.caret,
+      this.clusterEnd,
       this.anchor,
       this.selection);
   final Object _owner;
@@ -972,7 +1075,9 @@ final class FlPagePick {
   final FlPageLocation origin;
   final FlPageLocation? focus;
   final String? path, href, image;
-  final FlDomPosition? position, caret;
+
+  /// 跨文本节点的正字法音节可在另一个节点结束。旧宿主没有 clusterEnd。
+  final FlDomPosition? position, caret, clusterEnd;
   final FlChapterAnchor? anchor;
   final FlPageSelection? selection;
 
@@ -984,23 +1089,7 @@ final class FlPagePick {
       String chapter,
       int units) {
     const error = FormatException('分页命中回复无效');
-    FlDomPosition? dom(dynamic p) {
-      if (p == null) return null;
-      if (p
-          case {
-            'path': String path,
-            'node_index': int node,
-            'offset': int offset
-          } when node >= 0 && offset >= 0) {
-        return (path: path, nodeIndex: node, offset: offset);
-      }
-      throw error;
-    }
-
-    final pos = dom(data['position']), caret = dom(data['caret']);
-    if ((pos == null) != (caret == null) ||
-        pos?.path != caret?.path ||
-        pos?.nodeIndex != caret?.nodeIndex) throw error;
+    final (pos, caret, end) = _hitBounds(data);
     final anchor = data['anchor'] == null
         ? null
         : FlChapterAnchor.fromJson(data['anchor']);
@@ -1028,6 +1117,7 @@ final class FlPagePick {
         data['image'] as String?,
         pos,
         caret,
+        end,
         anchor,
         selection);
   }
@@ -1327,7 +1417,10 @@ final class FlChapterPoint {
 
 class FlMark {
   const FlMark(this.overlay, this.matches, this.offset,
-      [this.field, this.anchor]);
+      [this.field, this.anchor, this.position, this.caret, this.clusterEnd]);
+
+  /// offset 沿用 caret 所在节点的 UTF-16 坐标。跨节点时须同时保留节点标识。
+  final FlDomPosition? position, caret, clusterEnd;
   final FlChapterAnchor? anchor;
   final String? field;
   final FlOverlay overlay;
@@ -1362,9 +1455,10 @@ class FlSettings {
       this.pointers = const [],
       this.defaultLang,
       this.kihonHanmen = false,
-      this.hangingPunctuation = false,
+      bool? hangingPunctuation,
       this.harmonizeFonts = false,
-      this.punctuationStyle});
+      this.punctuationStyle})
+      : _hangingPunctuation = hangingPunctuation;
   final List<FlPointer> pointers;
   final ui.Size size;
   final double dpr, fontSize;
@@ -1377,7 +1471,11 @@ class FlSettings {
   final bool kihonHanmen;
 
   /// 是否启用段落首尾句读悬挂（`hanging-punctuation: first allow-end`）。
-  final bool hangingPunctuation;
+  /// null 跟随正文语种，false 显式关闭，true 显式开启。
+  bool? get hangingPunctuation => _hangingPunctuation;
+
+  // 缺省跟随正文语种，显式 false 通过协议关闭。
+  final bool? _hangingPunctuation;
 
   /// 是否启用跨字体视觉字号协调（`-fl-font-harmonize: auto`）。
   final bool harmonizeFonts;
@@ -1397,7 +1495,7 @@ class FlSettings {
     List<FlPointer>? pointers,
     Object? defaultLang = _unset,
     bool? kihonHanmen,
-    bool? hangingPunctuation,
+    Object? hangingPunctuation = _unset,
     bool? harmonizeFonts,
     Object? punctuationStyle = _unset,
   }) =>
@@ -1412,7 +1510,9 @@ class FlSettings {
             ? this.defaultLang
             : defaultLang as String?,
         kihonHanmen: kihonHanmen ?? this.kihonHanmen,
-        hangingPunctuation: hangingPunctuation ?? this.hangingPunctuation,
+        hangingPunctuation: identical(hangingPunctuation, _unset)
+            ? _hangingPunctuation
+            : hangingPunctuation as bool?,
         harmonizeFonts: harmonizeFonts ?? this.harmonizeFonts,
         punctuationStyle: identical(punctuationStyle, _unset)
             ? this.punctuationStyle
@@ -1441,7 +1541,7 @@ class FlSettings {
           _pointersEqual(pointers, other.pointers) &&
           defaultLang == other.defaultLang &&
           kihonHanmen == other.kihonHanmen &&
-          hangingPunctuation == other.hangingPunctuation &&
+          _hangingPunctuation == other._hangingPunctuation &&
           harmonizeFonts == other.harmonizeFonts &&
           punctuationStyle == other.punctuationStyle;
 
@@ -1455,7 +1555,7 @@ class FlSettings {
         Object.hashAll(pointers),
         defaultLang,
         kihonHanmen,
-        hangingPunctuation,
+        _hangingPunctuation,
         harmonizeFonts,
         punctuationStyle,
       );
@@ -1470,7 +1570,8 @@ class FlSettings {
         if (pointers.isNotEmpty) 'pointers': [for (final p in pointers) p.wire],
         if (defaultLang != null) 'default_lang': defaultLang,
         if (kihonHanmen) 'kihon_hanmen': true,
-        if (hangingPunctuation) 'hanging_punctuation': true,
+        if (_hangingPunctuation != null)
+          'hanging_punctuation': _hangingPunctuation,
         if (harmonizeFonts) 'harmonize_fonts': true,
         if (punctuationStyle != null) 'punctuation_style': punctuationStyle,
       };

@@ -141,10 +141,14 @@ impl<'a> LayoutContext<'a> {
     ) -> f64 {
         let mut shift = 0.;
         while owner != container {
-            let Some(parent) = self.dom.node(owner).parent else {
+            let Some(parent) = self.box_parent(owner) else {
                 break;
             };
             let style = self.style(owner);
+            if style.display == Display::Contents {
+                owner = parent;
+                continue;
+            }
             // bottom 对齐的是行框底部，不是父字体的墨迹底部。先合并普通基线，
             // 完成行高计算后再用该行的实际 descent 定位字形与祖先片段。
             if style.align_bottom {
@@ -243,7 +247,7 @@ impl<'a> LayoutContext<'a> {
                 metrics.descent -= shift;
                 ext.unite(metrics);
             }
-            cur = self.dom.node(e).parent;
+            cur = self.box_parent(e);
         }
     }
 
@@ -285,7 +289,7 @@ impl<'a> LayoutContext<'a> {
                         }
                         // 原子盒随所在行内盒的基线偏移（Blink 在父盒 `ApplyBaselineShift` 时
                         // 把子片段一并移动），按偏移后的位置计入行盒。
-                        let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                        let owner = self.box_parent(*elem_id).unwrap_or(container_id);
                         let shift = self.inline_shift(owner, container_id, None);
                         ext.unite(VExtent {
                             ascent: a.baseline + shift,
@@ -495,6 +499,75 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    fn empty_inline_box(&self, style: &ComputedStyle) -> (AtomicBox, Rect) {
+        let metrics = self.resolve_font_metrics(style);
+        let ext = self.box_extent(style);
+        let [_, mr, _, ml] = style.margin;
+        let [pt, pr, pb, pl] = style.padding;
+        let [bt, br, bb, bl] = style.border_width;
+        let width = pr + pl + br + bl;
+        (
+            AtomicBox {
+                margin_width: ml + width + mr,
+                margin_height: ext.ascent + ext.descent,
+                baseline: ext.ascent,
+            },
+            Rect {
+                x: ml,
+                y: ext.ascent - metrics.ascent - pt - bt,
+                width,
+                height: metrics.ascent + metrics.descent + pt + pb + bt + bb,
+            },
+        )
+    }
+
+    /// 只有当空行内盒实际进入首行时才使用该行的边缘与字体。不能在
+    /// 试排阶段覆盖正文盒，断点和浮动都可能令它最终落到下一行。
+    pub(super) fn measure_opening_boxes(
+        &mut self,
+        items: &[InlineItem],
+        first: &inline_lines::FirstLine,
+        width: f64,
+    ) {
+        for item in items {
+            match &item.payload {
+                InlinePayload::RubyColumn { base_items, .. } => {
+                    self.measure_opening_boxes(base_items, first, width)
+                }
+                InlinePayload::Atomic { elem_id } if item.shaped_text == "\u{2060}" => {
+                    if let Some(mut style) = first.overlay.get(elem_id).cloned() {
+                        style.resolve_box_percentages(width);
+                        self.lines
+                            .opening_boxes
+                            .insert(*elem_id, self.empty_inline_box(&style));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn opening_box(&self, id: &NodeId) -> Option<&(AtomicBox, Rect)> {
+        if !self.lines.overlay.contains_key(id) {
+            return None;
+        }
+        self.lines.opening_boxes.get(id)
+    }
+
+    pub(super) fn line_atomic(&self, id: &NodeId) -> Option<&AtomicBox> {
+        self.opening_box(id)
+            .map(|v| &v.0)
+            .or_else(|| self.atomic_boxes.get(id))
+    }
+
+    pub(super) fn placing_atomic(&mut self, id: &NodeId) -> Option<AtomicBox> {
+        if let Some(&(atom, rect)) = self.opening_box(id) {
+            self.box_rects.insert(*id, rect);
+            return Some(atom);
+        }
+        self.atomic_boxes.get(id).copied()
+    }
+
     /// 先把行内的 `inline-block` 原子盒在原点排版一遍，得到外边距盒尺寸与基线。
     pub(super) fn measure_atomics(&mut self, items: &[InlineItem], avail_width: f64) {
         // 原子行内盒内部是独立格式化上下文，不得改写外层行盒待借用的注解空白。
@@ -532,27 +605,9 @@ impl<'a> LayoutContext<'a> {
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         if style.display == Display::Inline && !crate::images::is_replaced(self.dom.tag_name(elem))
         {
-            let metrics = self.resolve_font_metrics(&style);
-            let ext = self.box_extent(&style);
-            let [pt, _, pb, _] = style.padding;
-            let [bt, _, bb, _] = style.border_width;
-            self.box_rects.insert(
-                elem,
-                Rect {
-                    x: ml,
-                    y: ext.ascent - metrics.ascent - pt - bt,
-                    width: hp,
-                    height: metrics.ascent + metrics.descent + pt + pb + bt + bb,
-                },
-            );
-            self.atomic_boxes.insert(
-                elem,
-                AtomicBox {
-                    margin_width: ml + hp + mr,
-                    margin_height: ext.ascent + ext.descent,
-                    baseline: ext.ascent,
-                },
-            );
+            let (atom, rect) = self.empty_inline_box(&style);
+            self.box_rects.insert(elem, rect);
+            self.atomic_boxes.insert(elem, atom);
             return;
         }
         // 替换元素直接按包含块布局。预先覆盖宽度会重复计算约束，并破坏双 auto 的固有比例。
@@ -877,21 +932,8 @@ impl<'a> LayoutContext<'a> {
         marker_width: Option<f64>,
     ) -> (f64, f64) {
         let container_style = self.style(container_id).clone();
-        let mut items: Vec<InlineItem> = Vec::new();
-        let mut buf = String::new();
+        let (mut items, mut buf) = InlineItem::with_marker(container_id, marker_width);
         let mut prev_ws = true;
-        if let Some(mw) = marker_width {
-            let buf_start = buf.len();
-            buf.push('\u{FFFC}');
-            items.push(InlineItem {
-                edges: Vec::new(),
-                owner_elem: container_id,
-                shaped_text: "\u{FFFC}".to_owned(),
-                buf_start,
-                buf_end: buf.len(),
-                payload: InlinePayload::ListMarker { width: mw },
-            });
-        }
         self.collect_inline_children(
             container_id,
             children,

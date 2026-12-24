@@ -1,7 +1,7 @@
 //! CSS Ruby 探出与相邻文本的配合，遵循 JLREQ §3.3.7 与 CSS Ruby 1：
 //! - `ruby-overhang: none`：完全禁止向相邻文本探出；
 //! - `ruby-overhang: spaces`：只探入相邻的空格分隔符与可挤压的中日韩标点；
-//! - `ruby-overhang: auto`：按 `ruby-align` 与精确注音半字宽求探出上限，允许向假名、空格及可挤压约物探出，
+//! - `ruby-overhang: auto`：按 `ruby-align` 与精确注音半字宽求探出上限，允许向假名及可挤压约物探出，
 //!   **严格禁止探入相邻汉字（`cl-19`）**，且相邻文本字号更大或带着重号与注音同侧时不探出。
 //!
 //! Blink 的相邻「项」是整段同样式文本（`kText`）或控制字符（`kControl`，制表符与零宽空格）。本引擎
@@ -30,7 +30,7 @@ pub(super) struct RubyOverhangQuery<'a> {
     pub line_items: &'a [InlineItem],
     pub idx: usize,
     pub vertical: bool,
-    /// 本行之后的段落内容（末端探出在其后文本折到下一行时仍已提交）。
+    /// 本行之后的段落内容，仅旧版兼容度量允许跨行提交末端探出。
     pub following: &'a [InlineItem],
     pub ruby_elem: NodeId,
     pub is_first_in_ruby: bool,
@@ -104,6 +104,28 @@ fn is_jlreq_han_ideograph(ch: char) -> bool {
         || matches!(ch, '\u{3005}' | '\u{3006}' | '\u{3007}' | '\u{303B}')
 }
 
+/// 普通探出只借用相邻假名与约物的空间，不把其他文字当成可用余白。
+fn allows_auto_overhang(ch: char) -> bool {
+    if is_jlreq_han_ideograph(ch) {
+        return false;
+    }
+    if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact {
+        return true;
+    }
+    use crate::text::cjk_spacing::{jlreq_char_class, JlreqCharClass::*};
+    matches!(maps::script().get(ch), Script::Hiragana | Script::Katakana)
+        || matches!(
+            jlreq_char_class(ch),
+            Cl01OpenBracket
+                | Cl02CloseBracket
+                | Cl05MiddleDot
+                | Cl06FullStop
+                | Cl07Comma
+                | Cl10ProlongedSound
+                | Cl11SmallKana
+        )
+}
+
 impl LayoutContext<'_> {
     /// 求 ruby 柱的（首端, 末端）探出量。调用方已确认注音宽于基文。
     pub(super) fn ruby_column_overhang(&self, q: &RubyOverhangQuery<'_>) -> (f64, f64) {
@@ -129,6 +151,23 @@ impl LayoutContext<'_> {
         } else {
             self.commit_end_overhang_auto(q, end)
         };
+        if !spaces
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            // 双侧均可借位时保持居中，肩付只在末端借位。相邻字各保留至少半字，
+            // 即使同一假名夹在两组注音之间也不会发生墨迹交叠。
+            let cap = q.rt_font_size.min(ruby_style.font_size * 0.5).max(0.);
+            if q.align == RubyAlign::Start && end > 0. {
+                return (0., self.commit_end_overhang_auto(q, cap.min(q.space)));
+            }
+            if start > 0. && end > 0. {
+                let limit = cap.min(inset.unwrap_or(0.));
+                let extra = self
+                    .apply_start_overhang(q, limit, false)
+                    .min(self.commit_end_overhang_auto(q, limit));
+                return (start.max(extra), end.max(extra));
+            }
+        }
         (start, end)
     }
 
@@ -516,11 +555,11 @@ impl LayoutContext<'_> {
             return 0.0;
         }
         if !spaces
-            && prev
+            && !prev
                 .shaped_text
                 .chars()
                 .next_back()
-                .is_some_and(is_jlreq_han_ideograph)
+                .is_some_and(allows_auto_overhang)
         {
             // JLREQ §3.3.7：严禁注音探入前邻汉字，避免造成相邻汉字误读。
             return 0.0;
@@ -537,16 +576,27 @@ impl LayoutContext<'_> {
                 || ch.is_some_and(maybe_han_kerning_middle);
             return if ok { start } else { 0.0 };
         }
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            return start.min(advances.last().copied().unwrap_or(0.).max(0.) * 0.5);
+        }
         let prev_size = ceil_layout_unit(advances.iter().sum());
         start.min(floor_layout_unit(prev_size / 2.0))
     }
 
-    /// 末端探出之后的段落内容：本行余下的项，再接后续行。惰性迭代：提交探出只看紧随其后的
+    /// 末端探出之后的可用内容。惰性迭代：提交探出只看紧随其后的
     /// 几项，不必每次把整段剩余行内项收集成数组。
     fn items_after<'a>(
         q: &RubyOverhangQuery<'a>,
     ) -> std::iter::Chain<std::slice::Iter<'a, InlineItem>, std::slice::Iter<'a, InlineItem>> {
-        q.line_items[q.idx + 1..].iter().chain(q.following.iter())
+        // 精确模式下断点本身就是探出边界，下一行的假名或空白不能给本行让宽。
+        let following = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            &[][..]
+        } else {
+            q.following
+        };
+        q.line_items[q.idx + 1..].iter().chain(following.iter())
     }
 
     /// 相邻文本是否允许末端探出（字号与着重号条件）。
@@ -581,11 +631,11 @@ impl LayoutContext<'_> {
         };
         if !is_text(first)
             || !self.end_neighbor_allows(q, first)
-            || first
+            || !first
                 .shaped_text
                 .chars()
                 .next()
-                .is_some_and(is_jlreq_han_ideograph)
+                .is_some_and(allows_auto_overhang)
         {
             return 0.0;
         }
@@ -593,11 +643,11 @@ impl LayoutContext<'_> {
             .take_while(|it| is_text(it) && it.owner_elem == first.owner_elem)
             .cloned()
             .collect();
-        let next_size = self
-            .shape_ruby_run(&next, q.vertical)
-            .advances
-            .iter()
-            .sum::<f64>();
+        let advances = self.shape_ruby_run(&next, q.vertical).advances;
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            return pending.min(advances.first().copied().unwrap_or(0.).max(0.) * 0.5);
+        }
+        let next_size = advances.iter().sum::<f64>();
         pending.min(floor_layout_unit(floor_layout_unit(next_size) / 2.0))
     }
 

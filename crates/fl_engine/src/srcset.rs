@@ -48,6 +48,7 @@ pub(crate) fn select_all(
     dom: &DomTree,
     env: Env,
     resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
+    generated: Option<&BTreeMap<NodeId, Selected>>,
 ) -> BTreeMap<NodeId, Selected> {
     let mut out = BTreeMap::new();
     // 同一图片重复引用时也计入展开预算。
@@ -58,7 +59,10 @@ pub(crate) fn select_all(
         };
         let is_svg_image = tag == "image" && crate::style::svg_style::in_svg(dom, node.id);
         let picked = match tag.as_str() {
-            "img" => select_img(dom, node.id, env),
+            "img" => generated
+                .and_then(|images| images.get(&node.id))
+                .cloned()
+                .or_else(|| select_img(dom, node.id, env)),
             "video" => dom.attr(node.id, "poster").map(|p| Selected {
                 url: p.trim().to_owned(),
                 density: 1.,

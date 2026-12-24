@@ -45,11 +45,15 @@ const MAX_STRETCHES: usize = 128;
 #[derive(Default)]
 pub(super) struct Tracks {
     pub enabled: bool,
+    /// 记录实际使用连字符的行，碎片化时才知道下一行是否换栏、翻页或跨对页。
+    pub hyphen_ends: BTreeMap<NodeId, BTreeMap<usize, crate::style::HyphenateLimitLast>>,
     /// 每个行内格式化上下文的行盒：（行盒块起点相对内容区块起点的逻辑偏移，该行首个绘制项序号），
     /// 末尾再追加一项（内容块终点，绘制项总数）。
     pub lines: BTreeMap<NodeId, Vec<(f64, usize)>>,
     /// 正常连续排版可消耗上行空白。换栏或换页后要按当前碎片的可用空间重新判断。
     pub annotation_leads: BTreeMap<NodeId, Vec<f64>>,
+    /// 行前的浮动避让不属于上一行。分栏要保留它跨过栏界后剩下的距离。
+    pub float_gaps: BTreeMap<NodeId, Vec<f64>>,
     pub fragments: BTreeMap<NodeId, Vec<Rect>>,
     /// 块中断行内盒时，匿名块占位段参与 CSSOM 几何，但不绘制行内装饰。
     pub block_slots: BTreeMap<NodeId, BTreeSet<usize>>,
@@ -58,9 +62,9 @@ pub(super) struct Tracks {
     /// 与 `lines` 一一对应：每个行盒首个行内项在逻辑行缓冲区里的字节位置（不含末尾那一项）。
     /// 宽度不同的重排里同一段落的逻辑缓冲区不变，接续排版按它找回断开处的行首
     /// （Blink `InlineBreakToken` 的文本偏移）。
-    pub line_starts: BTreeMap<NodeId, Vec<usize>>,
+    pub line_starts: BTreeMap<NodeId, Vec<LineStart>>,
     /// 接续排版：段落里必须在该逻辑缓冲区字节位置之前断行（`page_reflow`）。
-    pub forced_line_starts: BTreeMap<NodeId, usize>,
+    pub forced_line_starts: BTreeMap<NodeId, LineStart>,
     /// 排版期按栏坐标排行盒的顺序填充分栏容器（含浮动，见 floats.rs 的 `Fragmentainer`）。
     pub aligned: BTreeSet<NodeId>,
     /// 碎片化取用的子盒列表（只依赖文档与样式，一次排版里不变）。
@@ -75,6 +79,55 @@ pub(super) struct ChildCache {
 }
 
 impl Tracks {
+    fn fragment_appeal(
+        &self,
+        id: NodeId,
+        stop: usize,
+        column: usize,
+        cols: Columns<'_>,
+        normal: Appeal,
+    ) -> Appeal {
+        use crate::style::HyphenateLimitLast::*;
+        let Some(limit) = self.hyphen_ends.get(&id).and_then(|map| map.get(&stop)) else {
+            return normal;
+        };
+        let avoid = match limit {
+            None => false,
+            Always | Column => true,
+            Page => cols.pages.is_some(),
+            // 首页是单独的封面，之后每两页构成一组。接续重排必须使用真实页序号。
+            Spread => cols.pages.is_some_and(|p| p.real(column) % 2 == 0),
+        };
+        if avoid {
+            normal.min(Appeal::ViolatingHyphenLimit)
+        } else {
+            normal
+        }
+    }
+
+    pub(super) fn record_float_gaps(
+        &mut self,
+        id: NodeId,
+        slots: &[super::floats::LineSlot],
+        count: usize,
+    ) {
+        let rows = &slots[..slots.len().min(count)];
+        if rows.iter().any(|s| s.skip > 0.) {
+            self.float_gaps
+                .insert(id, rows.iter().map(|s| s.skip).collect());
+        } else {
+            self.float_gaps.remove(&id);
+        }
+    }
+
+    fn float_gaps(&self, id: NodeId, cols: Columns<'_>) -> &[f64] {
+        if cols.aligned && cols.pages.is_none() {
+            self.float_gaps.get(&id).map_or(&[], Vec::as_slice)
+        } else {
+            &[]
+        }
+    }
+
     pub(super) fn record_leads(
         &mut self,
         id: NodeId,
@@ -122,6 +175,7 @@ impl Tracks {
             let lines = &self.lines;
             self.line_starts.retain(|id, _| lines.contains_key(id));
             self.annotation_leads.retain(|id, _| lines.contains_key(id));
+            self.float_gaps.retain(|id, _| lines.contains_key(id));
         }
     }
 }
@@ -301,6 +355,13 @@ pub(super) struct Resume {
     pub at: ResumeAt,
 }
 
+/// 同一个基文字节位置可能对应不同的注音分配。换页必须恢复全部轨道的断点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LineStart {
+    pub byte: usize,
+    pub ruby: Option<[usize; 3]>,
+}
+
 /// 碎片容器起点的断点记号（Blink `BlockBreakToken` / `InlineBreakToken` 的子集），
 /// 与行内尺寸无关，因此可以带到按另一行内尺寸重排的排版里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,7 +369,7 @@ pub(super) enum ResumeAt {
     /// 在块级盒之前断开。
     Before(NodeId),
     /// 在段落里逻辑缓冲区字节位置为该值的行内项处断开（该行内项是新行的行首）。
-    Line(NodeId, usize),
+    Line(NodeId, LineStart),
 }
 
 /// 原生分页的碎片化结果。
@@ -594,6 +655,7 @@ impl Offset {
 enum Appeal {
     ViolatingAvoid,
     ViolatingOrphansWidows,
+    ViolatingHyphenLimit,
     Perfect,
 }
 
@@ -1374,7 +1436,13 @@ impl LayoutContext<'_> {
         let Some(lines) = self.tracks.lines.get(&id) else {
             return y + self.box_start_inset(flow, id) > end;
         };
-        y + self.box_start_inset(flow, id) + lines[1].0 > end
+        let gap = self
+            .tracks
+            .float_gaps(id, cols)
+            .get(1)
+            .copied()
+            .unwrap_or(0.);
+        y + self.box_start_inset(flow, id) + lines[1].0 - gap > end
     }
 
     /// 盒在块轴起始侧的边框与已解析内边距之和（兼容 `%` padding）。
@@ -1927,6 +1995,9 @@ impl LayoutContext<'_> {
             return *pos;
         };
         let count = lines.len() - 1;
+        let gaps = self.tracks.float_gaps(id, cols);
+        let gap = |i: usize| gaps.get(i).copied().unwrap_or(0.);
+        let bottom = |i: usize| top + lines[i].0 - gap(i);
         let style = self.style(id);
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
         let used = self.used_page(id);
@@ -1955,7 +2026,7 @@ impl LayoutContext<'_> {
             let dy = pos.dy + extra;
             let mut stop = start;
             let mut early = false;
-            while stop < count && top + lines[stop + 1].0 + dy <= end {
+            while stop < count && bottom(stop + 1) + dy <= end {
                 stop += 1;
                 if stop < count {
                     let at = BreakAt::Line(id, stop);
@@ -1963,12 +2034,25 @@ impl LayoutContext<'_> {
                         early = true;
                         break;
                     }
-                    let appeal = line_appeal(stop - start, count - stop, orphans, widows);
+                    let appeal = self.tracks.fragment_appeal(
+                        id,
+                        stop,
+                        pos.column,
+                        cols,
+                        line_appeal(stop - start, count - stop, orphans, widows),
+                    );
                     pass.offer(at, appeal, pos.column);
                 }
             }
-            if stop < count && !early {
-                let shortage = top + lines[stop + 1].0 + dy - end;
+            // 排除区把后继行送到后栏是避让结果。保留已在栏坐标系排好的
+            // 位置，不能将它当成可回退的孤行断点再吸到后栏的栏顶。
+            let across = stop > start
+                && stop < count
+                && !early
+                && gap(stop) > 0.
+                && top + lines[stop].0 + dy >= end - EPSILON;
+            if stop < count && !early && !across {
+                let shortage = bottom(stop + 1) + dy - end;
                 if stop == start {
                     if Self::jump(pos, top + lines[start].0, cols, pass) {
                         if start == 0 {
@@ -1992,7 +2076,13 @@ impl LayoutContext<'_> {
                     pass.note_shortage(shortage);
                     stop = start + 1;
                 } else {
-                    let appeal = line_appeal(stop - start, count - stop, orphans, widows);
+                    let appeal = self.tracks.fragment_appeal(
+                        id,
+                        stop,
+                        pos.column,
+                        cols,
+                        line_appeal(stop - start, count - stop, orphans, widows),
+                    );
                     if pass.natural_break(appeal, pos.column, Some(shortage)) {
                         return *pos;
                     }
@@ -2002,7 +2092,7 @@ impl LayoutContext<'_> {
                 first_lead = extra;
             }
             pos.dy = dy;
-            pass.note_extent(pos.column, top + lines[stop].0 + pos.dy);
+            pass.note_extent(pos.column, bottom(stop) + pos.dy);
             if !pass.dry {
                 let (dx, dy) = pos.delta(cols);
                 self.display_items
@@ -2011,9 +2101,12 @@ impl LayoutContext<'_> {
             shifts.resize(stop, *pos);
             start = stop;
             if start < count {
-                Self::step(pos, top + lines[start].0, cols, pass);
-                let at = self.line_resume(id, start);
-                pass.mark_start(pos.column, at);
+                let source = top + lines[start].0;
+                if !across || !Self::jump(pos, source, cols, pass) {
+                    Self::step(pos, source, cols, pass);
+                    let at = self.line_resume(id, start);
+                    pass.mark_start(pos.column, at);
+                }
                 cols.claim(pos.column, used.as_deref());
             }
         }

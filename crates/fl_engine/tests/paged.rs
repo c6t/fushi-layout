@@ -519,3 +519,109 @@ fn mixed_inline_runs_keep_source_paths_and_forced_page_boundaries() {
         }
     }
 }
+
+#[test]
+fn hyphenate_limit_last_moves_a_discretionary_break_off_the_page_edge() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    for rule in ["none", "column", "page", "spread", "always"] {
+        let html = format!(
+            r#"<!doctype html><style>@font-face{{font-family:Test;src:url(assets/ahem.woff)}}
+        @page{{size:60px 40px;margin:0}}body{{margin:0;font:10px/20px Test;orphans:1;widows:1;text-wrap-style:stable;hyphenate-limit-last:{rule}}}</style><body>aaaaa bbbb&shy;cccc ddddd eeeee</body>"#
+        );
+        let out = render_html_paged(&html, &root, &options(), &PageOptions::default()).unwrap();
+        let c = &out.output.layout_dump.root.children[1].texts[0].clusters;
+        let first = out.pages[0].page_box;
+        let b = c[6].rects[0];
+        assert_eq!(
+            b.x < first.x + first.width,
+            rule == "none",
+            "{rule} {b:?} {first:?}"
+        );
+        // 分页边界也取块容器的限制。行内元素只改变其自身的计算值。
+        let inline = if rule == "none" { "page" } else { "none" };
+        let nested = html.replace(
+            "bbbb&shy;cccc",
+            &format!(r#"<span style="hyphenate-limit-last:{inline}">bbbb&shy;cccc</span>"#),
+        );
+        let second =
+            render_html_paged(&nested, &root, &options(), &PageOptions::default()).unwrap();
+        let run = &second.output.layout_dump.root.children[1].children[0].texts[0];
+        assert_eq!(run.clusters[0].rects[0], b, "{rule} / {inline}");
+    }
+}
+
+#[test]
+fn changing_page_width_resumes_each_ruby_track_at_its_selected_cluster() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    if !fonts.join("files/NotoSansJP.ttf").exists() {
+        return;
+    }
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>@page{size:60px 45px;margin:0}@page:left{size:80px 45px}
+    body,p{margin:0;font:20px/40px var(--fl-font-japanese);orphans:1;widows:1}
+    rt{font-size:10px}p{text-wrap-style:balance}</style><body>
+    <p><ruby>東西南北山川森林海空<rt>あいうえおかきくけこさしすせそたちつてと</rt></ruby></p></body>"#;
+    let result = render_html_paged(html, &fonts, &options(), &PageOptions::new()).unwrap();
+    let ruby = &result.output.layout_dump.root.children[1].children[0].children[0];
+    assert!(result.pages.len() >= 3);
+    for (track, step) in [(ruby, 1), (&ruby.children[0], 2)] {
+        let clusters = &track.texts[0].clusters;
+        assert_eq!(clusters.len(), 10 * step);
+        for c in clusters {
+            assert_eq!(c.rects.len(), 1, "{c:?}");
+        }
+        for (i, c) in clusters.iter().enumerate() {
+            let base = ruby.texts[0].clusters[i / step].rects[0];
+            let page_of = |r: fl_tree::Rect| {
+                result
+                    .pages
+                    .iter()
+                    .position(|p| {
+                        let b = p.page_box;
+                        (b.x..b.x + b.width).contains(&(r.x + r.width / 2.))
+                            && (b.y..b.y + b.height).contains(&(r.y + r.height / 2.))
+                    })
+                    .expect("字形必须落在页面内")
+            };
+            assert_eq!(page_of(c.rects[0]), page_of(base), "{c:?}");
+        }
+    }
+}
+
+#[test]
+fn resumed_ruby_uses_original_offsets_after_first_line_full_width_conversion() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    if !fonts.join("files/NotoSansJP.ttf").exists() {
+        return;
+    }
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+    <style>@page{size:60px 48px;margin:0}@page:left{size:90px 48px}
+    body,p{margin:0;font:20px/44px var(--fl-font-japanese);orphans:1;widows:1;word-break:break-all}
+    rt,rtc{font-size:10px}p::first-line{text-transform:full-width}</style>
+    <body><p><ruby>abcdefghij<rt>あいうえおかきくけこさしすせそたちつてと</rt><rtc>いろはにほへとちりぬるをわかよたれそつね</rtc></ruby></p></body>"#;
+    let result = render_html_paged(html, &fonts, &options(), &PageOptions::new()).unwrap();
+    let ruby = &result.output.layout_dump.root.children[1].children[0].children[0];
+    assert!(result.pages.len() >= 3);
+    for (track, n) in [(ruby, 10), (&ruby.children[0], 20), (&ruby.children[1], 20)] {
+        let cs = &track.texts[0].clusters;
+        assert_eq!(cs.len(), n);
+        assert!(cs.iter().all(|c| c.rects.len() == 1));
+        for c in cs {
+            let r = c.rects[0];
+            let owners = result
+                .pages
+                .iter()
+                .filter(|p| {
+                    let b = p.page_box;
+                    (b.x..b.x + b.width).contains(&(r.x + r.width / 2.))
+                        && (b.y..b.y + b.height).contains(&(r.y + r.height / 2.))
+                })
+                .count();
+            assert_eq!(owners, 1, "{c:?}");
+        }
+    }
+    let cs = &ruby.texts[0].clusters;
+    assert_eq!(cs[0].text, "a");
+    assert_eq!(cs[0].rects[0].width, 20.);
+    assert!(cs[9].rects[0].width < 20.);
+}

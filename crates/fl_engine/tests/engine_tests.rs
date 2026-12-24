@@ -2024,6 +2024,32 @@ fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
+/// 与 reference_pointers.mjs 一样，每个组合使用两次独立提取共同记录的输入能力。
+fn reference_pointers(roots: [&Path; 2], variant: &str) -> fl_engine::style::Pointers {
+    let [corpus, regression] = roots.map(|root| {
+        let path = root.join("input").join(format!("{variant}.pointers"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("无法读取参考端指针记录 {}：{e}", path.display()))
+            .trim()
+            .to_owned()
+    });
+    assert_eq!(corpus, regression, "参考端指针记录不一致 {variant}");
+    if corpus == "none" {
+        return fl_engine::style::Pointers::NONE;
+    }
+    let mut devices = Vec::new();
+    for name in corpus.split(',') {
+        let device: fl_engine::style::Pointer = serde_json::from_value(name.into())
+            .unwrap_or_else(|_| panic!("无效指针记录 {variant} {name}"));
+        assert!(
+            !devices.contains(&device) && devices.len() < 2,
+            "无效指针组合 {variant} {corpus}"
+        );
+        devices.push(device);
+    }
+    fl_engine::style::Pointers::new(&devices)
+}
+
 /// 冒烟用例（`conformance/corpus/smoke`）与引擎回归语料（`crates/fl_engine/tests/corpus`）
 /// × 三个 core 变体 L1 严格比对（不过滤任何差异）。`features/` 用例按格子计入 ratchet，见对照脚本。
 ///
@@ -2089,6 +2115,7 @@ fn conformance_all_cases_all_core_variants_strict() {
     let matrix = MatrixConfig::from_toml(include_str!("../../../conformance/matrix.toml")).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for v in expand(&matrix, true).unwrap() {
+        let pointers = reference_pointers([&ref_root, &regression_ref], &v.id);
         let axes = pipeline::Axes {
             writing_mode: &v.writing_mode,
             theme: &v.theme,
@@ -2122,13 +2149,16 @@ fn conformance_all_cases_all_core_variants_strict() {
                 .unwrap_or_else(|e| panic!("缺参考答案 {}：{e}", ref_path.display()));
             let ref_dump = LayoutDump::from_json(&ref_text).unwrap();
             let path = case_root.join(case);
-            let (out, _) = pipeline::render(
-                &std::fs::read_to_string(&path).unwrap(),
-                path.parent().unwrap(),
-                &opts,
-                &axes,
-            )
-            .unwrap();
+            let (out, _) = pointers
+                .with_file_input(|| {
+                    pipeline::render(
+                        &std::fs::read_to_string(&path).unwrap(),
+                        path.parent().unwrap(),
+                        &opts,
+                        &axes,
+                    )
+                })
+                .unwrap();
             assert_eq!(out.layout_dump.meta.variant, v.id);
             let mismatches = diff::compare(&ref_dump, &out.layout_dump, diff::DEFAULT_TOLERANCE);
             if !mismatches.is_empty() {

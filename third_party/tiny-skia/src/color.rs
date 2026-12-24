@@ -155,6 +155,10 @@ impl PremultipliedColorU8 {
     /// Returns a demultiplied color.
     pub fn demultiply(&self) -> ColorU8 {
         let alpha = self.alpha();
+        if alpha == ALPHA_U8_TRANSPARENT {
+            // 全透明像素没有可还原的颜色。避免 0 / 0 参与各平台的浮点转整数。
+            return ColorU8::from_rgba(0, 0, 0, 0);
+        }
         if alpha == ALPHA_U8_OPAQUE {
             ColorU8(self.0)
         } else {
@@ -482,5 +486,13 @@ mod tests {
         ];
         let bytes: &[u8] = bytemuck::cast_slice(slice);
         assert_eq!(bytes, &[0, 1, 2, 3, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn demultiply_transparent_u8() {
+        assert_eq!(
+            PremultipliedColorU8::TRANSPARENT.demultiply(),
+            ColorU8::from_rgba(0, 0, 0, 0)
+        );
     }
 }

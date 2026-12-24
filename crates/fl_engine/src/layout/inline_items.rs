@@ -1,6 +1,71 @@
 //! 行内项目收集、注音分组与纵中横。
 use super::*;
 
+/// 固定溢出最小且余白最少的前片宽度，按后片宽度递增扫描。
+/// 每轨只需记住已入场的最早断点以及其中恰好达到前片宽度的最早断点。
+/// 这样即使注音有负字距或重复前进量，也不必遍历三轨断点直积。
+fn best_ruby_prefix(
+    tracks: [&[(usize, f64)]; 3],
+    full: [f64; 3],
+    next_width: f64,
+) -> Option<(usize, usize, usize, f64, f64)> {
+    let used = tracks
+        .iter()
+        .flat_map(|t| t.iter().map(|c| c.1))
+        .reduce(f64::max)?;
+    let size = full.into_iter().fold(0., f64::max);
+    let mut events = Vec::new();
+    for (k, track) in tracks.iter().enumerate() {
+        for (i, &(_, width)) in track.iter().enumerate() {
+            events.push((full[k] - width, k, i));
+        }
+    }
+    events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut first = [usize::MAX; 3];
+    let mut widest = first;
+    let mut best = None;
+    for &(rest, k, i) in &events {
+        first[k] = first[k].min(i);
+        if tracks[k][i].1 == used {
+            widest[k] = widest[k].min(i);
+        }
+        let tail = (next_width - rest).max(0.);
+        let waste = (used + rest - size).max(0.);
+        let cost = tail * tail + waste * waste;
+        // 当前事件提供后片最大值。前片最大值可由同轨或另外两轨提供。
+        for driver in 0..3 {
+            let mut index = first;
+            index[k] = i;
+            if driver != k {
+                index[driver] = widest[driver];
+            }
+            if index.contains(&usize::MAX) || tracks[driver][index[driver]].1 != used {
+                continue;
+            }
+            if best.is_none_or(|prev| (cost, index) < prev) {
+                best = Some((cost, index));
+            }
+        }
+    }
+    let (_, [b, a, c]) = best?;
+    Some((
+        tracks[0][b].0,
+        tracks[1][a].0,
+        tracks[2][c].0,
+        tracks[0][b].1,
+        used,
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct AnnotationBlanks {
+    normal: f64,
+    before: f64,
+    after: f64,
+    start: f64,
+    end: f64,
+}
+
 impl<'a> LayoutContext<'a> {
     fn collect_inline_items_raw(
         &mut self,
@@ -45,6 +110,13 @@ impl<'a> LayoutContext<'a> {
         buf: &mut String,
         prev_was_space: &mut bool,
     ) {
+        // 竖排的内在尺寸和实际排版、首行样式和正文样式都由此处收集。
+        // 先放占位再记录浮动锚点，确保各次收集的字节位置和项目序号一致。
+        if vertical && self.starts_vertical_list(elem_id, children) {
+            if let Some(width) = self.inside_marker_width(elem_id) {
+                (*items, *buf) = InlineItem::with_marker(elem_id, Some(width));
+            }
+        }
         self.collect_inline_children_raw(elem_id, children, vertical, items, buf, prev_was_space);
         if vertical {
             self.combine_vertical_digits(items);
@@ -258,11 +330,8 @@ impl<'a> LayoutContext<'a> {
                         if !vertical
                             && items.len() == before
                             && c_display == Display::Inline
-                            && [1, 3].iter().any(|&side| {
-                                c_margin[side] != 0.
-                                    || c_padding[side] != 0.
-                                    || c_border[side] != 0.
-                            })
+                            && (inline_lines::has_edges(self.style(child))
+                                || self.lines.reserved.contains(&child))
                         {
                             // 空行内盒也有两个实体边缘。用无断点的占位符参与行内测量，
                             // 保留原始 DOM 文本和跨边界空白折叠状态。
@@ -288,25 +357,24 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 NodeKind::Text(text) => {
-                    // 被流内块中断的文字在外层匿名块里参与断行，字体和语言仍来自原来的行内父盒。
-                    if !vertical {
-                        if let Some(parent) = self.dom.node(child).parent.filter(|&p| {
-                            p != elem_id
-                                && self
-                                    .styles
-                                    .get(&p)
-                                    .is_some_and(|s| s.display == Display::Inline)
-                        }) {
-                            self.collect_inline_children_raw(
-                                parent,
-                                &[child],
-                                false,
-                                items,
-                                buf,
-                                prev_was_space,
-                            );
-                            continue;
-                        }
+                    // 盒树展平不能改变直接文本的计算样式。匿名块里的文字仍使用
+                    // 原行内父盒；无盒祖先的文字在两种书写方向都需要恢复其继承来源。
+                    if let Some(parent) = self.dom.node(child).parent.filter(|&p| {
+                        p != elem_id
+                            && self.styles.get(&p).is_some_and(|s| {
+                                s.display == Display::Contents
+                                    || !vertical && s.display == Display::Inline
+                            })
+                    }) {
+                        self.collect_inline_children_raw(
+                            parent,
+                            &[child],
+                            vertical,
+                            items,
+                            buf,
+                            prev_was_space,
+                        );
+                        continue;
                     }
                     let boundaries = (text_transform == TextTransform::Capitalize).then(|| {
                         let previous = match items.last().map(|item| &item.payload) {
@@ -520,6 +588,7 @@ impl<'a> LayoutContext<'a> {
                         &items[line.start],
                         available,
                         0.0,
+                        self.line_width_at(i + 1, width),
                         used > available,
                         true,
                         vertical,
@@ -554,6 +623,7 @@ impl<'a> LayoutContext<'a> {
                             &items[line.end],
                             remaining,
                             start_overhang,
+                            self.line_width_at(i + 1, width),
                             true,
                             false,
                             vertical,
@@ -589,11 +659,13 @@ impl<'a> LayoutContext<'a> {
     /// - `first_on_line`：该列是行内首项，重试也缩不短时不能再向前回退，接受拆分结果；
     /// - `vertical`：竖排时基文与注音子行按竖排前进量整形（Blink 断行器只看行内尺寸，与书写
     ///   方向无关）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split_ruby_column(
         &self,
         item: &InlineItem,
         available: f64,
         start_overhang: f64,
+        next_width: f64,
         pushed: bool,
         first_on_line: bool,
         vertical: bool,
@@ -612,11 +684,15 @@ impl<'a> LayoutContext<'a> {
         else {
             return None;
         };
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
         if !base_items
             .iter()
             .chain(rt_items)
             .chain(rtc_items)
-            .all(InlineItem::is_plain_text)
+            .all(|it| {
+                it.is_plain_text() || exact && matches!(it.payload, InlinePayload::Atomic { .. })
+            })
         {
             return None;
         }
@@ -633,7 +709,10 @@ impl<'a> LayoutContext<'a> {
         let rtc_sub = rtc_elem
             .filter(|_| !rtc_items.is_empty())
             .map(|id| self.ruby_sub_line(rtc_items, id, rtc_lead, vertical));
-        if base.is_monolithic(&ann) && rtc_sub.as_ref().is_none_or(|r| base.is_monolithic(r)) {
+        if !exact
+            && base.is_monolithic(&ann)
+            && rtc_sub.as_ref().is_none_or(|r| base.is_monolithic(r))
+        {
             return None;
         }
         let (base_size, ann_size) = (base.width(base.len()), ann.width(ann.len()));
@@ -692,7 +771,64 @@ impl<'a> LayoutContext<'a> {
             let r = retry(retry_size);
             ((r.3 > 0.0 && r.3 != retry_size) || (first_on_line && r.0 < base.len())).then_some(r)
         };
-        let chosen = if ruby_size <= available + start_overhang {
+        let chosen = if exact {
+            if !pushed && ruby_size <= available + start_overhang {
+                return None;
+            }
+            // 同时比较基文、主注音和副注音的合法断点。每条轨道必须留下可显示的
+            // 下一段，不能把一整条注音耗在基文的前半段，也不能截断原子盒。
+            let limit = available + start_overhang;
+            // 注音本身无需拆分，且整柱能移到下一行时，优先保持这一组的对应关系。
+            if !first_on_line && ann_size.max(rtc_size) <= limit && ruby_size <= next_width {
+                return None;
+            }
+            let cuts = |track: &RubySubLine| {
+                let mut cuts = Vec::new();
+                let mut width = 0.;
+                let mut ink = 0.;
+                let last = track
+                    .items
+                    .iter()
+                    .rposition(|it| !it.is_space())
+                    .unwrap_or(0);
+                for (i, item) in track.items.iter().enumerate().take(last) {
+                    width += track.advances[i];
+                    if !item.is_space() {
+                        ink = width;
+                    }
+                    if track.breaks[i] && ink > 0. {
+                        cuts.push((track.lead + i + 1, ink));
+                    }
+                }
+                cuts
+            };
+            let bases = cuts(&base);
+            let readings = cuts(&ann);
+            let secondary = rtc_sub.as_ref().map(&cuts).unwrap_or_else(|| vec![(0, 0.)]);
+            // 三轨最大宽度的最小值等于各轨最短合法前缀中的最大值。
+            // 只枚举达到最小溢出的前缀，避免长双轨注音遍历整段的笛卡尔积。
+            let shortest = |cuts: &[(usize, f64)]| cuts.iter().map(|c| c.1).reduce(f64::min);
+            let minimum = shortest(&bases)?
+                .max(shortest(&readings)?)
+                .max(shortest(&secondary)?);
+            if minimum > limit && !first_on_line {
+                return None;
+            }
+            let bound = minimum.max(limit);
+            let feasible = |cuts: Vec<(usize, f64)>| {
+                cuts.into_iter()
+                    .filter(|c| c.1 <= bound)
+                    .collect::<Vec<_>>()
+            };
+            let bases = feasible(bases);
+            let readings = feasible(readings);
+            let secondary = feasible(secondary);
+            best_ruby_prefix(
+                [&bases, &readings, &secondary],
+                [base_size, ann_size, rtc_size],
+                next_width,
+            )
+        } else if ruby_size <= available + start_overhang {
             if !pushed {
                 return None;
             }
@@ -799,6 +935,10 @@ impl<'a> LayoutContext<'a> {
             self.dom.effective_lang(elem).as_deref(),
         );
         RubySubLine {
+            independent: run
+                .shaped
+                .iter()
+                .all(|(_, s)| s.glyphs.iter().all(|g| !g.unsafe_to_break)),
             lead,
             breaks: ends.iter().map(|end| opportunities.contains(end)).collect(),
             glyphs: run.shaped.iter().map(|(_, s)| s.glyphs.len()).sum(),
@@ -807,24 +947,7 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 求各行之间为注解（注音、着重号）留出的间距与末行留给后继的空白：注解超出行盒的
-    /// 部分可以借用相邻行的空白，剩余部分才会推开两行。返回每行之前的附加间距（末项为末行
-    /// 之后），以及末行在块轴结束侧留下、可供后继兄弟块首行借用的空白（不含本盒内边距，
-    /// 由块盒排版并入）。空注音不参与避让。
-    ///
-    /// `lr` 表示 `vertical-lr`：块轴从物理左侧（line-under）推进到右侧（line-over）。
-    /// `after_sibling` 表示这些行属于前面已有流内兄弟的匿名块（`container` 是其父盒）。
-    pub(super) fn line_annotations(
-        &self,
-        container: NodeId,
-        lines: &[LineInfo],
-        items: &[InlineItem],
-        vertical: bool,
-        lr: bool,
-        after_sibling: bool,
-    ) -> (Vec<LineAnnotations>, f64) {
-        let mut rows = vec![LineAnnotations::default(); lines.len() + 1];
-        let style = self.style(container);
+    fn annotation_blanks(&self, style: &ComputedStyle, vertical: bool) -> AnnotationBlanks {
         let fm = self.resolve_font_metrics(style);
         let lh = self.resolve_line_height(style);
         // 横排半行距与行盒一致，按 ascent + descent 计算（不含行间距 line gap）；
@@ -846,13 +969,160 @@ impl<'a> LayoutContext<'a> {
                 (fm.descent - fm.typo_descent - 1.0).max(0.0) + after,
             )
         };
-        if !items.iter().any(|it| {
-            matches!(it.payload, InlinePayload::RubyColumn { .. })
-                || (it.is_plain_text() && self.style(it.owner_elem).emphasis_mark().is_some())
-        }) {
-            let end = if lines.is_empty() { 0.0 } else { end_blank };
-            return (rows, end);
+        AnnotationBlanks {
+            normal: fm.line_height_normal,
+            before,
+            after,
+            start: start_blank,
+            end: end_blank,
         }
+    }
+
+    /// 两个逻辑侧的额外厚度。网格按实际 em 盒占格，普通行盒还要
+    /// 避让取整后的着重号和同侧注音的字体盒。
+    pub(super) fn vertical_marks(&self, item: &InlineItem, grid: bool) -> [f64; 2] {
+        let InlinePayload::RubyColumn {
+            ruby_elem,
+            base_items,
+            rt_elem,
+            rt_items,
+            rtc_elem,
+            rtc_items,
+            ..
+        } = &item.payload
+        else {
+            return self.emphasis_spans(std::slice::from_ref(item), grid);
+        };
+        let emphasis = self.emphasis_spans(base_items, grid);
+        let (under, other) = self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
+        let mut out = emphasis;
+        for (element, text, side) in [
+            (*rt_elem, rt_items, Some(under)),
+            (*rtc_elem, rtc_items, other.map(|p| p.0)),
+        ] {
+            let (Some(id), Some(side)) = (element, side) else {
+                continue;
+            };
+            let visible = visible_ruby_text(text);
+            if visible.is_empty() {
+                continue;
+            }
+            let index = usize::from(side);
+            let tone = parse_vertical_bopomofo(base_items, visible)
+                .and_then(|s| s.tone)
+                .is_some_and(crate::ruby::BopomofoTone::is_side_column);
+            let style = self.style(id);
+            let mut width = style.font_size;
+            if !grid {
+                width = 2. * (width / 2.).ceil();
+                if tone || emphasis[index] > 0. {
+                    width = width.max(self.resolve_font_metrics(style).line_height_normal);
+                }
+            }
+            if tone {
+                width *= 1. + crate::ruby::BOPOMOFO_SIDE_TONE_WIDTH_RATIO;
+            }
+            out[index] += width;
+        }
+        out
+    }
+
+    fn emphasis_spans(&self, items: &[InlineItem], grid: bool) -> [f64; 2] {
+        let mut out = [0.0_f64; 2];
+        for item in items.iter().filter(|it| it.is_plain_text()) {
+            let style = self.style(item.owner_elem);
+            if style.emphasis_mark().is_some()
+                && item
+                    .shaped_text
+                    .chars()
+                    .next()
+                    .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
+            {
+                let index = usize::from(style.emphasis_left);
+                let half = style.font_size * 0.5;
+                out[index] = out[index].max(if grid { half } else { half.ceil() });
+            }
+        }
+        out
+    }
+
+    fn annotation_edges(
+        &self,
+        container: NodeId,
+        line: &LineInfo,
+        items: &[InlineItem],
+        vertical: bool,
+        blanks: AnnotationBlanks,
+        row: &mut LineAnnotations,
+    ) -> ((f64, bool), (f64, bool)) {
+        let style = self.style(container);
+        let AnnotationBlanks {
+            normal,
+            before,
+            after,
+            start: start_blank,
+            end: end_blank,
+        } = blanks;
+        let slice = &items[line.range.clone()];
+        if !vertical {
+            let line_box = self.line_extent(slice, container, style, line.hyphen_owner);
+            let overflow =
+                self.horizontal_annotation_overflow(slice, container, line_box, style.font_size);
+            row.over_offset = overflow.over_offset;
+            row.under_offset = overflow.under_offset;
+            return (
+                (overflow.start, overflow.has_over),
+                (overflow.end, overflow.has_under),
+            );
+        }
+        let mut start = start_blank;
+        let mut end = end_blank;
+        let mut has_over = false;
+        let mut has_under = false;
+        for item in slice {
+            let [over, under] = self.vertical_marks(item, false);
+            let blank = |ordinary, lead| {
+                if item.is_plain_text() {
+                    ordinary
+                } else {
+                    normal / 2. + lead - (style.font_size / 2.).ceil()
+                }
+            };
+            if over > 0. {
+                has_over = true;
+                start = start.min(blank(start_blank, before) - over);
+            }
+            if under > 0. {
+                has_under = true;
+                end = end.min(blank(end_blank, after) - under);
+            }
+        }
+        ((start, has_over), (end, has_under))
+    }
+
+    fn has_previous_flow_content(&self, parent: NodeId, cur: NodeId) -> bool {
+        self.dom
+            .node(parent)
+            .children
+            .iter()
+            .take_while(|&&id| id != cur)
+            .any(|&id| match &self.dom.node(id).kind {
+                NodeKind::Text(text) => !text.trim().is_empty(),
+                NodeKind::Element { .. } => {
+                    self.style(id).display != Display::None && !self.is_out_of_flow(id)
+                }
+                _ => false,
+            })
+    }
+
+    fn inherited_annotation_space(
+        &self,
+        container: NodeId,
+        vertical: bool,
+        lr: bool,
+        after_sibling: bool,
+    ) -> f64 {
+        let style = self.style(container);
         let edge = match (vertical, lr) {
             (false, _) => 0,
             (true, false) => 1,
@@ -878,20 +1148,7 @@ impl<'a> LayoutContext<'a> {
                     break;
                 }
                 // 只有首个流内子盒能借用祖先的起始外边距，后续兄弟不能跨过已有内容。
-                if self
-                    .dom
-                    .node(parent)
-                    .children
-                    .iter()
-                    .take_while(|&&id| id != cur)
-                    .any(|&id| match &self.dom.node(id).kind {
-                        NodeKind::Text(text) => !text.trim().is_empty(),
-                        NodeKind::Element { .. } => {
-                            self.style(id).display != Display::None && !self.is_out_of_flow(id)
-                        }
-                        _ => false,
-                    })
-                {
+                if self.has_previous_flow_content(parent, cur) {
                     break;
                 }
                 let parent_style = self.style(parent);
@@ -918,151 +1175,51 @@ impl<'a> LayoutContext<'a> {
         {
             previous = style.padding[edge];
         }
+        previous
+    }
+
+    /// 求各行之间为注解（注音、着重号）留出的间距与末行留给后继的空白：注解超出行盒的
+    /// 部分可以借用相邻行的空白，剩余部分才会推开两行。返回每行之前的附加间距（末项为末行
+    /// 之后），以及末行在块轴结束侧留下、可供后继兄弟块首行借用的空白（不含本盒内边距，
+    /// 由块盒排版并入）。空注音不参与避让。
+    ///
+    /// `vertical_lr` 横排为 None，竖排为是否从左到右推进：块轴从物理左侧（line-under）推进到右侧（line-over）。
+    /// `after_sibling` 表示这些行属于前面已有流内兄弟的匿名块（`container` 是其父盒）。
+    pub(super) fn line_annotations(
+        &mut self,
+        container: NodeId,
+        lines: &[LineInfo],
+        items: &[InlineItem],
+        vertical_lr: Option<bool>,
+        after_sibling: bool,
+        first_line: Option<&inline_lines::FirstLine>,
+    ) -> (Vec<LineAnnotations>, f64) {
+        let mut rows = vec![LineAnnotations::default(); lines.len() + 1];
+        let style = self.style(container);
+        let vertical = vertical_lr.is_some();
+        let lr = vertical_lr.unwrap_or(false);
+        let blanks = self.annotation_blanks(style, vertical);
+        if first_line.is_none()
+            && !items.iter().any(|it| {
+                matches!(it.payload, InlinePayload::RubyColumn { .. })
+                    || (it.is_plain_text() && self.style(it.owner_elem).emphasis_mark().is_some())
+            })
+        {
+            let end = if lines.is_empty() { 0.0 } else { blanks.end };
+            return (rows, end);
+        }
+        let mut previous = self.inherited_annotation_space(container, vertical, lr, after_sibling);
         let mut prev_has_under = false;
         for (i, line) in lines.iter().enumerate() {
-            let extent = (!vertical).then(|| {
-                self.line_extent(
-                    &items[line.range.clone()],
-                    container,
-                    style,
-                    line.hyphen_owner,
-                )
-            });
-            let mut start = start_blank;
-            let mut end = end_blank;
-            let mut has_over = false;
-            let mut has_under = false;
-            // 横排按 Blink `ComputeAnnotationOverflow` 由行内各项的 em 盒与注音求上下留白。
-            let horizontal = extent.map(|line_box| {
-                self.horizontal_annotation_overflow(
-                    &items[line.range.clone()],
-                    container,
-                    line_box,
-                    style.font_size,
-                )
-            });
-            if let Some(overflow) = &horizontal {
-                start = overflow.start;
-                end = overflow.end;
-                has_over = overflow.has_over;
-                has_under = overflow.has_under;
-                rows[i].over_offset = overflow.over_offset;
-                rows[i].under_offset = overflow.under_offset;
-            }
-            for item in items[line.range.clone()]
-                .iter()
-                .filter(|_| horizontal.is_none())
-            {
-                // 竖排模式：着重号与同侧注音（含台湾注音右侧声调副列与 `<rtc>` 双侧注音）共同决定列间距。
-                if item.is_plain_text() {
-                    let base = self.style(item.owner_elem);
-                    if base.emphasis_mark().is_some()
-                        && item
-                            .shaped_text
-                            .chars()
-                            .next()
-                            .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
-                    {
-                        let emp_extent = (base.font_size / 2.).ceil();
-                        if base.emphasis_left {
-                            has_under = true;
-                            end = end.min(end_blank - emp_extent);
-                        } else {
-                            has_over = true;
-                            start = start.min(start_blank - emp_extent);
-                        }
-                    }
-                    continue;
-                }
-                let InlinePayload::RubyColumn {
-                    ruby_elem,
-                    base_items,
-                    rt_elem,
-                    rt_items,
-                    rtc_elem,
-                    rtc_items,
-                    ..
-                } = &item.payload
-                else {
-                    continue;
+            let active = first_line.filter(|_| i == 0);
+            let ((start, has_over), (end, has_under)) = self.with_line_style(active, |ctx| {
+                let spaces = if active.is_some() {
+                    ctx.annotation_blanks(ctx.style(container), vertical)
+                } else {
+                    blanks
                 };
-                let (rt_under, rtc_side) =
-                    self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
-                let mut base_emp_over = 0.0_f64;
-                let mut base_emp_under = 0.0_f64;
-                for base in base_items {
-                    if base.is_plain_text() {
-                        let bs = self.style(base.owner_elem);
-                        if bs.emphasis_mark().is_some()
-                            && base
-                                .shaped_text
-                                .chars()
-                                .next()
-                                .is_some_and(crate::style::emphasis_style::can_receive_emphasis)
-                        {
-                            let emp = (bs.font_size / 2.0).ceil();
-                            if bs.emphasis_left {
-                                base_emp_under = base_emp_under.max(emp);
-                            } else {
-                                base_emp_over = base_emp_over.max(emp);
-                            }
-                        }
-                    }
-                }
-                let ann_thickness =
-                    |elem: NodeId, ann_items: &[InlineItem], has_same_side_emp: bool| -> f64 {
-                        let vis = visible_ruby_text(ann_items);
-                        if vis.is_empty() {
-                            return 0.0;
-                        }
-                        let ann_style = self.style(elem);
-                        let base_thick = 2.0 * (ann_style.font_size / 2.0).ceil();
-                        if let Some(syl) = parse_vertical_bopomofo(base_items, vis) {
-                            if syl
-                                .tone
-                                .is_some_and(crate::ruby::BopomofoTone::is_side_column)
-                            {
-                                let rt_w = self.resolve_font_metrics(ann_style).line_height_normal;
-                                return base_thick.max(rt_w)
-                                    * (1.0 + crate::ruby::BOPOMOFO_SIDE_TONE_WIDTH_RATIO);
-                            }
-                        }
-                        if has_same_side_emp {
-                            let rt_w = self.resolve_font_metrics(ann_style).line_height_normal;
-                            base_thick.max(rt_w)
-                        } else {
-                            base_thick
-                        }
-                    };
-                let mut over_ann = 0.0_f64;
-                let mut under_ann = 0.0_f64;
-                if let Some(rt) = rt_elem {
-                    if rt_under {
-                        under_ann += ann_thickness(*rt, rt_items, base_emp_under > 0.0);
-                    } else {
-                        over_ann += ann_thickness(*rt, rt_items, base_emp_over > 0.0);
-                    }
-                }
-                if let (Some(rtc), Some((rtc_under, _))) = (rtc_elem, rtc_side) {
-                    if rtc_under {
-                        under_ann += ann_thickness(*rtc, rtc_items, base_emp_under > 0.0);
-                    } else {
-                        over_ann += ann_thickness(*rtc, rtc_items, base_emp_over > 0.0);
-                    }
-                }
-                if over_ann > 0.0 || base_emp_over > 0.0 {
-                    let dist = (style.font_size / 2.0).ceil() + over_ann + base_emp_over;
-                    let available = fm.line_height_normal / 2.0 + before - dist;
-                    has_over = true;
-                    start = start.min(available);
-                }
-                if under_ann > 0.0 || base_emp_under > 0.0 {
-                    let dist = (style.font_size / 2.0).ceil() + under_ann + base_emp_under;
-                    let available = fm.line_height_normal / 2.0 + after - dist;
-                    has_under = true;
-                    end = end.min(available);
-                }
-            }
+                ctx.annotation_edges(container, line, items, vertical, spaces, &mut rows[i])
+            });
             // over / under 是物理侧；按块轴推进方向换成「先遇到的一侧」与「后遇到的一侧」。
             let (lead, lead_has, trail, trail_has) = if lr {
                 (end, has_under, start, has_over)
@@ -1618,6 +1775,24 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// CSS Writing Modes 4 §9.1.3.1。组合两个以上排版字符时，在
+    /// 选字体及压缩之前反向映射全角字。保留源字素和段落缓冲区偏移。
+    fn combined_text(run: &mut [InlineItem]) -> String {
+        if run.len() > 1 {
+            for item in run
+                .iter_mut()
+                .filter(|it| it.is_plain_text() && !it.shaped_text.is_ascii())
+            {
+                item.shaped_text = item
+                    .shaped_text
+                    .chars()
+                    .map(crate::text::to_non_full_width_char)
+                    .collect();
+            }
+        }
+        run.iter().map(|c| c.shaped_text.as_str()).collect()
+    }
+
     /// 收集竖排 `text-combine-upright: all`（纵中横）原子单元。
     pub(super) fn collect_text_combine(
         &mut self,
@@ -1660,8 +1835,8 @@ impl<'a> LayoutContext<'a> {
             while end < children.len() && children[end].owner_elem == owner {
                 end += 1;
             }
-            let run: Vec<InlineItem> = children[start..end].to_vec();
-            let shaped_text: String = run.iter().map(|c| c.shaped_text.as_str()).collect();
+            let mut run: Vec<InlineItem> = children[start..end].to_vec();
+            let shaped_text = Self::combined_text(&mut run);
             let buf_start = buf.len();
             buf.push('\u{FFFC}');
             items.push(InlineItem {
@@ -1686,11 +1861,27 @@ impl<'a> LayoutContext<'a> {
     /// 若数字序列被内层行内盒边界拆成不同 `owner_elem`（前后紧邻项仍为 ASCII 数字）或内部带盒边，
     /// 则按规范两侧均不自动合并；外侧盒边提升至合并后的外层 `InlineItem.edges`，同时重映射浮动锚点。
     fn combine_vertical_digits(&mut self, items: &mut Vec<InlineItem>) {
-        fn is_ascii_digit_item(item: &InlineItem) -> bool {
-            item.is_plain_text()
-                && item.shaped_text.len() == 1
-                && item.shaped_text.as_bytes()[0].is_ascii_digit()
-        }
+        // digits 的资格由原文决定。先对首行应用 full-width 不应改变
+        // 原子盒范围，直接输入的全角数字也不能被误收进 ASCII 序列。
+        let is_ascii_digit_item = |item: &InlineItem| {
+            let InlinePayload::Text {
+                text_node_id,
+                cluster_idx,
+                ..
+            } = item.payload
+            else {
+                return false;
+            };
+            if item.shaped_text.is_ascii() {
+                return matches!(item.shaped_text.as_bytes(), [b'0'..=b'9']);
+            }
+            matches!(item.shaped_text.chars().next(), Some('０'..='９'))
+                && self
+                    .text_clusters
+                    .get(&text_node_id)
+                    .and_then(|tc| tc.slices.get(cluster_idx))
+                    .is_some_and(|c| matches!(c.text.as_bytes(), [b'0'..=b'9']))
+        };
 
         let mut merge_ranges: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
@@ -1759,7 +1950,7 @@ impl<'a> LayoutContext<'a> {
                         let last = run.len() - 1;
                         edges.extend(std::mem::take(&mut run[last].edges));
                     }
-                    let shaped_text: String = run.iter().map(|c| c.shaped_text.as_str()).collect();
+                    let shaped_text = Self::combined_text(&mut run);
                     let mut root = owner;
                     if self
                         .styles
@@ -1801,6 +1992,47 @@ impl<'a> LayoutContext<'a> {
         if let Some(anchors) = self.inline_float_anchors.as_mut() {
             for (_, anchor_idx) in anchors.iter_mut() {
                 *anchor_idx = old_to_new[(*anchor_idx).min(old_len)];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ruby_prefix_tests {
+    use super::best_ruby_prefix;
+
+    #[test]
+    fn sweep_matches_all_prefix_triples() {
+        let a = [(1, 2.), (2, 4.), (3, 3.), (4, 6.)];
+        let b = [(1, 5.), (2, 5.), (3, 6.)];
+        let c = [(1, 4.), (2, 7.), (3, 6.), (4, 8.)];
+        for tracks in [
+            [&a[..], &b[..], &c[..]],
+            [&c, &a, &b],
+            [&b, &c, &a],
+            [&a, &b, &[(0, 0.)]],
+        ] {
+            for next in 0..=18 {
+                let full = [10., 11., if tracks[2][0].0 == 0 { 0. } else { 12. }];
+                let mut best = None;
+                for &(i, x) in tracks[0] {
+                    for &(j, y) in tracks[1] {
+                        for &(k, z) in tracks[2] {
+                            let used = f64::max(x, y).max(z);
+                            let rest = (full[0] - x).max(full[1] - y).max(full[2] - z);
+                            let waste = (used + rest - full.into_iter().fold(0., f64::max)).max(0.);
+                            let tail = (next as f64 - rest).max(0.);
+                            let score = (-used, tail * tail + waste * waste, (i, j, k, x, used));
+                            if best.is_none_or(|old| score < old) {
+                                best = Some(score);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    best_ruby_prefix(tracks, full, next as f64),
+                    best.map(|s| s.2)
+                );
             }
         }
     }

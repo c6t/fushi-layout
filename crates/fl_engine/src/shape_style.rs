@@ -107,8 +107,8 @@ pub(crate) enum ShapeOutside {
         reference: ShapeBox,
     },
     Box(ShapeBox),
-    /// `url(...)`：只接受 data: URL，按 alpha 通道与阈值取形状。
-    Image(String),
+    /// 外部或内嵌图片按所选密度的自然尺寸、alpha 通道与阈值取形状。
+    Image(super::image_style::ImageValue),
     /// 生成图片（渐变）：以内容盒为默认对象尺寸，按 alpha 与阈值取形状。
     Gradient(Box<super::gradient::Gradient>),
 }
@@ -218,22 +218,12 @@ fn function_args<'a>(token: &'a str, name: &str) -> Option<&'a str> {
     Some(&token[open + 1..token.len() - 1])
 }
 
-fn parse_url(token: &str) -> Option<String> {
-    let inner = function_args(token, "url")?.trim();
-    let unquoted = inner
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(inner);
-    (!unquoted.is_empty()).then(|| unquoted.to_owned())
-}
-
 /// `none | [<basic-shape> || <shape-box>] | <image>`。
 fn parse_shape_outside(val: &str, ctx: LengthContext) -> Option<ShapeOutside> {
     let tokens = split_top_level_ws(val);
     if tokens.len() == 1 {
-        if let Some(url) = parse_url(tokens[0]) {
-            return Some(ShapeOutside::Image(url));
+        if let Some(image) = super::image_style::parse_with_context(tokens[0], Some(ctx)) {
+            return Some(ShapeOutside::Image(image));
         }
         if let Some(gradient) = super::gradient::Gradient::parse_image(tokens[0], ctx) {
             return Some(ShapeOutside::Gradient(Box::new(gradient)));

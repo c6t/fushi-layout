@@ -153,3 +153,169 @@ fn dump_exports_per_line_fragments_matching_painted_slices() {
     assert!(span.fragments.is_empty());
     assert_eq!(span.fragment_rects().len(), 1);
 }
+
+#[test]
+fn contents_has_no_inline_fragments_and_keeps_text_styling_on_both_axes() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let css = format!("section{{writing-mode:{mode};width:140px;height:140px}} span{{display:contents;font-size:20px;line-height:20px;vertical-align:30px;padding:12px;border:2px solid red}} b{{font-weight:normal}}");
+        for content in [
+            "<span>AB</span>",
+            "<span><b>AB</b></span>",
+            "<i><span>AB</span></i>",
+        ] {
+            let (out, _) = render(&css, content);
+            let (expected, _) = render(
+                &format!("{css} section{{font-size:20px;line-height:20px}}"),
+                &content.replace("<span>", "").replace("</span>", ""),
+            );
+            let section = &out.layout_dump.root.children[1].children[0];
+            let mut target = &section.children[0];
+            if target.tag == "i" {
+                target = &target.children[0];
+            }
+            assert_eq!(target.tag, "span");
+            assert!(
+                target.fragments.is_empty(),
+                "{mode} {content} {:?}",
+                target.fragments
+            );
+            assert_eq!(
+                (
+                    target.rect.x,
+                    target.rect.y,
+                    target.rect.width,
+                    target.rect.height
+                ),
+                (0., 0., 0., 0.),
+                "{mode} {content}"
+            );
+            assert!(backgrounds(&out).is_empty(), "{mode} {content}");
+            let glyphs = |output: &LayoutOutput| {
+                let mut node = &output.layout_dump.root.children[1].children[0];
+                while node.texts.is_empty() {
+                    node = &node.children[0];
+                }
+                node.texts[0]
+                    .clusters
+                    .iter()
+                    .flat_map(|c| c.rects.iter())
+                    .map(|r| (r.width, r.height))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(glyphs(&out), glyphs(&expected), "{mode} {content}");
+        }
+    }
+}
+
+#[test]
+fn transparent_ancestor_does_not_enlarge_the_row_or_column() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for snap in ["none", "baseline", "contain"] {
+            let css = format!("section{{writing-mode:{mode};width:160px;height:160px;line-height:20px;line-grid:create;line-snap:{snap}}} span{{display:contents;font-size:64px;line-height:90px;vertical-align:35px}} b{{font-size:10px;line-height:20px;font-weight:normal}}");
+            let (with, _) = render(&css, "<span><b>A</b></span><br><b>B</b>");
+            let (without, _) = render(&css, "<b>A</b><br><b>B</b>");
+            let actual = &with.layout_dump.root.children[1].children[0];
+            let reference = &without.layout_dump.root.children[1].children[0];
+            assert_eq!(
+                actual.children[0].children[0].rect, reference.children[0].rect,
+                "{mode} {snap} 首行"
+            );
+            assert_eq!(
+                actual.children[2].rect, reference.children[2].rect,
+                "{mode} {snap} 第二行"
+            );
+        }
+    }
+}
+
+#[test]
+fn contents_paints_inherited_text_once_but_creates_no_filter_clip_or_stack() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let base =
+            format!("section{{writing-mode:{mode};width:150px;height:150px;line-height:18px}}");
+        let inheritable = "color:#336699;text-transform:uppercase;font-size:15px";
+        let with = format!("{base} span{{{inheritable};display:contents;opacity:0;overflow:hidden;vertical-align:60px;transform:translate(40px);filter:blur(3px);border:4px solid red}}");
+        let without = format!("{base} section{{{inheritable}}}");
+        for run in ["ab", "<i>ab</i>", "a<b>b</b>"] {
+            let (actual, frame) = render(&with, &format!("<span>{run}</span>"));
+            let (expected, reference) = render(&without, run);
+            assert!(
+                expected.display_list.items.iter().any(|item| matches!(
+                    item,
+                    DisplayItem::GlyphRun {
+                        color: [51, 102, 153, 255],
+                        ..
+                    }
+                )),
+                "{mode} {run}"
+            );
+            assert_eq!(
+                actual.display_list.items, expected.display_list.items,
+                "{mode} {run}"
+            );
+            assert_eq!(frame.commands, reference.commands, "{mode} {run}");
+        }
+    }
+}
+
+#[test]
+fn contents_preserves_flow_order_and_positioned_siblings_across_box_boundaries() {
+    let child = "<b>A</b><em>B</em><i>C</i>";
+    for display in ["block", "flex", "grid"] {
+        for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
+            let css = format!("section{{position:relative;display:{display};writing-mode:{mode};width:120px;height:120px;grid-template-columns:40px 40px}} em{{position:absolute;z-index:2;color:green}} b{{font-weight:normal;color:blue}} i{{font-style:normal}} span{{display:contents;transform:translate(11px);opacity:0;position:relative;z-index:3;overflow:hidden}}");
+            let (reference, expected) = render(&css, child);
+            for run in [
+                "<span><b>A</b></span><em>B</em><span><i>C</i></span>",
+                "<b>A</b><span><span><em>B</em></span><i>C</i></span>",
+                "<span><b>A</b><span><em>B</em></span></span><i>C</i>",
+                "<span><b>A</b><em>B</em><i>C</i></span>",
+            ] {
+                let (actual, frame) = render(&css, run);
+                assert_eq!(
+                    actual.display_list.items, reference.display_list.items,
+                    "{mode} {display} {run}"
+                );
+                assert_eq!(frame.commands, expected.commands, "{mode} {display} {run}");
+            }
+        }
+    }
+}
+
+#[test]
+fn contents_computes_to_block_on_root_and_none_on_replaced_and_special_elements() {
+    let (plain, painted) = render("section{color:black}", "ab");
+    let css = "html,section>*{display:contents}";
+    for content in [
+        "a<br>b",
+        "a<canvas>abc</canvas>b",
+        "a<iframe>inner</iframe>b",
+        "a<svg width='50' height='10'><rect width='50' height='10'/></svg>b",
+        "a<img width='50' height='10' alt='missing'>b",
+        "a<input value='abc'><textarea>abc</textarea>b",
+        "a<select><option>abc</option></select>b",
+        "a<object>abc</object><audio>fallback</audio><video>text</video>b",
+        "a<progress>50%</progress><meter>xx</meter>b",
+    ] {
+        let (out, frame) = render(css, content);
+        // 使用相同的文本节点边界，字形游程与显示命令也应逐项相等。
+        let (plain, painted) = render("section>*{display:none}", content);
+        assert_eq!(
+            out.layout_dump.root.rect, plain.layout_dump.root.rect,
+            "{content}"
+        );
+        assert_eq!(
+            out.display_list.items, plain.display_list.items,
+            "{content}"
+        );
+        assert_eq!(frame.commands, painted.commands, "{content}");
+    }
+    for tag in ["button", "details", "fieldset", "legend"] {
+        let (with, frame) = render(
+            "html,section>*{display:contents;font:10px/10px Test;color:black}",
+            &format!("<{tag}>ab</{tag}>"),
+        );
+        assert_eq!(with.display_list.items, plain.display_list.items, "{tag}");
+        assert_eq!(frame.commands, painted.commands, "{tag}");
+    }
+}

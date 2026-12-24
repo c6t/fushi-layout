@@ -10,7 +10,7 @@ use fl_engine::{
 use fl_script::{ScriptConfig, ScriptSession};
 use std::{fs, hint::black_box, path::Path, time::Instant};
 
-fn sample<T>(name: &str, mut work: impl FnMut() -> Result<T, String>) -> Result<(), String> {
+fn sample<T>(name: &str, mut work: impl FnMut() -> Result<T, String>) -> Result<u128, String> {
     let mut samples = Vec::with_capacity(30);
     for i in 0..=30 {
         let start = Instant::now();
@@ -23,7 +23,7 @@ fn sample<T>(name: &str, mut work: impl FnMut() -> Result<T, String>) -> Result<
     }
     samples.sort_unstable();
     println!("{name},{},{}", samples[14], samples[28]);
-    Ok(())
+    Ok(samples[14])
 }
 
 fn main() -> Result<(), String> {
@@ -74,6 +74,51 @@ fn main() -> Result<(), String> {
     sample("paginate_chapter", || {
         render_html_paged(&article, &root, &opts, &PageOptions::default())
     })?;
+    for (lang, font, sentence) in [
+        (
+            "zh-Hans",
+            "han-simplified",
+            "暮色降临，车站外的路灯一盏一盏亮了起来。",
+        ),
+        (
+            "ja",
+            "japanese",
+            "風がやみ、通りの向こうで小さな灯がともった。",
+        ),
+        (
+            "ko",
+            "hangul",
+            "바람이 멎고 길 건너편에서 작은 불빛이 보였다. ",
+        ),
+        (
+            "en",
+            "latin",
+            "At dusk the lamps lit up along the quiet road. ",
+        ),
+    ] {
+        let mut auto = 0;
+        for mode in ["auto", "stable"] {
+            let html = format!(
+                r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts/fonts.css"><style>p{{font-family:var(--fl-font-{font});text-align:justify;text-wrap-style:{mode}}}</style><p>{}</p>"#,
+                sentence.repeat(64)
+            );
+            let tree = DomTree::parse_document(&html);
+            let median = sample(&format!("justify_{lang}_{mode}"), || {
+                render_parsed_frame(tree.clone(), &root, &opts, &axes)
+            })?;
+            // 同进程配对，避免把设备速度当作回退。捕获逐边重复整形导致的数量级变化。
+            if mode == "auto" {
+                auto = median;
+            } else {
+                let limit = 8;
+                if auto > limit * median {
+                    return Err(format!(
+                        "{lang} 全段求解耗时 {auto} µs 超过 stable {median} µs 的 {limit} 倍"
+                    ));
+                }
+            }
+        }
+    }
     sample("script_session", || {
         ScriptSession::new("<!doctype html><p>test</p>", ScriptConfig::default())
     })?;

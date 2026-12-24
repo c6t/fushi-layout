@@ -21,17 +21,13 @@
 use super::shapes::ShapeExclusion;
 use super::{
     rejoin_cluster_fragments, trim_trailing_spaces, BlockResult, CollapsedMark, InlineItem,
-    InlineSpace, LayoutContext, LineInfo, NodeId,
+    InlinePayload, InlineSpace, LayoutContext, LineInfo, NodeId,
 };
 use crate::style::{ComputedStyle, FloatSide, WritingMode};
 use crate::text::floor_layout_unit;
 use std::collections::HashMap;
 
 const EPS: f64 = 1e-9;
-/// 断行与逐行区间互相依赖（行高决定下一行的位置），迭代到不动点的最大轮数。
-const MAX_LINE_ROUNDS: usize = 6;
-/// 外推逐行（竖排为逐列）区间时最多预备的行数（远超任何浮动高度内的行数）。
-const MAX_EXTRAPOLATED_LINES: usize = 4096;
 
 /// 一个浮动的排除区：外边距盒，加可选的 shape-outside 几何。
 #[derive(Debug, Clone)]
@@ -104,6 +100,134 @@ pub(crate) struct LineSlot {
     pub(crate) offset: f64,
     pub(crate) width: f64,
     pub(crate) skip: f64,
+}
+
+/// 一行至少消费一个项；群组注音每一片都必须推进基文。
+/// 由原文直接给出外推所需的最大行数，避免对巨大的空浮动区作无用分配。
+pub(super) fn line_capacity(items: &[InlineItem]) -> usize {
+    items
+        .iter()
+        .map(|it| match &it.payload {
+            InlinePayload::RubyColumn { base_items, .. } => base_items.len().max(1),
+            _ => 1,
+        })
+        .sum()
+}
+
+impl LineSlot {
+    fn whole(width: f64) -> Self {
+        Self {
+            width,
+            ..Self::default()
+        }
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        if self.skip != other.skip {
+            return None;
+        }
+        let (left, right) = if self.offset <= other.offset {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        // 在右侧区间自己的坐标系里相交，完整包含时原样保留其精度。
+        let width = (left.width - (right.offset - left.offset)).min(right.width);
+        (width > 0.).then_some(Self { width, ..right })
+    }
+}
+
+/// 宽度与偏移决定断点，行高与锚点位置决定下一轮区间。正常情况
+/// 一直迭代到完整向量相等。只有确实重复到非相邻的旧状态才消解周期。
+#[derive(Default)]
+pub(super) struct SlotRounds {
+    seen: std::collections::BTreeSet<Vec<[u64; 3]>>,
+    // 循环中最早变化的行先取两个机会的交集。若交集为空、起点
+    // 跳变或这一行再次导致循环，则让该行避开前置浮动并后放行内浮动。
+    reserved: std::collections::BTreeMap<usize, LineSlot>,
+    cleared: std::collections::BTreeMap<usize, f64>,
+    changed: bool,
+}
+
+impl SlotRounds {
+    pub(super) fn clears(&self, i: usize) -> bool {
+        self.cleared.contains_key(&i)
+    }
+
+    pub(super) fn clearance(&self, i: usize, top: f64, space: &ExclusionSpace) -> f64 {
+        self.cleared
+            .get(&i)
+            .map_or(0., |&min| min.max(space.max_bottom().unwrap_or(top) - top))
+    }
+
+    pub(super) fn constrain(&mut self, i: usize, actual: LineSlot, used: f64) -> LineSlot {
+        let Some(reserved) = self.reserved.get_mut(&i) else {
+            return actual;
+        };
+        if let Some(available) = reserved.intersection(actual) {
+            if available.width + 1. / 64. >= used || available.width >= actual.width {
+                *reserved = available;
+                return available;
+            }
+        }
+        // 本轮该行已经放过浮动，即使宽度碰巧与上次相同，也要重放一次。
+        self.reserved.remove(&i);
+        self.cleared.insert(i, 0.);
+        self.changed = true;
+        actual
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        slots: &mut Vec<LineSlot>,
+        mut next: Vec<LineSlot>,
+        width: f64,
+    ) -> bool {
+        // 缺省的尾行与不提供区间等价，不能把它们的行号带入断点图。
+        let full = LineSlot::whole(width);
+        while next.last() == Some(&full) {
+            next.pop();
+        }
+        if std::mem::take(&mut self.changed) {
+            self.seen.clear();
+        } else if *slots == next {
+            return false;
+        } else {
+            let key = |list: &[LineSlot]| {
+                list.iter()
+                    .map(|s| [s.offset.to_bits(), s.width.to_bits(), s.skip.to_bits()])
+                    .collect::<Vec<_>>()
+            };
+            self.seen.insert(key(slots));
+            if self.seen.contains(&key(&next)) {
+                self.break_cycle(slots, &next, full);
+                self.seen.clear();
+            }
+        }
+        *slots = next;
+        true
+    }
+
+    fn break_cycle(&mut self, old: &[LineSlot], new: &[LineSlot], full: LineSlot) {
+        let get = |v: &[LineSlot], i: usize| v.get(i).copied().unwrap_or(full);
+        let Some(i) = (0..old.len().max(new.len())).find(|&i| get(old, i) != get(new, i)) else {
+            return;
+        };
+        let (a, b) = (get(old, i), get(new, i));
+        // 分栏避让寡行后，同一清除行的块向距离仍可能振荡。取周期内
+        // 较大的下移量为下界，下一轮依然从实际排除区求安全位置。
+        if let Some(min) = self.cleared.get_mut(&i) {
+            *min = min.max(a.skip).max(b.skip);
+        } else if let Some(common) = a
+            .intersection(b)
+            .filter(|_| !self.reserved.contains_key(&i))
+        {
+            self.reserved.insert(i, common);
+        } else {
+            self.reserved.remove(&i);
+            self.cleared.insert(i, 0.);
+        }
+    }
 }
 
 impl ExclusionSpace {
@@ -315,19 +439,22 @@ impl ExclusionSpace {
     }
 
     /// 在已有逐行区间 `slots` 后，从块向位置 `from` 起按假设的块向尺寸 `size` 补上行，直到越过
-    /// `until`（其后各行不受浮动影响，取整个 [`start`, `end`) 区间）。坐标是排除区自己的逻辑
+    /// 最后一个排除区（其后各行取完整区间）。坐标是排除区自己的逻辑
     /// 坐标，横排的行与竖排的列共用（`vertical_floats` 的排除区块向沿 x 轴）。
     pub(super) fn extrapolate_slots(
         &self,
         mut slots: Vec<LineSlot>,
         mut from: f64,
         size: f64,
-        start: f64,
-        end: f64,
-        until: f64,
+        inline: std::ops::Range<f64>,
+        capacity: usize,
+        rounds: &SlotRounds,
     ) -> Vec<LineSlot> {
-        while from < until && slots.len() < MAX_EXTRAPOLATED_LINES {
-            let slot = self.line_slot(from, size, start, end, None);
+        let until = self.max_bottom().unwrap_or(from);
+        while from < until && slots.len() < capacity {
+            let skip = rounds.clearance(slots.len(), from, self);
+            let mut slot = self.line_slot(from + skip, size, inline.start, inline.end, None);
+            slot.skip += skip;
             from += slot.skip + size;
             slots.push(slot);
         }
@@ -658,6 +785,7 @@ impl LayoutContext<'_> {
         marker_width: Option<f64>,
         after_sibling: bool,
         anchors: &[(NodeId, usize)],
+        first_line: Option<&super::inline_lines::FirstLine>,
     ) -> (Vec<LineInfo>, Vec<LineSlot>) {
         let style = self.style(container).clone();
         let (left, right) = (origin_x, origin_x + max_width);
@@ -670,36 +798,34 @@ impl LayoutContext<'_> {
         for &(f, _) in &anchors[..leading] {
             self.place_float(f, left, max_width, origin_y);
         }
-        let floats_end = |this: &Self| this.exclusions.max_bottom().unwrap_or(origin_y);
         // 初始假设：每行都是支柱行高，从 origin_y 依次排下。
-        let end = floats_end(self);
+        let mut rounds = SlotRounds::default();
+        let capacity = line_capacity(items);
         let mut slots = self.exclusions.extrapolate_slots(
             Vec::new(),
             origin_y,
             default_height,
-            left,
-            right,
-            end,
+            left..right,
+            capacity,
+            &rounds,
         );
-        let mut result = Vec::new();
-        for round in 0..MAX_LINE_ROUNDS {
-            if round > 0 {
-                items.clone_from(&base_items);
-                collapsed.clone_from(&base_collapsed);
-            }
+        loop {
             self.line_slots = Some(slots.clone());
             // 与无浮动时同一个断行入口（贪心断行、ruby 柱拆分与 `text-wrap-style` 重排）；
             // 逐行宽度经 `line_width_at` 读取，`float_band` 告诉重排有浮动收窄。
-            let lines = self.wrap_inline_lines(
-                container,
-                items,
-                text,
-                max_width,
-                false,
-                collapsed,
-                Some(max_width),
-            );
+            let lines = self.with_first_line(first_line, |ctx| {
+                ctx.wrap_inline_lines(
+                    container,
+                    items,
+                    text,
+                    max_width,
+                    false,
+                    collapsed,
+                    Some(max_width),
+                )
+            });
             self.line_slots = None;
+            let anchors = remap_float_anchors(anchors, &base_items, items);
             let (geoms, end_y, _) = self.line_geoms(
                 container,
                 &style,
@@ -708,9 +834,9 @@ impl LayoutContext<'_> {
                 origin_y,
                 marker_width,
                 after_sibling,
-                &slots,
-                None,
+                first_line,
             );
+            let targets = self.align_lines_to_columns(&style, &geoms, end_y, &slots);
             let first_ends = self.first_segment_ends(container, items, text, &style, false);
             // 撤销上一轮放下的段内浮动，按本轮的行重新放置。
             if anchors.len() > leading {
@@ -719,22 +845,30 @@ impl LayoutContext<'_> {
                     self.place_float(f, left, max_width, origin_y);
                 }
             }
-            // 按本轮实际行高与行宽重新求每行区间：先去掉本行上一轮的下移量得到「不下移时」的顶边，
-            // 再加上前面各行下移量的变化。
-            let boxes: Vec<(f64, f64)> = geoms.iter().map(|g| (g.top, g.bottom)).collect();
+            // 上一轮的避让只参与选择换栏行号。本轮从自然坐标重放该栏的
+            // 绝对栏顶，再求本行的避让，绝不从已对齐的栏顶减去旧避让。
             let mut next = Vec::with_capacity(slots.len());
-            let mut shift = 0.;
+            let mut shift = 0.0_f64;
             let mut a = leading;
             for (i, line) in lines.iter().enumerate() {
-                let old_skip = slots.get(i).map_or(0., |s| s.skip);
-                let top = geoms[i].top - old_skip + shift;
+                if let Some(&Some(start)) = targets.get(i) {
+                    shift = shift.max(start - geoms[i].top);
+                }
+                let top = geoms[i].top + shift;
                 let height = geoms[i].bottom - geoms[i].top;
                 let indent = super::line_indent(&style, max_width, i == 0);
                 let first_end = first_segment_end(&first_ends, line);
-                let used = self.line_content_width(items, line.range.start, first_end) + indent;
-                let mut slot = self
-                    .exclusions
-                    .line_slot(top, height, left, right, Some(used));
+                let prefix = |ctx: &mut Self, end| {
+                    ctx.with_line_style(first_line.filter(|_| i == 0), |ctx| {
+                        ctx.line_content_width(items, line.range.start, end) + indent
+                    })
+                };
+                let used = prefix(self, first_end);
+                let skip = rounds.clearance(i, top, &self.exclusions);
+                let mut slot =
+                    self.exclusions
+                        .line_slot(top + skip, height, left, right, Some(used));
+                slot.skip += skip;
                 let line_top = top + slot.skip;
                 let is_last = i + 1 == lines.len();
                 let mut deferred = Vec::new();
@@ -742,10 +876,11 @@ impl LayoutContext<'_> {
                     let (f, k) = anchors[a];
                     a += 1;
                     let k = k.clamp(line.range.start, line.range.end);
-                    let before = self.line_content_width(items, line.range.start, k) + indent;
+                    let before = prefix(self, k);
                     let (_, outer) = self.float_inline_sizes(f, max_width);
                     let clear = self.style(f).clear;
-                    let fits = deferred.is_empty()
+                    let fits = !rounds.clears(i)
+                        && deferred.is_empty()
                         && before + outer <= slot.width + 1. / 64.
                         && self
                             .exclusions
@@ -757,7 +892,7 @@ impl LayoutContext<'_> {
                             .is_none_or(|c| c <= line_top + EPS);
                     if fits {
                         let delta = line_top - geoms[i].top;
-                        let column_start = |b: f64| next_line_top(&boxes, delta, b);
+                        let column_start = |b: f64| next_line_top(&geoms, &targets, i, delta, b);
                         self.place_float_in_flow(f, left, max_width, line_top, &column_start);
                         let narrowed = self
                             .exclusions
@@ -770,13 +905,13 @@ impl LayoutContext<'_> {
                         deferred.push(f);
                     }
                 }
-                shift += slot.skip - old_skip;
-                next.push(slot);
+                shift += slot.skip;
+                next.push(rounds.constrain(i, slot, used));
                 // 推迟的浮动以下一行的顶边（本行底边）为起点（Blink `CreateLine`）。
                 let bottom = line_top + height;
                 let delta = line_top - geoms[i].top;
                 for f in deferred {
-                    let column_start = |b: f64| next_line_top(&boxes, delta, b);
+                    let column_start = |b: f64| next_line_top(&geoms, &targets, i, delta, b);
                     self.place_float_in_flow(f, left, max_width, bottom, &column_start);
                 }
             }
@@ -784,22 +919,20 @@ impl LayoutContext<'_> {
             for &(f, _) in &anchors[a.min(anchors.len())..] {
                 self.place_float(f, left, max_width, tail_y);
             }
-            let end = floats_end(self);
-            let next =
-                self.exclusions
-                    .extrapolate_slots(next, tail_y, default_height, left, right, end);
-            let converged = next == slots;
-            result = lines;
-            if converged {
-                break;
+            let next = self.exclusions.extrapolate_slots(
+                next,
+                tail_y,
+                default_height,
+                left..right,
+                capacity,
+                &rounds,
+            );
+            if !rounds.advance(&mut slots, next, max_width) {
+                return (lines, slots);
             }
-            if round + 1 == MAX_LINE_ROUNDS {
-                // 没有收敛：保留最后一轮断行与它所用的区间，二者仍然一致。
-                break;
-            }
-            slots = next;
+            items.clone_from(&base_items);
+            collapsed.clone_from(&base_collapsed);
         }
-        (result, slots)
     }
 
     /// 从每个断点起的第一个不可断段的终点（按 0 宽、min-content 规则断行），键为段起点。
@@ -843,6 +976,35 @@ pub(super) fn first_segment_end(first_ends: &HashMap<usize, usize>, line: &LineI
         .map_or(line.range.end, |&e| e.min(line.range.end))
 }
 
+/// 原始锚点记录的是柱前后的项数。每轮重新断行后，一个原柱可能已变成多片，
+/// 必须越过该柱的最后一片。按缓冲区末端对齐，不把相邻的零宽项计入该柱。
+pub(super) fn remap_float_anchors<'a>(
+    anchors: &'a [(NodeId, usize)],
+    original: &[InlineItem],
+    items: &[InlineItem],
+) -> std::borrow::Cow<'a, [(NodeId, usize)]> {
+    if items.len() == original.len() || anchors.is_empty() {
+        return std::borrow::Cow::Borrowed(anchors);
+    }
+    let (mut old, mut new) = (0, 0);
+    let mut mapped = Vec::with_capacity(anchors.len());
+    for &(id, before) in anchors {
+        while old < before && old < original.len() && new < items.len() {
+            let end = original[old].buf_end;
+            while new + 1 < items.len()
+                && items[new].ends_line_in_ruby()
+                && items[new].buf_end < end
+            {
+                new += 1;
+            }
+            new += 1;
+            old += 1;
+        }
+        mapped.push((id, new));
+    }
+    std::borrow::Cow::Owned(mapped)
+}
+
 /// 锚点 `k`（浮动之前的行内项数）是否属于行 `line`：在行内，或恰在行尾且本行不是强制换行
 /// 结束的（见 `break_lines_around_floats`）；末行收下其后全部锚点。
 pub(super) fn anchor_on_line(
@@ -855,15 +1017,24 @@ pub(super) fn anchor_on_line(
     k < end || is_last || (k == end && end > start && !items[end - 1].is_forced_break())
 }
 
-/// 分栏长条上越过栏界 `boundary` 的第一行的顶边：这一行是下一栏的首行，断在其前的
-/// 不可拆分浮动随它进入下一栏的栏顶。`boxes` 是本轮各行的（顶, 底），`delta` 是本轮
-/// 至今的行下移量；没有这样的行时就是栏界本身。
-fn next_line_top(boxes: &[(f64, f64)], delta: f64, boundary: f64) -> f64 {
-    boxes
-        .iter()
-        .map(|&(t, b)| (t + delta, b + delta))
-        .find(|&(_, b)| b > boundary + 1e-6)
-        .map_or(boundary, |(t, _)| t.min(boundary))
+/// 按已选的换栏位置预估跨过栏界的第一行。当前行后的浮动尚未放置，
+/// 不能把上一轮这些浮动造成的避让反馈给它们自身。
+fn next_line_top(
+    geoms: &[super::LineGeom],
+    targets: &[Option<f64>],
+    first: usize,
+    mut shift: f64,
+    boundary: f64,
+) -> f64 {
+    for (i, g) in geoms.iter().enumerate().skip(first) {
+        if let Some(&Some(start)) = targets.get(i) {
+            shift = shift.max(start - g.top);
+        }
+        if g.bottom + shift > boundary + 1e-6 {
+            return (g.top + shift).min(boundary);
+        }
+    }
+    boundary
 }
 
 /// 分栏容器的一栏：排版期整段内容排在一条连续的长条上，第 k 栏对应长条上
@@ -895,31 +1066,32 @@ impl LayoutContext<'_> {
     /// 只处理段内的行间断点。首行就放不下（断在整个块之前）或本栏找不到完美断点时
     /// 不移动：这类断点可能落在本段之外（前面的兄弟、整块移走），交给事后碎片化决定。
     ///
-    /// `tops` 为各行顶边，`end_y` 为末行之后的块向位置；返回各行的下移量（单调不减）。
+    /// 记录被推进下一栏的行及其绝对栏顶。浮动避让属于受影响的本行，
+    /// 不得扩大前一行，从而反过来挪动该浮动的锚点。
     pub(super) fn align_lines_to_columns(
         &self,
         style: &ComputedStyle,
-        tops: &[f64],
-        end_y: f64,
-    ) -> Vec<f64> {
-        let count = tops.len();
-        let mut push = vec![0.; count];
+        geoms: &[super::LineGeom],
+        mut end_y: f64,
+        slots: &[LineSlot],
+    ) -> Vec<Option<f64>> {
         let Some(frag) = self
             .fragmentainer
             .filter(|f| f.align_lines && f.height > 0.)
         else {
-            return push;
+            return Vec::new();
         };
+        let count = geoms.len();
+        let mut targets = vec![None; count];
+        let mut skip = 0.;
+        let mut tops = Vec::with_capacity(count);
+        for (i, g) in geoms.iter().enumerate() {
+            skip += slots.get(i).map_or(0., |s| s.skip);
+            tops.push(g.top + skip);
+        }
+        end_y += skip;
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
-        // 第 i 行（已含此前的下移）的顶边与底边（下一行顶边，末行取 end_y）。
-        let top = |push: &[f64], i: usize| tops[i] + push[i];
-        let bottom = |push: &[f64], i: usize| {
-            if i + 1 < count {
-                tops[i + 1] + push[i]
-            } else {
-                end_y + push[i]
-            }
-        };
+        let mut shift = 0.;
         let column_end = |y: f64| {
             let k = libm::floor((y - frag.top) / frag.height + EPS).max(0.);
             frag.top + (k + 1.) * frag.height
@@ -927,12 +1099,17 @@ impl LayoutContext<'_> {
         let mut first = 0;
         let mut i = 0;
         while i < count {
-            let end = column_end(top(&push, first));
-            if bottom(&push, i) <= end + 1e-6 {
+            let end = column_end(tops[first] + shift);
+            // 跨过栏界的空档没有行盒。避让已经把下一行送到新栏时，
+            // 本行仍然能留在原栏，下一行也不再另加一次换栏距离。
+            let bottom = tops.get(i + 1).map_or(end_y, |&next| {
+                next - slots.get(i + 1).map_or(0., |s| s.skip)
+            });
+            if bottom + shift <= end + 1e-6 {
                 i += 1;
                 continue;
             }
-            if top(&push, i) >= end - 1e-6 {
+            if tops[i] + shift >= end - 1e-6 {
                 // 已经整行落在后面的栏里（例如被浮动挤下）：从这一行起算新的一栏。
                 first = i;
                 continue;
@@ -940,8 +1117,8 @@ impl LayoutContext<'_> {
             if i == first {
                 // 本栏的首行就放不下：在栏顶时只能溢出；不在栏顶是断在整块之前，交给事后碎片化。
                 let start = end - frag.height;
-                if top(&push, i) > start + 1e-6 {
-                    return push;
+                if tops[i] + shift > start + 1e-6 {
+                    return targets;
                 }
                 i += 1;
                 continue;
@@ -954,23 +1131,117 @@ impl LayoutContext<'_> {
                 .find(|&b| line_break_perfect(b - first, count - b, orphans, widows));
             let b = match perfect {
                 Some(b) => b,
-                None if top(&push, first) <= end - frag.height + 1e-6 => i,
-                None => return push,
+                None if tops[first] + shift <= end - frag.height + 1e-6 => i,
+                None => return targets,
             };
-            let delta = end - top(&push, b);
-            for p in &mut push[b..] {
-                *p += delta;
-            }
+            targets[b] = Some(end);
+            shift = end - tops[b];
             first = b;
             i = b;
         }
-        push
+        targets
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tall_exclusion_uses_the_input_extent_not_a_fixed_number_of_slots() {
+        let mut space = ExclusionSpace::default();
+        space.push_box(
+            NodeId::default(),
+            FloatSide::Left,
+            (0., 20.),
+            (0., 100_000.),
+        );
+        let rounds = SlotRounds::default();
+        let slots = space.extrapolate_slots(Vec::new(), 0., 10., 0.0..100., 5073, &rounds);
+        assert_eq!(slots.len(), 5073);
+        assert!(slots
+            .iter()
+            .all(|s| (s.offset, s.width, s.skip) == (20., 80., 0.)));
+        let slots = space.extrapolate_slots(Vec::new(), 99990., 10., 0.0..100., 5073, &rounds);
+        assert_eq!(slots.len(), 1);
+    }
+
+    #[test]
+    fn distinct_float_positions_keep_iterating_until_the_last_slot_agrees() {
+        let mut rounds = SlotRounds::default();
+        let mut slots = Vec::new();
+        for step in 1..=19 {
+            let mut next = vec![LineSlot::whole(100.); 80];
+            next[79].width -= f64::from(step);
+            assert!(rounds.advance(&mut slots, next, 100.));
+        }
+        let mut next = slots.clone();
+        next.push(LineSlot::whole(100.));
+        assert!(!rounds.advance(&mut slots, next, 100.));
+        assert_eq!(slots.last().unwrap().width, 81.);
+        assert!(rounds.reserved.is_empty() && rounds.cleared.is_empty());
+    }
+
+    #[test]
+    fn oscillating_exclusions_reuse_only_the_common_band_or_move_below() {
+        let a = LineSlot {
+            offset: 10.,
+            ..LineSlot::whole(90.)
+        };
+        let b = LineSlot::whole(90.);
+        let mut slots = vec![a];
+        let mut rounds = SlotRounds::default();
+        assert!(rounds.advance(&mut slots, vec![b], 100.));
+        assert!(rounds.advance(&mut slots, vec![a], 100.));
+        let common = rounds.constrain(0, b, 70.);
+        assert_eq!(
+            common,
+            LineSlot {
+                offset: 10.,
+                ..LineSlot::whole(80.)
+            }
+        );
+        assert!(rounds.advance(&mut slots, vec![common], 100.));
+        let again = rounds.constrain(0, a, 70.);
+        assert!(!rounds.advance(&mut slots, vec![again], 100.));
+        // 若实际首个不可拆段已宽于交集，则改放整行并重排它的行内浮动。
+        assert_eq!(rounds.constrain(0, b, 85.), b);
+        assert!(rounds.clears(0));
+        let mut space = ExclusionSpace::default();
+        space.push_box(NodeId::default(), FloatSide::Right, (90., 100.), (0., 47.));
+        assert_eq!(rounds.clearance(0, 25., &space), 22.);
+        let next = space.extrapolate_slots(Vec::new(), 25., 10., 0.0..100., 5, &rounds);
+        assert_eq!(
+            next,
+            [LineSlot {
+                skip: 22.,
+                ..LineSlot::whole(100.)
+            }]
+        );
+        assert!(rounds.advance(&mut slots, next.clone(), 100.));
+        assert!(!rounds.advance(&mut slots, next, 100.));
+    }
+
+    #[test]
+    fn oscillating_fragmentainer_clearance_honours_the_larger_displacement() {
+        let mut rounds = SlotRounds::default();
+        let a = LineSlot {
+            skip: 8.,
+            ..LineSlot::whole(100.)
+        };
+        let b = LineSlot {
+            skip: 15.,
+            ..LineSlot::whole(100.)
+        };
+        let mut slots = vec![b];
+        for _ in 0..2 {
+            assert!(rounds.advance(&mut slots, vec![a], 100.));
+            assert!(rounds.advance(&mut slots, vec![b], 100.));
+            assert!(rounds.clears(0));
+        }
+        assert_eq!(rounds.clearance(0, 20., &ExclusionSpace::default()), 15.);
+        assert!(!rounds.advance(&mut slots, vec![b], 100.));
+    }
 
     fn rect(side: FloatSide, left: f64, right: f64, top: f64, bottom: f64) -> Exclusion {
         Exclusion {

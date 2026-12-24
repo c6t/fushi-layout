@@ -402,7 +402,7 @@ mod tests {
         let slices = segment_graphemes("ab 12ｱﾞ");
         let fw = transform_text_node(&slices, TextTransform::FullWidth, Some("ja"));
         assert_eq!(fw.len(), slices.len());
-        assert_eq!(fw.concat(), "ａｂ\u{3000}１２ア゛");
+        assert_eq!(fw.concat(), "ａｂ\u{3000}１２ア\u{3099}");
 
         let kana_slices = segment_graphemes("きょう・ショック・ｧｯ");
         let fsk = transform_text_node(&kana_slices, TextTransform::FullSizeKana, Some("ja"));

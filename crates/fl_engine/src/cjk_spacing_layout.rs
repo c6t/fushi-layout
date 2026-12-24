@@ -3,7 +3,7 @@
 //! - `text-spacing-trim` 行首挤压：段首（`trim-start`）与折行行首（`space-first` /
 //!   `trim-start`）的开标点加 `halt` / `vhal`（Blink `HanKerning` 的 `apply_start`，
 //!   见 `inline_node.cc` 与 `shaping_line_breaker.cc::FirstSafeOffset`）；
-//! - `text-autospace`：表意文字与西文字母 / 数字之间加 1/8 个表意字宽
+//! - `text-autospace`：出版模式在表意文字与西文字母 / 数字之间加四分字宽
 //!   （Blink `TextAutoSpace` + `ShapeResult::ApplyTextAutoSpacing`）。行末的间距随行切断自然
 //!   消失（Blink `UnapplyAutoSpacing`），因为每行只拿行内的后续字符作上下文；
 //! - `text-justify`：按 `JustificationContext` 求每个字素簇前后的扩展机会。
@@ -159,6 +159,103 @@ pub(super) fn line_start_trim_feature(text: &str, axis_vertical: bool) -> Option
     Some(Feature::new(tag, 1, 0..ch.len_utf8()))
 }
 
+/// 压缩机会存左右两项之间的边界号。试排可只核算容量，落字时才分配位移数组。
+/// 分组内沿用从左到右的加法顺序，避免长段前缀相减的舍入改变临界断点。
+#[derive(Default)]
+pub(super) struct CompressionIndex {
+    letters: Vec<usize>,
+    groups: [Vec<Gap>; 3],
+}
+
+struct Gap {
+    boundary: usize,
+    before: bool,
+    capacity: f64,
+}
+
+impl CompressionIndex {
+    pub(super) fn enabled(style: &ComputedStyle, need: f64) -> bool {
+        need > 0.
+            && need.is_finite()
+            && style.text_align == crate::style::TextAlign::Justify
+            && style.text_justify != TextJustify::None
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+    }
+
+    pub(super) fn fits(&self, start: usize, end: usize, need: f64) -> bool {
+        self.distribute(start, end, need, None)
+    }
+
+    fn distribute(
+        &self,
+        start: usize,
+        end: usize,
+        need: f64,
+        mut offsets: Option<&mut [(f64, f64)]>,
+    ) -> bool {
+        let first = self.letters.partition_point(|&i| i < start);
+        if end <= start + 1 || self.letters.get(first).is_none_or(|&i| i >= end) {
+            return false;
+        }
+        let mut left = need;
+        for (k, group) in self.groups.iter().enumerate() {
+            // 西文空格要求前一个字母也在本行，跨过行首的机会不能计入。
+            let lo = group.partition_point(|g| g.boundary <= start + usize::from(k == 2));
+            let rest = &group[lo..];
+            let line = &rest[..rest.partition_point(|g| g.boundary < end)];
+            let capacity = line.iter().map(|g| g.capacity).sum::<f64>();
+            if capacity <= 0. {
+                continue;
+            }
+            let ratio = (left / capacity).min(1.);
+            if let Some(out) = offsets.as_deref_mut() {
+                for gap in line {
+                    let right = gap.boundary - start;
+                    let slot = if gap.before {
+                        &mut out[right].0
+                    } else {
+                        &mut out[right - 1].1
+                    };
+                    *slot -= gap.capacity * ratio;
+                }
+            }
+            left -= capacity * ratio;
+            if left <= 1e-8 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build(ctx: &LayoutContext<'_>, items: &[InlineItem]) -> Self {
+        use cjk_spacing::JlreqCharClass::*;
+        let mut data = Self::default();
+        for (i, item) in items.iter().enumerate() {
+            if item.shaped_text.chars().any(|c| {
+                matches!(
+                    cjk_spacing::jlreq_char_class(c),
+                    Cl15Hiragana | Cl16Katakana | Cl19Ideograph
+                )
+            }) {
+                data.letters.push(i);
+            }
+        }
+        if data.letters.is_empty() {
+            return data;
+        }
+        for i in 1..items.len() {
+            if let Some((tier, before, capacity)) = ctx.compression_gap(items, i - 1) {
+                data.groups[tier].push(Gap {
+                    boundary: i,
+                    before,
+                    capacity,
+                });
+            }
+        }
+        data
+    }
+}
+
 impl LayoutContext<'_> {
     /// 一行（列）从 `items[line_start]` 开始时，行首开标点是否按 `text-spacing-trim` 挤压。
     ///
@@ -230,8 +327,8 @@ impl LayoutContext<'_> {
         self.dom.effective_lang(cur)
     }
 
-    /// Blink `SimpleFontData::TextAutoSpaceInlineSize`：主字体里 U+6C34「水」的前进宽度的 1/8，
-    /// 字体没有该字时取字号的 1/8。
+    /// JLREQ §3.2 / CLREQ 中西混排取四分字宽，归档度量保留 Blink 的八分字宽。
+    /// 以主字体「水」的前进宽度为准，没有该字时用字号。
     fn autospace_inline_size(&self, style: &ComputedStyle) -> f64 {
         let ideographic = self
             .fonts
@@ -259,7 +356,12 @@ impl LayoutContext<'_> {
                 )
                 .total_advance
             });
-        ideographic.unwrap_or(style.font_size) / 8.0
+        let advance = ideographic.unwrap_or(style.font_size);
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            advance / 4.
+        } else {
+            advance / 8.
+        }
     }
 
     /// Blink 的 SpacingApplier 在有间距机会时才推进当前文本项。
@@ -351,6 +453,151 @@ impl LayoutContext<'_> {
         cjk_spacing::apply_autospace(shaped, &offsets, spacing, axis_vertical, rtl);
     }
 
+    /// JLREQ 追込。边界容量与实际绘制采用相同的标点、中西间距、词距顺序。
+    pub(super) fn compression_plan(
+        &self,
+        items: &[InlineItem],
+        style: &ComputedStyle,
+        need: f64,
+    ) -> Option<Vec<(f64, f64)>> {
+        if !CompressionIndex::enabled(style, need) {
+            return None;
+        }
+        let data = CompressionIndex::build(self, items);
+        if data.letters.is_empty() {
+            return None;
+        }
+        let mut out = vec![(0., 0.); items.len()];
+        data.distribute(0, items.len(), need, Some(&mut out))
+            .then_some(out)
+    }
+
+    pub(super) fn compression_index(&self, items: &[InlineItem]) -> CompressionIndex {
+        CompressionIndex::build(self, items)
+    }
+
+    fn compression_gap(&self, items: &[InlineItem], i: usize) -> Option<(usize, bool, f64)> {
+        use cjk_spacing::JlreqCharClass::*;
+        let (a, b) = (&items[i], &items[i + 1]);
+        if !a.is_plain_text() || !b.is_plain_text() || !a.edges.is_empty() || !b.edges.is_empty() {
+            return None;
+        }
+        let (sa, sb) = (self.style(a.owner_elem), self.style(b.owner_elem));
+        if sa.text_justify == TextJustify::None || sb.text_justify == TextJustify::None {
+            return None;
+        }
+        let l = a.shaped_text.chars().next_back()?;
+        let r = b.shaped_text.chars().next()?;
+        let letter = |c| {
+            matches!(
+                cjk_spacing::jlreq_char_class(c),
+                Cl15Hiragana | Cl16Katakana | Cl19Ideograph | Cl11SmallKana | Cl10ProlongedSound
+            )
+        };
+        let punct = |style: &ComputedStyle| {
+            should_trim_adjacent_for_style(style)
+                && style.punctuation_style == PunctuationStyle::Normal
+        };
+        let cap = |fs: f64, c| fs * if c == '・' { 0.125 } else { 0.25 };
+        // 连续标点已在整形阶段挤压，不能重复扣减。全身制与 space-all 保持原状。
+        if matches!(
+            l,
+            '。' | '、' | '，' | '．' | '」' | '』' | '）' | '】' | '》' | '・'
+        ) && letter(r)
+            && punct(sa)
+        {
+            return Some((0, false, cap(sa.font_size, l)));
+        }
+        if matches!(r, '「' | '『' | '（' | '【' | '《' | '・') && letter(l) && punct(sb) {
+            return Some((0, true, cap(sb.font_size, r)));
+        }
+        if sa.text_autospace == TextAutospace::Normal
+            && sb.text_autospace == TextAutospace::Normal
+            && cjk_spacing::autospace_boundary(
+                &a.shaped_text,
+                &b.shaped_text,
+                cjk_spacing::is_macrolanguage_chinese(self.autospace_lang(a.owner_elem).as_deref()),
+            )
+        {
+            return Some((1, false, self.autospace_inline_size(sa) / 3.));
+        }
+        let space = l == ' '
+            && i > 0
+            && r.is_ascii_alphanumeric()
+            && items[i - 1]
+                .shaped_text
+                .ends_with(|c: char| c.is_ascii_alphanumeric());
+        space.then(|| {
+            (
+                2,
+                false,
+                (sa.font_size / 12. + sa.word_spacing.min(0.)).max(0.),
+            )
+        })
+    }
+
+    /// JLREQ 附录 A 的复合类别取决于排版单元及相邻内容，不能由码点唯一决定。
+    fn jlreq_item_class(&self, items: &[InlineItem], i: usize) -> cjk_spacing::JlreqCharClass {
+        use cjk_spacing::JlreqCharClass::*;
+        let item = &items[i];
+        match &item.payload {
+            InlinePayload::TextCombine { .. } => return Cl30TateChuYoko,
+            InlinePayload::RubyColumn {
+                is_first_in_ruby,
+                is_last_in_ruby,
+                ..
+            } => {
+                return if *is_first_in_ruby && *is_last_in_ruby {
+                    Cl22SimpleRuby
+                } else {
+                    Cl23Jukugo
+                };
+            }
+            _ => {}
+        }
+        let owner = item.owner_elem;
+        let ch = item.shaped_text.chars().next().unwrap_or_default();
+        let class = cjk_spacing::jlreq_char_class(ch);
+        if self.dom.attr(owner, "role") == Some("doc-noteref")
+            || self.dom.tag_name(owner) == Some("sup")
+        {
+            return Cl20Reference;
+        }
+        if self.dom.attr(owner, "role") == Some("note") {
+            match ch {
+                '（' | '〔' | '［' => return Cl28WarichuOpen,
+                '）' | '〕' | '］' => return Cl29WarichuClose,
+                _ => {}
+            }
+        }
+        if self.style(owner).emphasis_mark().is_some() {
+            return Cl21Ornament;
+        }
+        let prev = i
+            .checked_sub(1)
+            .and_then(|j| items[j].shaped_text.chars().next_back());
+        let next = items
+            .get(i + 1)
+            .and_then(|it| it.shaped_text.chars().next());
+        use crate::text::{decimal_digit, decimal_separator};
+        if decimal_digit(ch) && (prev.is_some_and(decimal_digit) || next.is_some_and(decimal_digit))
+            || decimal_separator(ch)
+                && prev.is_some_and(decimal_digit)
+                && next.is_some_and(decimal_digit)
+        {
+            return Cl24Numeral;
+        }
+        if prev.is_some_and(decimal_digit)
+            && matches!(
+                ch,
+                'Ω' | 'μ' | '℧' | 'Å' | '㎏' | '㎝' | '㎜' | '㎡' | '℃' | 'ℓ'
+            )
+        {
+            return Cl25Unit;
+        }
+        class
+    }
+
     /// 一行（列）的两端对齐扩展机会，按逻辑顺序（Blink `SetupJustificationOpportunity` +
     /// JLREQ §3.8 优先级分级与 `cl-08` 不可分割对保护）。
     ///
@@ -373,6 +620,12 @@ impl LayoutContext<'_> {
                 },
                 InlinePayload::Atomic { .. } => '\u{FFFC}',
                 InlinePayload::TextCombine { .. } => '\u{3042}',
+                InlinePayload::RubyColumn { .. }
+                    if crate::glyph_metrics::backend()
+                        == crate::glyph_metrics::GlyphMetricsBackend::Exact =>
+                {
+                    '漢'
+                }
                 _ => continue,
             };
             let method = self.style(it.owner_elem).text_justify;
@@ -409,78 +662,84 @@ impl LayoutContext<'_> {
         if ctx.is_after_opportunity() {
             slots.pop();
         }
-        // SEALREQ 东南亚无空格文字两端对齐短语空格保护（仅 `Exact` 后端启用）：
-        // 在合法的正字法音节簇（Akshara/音节）边界补入低权重 `SeaSyllable` 槽位分担余白，
-        // 同时禁止在音节内部（如泰语前置元音、高棉 Coeng、缅甸闭音节）产生任何扩展槽。
-        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
-            let has_sea = entries.iter().any(|&(unit, ch, method)| {
-                unit < items.len()
-                    && matches!(method, TextJustify::Auto | TextJustify::InterCharacter)
-                    && sea_script(ch).is_some()
-            });
-            if has_sea {
-                let mut line_text = String::new();
-                let mut byte_ranges: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
-                for &(unit, ch, _) in &entries {
-                    let start = line_text.len();
-                    if unit < items.len() {
-                        match items[unit].payload {
-                            InlinePayload::Text { .. } => {
-                                line_text.push_str(&items[unit].shaped_text)
-                            }
-                            InlinePayload::Atomic { .. } => line_text.push('\u{FFFC}'),
-                            InlinePayload::TextCombine { .. } => line_text.push('\u{3042}'),
-                            _ => line_text.push(ch),
-                        }
-                    }
-                    byte_ranges.push((start, line_text.len()));
+        // 扩展与断行共享音节和连接符保护。先删除不合法的前、后置机会，
+        // 再给东南亚文字补充音节间的低权重机会，避免反复遍历整个槽表。
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+            && entries
+                .iter()
+                .any(|&(_, ch, _)| !ch.is_ascii() || ch.is_ascii_digit())
+        {
+            let mut text = String::new();
+            let mut ends = Vec::with_capacity(entries.len());
+            for &(unit, ch, _) in &entries {
+                if unit < items.len() && items[unit].is_plain_text() {
+                    text.push_str(&items[unit].shaped_text);
+                } else {
+                    text.push(ch);
                 }
-                let akshara_bounds = crate::akshara::akshara_boundaries(&line_text);
-                let mut added_sea = false;
-                for (idx, pair) in entries.windows(2).enumerate() {
-                    let (left_unit, left_ch, left_method) = pair[0];
-                    let (right_unit, right_ch, right_method) = pair[1];
-                    if left_unit >= items.len()
-                        || right_unit >= items.len()
-                        || !items[left_unit].is_plain_text()
-                        || !items[right_unit].is_plain_text()
-                        || !matches!(left_method, TextJustify::Auto | TextJustify::InterCharacter)
-                        || !matches!(
-                            right_method,
-                            TextJustify::Auto | TextJustify::InterCharacter
-                        )
-                    {
-                        continue;
-                    }
-                    let Some(left_sc) = sea_script(left_ch) else {
-                        continue;
-                    };
-                    if sea_script(right_ch) != Some(left_sc) {
-                        continue;
-                    }
-                    let boundary = byte_ranges[idx].1;
-                    if akshara_bounds.binary_search(&boundary).is_err() {
-                        slots.retain(|s| {
-                            !((s.unit == left_unit && !s.before)
-                                || (s.unit == right_unit && s.before))
-                        });
-                        continue;
-                    }
-                    let already_exists = slots.iter().any(|s| {
-                        (s.unit == left_unit && !s.before) || (s.unit == right_unit && s.before)
+                ends.push(text.len());
+            }
+            let bounds = crate::akshara::akshara_boundaries(&text);
+            let mut occupied = vec![[false; 2]; items.len()];
+            let mut blocked = vec![[false; 2]; items.len()];
+            for slot in &slots {
+                if let Some(s) = occupied.get_mut(slot.unit) {
+                    s[usize::from(slot.before)] = true;
+                }
+            }
+            let mut added = false;
+            for (idx, pair) in entries.windows(2).enumerate() {
+                let (left, lc, lm) = pair[0];
+                let (right, rc, rm) = pair[1];
+                if right >= items.len() || right != left + 1 {
+                    continue;
+                }
+                let boundary = ends[idx];
+                use cjk_spacing::JlreqCharClass::*;
+                let classes = (
+                    self.jlreq_item_class(items, left),
+                    self.jlreq_item_class(items, right),
+                );
+                // 同一熟语的各柱协同借位，不能再把词间余量塞进这些柱之间。
+                let joined = matches!((&items[left].payload, &items[right].payload),
+                    (InlinePayload::RubyColumn {ruby_elem: a, ..}, InlinePayload::RubyColumn {ruby_elem: b, ..}) if a == b);
+                if joined
+                    || self.joins_japanese_digits(items, right)
+                    || matches!(
+                        classes,
+                        (Cl24Numeral, Cl24Numeral | Cl25Unit)
+                            | (Cl28WarichuOpen, _)
+                            | (_, Cl29WarichuClose | Cl20Reference)
+                    )
+                    || bounds.binary_search(&boundary).is_err()
+                    || crate::text::protected_script_boundary(&text, boundary, false)
+                {
+                    blocked[left][0] = true;
+                    blocked[right][1] = true;
+                    continue;
+                }
+                let allows = |m| matches!(m, TextJustify::Auto | TextJustify::InterCharacter);
+                if allows(lm)
+                    && allows(rm)
+                    && sea_script(lc).is_some_and(|sc| Some(sc) == sea_script(rc))
+                    && !occupied[left][0]
+                    && !occupied[right][1]
+                {
+                    slots.push(JustifySlot {
+                        unit: left,
+                        before: false,
+                        priority: cjk_spacing::JustifyPriority::SeaSyllable,
                     });
-                    if !already_exists {
-                        slots.push(JustifySlot {
-                            unit: left_unit,
-                            before: false,
-                            priority: cjk_spacing::JustifyPriority::SeaSyllable,
-                        });
-                        added_sea = true;
-                    }
+                    added = true;
                 }
-                if added_sea {
-                    slots.sort_by_key(|s| (s.unit, !s.before));
-                }
+            }
+            slots.retain(|s| {
+                !blocked
+                    .get(s.unit)
+                    .is_some_and(|b| b[usize::from(s.before)])
+            });
+            if added {
+                slots.sort_by_key(|s| (s.unit, !s.before));
             }
         }
         slots
@@ -489,13 +748,14 @@ impl LayoutContext<'_> {
 
 /// 把 `extra` 分给各扩展机会，汇总成每项的（前置，后置）间距。
 ///
-/// - 默认 `GlyphMetricsBackend::Exact` 后端按 JLREQ §3.8 优先级档位进行连续双精度加权误差扩散分配；
+/// - 默认 `GlyphMetricsBackend::Exact` 后端按 JLREQ §3.8 的机会容量逐档分配；
 /// - 归档 `FreeType` / `DirectWrite` 后端保留 Blink 16.16 定点均分规则（`rank` 给出消费顺序，
 ///   余数归顺序最后的机会）。
 pub(super) fn spread_justification(
     slots: &[JustifySlot],
     extra: f64,
     unit_count: usize,
+    em: f64,
     rank: &dyn Fn(usize) -> usize,
 ) -> Vec<(f64, f64)> {
     let mut out = vec![(0.0_f64, 0.0_f64); unit_count];
@@ -503,7 +763,7 @@ pub(super) fn spread_justification(
         return out;
     }
     if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
-        let amounts = cjk_spacing::distribute_priority_justification(extra, slots);
+        let amounts = cjk_spacing::distribute_priority_justification(extra, slots, em);
         for (slot, amount) in slots.iter().zip(amounts) {
             if slot.unit >= unit_count {
                 continue;
@@ -551,6 +811,53 @@ mod tests {
     use crate::text::cjk_spacing::JustifyPriority;
 
     #[test]
+    fn compression_respects_both_line_edges_and_uses_the_same_priority_when_painting() {
+        // 第 2 项是汉字。边界 2 的标点压在右项之前，边界 3 的中西间距
+        // 压在左项之后。边界 6 要求第 4 项的字母也在本行内。
+        let gap = |boundary, before, capacity| Gap {
+            boundary,
+            before,
+            capacity,
+        };
+        let index = CompressionIndex {
+            letters: vec![2, 7],
+            groups: [
+                vec![gap(2, true, 4.)],
+                vec![gap(3, false, 1.5)],
+                vec![gap(6, false, 1.)],
+            ],
+        };
+        for start in 0..8 {
+            for end in start + 1..=8 {
+                let mut capacity = 0.;
+                if start <= 2 && end > 2 || end > 7 {
+                    if start < 2 && end > 2 {
+                        capacity += 4.;
+                    }
+                    if start < 3 && end > 3 {
+                        capacity += 1.5;
+                    }
+                    if start < 5 && end > 6 {
+                        capacity += 1.;
+                    }
+                }
+                assert!(!index.fits(start, end, capacity + 1. / 64.));
+                if capacity == 0. {
+                    continue;
+                }
+                assert!(index.fits(start, end, capacity));
+                let mut offsets = vec![(0., 0.); end - start];
+                assert!(index.distribute(start, end, capacity, Some(&mut offsets)));
+                assert_eq!(offsets.iter().map(|&(a, b)| a + b).sum::<f64>(), -capacity);
+            }
+        }
+        let mut offsets = [(0., 0.); 7];
+        assert!(index.distribute(1, 8, 5., Some(&mut offsets)));
+        assert_eq!(offsets[1], (-4., -1.));
+        assert_eq!(offsets[4], (0., 0.));
+    }
+
+    #[test]
     fn hyphen_opportunity_counts_but_is_never_consumed() {
         let slot = |unit, before| JustifySlot {
             unit,
@@ -559,13 +866,14 @@ mod tests {
         };
         // 归档后端保留 Blink 16.16 定点均分与余数归末位语义。
         with_backend(GlyphMetricsBackend::FreeType, || {
-            let out = spread_justification(&[slot(0, false), slot(1, false)], 1.0, 2, &|u| u);
+            let out = spread_justification(&[slot(0, false), slot(1, false)], 1.0, 2, 24., &|u| u);
             assert_eq!(out, [(0.0, 0.5), (0.0, 0.5)]);
-            let out = spread_justification(&[slot(0, false), slot(1, false)], 1.0 / 3.0, 2, &|u| u);
+            let out =
+                spread_justification(&[slot(0, false), slot(1, false)], 1.0 / 3.0, 2, 24., &|u| u);
             assert!(out[1].1 > out[0].1);
             // 行尾连字符：计入分母（三等分），但不消费，计数不归零，没有一处领余数。
             let slots = [slot(0, false), slot(1, false), slot(usize::MAX, false)];
-            let out = spread_justification(&slots, 1.0, 2, &|u| u);
+            let out = spread_justification(&slots, 1.0, 2, 24., &|u| u);
             let per = (65536.0_f64 / 3.0).floor() / 65536.0;
             assert_eq!(out, [(0.0, per), (0.0, per)]);
         });
@@ -591,7 +899,7 @@ mod tests {
             },
         ];
         with_backend(GlyphMetricsBackend::Exact, || {
-            let out = spread_justification(&slots, 11.0, 3, &|u| u);
+            let out = spread_justification(&slots, 11.0, 3, 24., &|u| u);
             assert!((out[0].1 - 6.0).abs() < 1e-12);
             assert!((out[1].1 - 3.0).abs() < 1e-12);
             assert!((out[2].1 - 2.0).abs() < 1e-12);
@@ -621,7 +929,7 @@ mod tests {
         ];
         with_backend(GlyphMetricsBackend::Exact, || {
             let extra = 37.0;
-            let out = spread_justification(&slots, extra, 3, &|u| u);
+            let out = spread_justification(&slots, extra, 3, 24., &|u| u);
             assert!((out[1].1 - 30.0).abs() < 1e-12);
             assert!((out[0].1 - 3.5).abs() < 1e-12);
             assert!((out[2].1 - 3.5).abs() < 1e-12);

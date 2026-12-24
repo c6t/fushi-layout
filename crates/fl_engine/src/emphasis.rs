@@ -7,6 +7,31 @@ use super::{
 use crate::ruby::vertical_rl_rt_horizontal_span;
 
 impl LayoutContext<'_> {
+    /// 按整行连续文本计算音节起点，样式节点不能把同一音节变为两个圈点。
+    pub(super) fn emphasis_starts(&self, items: &[InlineItem]) -> Vec<bool> {
+        if !items
+            .iter()
+            .any(|it| self.style(it.owner_elem).text_emphasis.is_some())
+        {
+            return Vec::new();
+        }
+        let mut text = String::new();
+        let mut offsets = Vec::with_capacity(items.len());
+        for it in items {
+            offsets.push(text.len());
+            if it.is_plain_text() {
+                text.push_str(&it.shaped_text);
+            } else {
+                text.push('\u{fffc}');
+            }
+        }
+        let bounds = crate::akshara::akshara_boundaries(&text);
+        offsets
+            .into_iter()
+            .map(|i| bounds.binary_search(&i).is_ok())
+            .collect()
+    }
+
     pub(super) fn paint_emphasis(&mut self, item: &InlineItem, rect: Rect, vertical: bool) {
         self.paint_emphasis_with_offset(item, rect, vertical, 0.0);
     }

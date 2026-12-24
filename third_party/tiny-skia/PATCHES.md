@@ -47,3 +47,7 @@
 原因：Chromium 在 CPU 上画纯色 SrcOver 路径时，Skia 选的是传统 N32 blitter，不是光栅流水线：前者按 `SkAlphaMulQ` / `SkBlendARGB32` 的 8 位整数运算（`SkAlpha255To256` 后右移 8 位）混合，后者（tiny-skia 的 lowp 流水线）按 `div255` 近似插值，半透明边缘像素常差 1 级；描边轮廓上 tiny-skia 的描边器、虚线与 hairline 也与 Chrome 158 的 Skia 有出入（圆头端点、虚线相位、细线覆盖率）。引擎自己的盒、边框与裁剪早已经 fl_aaa 走这套 blitter，这里让 resvg 绘制的 SVG 图片与 SVG 背景的纯色填充、描边与之一致。
 
 涉及文件：`src/painter.rs`。
+
+## P5 全透明像素去预乘时直接返回透明黑
+
+`src/color.rs` 中的 `PremultipliedColorU8::demultiply` 显式处理 alpha 为零的像素，与浮点颜色路径一致。此前透明黑先经过 0 / 0，再把 NaN 转换为字节。在 Android 14 x86_64 软件模拟器上，某些内嵌 PNG 的透明像素被写成透明白，虽然最终可见位图不变，帧序列化却不一致。非零透明度保留原有计算与舍入。单测 `demultiply_transparent_u8` 检查透明黑的四通道。
