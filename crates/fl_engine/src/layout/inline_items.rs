@@ -74,6 +74,25 @@ fn aligned_ruby_prefix(
     best_ruby_prefix(tracks.each_ref().map(Vec::as_slice), full, next_width)
 }
 
+/// 柱一分为二后，原来锚在整柱或其后项目上的折叠空白、空行内盒与脱流盒
+/// 都随右片后移。顺序断行和按页续排在同一个步骤更新项目与锚点。
+pub(super) fn publish_ruby_pair(
+    items: &mut Vec<InlineItem>,
+    index: usize,
+    pair: [InlineItem; 2],
+    collapsed: &mut [CollapsedMark],
+) {
+    items.splice(index..=index, pair);
+    for mark in collapsed {
+        let (CollapsedMark::Space { after_item, .. }
+        | CollapsedMark::EmptyInline { after_item, .. }
+        | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
+        if let Some(after) = after_item.as_mut().filter(|after| **after >= index) {
+            *after += 1;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AnnotationBlanks {
     normal: f64,
@@ -668,17 +687,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             if let Some((index, left, right)) = split {
-                items.splice(index..=index, [left, right]);
-                for mark in &mut *collapsed {
-                    let (CollapsedMark::Space { after_item, .. }
-                    | CollapsedMark::EmptyInline { after_item, .. }
-                    | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
-                    if let Some(after) = after_item {
-                        if *after >= index {
-                            *after += 1;
-                        }
-                    }
-                }
+                publish_ruby_pair(items, index, [left, right], collapsed);
                 lines = layout(items);
                 clones = self.clone_widths(container, items, vertical);
             }
@@ -2039,6 +2048,59 @@ impl<'a> LayoutContext<'a> {
 #[cfg(test)]
 mod ruby_prefix_tests {
     use super::best_ruby_prefix;
+
+    #[test]
+    fn splitting_one_column_moves_only_anchors_at_or_after_it() {
+        use super::{publish_ruby_pair, CollapsedMark, InlineItem, InlinePayload};
+        let item = |id| InlineItem {
+            edges: Vec::new(),
+            owner_elem: id,
+            shaped_text: "字".into(),
+            buf_start: 0,
+            buf_end: 3,
+            payload: InlinePayload::Atomic { elem_id: id },
+        };
+        let mut items = vec![item(1), item(2), item(3)];
+        let mut marks = [
+            CollapsedMark::EmptyInline {
+                elem: 4,
+                after_item: None,
+            },
+            CollapsedMark::Space {
+                text_node: 5,
+                cluster_idx: 0,
+                owner: 1,
+                after_item: Some(0),
+            },
+            CollapsedMark::Space {
+                text_node: 6,
+                cluster_idx: 0,
+                owner: 2,
+                after_item: Some(1),
+            },
+            CollapsedMark::OutOfFlow {
+                elem: 7,
+                after_item: Some(1),
+            },
+            CollapsedMark::EmptyInline {
+                elem: 8,
+                after_item: Some(2),
+            },
+        ];
+        publish_ruby_pair(&mut items, 1, [item(9), item(10)], &mut marks);
+        assert_eq!(
+            items.iter().map(|it| it.owner_elem).collect::<Vec<_>>(),
+            [1, 9, 10, 3]
+        );
+        assert_eq!(
+            marks.map(|mark| match mark {
+                CollapsedMark::Space { after_item, .. }
+                | CollapsedMark::OutOfFlow { after_item, .. }
+                | CollapsedMark::EmptyInline { after_item, .. } => after_item,
+            }),
+            [None, Some(0), Some(2), Some(2), Some(3)]
+        );
+    }
 
     #[test]
     fn correspondence_never_trades_width_or_waste_for_alignment() {
