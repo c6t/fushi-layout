@@ -392,6 +392,11 @@ fn doctype_markup(name: &str, public_id: &str, system_id: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+ pub(crate) static STYLE_BUILDS: std::cell::Cell<usize>= const{std::cell::Cell::new(0)};
+}
+
 impl ScriptDom {
     /// 主文档是否处于完整 quirks 模式（`document.compatMode` 为 `BackCompat`）。
     /// limited-quirks 的 compatMode 仍是 `CSS1Compat`（DOM §4.5）。
@@ -1922,6 +1927,39 @@ impl ScriptDom {
         cx: &mut MatchContext,
         expand_shorthands: bool,
     ) -> BTreeMap<String, String> {
+        let declarations = self.ordered_declarations(id, rules, cx);
+        self.style_from_declarations(id, rules, cx, declarations, expand_shorthands)
+    }
+
+    /// 返回样式和能否仅由标签及命中规则决定。仅供同一次只读遍历使用。
+    pub(crate) fn style_for_matches(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        cx: &mut MatchContext,
+        matched: &[(usize, Specificity)],
+    ) -> (BTreeMap<String, String>, bool) {
+        let declarations = self.declarations_for_matches(id, rules, matched.iter().copied());
+        let independent = self.attr(id, "style").is_none()
+            && !declarations
+                .iter()
+                .any(|d| crate::transition::depends_on_parent(&d.name, &d.value));
+        (
+            self.style_from_declarations(id, rules, cx, declarations, true),
+            independent,
+        )
+    }
+
+    fn style_from_declarations(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        cx: &mut MatchContext,
+        rules_here: Vec<Cascaded>,
+        expand_shorthands: bool,
+    ) -> BTreeMap<String, String> {
+        #[cfg(test)]
+        STYLE_BUILDS.set(STYLE_BUILDS.get() + 1);
         let mut map = BTreeMap::new();
         let tag = self.tag_name(id).unwrap_or("");
         map.insert("display".to_owned(), ua_default_display(tag).to_owned());
@@ -1929,7 +1967,6 @@ impl ScriptDom {
         map.insert("position".to_owned(), "static".to_owned());
         map.insert("opacity".to_owned(), "1".to_owned());
 
-        let rules_here = self.ordered_declarations(id, rules, cx);
         self.transition_fields(id, rules, cx, &rules_here, &mut map);
         for Cascaded {
             name: k, value: v, ..
@@ -1987,17 +2024,35 @@ impl ScriptDom {
         rules: &[CompiledRule],
         cx: &mut MatchContext,
     ) -> Vec<Cascaded> {
+        self.declarations_for_matches(id, rules, self.matching_rules(id, rules, cx))
+    }
+
+    /// 逐元素执行选择器，保留列表中实际命中分支的特异性。
+    pub(crate) fn matching_rules<'a>(
+        &'a self,
+        id: NodeId,
+        rules: &'a [CompiledRule],
+        cx: &'a mut MatchContext,
+    ) -> impl Iterator<Item = (usize, Specificity)> + 'a {
+        rules.iter().enumerate().filter_map(move |(i, rule)| {
+            let selector = rule.selector.as_ref()?;
+            selector
+                .matching_specificity_in(self, id, cx)
+                .map(|spec| (i, spec))
+        })
+    }
+
+    fn declarations_for_matches(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        matched: impl Iterator<Item = (usize, Specificity)>,
+    ) -> Vec<Cascaded> {
         // (层, 特异性, 顺序, 属性, 值)；层：0 样式表普通、1 行内普通、2 样式表 important、3 行内 important。
         let mut cascade: Vec<(u8, Specificity, usize, Cascaded)> = Vec::new();
         let mut order = 0usize;
-        for rule in rules {
-            // 无效选择器的规则整条丢弃（与浏览器一致）。
-            let Some(selector) = &rule.selector else {
-                continue;
-            };
-            let Some(spec) = selector.matching_specificity_in(self, id, cx) else {
-                continue;
-            };
+        for (index, spec) in matched {
+            let rule = &rules[index];
             for (k, v, important) in &rule.decls {
                 cascade.push((
                     if *important { 2 } else { 0 },

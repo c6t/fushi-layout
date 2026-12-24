@@ -75,14 +75,20 @@ impl Active {
 
 pub(super) struct Element<'a> {
     handle: NodeHandle,
-    rules: BTreeMap<String, usize>,
-    specs: Vec<TransitionSpec>,
+    plan: &'a Plan,
     current: BTreeMap<String, Running>,
     provider: Option<&'a dyn LayoutProvider>,
 }
 
-impl<'a> Changes<'a> {
-    pub(super) fn element(&mut self, handle: NodeHandle, style: &Values) -> Element<'a> {
+/// 同样式元素共享的不可变参数。活动的播放进度和取消记录仍按句柄保存。
+#[derive(Default)]
+pub(super) struct Plan {
+    rules: BTreeMap<String, usize>,
+    specs: Vec<TransitionSpec>,
+}
+
+impl Plan {
+    pub(super) fn new(style: &Values) -> Self {
         let specs = transitions(style);
         let mut rules = BTreeMap::new();
         // 同时覆盖简写的各个长属性。先选最后一次匹配，再检查时长；
@@ -97,10 +103,15 @@ impl<'a> Changes<'a> {
                 rules.extend(longhands.into_iter().map(|key| (key, i)));
             }
         }
+        Self { rules, specs }
+    }
+}
+
+impl Changes<'_> {
+    pub(super) fn element<'a>(&'a mut self, handle: NodeHandle, plan: &'a Plan) -> Element<'a> {
         Element {
             handle,
-            rules,
-            specs,
+            plan,
             current: self.pending.remove(&handle).unwrap_or_default(),
             provider: self.provider,
         }
@@ -167,10 +178,10 @@ impl Element<'_> {
         let wildcard = if prop.starts_with("--") {
             None
         } else {
-            self.rules.get("all")
+            self.plan.rules.get("all")
         };
-        let index = self.rules.get(prop).max(wildcard)?;
-        self.specs.get(*index)
+        let index = self.plan.rules.get(prop).max(wildcard)?;
+        self.plan.specs.get(*index)
     }
 
     pub(super) fn exiting(&self, before: Option<&Values>) -> bool {
@@ -222,7 +233,7 @@ impl Element<'_> {
         active: &mut Active,
         report: &mut SyncReport,
     ) {
-        if self.specs.is_empty() && self.current.is_empty() {
+        if self.plan.specs.is_empty() && self.current.is_empty() {
             return;
         }
         let mut next = Items::new();
