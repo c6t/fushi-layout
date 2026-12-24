@@ -11,7 +11,7 @@ use crate::text::floor_layout_unit;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Columns {
     count: Option<u32>,
-    fill_auto: bool,
+    fill: Fill,
     /// `break-inside`（含 `page-break-inside`、`-webkit-column-break-inside`）。不继承。
     pub(crate) inside: BreakInside,
     /// `break-before`（含两种旧别名）。不继承。
@@ -28,6 +28,14 @@ pub(crate) struct Columns {
 }
 
 /// 跨碎片容器的盒怎样绘制块轴两端的边框、内边距与背景（CSS Fragmentation 3 §5.4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fill {
+    Auto,
+    #[default]
+    Balance,
+    BalanceAll,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BoxDecorationBreak {
     /// 按未断开的整盒绘制再切开：中间断开处没有边框与内边距。
@@ -181,7 +189,12 @@ impl Columns {
     }
 
     pub(crate) fn sequential(&self) -> bool {
-        self.active() && self.fill_auto
+        self.active() && self.fill == Fill::Auto
+    }
+
+    /// 分片上下文中只有 balance-all 会平衡包含后续内容的页。
+    pub(crate) fn balance_all(&self) -> bool {
+        self.fill == Fill::BalanceAll
     }
     /// 声明的 `column-gap`（`normal` 为 `None`），供弹性布局按容器内容盒行内尺寸求百分比。
     pub(crate) fn gap_value(&self) -> Option<&LengthPercentage> {
@@ -194,7 +207,7 @@ impl Columns {
     /// 强制断点处换栏），再受 max-height 约束（`ResolveColumnAutoBlockSizeInternal`、
     /// `ConstrainColumnBlockSize`）。是否平衡见 [`Self::sequential`]。
     pub(crate) fn balances(&self, block_size_auto: bool) -> bool {
-        self.active() && (!self.fill_auto || block_size_auto)
+        self.active() && (self.fill != Fill::Auto || block_size_auto)
     }
 
     /// 第 `index` 栏（从 0 起，溢出栏接着数）起点相对第 0 栏的逻辑行内偏移。Blink
@@ -336,9 +349,10 @@ pub(super) fn apply(
     let auto = initial || value.eq_ignore_ascii_case("auto");
     match key.strip_prefix("-webkit-").unwrap_or(key) {
         "column-fill" => match value.to_ascii_lowercase().as_str() {
-            "auto" => cols.fill_auto = true,
-            "balance" | "balance-all" | "initial" | "unset" => cols.fill_auto = false,
-            "inherit" => cols.fill_auto = parent.columns.fill_auto,
+            "auto" => cols.fill = Fill::Auto,
+            "balance" | "initial" | "unset" => cols.fill = Fill::Balance,
+            "balance-all" => cols.fill = Fill::BalanceAll,
+            "inherit" => cols.fill = parent.columns.fill,
             _ => {}
         },
         "page" => {

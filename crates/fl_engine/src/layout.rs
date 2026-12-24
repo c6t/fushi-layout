@@ -1054,7 +1054,7 @@ fn layout_run(
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.seal_reflow();
-    ctx.fragment_columns();
+    ctx.fragment_columns(paged.map(|_| root_wm));
     let fragments = match paged {
         Some((model, resume)) => match ctx.fragment_pages(root_id, model, resume) {
             Some(f) => Some(f),
