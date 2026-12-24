@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -111,6 +112,7 @@ Future<_Source> _exercise(double dpr, List<ui.Offset> positions,
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  _fullImages();
   for (final vertical in [false, true]) {
     test(vertical ? '负向竖排保留唯一的原点区域' : '横排连续滚动后可直接回到起点', () async {
       ui.Offset to(double n) => vertical ? ui.Offset(-n, 0) : ui.Offset(0, n);
@@ -165,5 +167,121 @@ void main() {
     final one = await _exercise(1, path, capacity: 1);
     expect(one.last, [path[2]]);
     expect(one.sent, 5);
+  });
+}
+
+// 复用只省去解码，当前文档号和几何仍取自本次回复。
+final class _FullSource implements FlTransport {
+  _FullSource(this.pixels);
+  Object pixels;
+  int document = 0;
+  int revision = 0;
+  int calls = 0;
+
+  @override
+  Future<Map<String, dynamic>> send(Map<String, dynamic> message) async {
+    final op = message['request']['op'];
+    if (op == 'close') return {'protocol': 1, 'closed': true};
+    if (op == 'load') {
+      document++;
+      revision = 0;
+    } else {
+      revision++;
+    }
+    calls++;
+    return {
+      'protocol': 1,
+      'schema': 'fl-display/2',
+      'document': document,
+      'revision': revision,
+      'generation': revision,
+      'viewport': [4, 4],
+      'dpr': 1.0,
+      'scroll': [0, 0],
+      'limits': [
+        [0, 0],
+        [0, calls]
+      ],
+      'png': pixels
+    };
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+void _fullImages() {
+  const view = FlSettings(size: ui.Size(4, 4));
+  test('同一画面经原生和标准流返回时复用解码，文档、几何、外部句柄各自独立', () async {
+    final png = await _color(4, 0xff123456);
+    final source = _FullSource(png);
+    final session = FlSession(source);
+    addTearDown(session.close);
+    final first = await session.load('甲', view);
+    source.pixels = base64Encode(png);
+    final second = await session.load('乙', view);
+    try {
+      expect(second.version.document, isNot(first.version.document));
+      expect(second.limits.bottom, 2);
+      expect(source.calls, 2);
+      expect(second.image.isCloneOf(first.image), isTrue);
+    } finally {
+      first.image.dispose();
+    }
+    await session.close();
+    try {
+      final data = (await second.image.toByteData())!.buffer.asUint8List();
+      expect(data.take(4), [0x12, 0x34, 0x56, 0xff]);
+    } finally {
+      second.image.dispose();
+    }
+  });
+
+  test('同长 PNG 就地改变时不可复用旧图，回到原画面可复用，换文档不保留另一幅', () async {
+    final a = await _color(4, 0xff102030);
+    final b = await _color(4, 0xff302010);
+    expect(a.length, b.length);
+    final input = Uint8List.fromList(a);
+    final source = _FullSource(input);
+    final session = FlSession(source);
+    addTearDown(session.close);
+    final first = await session.load('甲', view);
+    addTearDown(first.image.dispose);
+    input.setAll(0, b);
+    final second = await session.reflow(first.version, view);
+    addTearDown(second.image.dispose);
+    expect(first.image.isCloneOf(second.image), isFalse);
+    final raw = (await second.image.toByteData())!.buffer.asUint8List();
+    expect(raw.take(4), [0x30, 0x20, 0x10, 0xff]);
+    input.setAll(0, a);
+    final third = await session.reflow(second.version, view);
+    addTearDown(third.image.dispose);
+    expect(third.image.isCloneOf(first.image), isTrue);
+    final fresh = await session.load('乙', view);
+    addTearDown(fresh.image.dispose);
+    expect(fresh.image.isCloneOf(first.image), isTrue);
+    input.setAll(0, b);
+    final fourth = await session.reflow(fresh.version, view);
+    addTearDown(fourth.image.dispose);
+    expect(fourth.image.isCloneOf(second.image), isFalse);
+    expect(source.calls, 5);
+  });
+
+  test('完整 PNG 的字节和解码图共用上限，单字节超限时放弃保留', () async {
+    final png = await _color(4, 0xffABCDEF);
+    final enough = png.length + 2 * 4 * 4 * 4;
+    for (final budget in [0, enough - 1, enough]) {
+      final source = _FullSource(png);
+      final session = FlSession(source, retainedBytes: budget);
+      final a = await session.load('甲', view);
+      final b = await session.reflow(a.version, view);
+      try {
+        expect(a.image.isCloneOf(b.image), budget == enough, reason: '$budget');
+      } finally {
+        a.image.dispose();
+        b.image.dispose();
+        await session.close();
+      }
+    }
   });
 }

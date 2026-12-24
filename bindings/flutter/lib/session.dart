@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'fushi_layout.dart';
 
+part 'src/decoded_images.dart';
+
 /// 动作始终只是请求。应用须核对目标是否属于当前包，不能将它交给系统直接打开。
 enum FlActionKind { sound, entry, pycmd }
 
@@ -107,6 +109,7 @@ final class FlSession {
 
   // 只保留同一份排版的位图。调用者有独立图像句柄，释放显示帧不会提前销毁缓存。
   final int retainedBytes;
+  final _decoded = _DecodedImages();
   // Offset 表示连续视口，int 表示原生页。两者共享上限和最近使用顺序。
   final Map<Object, ui.Image> _frames = {};
   // 预取未被阅读的页优先淘汰。记住最近放弃的页号，避免短距离往返持续解码。
@@ -175,12 +178,15 @@ final class FlSession {
   }
 
   void _remember(Object key, ui.Image image, int document, int? generation,
-      {Set<Object> visible = const {}, double? dpr}) {
+      {Set<Object> visible = const {}, double? dpr, Uint8List? full}) {
     if (generation == null ||
         generation != _generation ||
         document != _document) _clear();
     final int cost = image.width * image.height * 4;
-    if (generation == null || cost > retainedBytes) return;
+    if (generation == null || cost > retainedBytes) {
+      _decoded.keep(full, image, document, retainedBytes);
+      return;
+    }
     _generation = generation;
     _document = document;
     void drop(Object key) {
@@ -209,6 +215,8 @@ final class FlSession {
     if (visible.isNotEmpty) _prepared.add(key);
     _frames[key] = image.clone();
     _bytes += cost;
+    _decoded.keep(_frames.length == 1 ? full : null, image, document,
+        retainedBytes - _bytes);
   }
 
   static Future<ui.Image> _decode(Object? encoded) async {
@@ -303,14 +311,19 @@ final class FlSession {
           };
         }
         final Map<String, dynamic> data = await _send(request);
-        final ui.Image image = await _compose(data, sources);
+        final full = request['op'] != 'scroll' && data['reuse'] == null
+            ? _DecodedImages.copy(data['png'], retainedBytes)
+            : null;
+        final ui.Image image = full == null
+            ? await _compose(data, sources)
+            : _decoded.find(full) ?? await _decode(full);
         try {
           final FlRaster page =
               FlRaster.fromFrame(_readVersion(data), image, data);
           validate?.call(page, data);
           _remember(page.offset, image, page.version.document,
               data['generation'] as int?,
-              dpr: page.dpr);
+              dpr: page.dpr, full: full);
           _scrollable = data['preview_scroll'] == true ? page.version : null;
           if (_chapter?.document != page.version.document) _chapter = null;
           if (request['op'] == 'load_chapter') {
@@ -1221,6 +1234,7 @@ final class FlSession {
       await _send({'op': 'close'});
     } finally {
       _clear();
+      _decoded.clear();
       await _transport.close();
     }
   }
