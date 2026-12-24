@@ -97,6 +97,58 @@ export function checkFrame(row, job, step, expectedUnits, maxRequests = 2) {
   }
 }
 
+// 一条采样序列只使用一个会话。只追溯前台真实送达、并经读回的两幅不同画面。
+function checkSource(row, latest, earlier) {
+  const p = row.phases;
+  if (!latest || p.bytes !== 0 || !count(p.sourceView) ||
+      p.offeredDocument !== p.viewDocument || latest.document !== p.viewDocument ||
+      latest.revision !== p.offeredLatest ||
+      (p.offeredEarlier !== undefined && p.offeredEarlier !== earlier?.revision)) {
+    fail('整图复用的申报与已交付的文档或版本不符');
+  }
+  const source = p.sourceView === p.offeredLatest ? latest : earlier;
+  if (!source || (source === earlier && p.sourceView !== p.offeredEarlier) ||
+      source.revision !== p.sourceView || source.rgba !== row.check.rgba) {
+    fail('整图复用的来源版本或回读像素不符');
+  }
+}
+
+function delivery(row, allowed, latest, earlier) {
+  const p = row.phases;
+  const initial = row.stage === 'cold' || row.stage === 'warm';
+  const reused = p.sourceView !== undefined;
+  if (reused) {
+    if (!allowed || initial) fail('该操作不得复用整图');
+    checkSource(row, latest, earlier);
+  } else if ([p.offeredDocument, p.offeredLatest, p.offeredEarlier].some(x => x !== undefined)) {
+    fail('整图复用缺少来源版本');
+  }
+  if (p.viewDocument === undefined && p.viewRevision === undefined) return null;
+  if (!positive(p.viewDocument) || !count(p.viewRevision) || (!reused && !p.bytes)) {
+    fail('整图交付缺少文档、版本或图像');
+  }
+  if (initial) {
+    // 文档号从 1 开始，修订号从 0 开始。重载需要新的文档号。
+    if (p.viewRevision !== 0 || (latest && p.viewDocument <= latest.document)) fail('重载错误地沿用旧版');
+  } else if (!allowed || (latest && (p.viewDocument !== latest.document ||
+      p.viewRevision !== latest.revision + 1))) {
+    fail('整图交付与操作序列不符');
+  }
+  return { document:p.viewDocument, revision:p.viewRevision, rgba:row.check.rgba };
+}
+
+/** 每次采样从空历史开始。旧格式全量传图仍可核验，缺少交付记录后不能跨过空档追溯。 */
+export function viewHistory() {
+  let latest, earlier;
+  return (row, allowed) => {
+    const next = delivery(row, allowed, latest, earlier);
+    if (!next || next.document !== latest?.document) earlier = undefined;
+    else if (latest.rgba !== next.rgba) earlier = latest;
+    latest = next;
+    return row.phases.sourceView !== undefined;
+  };
+}
+
 function regressions(a, b) {
   const slower = [];
   for (const [stage, results] of Object.entries(a.metrics)) {

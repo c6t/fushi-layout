@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { exerciseHistory } from '../device/history_checks.mjs';
 import { test } from 'node:test';
 import { lock } from '../device/harness.mjs';
 import { checkRun, comparePair, items, main, schedule } from './device.mjs';
@@ -84,5 +85,11 @@ test('内容内存只来自 WebKit，命令行不得混用阅读器的槽位', (
   assert.throws(()=>checkRun(web,{...job,item,backend:'webkit'}));
   for (const label of ['reader-mac-01','host-mac-1','host-mac-00','../host-mac-01']) {
     assert.throws(()=>main(['report','conformance/out/'+label]),/编号|入口/);
+  }
+});
+
+test('整图复用必须逐帧证明同文档、旧版交付、本轮申报和真实像素', () => {
+  for (const item of ['popup', 'srs', 'tools']) {
+    exerciseHistory(frame(item), rows => checkRun(rows, { ...job, item }));
   }
 });

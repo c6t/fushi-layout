@@ -32,6 +32,20 @@ final class NativeSession implements FlTransport {
     if (foreground) {
       phases['transport'] = timer.elapsedMicroseconds;
       phases['bytes'] = response.last.length;
+      // 保留本轮的交付凭据。画面交回后，报告还会用实际像素追溯到送图的那一版。
+      if (data['retain_view'] == true) {
+        phases['viewDocument'] = data['document'] as int;
+        phases['viewRevision'] = data['revision'] as int;
+      }
+      if (data.containsKey('reuse_view')) {
+        final held = message['request']['retained_views'] as Map<String, int>;
+        phases['sourceView'] = data['reuse_view'] as int;
+        phases['offeredDocument'] = held['document']!;
+        phases['offeredLatest'] = held['latest']!;
+        if (held.containsKey('earlier')) {
+          phases['offeredEarlier'] = held['earlier']!;
+        }
+      }
     } else {
       backgroundBytes += response.last.length;
     }
