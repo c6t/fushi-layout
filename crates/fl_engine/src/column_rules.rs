@@ -5,6 +5,7 @@ use super::{
 };
 use crate::frame::Command;
 
+#[derive(Clone)]
 pub(super) struct Mark {
     piece: usize,
     local: Rect,
@@ -144,5 +145,42 @@ impl LayoutContext<'_> {
         if clipped {
             stacking::pop_clip(scene);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mark, Rect};
+    use crate::layout::column_layout::Tracks;
+
+    #[test]
+    fn scrolling_a_resumed_fragment_leaves_the_source_rule_in_place() {
+        let mut tracks = Tracks::default();
+        let original = Rect {
+            x: 10.,
+            y: 15.,
+            width: 2.,
+            height: 120.,
+        };
+        tracks.rules.insert(
+            3,
+            vec![Mark {
+                piece: 4,
+                local: original,
+            }],
+        );
+        let mut pages = tracks.clone();
+        let mark = &mut pages.rules.get_mut(&3).unwrap()[0];
+        mark.scroll([2., 3.]);
+        assert_eq!(mark.piece, 4);
+        assert_eq!(
+            mark.local,
+            Rect {
+                x: 8.,
+                y: 12.,
+                ..original
+            }
+        );
+        assert_eq!(tracks.rules[&3][0].local, original);
     }
 }

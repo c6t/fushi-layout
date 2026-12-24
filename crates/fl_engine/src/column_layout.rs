@@ -42,7 +42,7 @@ const EPSILON: f64 = 1e-6;
 mod column_pages;
 use column_pages::Rows;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Tracks {
     pub enabled: bool,
     /// 只在正式碎片化后记录。坐标相对于每个容器片段，外部平移和变换由绘制阶段施加。
@@ -76,7 +76,7 @@ pub(super) struct Tracks {
 }
 
 /// `column_blocks` / `float_children` 的结果缓存。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct ChildCache {
     blocks: BTreeMap<NodeId, Option<Vec<NodeId>>>,
     floats: BTreeMap<NodeId, Vec<NodeId>>,
