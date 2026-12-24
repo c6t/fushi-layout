@@ -100,6 +100,7 @@ fn frame_errors_revert_the_entire_tree() {
     );
     req["op"] = json!("load_resilient");
     req["scripts"] = json!(true);
+    req["report_console"] = json!(true);
     let page = call(&mut host, req).unwrap();
     assert_eq!(page.metadata["semantics"][0]["label"], "Original");
     assert_eq!(page.metadata["diagnostics"]["static_fallback"], true);
@@ -759,6 +760,11 @@ fn aggregate_only_console_failures_from_scripting_contexts() {
     );
     req["op"] = json!("load_resilient");
     req["scripts"] = json!(true);
+    let legacy = call(&mut host, req.clone()).unwrap();
+    let diag = legacy.metadata["diagnostics"].as_object().unwrap();
+    assert_eq!(diag.len(), 8);
+    assert!(!diag.contains_key("console_errors"));
+    req["report_console"] = json!(true);
     let page = call(&mut host, req.clone()).unwrap();
     assert_eq!(page.metadata["diagnostics"]["script_errors"], 0);
     assert_eq!(page.metadata["diagnostics"]["console_errors"], 2);
@@ -769,6 +775,11 @@ fn aggregate_only_console_failures_from_scripting_contexts() {
     assert_eq!(clean.metadata["diagnostics"]["console_errors"], 0);
     req.as_object_mut().unwrap().remove("frame_document");
     req["scripts"] = json!(false);
+    assert!(matches!(
+        call(&mut host, req.clone()),
+        Err(Error::InvalidRequest)
+    ));
+    req.as_object_mut().unwrap().remove("report_console");
     let inert = call(&mut host, req).unwrap();
     assert!(inert.metadata["diagnostics"]
         .get("console_errors")

@@ -184,6 +184,8 @@ enum Request {
     },
     LoadResilient {
         #[serde(default)]
+        report_console: bool,
+        #[serde(default)]
         frame_document: Option<String>,
         #[serde(default)]
         script_preloads: Vec<String>,
@@ -379,6 +381,7 @@ impl Endpoint {
                 Ok(reply)
             }
             Request::LoadResilient {
+                report_console,
                 frame_document,
                 entry,
                 html,
@@ -388,10 +391,13 @@ impl Endpoint {
             } => self.load_resilient(
                 &html,
                 view.checked()?,
-                scripts,
-                &script_preloads,
-                frame_document,
-                entry,
+                interactive::LoadOptions {
+                    scripts,
+                    report_console,
+                    preloads: &script_preloads,
+                    frames: frame_document,
+                    entry,
+                },
             ),
             Request::LoadInteractive {
                 frame_document,

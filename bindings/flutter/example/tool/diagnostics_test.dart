@@ -12,6 +12,41 @@ import 'mdx_comparison.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('旧版八字段加载诊断、显式控制台计数与静态回退互不混淆', () async {
+    final root = Directory.current.parent.parent.parent.path;
+    final suffix = Platform.isWindows ? ".exe" : "";
+    final session = FlSession(await PreviewTransport.start(
+        executable: Platform.environment['FL_TEST_EXE'] ??
+            '$root/target/release/examples/fl_view_host$suffix',
+        interactive: true,
+        read: (kind, key, limit) async => null));
+    addTearDown(session.close);
+    const view = FlSettings();
+    const error =
+        "<!doctype html><script>console.error('private');console.assert(false)</script>";
+    await expectLater(session.loadResilient(error, view, reportConsole: true),
+        throwsArgumentError);
+    for (final (html, requested, errors, fallback) in [
+      (error, false, null, false),
+      (error, true, 2, false),
+      ("<!doctype html><script>console.warn('warn')</script>", true, 0, false),
+      (
+        "<!doctype html><script>console.error('private');throw Error()</script>",
+        true,
+        null,
+        true
+      ),
+      (error, false, null, false),
+    ]) {
+      final result = await session.loadResilient(html, view,
+          scripts: true, reportConsole: requested);
+      addTearDown(result.page.image.dispose);
+      expect(result.diagnostics.consoleErrors, errors);
+      expect(result.diagnostics.staticFallback, fallback);
+      expect(result.diagnostics.scriptErrors,
+          fallback ? greaterThan(0) : equals(0));
+    }
+  });
   final frames = Platform.environment['FL_TEST_FRAME_REFERENCE'];
   test('Chrome 子框架正文、消息顺序、移除和再交互', () async {
     final root = Directory.current.parent.parent.parent.path;

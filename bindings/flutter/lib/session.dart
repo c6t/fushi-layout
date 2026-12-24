@@ -25,6 +25,7 @@ final class FlDiagnostics {
       this.resourceErrors,
       this.permissionDenied,
       this.scriptErrors,
+      this.consoleErrors,
       this.staticFallback);
   final int unknownProperties,
       unsupportedValues,
@@ -33,11 +34,15 @@ final class FlDiagnostics {
       resourceErrors,
       permissionDenied;
   final int? scriptErrors;
+
+  /// 仅显式请求且成功运行脚本时采集。零表示没有错误，未采集为 null。
+  final int? consoleErrors;
   final bool staticFallback;
 
-  factory FlDiagnostics.fromJson(Object? value, {required bool scripts}) {
+  factory FlDiagnostics.fromJson(Object? value,
+      {required bool scripts, bool reportConsole = false}) {
     if (value is! Map<String, dynamic> ||
-        value.length != 8 ||
+        (reportConsole && !scripts) ||
         !value.containsKey('script_errors')) {
       throw const FormatException('无效的加载诊断');
     }
@@ -49,7 +54,10 @@ final class FlDiagnostics {
 
     final fallback = value['static_fallback'];
     final errors = scripts ? count('script_errors') : null;
+    final recorded = reportConsole && fallback == false;
     if (fallback is! bool ||
+        value.length != (recorded ? 9 : 8) ||
+        value.containsKey('console_errors') != recorded ||
         fallback != ((errors ?? 0) > 0) ||
         (!scripts && value['script_errors'] != null)) {
       throw const FormatException('脚本诊断与加载模式不符');
@@ -62,6 +70,7 @@ final class FlDiagnostics {
         count('resource_errors'),
         count('permission_denied'),
         errors,
+        recorded ? count('console_errors') : null,
         fallback);
   }
 }
@@ -694,15 +703,20 @@ final class FlSession {
   Future<({FlRaster page, FlDiagnostics diagnostics})> loadResilient(
       String html, FlSettings view,
       {bool scripts = false,
+      bool reportConsole = false,
       String? frameDocument,
       String? entry,
       List<String> scriptPreloads = const []}) async {
+    if (reportConsole && !scripts) {
+      throw ArgumentError('只有运行脚本时才能采集控制台诊断');
+    }
     late final FlDiagnostics diagnostics;
     final page = await _render({
       'op': 'load_resilient',
       'html': html,
       'view': view.toJson(),
       'scripts': scripts,
+      if (reportConsole) 'report_console': true,
       if (frameDocument != null) 'frame_document': frameDocument,
       if (entry != null) 'entry': entry,
       if (scriptPreloads.isNotEmpty)
@@ -713,8 +727,8 @@ final class FlSession {
           data.containsKey('action')) {
         throw const FormatException('无效的容错首帧');
       }
-      diagnostics =
-          FlDiagnostics.fromJson(data['diagnostics'], scripts: scripts);
+      diagnostics = FlDiagnostics.fromJson(data['diagnostics'],
+          scripts: scripts, reportConsole: reportConsole);
     });
     return (page: page, diagnostics: diagnostics);
   }

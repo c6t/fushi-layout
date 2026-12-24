@@ -159,7 +159,7 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 
 - unknown_properties 和 unsupported_values 统计匹配到的不同作者属性和值组合。unknown_at_rules 和 rejected_selectors 分别统计解析时遇到的未知规则和拒绝的选择器列表。
 - resource_errors 统计读取、限额和解码等失败。包提供方返回空也计入这一项。permission_denied 记录引擎明确拦截的路径、远程请求与脚本媒体拒绝。按发生次数计，多次解析可重复计数。
-- console_errors 汇总已运行窗口的 console.error 和失败断言次数。静态加载或脚本回退时不输出该字段。诊断不含消息正文。
+- 默认保留八项加载诊断。只有在 `scripts: true` 时可显式请求 `report_console: true`（Flutter 的 `reportConsole`），成功运行后增加 `console_errors`，汇总各活动窗口的 console.error 和失败断言次数。未请求或脚本回退时省略此项，Flutter 返回 null。零表示已采集且未报错。计数不触发静态回退，诊断不含消息正文。
 - script_errors 在静态加载时为 null，脚本准备失败至少计一次。外链脚本不可用可同时触发资源或权限计数和脚本错误。static_fallback 为 true 时宿主应停用脚本交互。
 
 Flutter 预览的练习卡和词条在右上角展示加载诊断。Fushi 主应用开发模式仍待 H6 接入验证。

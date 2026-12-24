@@ -70,6 +70,49 @@ void main() {
     }
   });
 
+  test('控制台计数只在请求后返回，缺失、伪造和未知项仍被拒绝', () {
+    const running = <String, dynamic>{
+      'unknown_properties': 0,
+      'unsupported_values': 0,
+      'unknown_at_rules': 0,
+      'rejected_selectors': 0,
+      'resource_errors': 0,
+      'permission_denied': 0,
+      'script_errors': 0,
+      'static_fallback': false,
+    };
+    const active = {...running, 'console_errors': 2};
+    final fallback = {...running, 'static_fallback': true, 'script_errors': 1};
+    expect(
+        FlDiagnostics.fromJson(running, scripts: true).consoleErrors, isNull);
+    expect(
+        FlDiagnostics.fromJson(active, scripts: true, reportConsole: true)
+            .consoleErrors,
+        2);
+    expect(
+        FlDiagnostics.fromJson(fallback, scripts: true, reportConsole: true)
+            .consoleErrors,
+        isNull);
+    expect(() => FlDiagnostics.fromJson(active, scripts: true),
+        throwsFormatException);
+    expect(
+        () => FlDiagnostics.fromJson({...running, 'script_errors': null},
+            scripts: false, reportConsole: true),
+        throwsFormatException);
+    for (final bad in [
+      running,
+      {...running, 'message': 'secret'},
+      {...active, 'other': 0},
+      {...fallback, 'console_errors': 0},
+      for (final n in <Object?>[null, -1, '0', 1.5, false])
+        {...active, 'console_errors': n},
+    ]) {
+      expect(
+          () => FlDiagnostics.fromJson(bad, scripts: true, reportConsole: true),
+          throwsFormatException);
+    }
+  });
+
   test('FlSettings 排版增强参数默认省略，开启后按协议 1 字段序列化', () {
     const FlSettings defaults = FlSettings();
     final Map<String, dynamic> defaultJson = defaults.toJson();
@@ -398,6 +441,8 @@ void main() {
     expect(sent[3]['op'], 'load_resilient');
     expect(sent[3]['entry'], 'OEBPS/ch2.xhtml');
     expect(res2.diagnostics.scriptErrors, 0);
+    expect(sent[2].containsKey('report_console'), isFalse);
+    expect(sent[3].containsKey('report_console'), isFalse);
 
     final FlPlayback playback =
         FlPlayback(FlSession(transport), const TestVSync());

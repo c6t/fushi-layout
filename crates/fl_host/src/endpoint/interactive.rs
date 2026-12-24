@@ -26,6 +26,14 @@ struct Update<'a> {
     scroll: Option<ScrollInput<'a>>,
 }
 
+pub(super) struct LoadOptions<'a> {
+    pub scripts: bool,
+    pub report_console: bool,
+    pub preloads: &'a [String],
+    pub frames: Option<String>,
+    pub entry: Option<String>,
+}
+
 pub(super) enum Scripts {
     Disabled,
     Ready,
@@ -123,12 +131,16 @@ impl Endpoint {
         &mut self,
         html: &str,
         view: View,
-        scripts: bool,
-        preloads: &[String],
-        frames: Option<String>,
-        entry: Option<String>,
+        options: LoadOptions<'_>,
     ) -> Result<Reply, Error> {
-        if !scripts && (frames.is_some() || !preloads.is_empty()) {
+        let LoadOptions {
+            scripts,
+            report_console,
+            preloads,
+            frames,
+            entry,
+        } = options;
+        if !scripts && (report_console || frames.is_some() || !preloads.is_empty()) {
             return Err(Error::InvalidRequest);
         }
         if entry.is_some() && frames.is_some() {
@@ -145,7 +157,7 @@ impl Endpoint {
             if scripts {
                 match self.prepare_interactive(html, &view, false, preloads, frames, &mut root) {
                     Ok((parsed, mut running, reads)) => {
-                        if let Scripts::Running(page, _) = &mut running {
+                        if let (true, Scripts::Running(page, _)) = (report_console, &mut running) {
                             console_errors = Some(page.take_console_errors()?);
                         }
                         let reply = self.session.load_parsed(
@@ -178,7 +190,7 @@ impl Endpoint {
             "script_errors": scripts.then(|| report.script_errors.unwrap_or_default().max(usize::from(fallback))),
             "static_fallback": fallback,
         });
-        // 仅活动脚本窗口实际采集了控制台，静态页和回退页保留原有协议输出。
+        // 老版协议客户端严格校验八个字段，仅在显式请求且有活动脚本窗口时扩充诊断。
         if let Some(count) = console_errors {
             reply.metadata["diagnostics"]["console_errors"] = json!(count);
         }
