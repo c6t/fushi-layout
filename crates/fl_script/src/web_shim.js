@@ -1377,6 +1377,7 @@ function installWebApis(api) {
     'transition-timing-function', 'transition-behavior'];
 
   const boundaryFields = ['overscroll-behavior-x', 'overscroll-behavior-y'];
+  const flowFields = ['overscroll-behavior-inline', 'overscroll-behavior-block'];
 
   function fieldsOf(name) {
     if (name === 'transition') return transitionFields;
@@ -1390,12 +1391,8 @@ function installWebApis(api) {
     return null;
   }
 
-  function logicalBoundary(name) {
-    return name === 'overscroll-behavior-inline' || name === 'overscroll-behavior-block';
-  }
-
   function grouped(name) {
-    return fieldsOf(name) !== null || shorthandOf(name) !== null || logicalBoundary(name);
+    return fieldsOf(name) !== null || shorthandOf(name) !== null || arrayIncludes(flowFields, name);
   }
 
   function putDeclared(decls, name, value, important, fromText, pending) {
@@ -1403,14 +1400,14 @@ function installWebApis(api) {
       const prev = mapGet(decls, name);
       if (prev !== undefined && prev.important && !important) return;
       if (prev !== undefined) mapDelete(decls, name);
-    } else if (logicalBoundary(name) || arrayIncludes(boundaryFields, name)) {
+    } else if (arrayIncludes(flowFields, name) || arrayIncludes(boundaryFields, name)) {
       // 重设某一轴时，必须越过与它竞争的逻辑或物理长属性。
-      const logical = logicalBoundary(name);
+      const competing = arrayIncludes(flowFields, name) ? boundaryFields : flowFields;
       let seen = false;
       let reorder = false;
       mapForEach(decls, (_, k) => {
         if (k === name) seen = true;
-        else if (seen && (logical ? arrayIncludes(boundaryFields, k) : logicalBoundary(k))) reorder = true;
+        else if (seen && arrayIncludes(competing, k)) reorder = true;
       });
       if (reorder) mapDelete(decls, name);
     }
@@ -1508,7 +1505,7 @@ function installWebApis(api) {
     let index = 0;
     mapForEach(decls, (d, name) => {
       const group = shorthandOf(name);
-      if (entries !== undefined && (group !== null || logicalBoundary(name))) {
+      if (entries !== undefined && (group !== null || arrayIncludes(flowFields, name))) {
         listPush(entries, { __proto__: null, index, name, value: d.value,
           important: d.important, pending: d.pending });
       }

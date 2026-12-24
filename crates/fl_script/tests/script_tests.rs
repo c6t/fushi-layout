@@ -1227,7 +1227,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "2895,5640,11311,12033,24431");
+    assert_eq!(out, "2893,5637,11306,12029,24424");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1238,7 +1238,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "74554:0");
+    assert_eq!(out, "74533:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
