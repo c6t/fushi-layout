@@ -49,7 +49,7 @@ node --test conformance/hosts/corpus/templates.test.mjs
 
 ### 独立加载与比较
 
-将输出中 `FL_PUBLIC_DIR=` 后的路径设为同名环境变量，`FL_CHROME` 指向本机 Chrome for Testing。原生宿主使用 [#241](https://github.com/hajisensai/fushi-layout/pull/241) 的控制台计数与输入能力协议。可在联合工作区构建，也可将 `CARGO_TARGET_DIR` 指向提供该协议的独立构建目录。缺少协议时检查失败。不能把缺项当作零错误。
+将输出中 `FL_PUBLIC_DIR=` 后的路径设为同名环境变量。生成与复跑须使用同一系统临时目录；只接受它实际列出的直接子目录，不能用联接、链接或转存目录。`FL_CHROME` 指向本机 Chrome for Testing。原生宿主使用 [#241](https://github.com/hajisensai/fushi-layout/pull/241) 的控制台计数与输入能力协议。可在联合工作区构建，也可将 `CARGO_TARGET_DIR` 指向提供该协议的独立构建目录。缺少协议时检查失败。不能把缺项当作零错误。
 
 ```sh
 cargo build --locked --release -p fl_host --example fl_view_host

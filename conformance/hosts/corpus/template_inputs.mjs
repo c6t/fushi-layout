@@ -2,7 +2,8 @@
 // SHA-256 绑定已复核的应用版本和输出，页面、字体和整份脚本都不写进本仓库。
 import { createHash } from 'node:crypto';
 import { constants, openSync, readSync, fstatSync, closeSync, lstatSync, realpathSync, readdirSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -68,20 +69,42 @@ export function fonts() {
   });
 }
 
+// Dart 只在系统临时目录里创建随机子目录。参数仅从实际目录项中选一个，
+// 不参与构造打开路径。兼容 macOS 临时目录的原路径与规范路径。
+export function templateDirectory(requested) {
+  const temporary = tmpdir();
+  const parent = realpathSync(temporary);
+  const entries = readdirSync(parent, { withFileTypes:true });
+  const selected = entries.find(entry => entry.isDirectory() &&
+    /^fl-public-[A-Za-z0-9_-]+$/.test(entry.name) &&
+    (requested === join(temporary, entry.name) || requested === join(parent, entry.name)));
+  check(selected);
+  const root = join(parent, selected.name);
+  const info = lstatSync(root);
+  check(info.isDirectory() && realpathSync(root) === root);
+  return { root, info };
+}
+
+function checkNames(actual, names) {
+  check(actual.length === names.size && actual.every(name => names.has(name)));
+}
+
 export function inputSet(dir) {
   const lock = JSON.parse(read(join(here, 'templates.lock.json'), 8192));
   check(/^[a-f0-9]{40}$/.test(lock.revision));
-  check(lstatSync(dir).isDirectory() && /^fl-public-[A-Za-z0-9_-]+$/.test(basename(dir)));
-  const root = realpathSync(dir);
-  const names = [...new Set(cases.flatMap(c => [c.name + '.html', ...c.resources]))].sort();
-  check(JSON.stringify(readdirSync(root).sort()) === JSON.stringify(names));
-  check(JSON.stringify(Object.keys(lock.files).sort()) === JSON.stringify(names));
+  const { root, info } = templateDirectory(dir);
+  const names = new Set(cases.flatMap(c => [c.name + '.html', ...c.resources]));
+  checkNames(readdirSync(root), names);
+  checkNames(Object.keys(lock.files), names);
   const data = new Map();
   for (const name of names) {
     const digest = lock.files[name];
     check(/^[a-f0-9]{64}$/.test(digest));
     data.set(name, read(join(root, name), 1024 * 1024, digest));
   }
+  const after = lstatSync(root);
+  check(after.isDirectory() && after.dev === info.dev && after.ino === info.ino);
+  checkNames(readdirSync(root), names);
   const pages = cases.map(item => {
     const html = new TextDecoder('utf-8', { fatal:true }).decode(data.get(item.name + '.html'));
     const assets = new Map(item.resources.map(name => {

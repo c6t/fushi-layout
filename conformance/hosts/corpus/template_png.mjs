@@ -47,6 +47,28 @@ function prior(filter, left, up, diagonal) {
   return db <= dc ? up : diagonal;
 }
 
+function reverseFilter(pixels, row, stride, channels) {
+  const filter = pixels[row];
+  valid(filter <= 4);
+  for (let i = row + 1; i < row + stride; i++) {
+    const hasLeft = i > row + channels;
+    const left = hasLeft ? pixels[i - channels] : 0;
+    const up = row ? pixels[i - stride] : 0;
+    const diagonal = row && hasLeft ? pixels[i - stride - channels] : 0;
+    pixels[i] += prior(filter, left, up, diagonal);
+  }
+}
+
+function inspectRow(pixels, row, stride, channels, sample) {
+  for (let i = row + 1; i < row + stride; i += channels) {
+    const alpha = channels === 4 ? pixels[i+3] : 255;
+    const color = alpha ? pixels.readUIntBE(i, channels) : 0;
+    if (alpha) sample.drawn++;
+    sample.first ??= color;
+    if (color !== sample.first) sample.changes++;
+  }
+}
+
 export function verifyPng(encoded, view) {
   const bytes = Buffer.from(encoded, 'base64');
   valid(bytes.toString('base64') === encoded);
@@ -54,24 +76,10 @@ export function verifyPng(encoded, view) {
   const height = view.height * view.dpr;
   const { pixels, channels } = inflateImage(bytes, width, height);
   const stride = width * channels + 1;
-  let first;
-  let drawn = 0;
-  let changes = 0;
+  const sample = { drawn:0, changes:0 };
   for (let row = 0; row < pixels.length; row += stride) {
-    const filter = pixels[row];
-    valid(filter <= 4);
-    for (let i = row + 1; i < row + stride; i++) {
-      const hasLeft = i > row + channels;
-      pixels[i] += prior(filter, hasLeft ? pixels[i - channels] : 0,
-        row ? pixels[i - stride] : 0, row && hasLeft ? pixels[i - stride - channels] : 0);
-    }
-    for (let i = row + 1; i < row + stride; i += channels) {
-      const alpha = channels === 4 ? pixels[i+3] : 255;
-      const color = alpha ? pixels.readUIntBE(i, channels) : 0;
-      if (alpha) drawn++;
-      first ??= color;
-      if (color !== first) changes++;
-    }
+    reverseFilter(pixels, row, stride, channels);
+    inspectRow(pixels, row, stride, channels, sample);
   }
-  valid(drawn > 0 && changes > 0);
+  valid(sample.drawn > 0 && sample.changes > 0);
 }

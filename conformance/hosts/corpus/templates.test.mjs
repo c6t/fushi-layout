@@ -1,8 +1,11 @@
 // 不读取外部应用，也不启动浏览器、Flutter 或宿主。
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, realpathSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join, sep } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
-import { assetFor, cases, checkOrientation, checkProgression, checkResources, view } from './template_inputs.mjs';
+import { assetFor, cases, checkOrientation, checkProgression, checkResources, inputSet, templateDirectory, view } from './template_inputs.mjs';
 import { response } from './template_browser.mjs';
 import { checkFrame, exercise } from './template_host.mjs';
 import { verifyPng } from './template_png.mjs';
@@ -67,6 +70,29 @@ test('离线包只接受逐字匹配的名称、用途、来源与容量', () =>
   checkResources(page,loaded);
   loaded.add('x');
   assert.throws(() => checkResources(page,loaded));
+});
+
+test('公开模板只能选择系统临时目录的实际直接子目录，拒绝同名嵌套目录与链接', t => {
+  const root = mkdtempSync(join(tmpdir(), 'fl-public-'));
+  const nested = mkdtempSync(join(root, 'fl-public-'));
+  const linked = root + '-alias';
+  t.after(() => {
+    rmdirSync(nested);
+    rmdirSync(root);
+  });
+  const canonical = realpathSync(root);
+  assert.equal(templateDirectory(root).root, canonical);
+  assert.equal(templateDirectory(canonical).root, canonical);
+  assert.throws(() => inputSet(root)); // 缺少锁定文件。
+  for (const bad of [nested, tmpdir(), basename(root), root + sep + '..' + sep + basename(root)]) {
+    assert.throws(() => templateDirectory(bad));
+  }
+  symlinkSync(root, linked, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    assert.throws(() => templateDirectory(linked));
+  } finally {
+    unlinkSync(linked);
+  }
 });
 
 const sample = png();

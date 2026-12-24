@@ -39,7 +39,7 @@ async function inspect(words, select) {
   const runs = [];
   const range = new Range();
   let text = '';
-  for (let node; node = walker.nextNode();) {
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.parentElement.closest('style,script,noscript,template')) continue;
     if (getComputedStyle(node.parentElement).visibility !== 'visible') continue;
     range.selectNodeContents(node);
