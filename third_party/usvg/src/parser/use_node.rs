@@ -166,8 +166,6 @@ pub(crate) fn convert_svg(
     cache: &mut converter::Cache,
     parent: &mut Group,
 ) {
-    // We require original transformation to setup 'clipPath'.
-    let mut orig_ts = node.resolve_transform(AId::Transform, state);
     let mut new_ts = Transform::default();
 
     let x = node.convert_user_length(AId::X, state, Length::zero());
@@ -198,16 +196,34 @@ pub(crate) fn convert_svg(
         }
     };
 
-    if let Some(clip_rect) = get_clip_rect(node, node, state) {
-        let mut g = clip_element(node, clip_rect, orig_ts, state, cache);
-        g.abs_transform = parent.abs_transform;
-        convert_children(node, new_ts, &new_state, cache, false, &mut g);
-        g.calculate_bounding_boxes();
-        parent.children.push(Node::Group(Box::new(g)));
+    // 外层 convert_element 已建立元素的变换、透明度和滤镜组。这里只建
+    // 视口裁剪与 viewBox 内容平面，不能再次对同一节点执行 convert_group。
+    let mut viewport = if let Some(rect) = get_clip_rect(node, node, state) {
+        clip_element(node, rect, Transform::identity(), state, cache)
     } else {
-        orig_ts = orig_ts.pre_concat(new_ts);
-        convert_children(node, orig_ts, &new_state, cache, false, parent);
+        let mut g = Group::empty();
+        if state.parent_markers.is_empty() {
+            g.id = node.element_id().to_string();
+        }
+        g
+    };
+    viewport.abs_transform = parent.abs_transform;
+    let mut content = Group {
+        transform: new_ts,
+        abs_transform: parent.abs_transform.pre_concat(new_ts),
+        ..Group::empty()
+    };
+    converter::convert_children(node, &new_state, cache, &mut content);
+    if content.children.is_empty() {
+        return;
     }
+    content.calculate_bounding_boxes();
+    if state.parent_markers.is_empty() && node.pointer_mode() == crate::PointerMode::BoundingBox {
+        viewport.hit_box = Some((content.bounding_box(), new_ts));
+    }
+    viewport.children.push(Node::Group(Box::new(content)));
+    viewport.calculate_bounding_boxes();
+    parent.children.push(Node::Group(Box::new(viewport)));
 }
 
 fn clip_element(

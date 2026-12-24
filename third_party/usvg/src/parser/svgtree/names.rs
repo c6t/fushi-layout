@@ -279,6 +279,7 @@ pub enum AId {
     Orient,
     Overflow,
     PaintOrder,
+    PointerEvents,
     Path,
     PathLength,
     PatternContentUnits,
@@ -635,12 +636,19 @@ static ATTRIBUTES: Map<AId> = Map {
 
 impl AId {
     pub(crate) fn from_str(text: &str) -> Option<AId> {
+        // 本地扩展单独匹配，保留上游生成的完美哈希表。
+        if text == "pointer-events" {
+            return Some(AId::PointerEvents);
+        }
         ATTRIBUTES.get(text).cloned()
     }
 
     /// Returns the original string.
     #[inline(never)]
     pub fn to_str(self) -> &'static str {
+        if self == AId::PointerEvents {
+            return "pointer-events";
+        }
         ATTRIBUTES.key(&self)
     }
 }

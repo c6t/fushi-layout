@@ -373,7 +373,7 @@ struct LayoutContext<'a> {
     paint_boxes: BTreeMap<NodeId, Rect>,
     // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
-    vector_images: BTreeMap<NodeId, String>,
+    vector_images: BTreeMap<NodeId, crate::inline_svg::VectorImage>,
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
     subframes: BTreeMap<NodeId, crate::subframe::Subframe>,
     /// `img` 按 srcset / picture 选中的来源、`video` 的 poster 与内联 SVG `<image>` 的位图来源。

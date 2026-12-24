@@ -288,7 +288,11 @@ timeline.next_ms 是下一次采样的最早时间。动画运行时可在下一
 
 ## CSS 点击与选择
 
-pointer-events:none 与不可见的盒不进入命中区域。仍逐个检查后代，允许显式恢复 auto 或 visible。透明度为零本身不禁用点击。已实现的是 HTML 盒的 auto 和 none，不覆盖 SVG 图形内部按填充或描边判定的取值。
+HTML 盒的 `pointer-events:none` 或不可见状态排除自身，后代仍可恢复 `auto` 或 `visible`。透明度为零本身不禁用点击。
+
+已绘制的内联 SVG 形状、路径、组、嵌套视口、同文档实例和通过资源检查的位图按 [SVG 2 §15.6](https://www.w3.org/TR/SVG2/interact.html#PointerEventsProperty) 判断。`auto` 等同于 `visiblePainted`。`visibleFill`、`visibleStroke` 和 `visible` 需要可见，`fill`、`stroke` 和 `all` 忽略可见性与颜料。`painted` 区分透明颜料和 `none`，`bounding-box` 判断局部对象框。`none` 的后代可以重新声明。裁剪路径约束命中，像素遮罩不裁减命中区域。虚线、端帽、非缩放描边、viewBox 变换和元素层叠顺序与绘制共用。实例内的命中返回最外层 `use`，定义、标记和被资源沙箱拒绝的图片都不产生额外目标。
+
+宿主指针层可含 `vectors` 表，按子项在前的顺序登记局部几何。区域的可选 `vector` 是表内从零开始的索引，先用该区域的逆矩阵返回视口局部坐标，再检查轮廓。叶节点提供 `fill_rule` 和 `path`，或 `bounds`（左、上、右、下）和 `inverse`。组合节点的 `union` 或 `intersection` 只引用表中此前的项。空并集不命中。祖先裁剪可共享，子框架使用各自的表。Flutter 将相同几何用于指针判定和按压高亮。
 
 用户点选高亮遵循 user-select 和 -webkit-user-select。none 禁止点选该文本并从跨越它的高亮中排除相应片段，显式 text 或 auto 可恢复。all 将同组的连续字素作为整体。分开的高亮片段仍算一次点选。链接操作、全文查找、朗读、显式范围高亮和 DOM 偏移不依赖这项选择策略。本机对照见 [CSS 缺口](css-gaps.md)。
 

@@ -146,7 +146,7 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
         }
         "direction" => matches!(lower, "rtl" | "ltr"),
         "user-select" | "-webkit-user-select" => super::UserSelect::parse(lower).is_some(),
-        "pointer-events" => matches!(lower, "auto" | "none"),
+        "pointer-events" => return super::presentation::supports(name, lower),
         "color" | "background-color" => super::css_colors::is_color(lower),
         "border-color" => {
             let parts = super::split_top_level_ws(lower);

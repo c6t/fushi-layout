@@ -453,6 +453,133 @@ void main() {
     ]);
   });
 
+  testWidgets('矢量区域只接受已解析的子项、有限坐标和可逆平面', (tester) async {
+    final image = blank();
+    FlRaster vector(Object? index, Object? rows) =>
+        FlRaster.fromFrame(frameV, image, {
+          'schema': 'fl-display/2',
+          'viewport': [240, 240],
+          'dpr': 1,
+          'pointer': {
+            'areas': [
+              {
+                ...full,
+                'cursor': 'move',
+                'vector': index,
+                'highlight': [20, 40, 60, 255]
+              }
+            ],
+            'axes': [],
+            'vectors': rows
+          }
+        });
+    const matrix = [1, 0, -20, 0, 1, -10, 0, 0, 1];
+    const box = {
+      'bounds': [0, 0, 50, 50],
+      'inverse': matrix
+    };
+    const curve = {
+      'fill_rule': 'nonzero',
+      'path': [
+        {
+          'verb': 'move',
+          'to': [0, 0]
+        },
+        {
+          'verb': 'line',
+          'to': [100, 0]
+        },
+        {
+          'verb': 'line',
+          'to': [0, 100]
+        },
+        {'verb': 'close'}
+      ]
+    };
+    for (final row in [
+      null,
+      {},
+      {
+        'union': [0]
+      },
+      {
+        'intersection': [-1, 0]
+      },
+      {
+        'union': ['1']
+      },
+      {'fill_rule': 'bad', 'path': []},
+      {
+        'fill_rule': 'nonzero',
+        'path': [
+          {'verb': 'close'}
+        ]
+      },
+      {
+        'bounds': [10, 0, 0, 10],
+        'inverse': matrix
+      },
+      {
+        'bounds': [0, 0, double.infinity, 10],
+        'inverse': matrix
+      },
+      {
+        'bounds': [0, 0, 10, 10],
+        'inverse': List.filled(9, 0)
+      },
+      {'union': [], 'intersection': []}
+    ]) {
+      expect(() => vector(0, [row]), throwsFormatException);
+    }
+    for (final index in [-1, 1, 1.0, '0', null]) {
+      expect(() => vector(index, [box]), throwsFormatException);
+    }
+    for (final rows in [null, 5, '']) {
+      expect(() => vector(0, rows), throwsFormatException);
+    }
+    final layer = vector(3, [
+      box,
+      curve,
+      {
+        'union': [0, 1]
+      },
+      {
+        'intersection': [0, 2]
+      }
+    ]);
+    final hit = layer.pointerAt(const Offset(30, 20));
+    expect(hit.cursor, SystemMouseCursors.move);
+    expect(layer.pointerAt(const Offset(15, 15)).cursor, MouseCursor.defer);
+    expect(
+        layer.pointerAt(const Offset(70, 60)).cursor, SystemMouseCursors.move);
+    final values = await tester.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      hit.paintHighlight(Canvas(recorder));
+      final picture = recorder.endRecording();
+      final shot = await picture.toImage(100, 100);
+      try {
+        final bytes = await shot.toByteData();
+        return [
+          for (final i in [2030, 1515, 5565]) bytes!.getUint32(i * 4)
+        ];
+      } finally {
+        shot.dispose();
+        picture.dispose();
+      }
+    });
+    expect(values, [0x14283cff, 0, 0x14283cff]);
+    // 下标无环但多次引用同一项时，工作量仍随表长线性增长。
+    final deep = vector(2048, [
+      box,
+      for (int i = 0; i < 2048; i++)
+        {
+          'intersection': [i, i]
+        }
+    ]);
+    expect(
+        deep.pointerAt(const Offset(30, 20)).cursor, SystemMouseCursors.move);
+  });
+
   testWidgets('路径索引、可逆性和路径指令在绑定本帧时检查', (tester) async {
     final image = blank();
     FlRaster withMask(Object? index, Object? masks) =>

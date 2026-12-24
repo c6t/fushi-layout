@@ -72,6 +72,7 @@ pub(crate) mod quotes;
 pub(crate) mod scroll_style;
 #[path = "visibility.rs"]
 mod visibility;
+pub(crate) use visibility::{PointerEvents, PointerMode};
 pub use visibility::{UserSelect, Visibility};
 #[path = "selector_match.rs"]
 mod selector_match;
@@ -868,8 +869,8 @@ pub struct ComputedStyle {
     pub visibility: Visibility,
     pub user_select: UserSelect,
     pointer_input: Option<std::sync::Arc<pointer_input::Input>>,
-    /// HTML 盒的 pointer-events，继承后仍允许后代显式恢复 auto。
-    pub(crate) pointer_events: bool,
+    /// 继承的指针策略保留 SVG 的几何语义。
+    pub(crate) pointer_events: PointerEvents,
     pub box_sizing: BoxSizing,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
@@ -1081,7 +1082,7 @@ impl ComputedStyle {
             visibility: Visibility::Visible,
             user_select: UserSelect::Auto,
             pointer_input: None,
-            pointer_events: true,
+            pointer_events: PointerEvents::default(),
             box_sizing: BoxSizing::ContentBox,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -1269,7 +1270,7 @@ impl ComputedStyle {
             visibility: parent.visibility,
             user_select: parent.user_select,
             pointer_input: pointer_input::inherited(parent),
-            pointer_events: parent.pointer_events,
+            pointer_events: parent.pointer_events.inherited(),
             box_sizing: BoxSizing::ContentBox,
             list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,

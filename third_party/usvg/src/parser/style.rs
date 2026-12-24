@@ -98,6 +98,31 @@ pub(crate) fn resolve_stroke(
             return None;
         };
 
+    stroke_geometry(node, state, paint, context_element, sub_opacity)
+}
+
+// 非绘制命中仍使用相同的长度、断续、端点和拐角解析。
+pub(crate) fn unpainted_stroke(
+    node: SvgNode,
+    state: &converter::State,
+) -> Option<Box<tiny_skia_path::Stroke>> {
+    let pen = stroke_geometry(
+        node,
+        state,
+        Paint::Color(Color::black()),
+        None,
+        Opacity::ONE,
+    )?;
+    Some(Box::new(pen.to_tiny_skia()))
+}
+
+fn stroke_geometry(
+    node: SvgNode,
+    state: &converter::State,
+    paint: Paint,
+    context_element: Option<ContextElement>,
+    sub_opacity: Opacity,
+) -> Option<Stroke> {
     let width = node.resolve_valid_length(AId::StrokeWidth, state, 1.0)?;
 
     // Must be bigger than 1.

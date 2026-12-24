@@ -495,6 +495,9 @@ fn damaged_text_boundary_records_never_split_only_half_a_document_element() {
     }
 }
 
+#[path = "script/svg_input.rs"]
+mod svg_input;
+
 #[path = "script/point.rs"]
 mod point;
 

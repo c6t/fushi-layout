@@ -19,6 +19,14 @@ use resvg::usvg;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+#[path = "svg_hit.rs"]
+pub(crate) mod input;
+
+pub(crate) struct VectorImage {
+    pub url: String,
+    pub(crate) hit: input::Drawing,
+}
+
 pub(crate) fn content_box(rect: Rect, style: &ComputedStyle) -> Rect {
     content_box_with_padding(rect, style, style.padding)
 }
@@ -46,7 +54,7 @@ pub(crate) fn layout(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     selected_images: &BTreeMap<NodeId, crate::images::srcset::Selected>,
     rects: &mut BTreeMap<NodeId, Rect>,
-) -> BTreeMap<NodeId, String> {
+) -> BTreeMap<NodeId, VectorImage> {
     // 只处理已参与 HTML 排版的最外层 svg，内层 svg 有自己的坐标转换。
     let roots: Vec<_> = rects
         .iter()
@@ -91,7 +99,13 @@ pub(crate) fn layout(
                 write!(url, "%{byte:02X}").unwrap();
             }
         }
-        sources.insert(id, url);
+        sources.insert(
+            id,
+            VectorImage {
+                url,
+                hit: input::Drawing::new(tree.root(), &first, viewport),
+            },
+        );
     }
     sources
 }
@@ -575,7 +589,7 @@ impl<'a> Serializer<'a> {
         let NodeKind::Element { tag, attrs } = &dom.node(id).kind else {
             return Some(());
         };
-        // 不支持的元素（文字、图片、滤镜、遮罩等）连同子树跳过，不影响其余图形。
+        // 未纳入白名单的元素连同子树跳过，不影响其余图形。
         let (Some(name), Some(style)) = (svg_tag(tag), styles.get(&id)) else {
             return Some(());
         };
@@ -617,6 +631,15 @@ impl<'a> Serializer<'a> {
                 .map(|(k, v)| (k, v.to_owned()))
                 .collect()
         };
+        // 根传入 HTML 祖先的策略。内部不展开继承，让 use 影子树从实例处继承。
+        if style.pointer_events.declared
+            || (depth == 0 && style.pointer_events.mode != usvg::PointerMode::Auto)
+        {
+            props.insert(
+                "pointer-events",
+                style.pointer_events.mode.keyword().to_owned(),
+            );
+        }
         let mut geometry: BTreeMap<&str, String> = BTreeMap::new();
         for (k, v) in values {
             if GEOMETRY.contains(&k) {
@@ -899,6 +922,25 @@ mod tests {
             .map(|src| crate::data_url::parse_data_url(src).unwrap().decode_text())
             .collect();
         (xml, out.layout_dump)
+    }
+
+    #[test]
+    fn nested_viewport_applies_opacity_and_the_element_transform_exactly_once() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let (xml, layout) = serialized(
+            r#"<svg width="200" height="140"><svg x="10" y="10" transform="translate(30 25)" width="80" height="60" viewBox="0 0 80 60" pointer-events="bounding-box" opacity=".5"><rect x="10" y="10" width="35" height="20" fill="blue"/></svg></svg>"#,
+        );
+        let nested = &layout.root.children[1].children[0].children[0];
+        for r in [&nested.rect, &nested.children[0].rect] {
+            assert_eq!((r.x, r.y, r.width, r.height), (50., 45., 35., 20.));
+        }
+        let data = format!("data:image/svg+xml;base64,{}", STANDARD.encode(&xml[0]));
+        let raster = Image::from_data_url(&data)
+            .unwrap()
+            .rasterize(200, 140)
+            .unwrap();
+        assert_eq!(raster.pixel(52, 47).unwrap().alpha(), 128);
+        assert_eq!(raster.pixel(82, 72).unwrap().alpha(), 0);
     }
 
     #[test]

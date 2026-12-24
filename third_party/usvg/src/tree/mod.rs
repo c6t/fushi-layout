@@ -3,6 +3,8 @@
 
 pub mod filter;
 mod geom;
+mod hit;
+pub use hit::PointerMode;
 mod text;
 
 use std::sync::Arc;
@@ -993,6 +995,7 @@ impl Node {
 /// `g` element in SVG.
 #[derive(Clone, Debug)]
 pub struct Group {
+    pub(crate) hit_box: Option<(Rect, Transform)>,
     pub(crate) id: String,
     pub(crate) transform: Transform,
     pub(crate) abs_transform: Transform,
@@ -1017,6 +1020,7 @@ impl Group {
     pub(crate) fn empty() -> Self {
         let dummy = Rect::from_xywh(0.0, 0.0, 0.0, 0.0).unwrap();
         Group {
+            hit_box: None,
             id: String::new(),
             transform: Transform::default(),
             abs_transform: Transform::default(),
@@ -1240,6 +1244,7 @@ impl Default for PaintOrder {
 /// A path element.
 #[derive(Clone, Debug)]
 pub struct Path {
+    pub(crate) input: hit::Input,
     pub(crate) id: String,
     pub(crate) visible: bool,
     pub(crate) fill: Option<Fill>,
@@ -1313,6 +1318,7 @@ impl Path {
             stroke_bounding_box,
             abs_stroke_bounding_box,
             oval: None,
+            input: hit::Input::default(),
         })
     }
 

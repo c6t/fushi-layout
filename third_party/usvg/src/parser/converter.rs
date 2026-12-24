@@ -706,6 +706,7 @@ pub(crate) fn convert_group(
     let abs_transform = parent.abs_transform.pre_concat(transform);
     let dummy = Rect::from_xywh(0.0, 0.0, 0.0, 0.0).unwrap();
     let mut g = Group {
+        hit_box: None,
         id,
         transform,
         abs_transform,
@@ -801,6 +802,12 @@ pub(crate) fn convert_group(
 
     // Must be called after we set Group::filters
     g.calculate_bounding_boxes();
+    if is_g_or_use
+        && state.parent_markers.is_empty()
+        && node.pointer_mode() == crate::PointerMode::BoundingBox
+    {
+        g.hit_box = Some((g.bounding_box(), Transform::identity()));
+    }
 
     Some(g)
 }
@@ -932,6 +939,25 @@ fn convert_path(
     };
     // fushi-layout P2：记下圆 / 椭圆的几何，绘制端按 Skia `addOval` 在设备坐标里重建填充轮廓。
     path.oval = super::shapes::oval(node, state);
+    // 命中策略在拆分 marker / paint-order 前求值。visibility 与是否有颜料无关。
+    let mode = node.pointer_mode();
+    if state.parent_markers.is_empty()
+        && state.parent_clip_path.is_none()
+        && mode.active(visibility == Visibility::Visible)
+    {
+        path.input.bounds = mode == crate::PointerMode::BoundingBox;
+        if mode.fill(path.fill.is_some()) {
+            path.input.fill = Some(node.find_attribute(AId::FillRule).unwrap_or_default());
+        }
+        if mode.stroke(path.stroke.is_some()) {
+            path.input.stroke = true;
+            path.input.non_scaling =
+                node.attribute::<&str>(AId::VectorEffect) == Some("non-scaling-stroke");
+            if path.stroke.is_none() {
+                path.input.unpainted = super::style::unpainted_stroke(node, state);
+            }
+        }
+    }
 
     match (raw_paint_order.order, marker) {
         ([PaintOrderKind::Markers, _, _], Some(markers_node)) => {
@@ -939,9 +965,26 @@ fn convert_path(
             parent.children.push(Node::Path(Box::new(path.clone())));
         }
         ([first, PaintOrderKind::Markers, last], Some(markers_node)) => {
+            let start = parent.children.len();
             append_single_paint_path(first, &path, parent);
             parent.children.push(Node::Group(Box::new(markers_node)));
             append_single_paint_path(last, &path, parent);
+            // 拆开的两个绘制步骤仍属于同一个图形。只在首条路径保留一次
+            // 原始命中信息。两种颜料都没有时仍可能响应 fill 或 stroke。
+            if let Some(Node::Path(p)) = parent.children[start..]
+                .iter_mut()
+                .find(|n| matches!(n, Node::Path(_)))
+            {
+                if path.input.stroke && p.stroke.is_none() {
+                    if let Some(pen) = path.stroke() {
+                        path.input.unpainted = Some(Box::new(pen.to_tiny_skia()));
+                    }
+                }
+                p.id = path.id;
+                p.input = path.input;
+            } else {
+                parent.children.push(Node::Path(Box::new(path)));
+            }
         }
         ([_, _, PaintOrderKind::Markers], Some(markers_node)) => {
             parent.children.push(Node::Path(Box::new(path.clone())));
@@ -958,6 +1001,7 @@ fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, paren
                 let mut fill_path = path.clone();
                 fill_path.stroke = None;
                 fill_path.id = String::new();
+                fill_path.input = Default::default();
                 parent.children.push(Node::Path(Box::new(fill_path)));
             }
         }
@@ -966,6 +1010,7 @@ fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, paren
                 let mut stroke_path = path.clone();
                 stroke_path.fill = None;
                 stroke_path.id = String::new();
+                stroke_path.input = Default::default();
                 parent.children.push(Node::Path(Box::new(stroke_path)));
             }
         }

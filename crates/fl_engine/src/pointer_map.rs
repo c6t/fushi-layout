@@ -6,6 +6,7 @@ use super::{
 use crate::{
     dom::{DomTree, NodeId},
     fragments::Rect,
+    inline_svg::input::Mask,
     style::{pointer_input::Touch, ComputedStyle, Display, TableRole},
 };
 use serde_json::{json, Value};
@@ -184,6 +185,7 @@ impl HitMap {
     fn layer(&self, allow: &dyn Fn(&[usize]) -> bool, route: &mut Vec<usize>) -> Option<Value> {
         let mut areas = Vec::new();
         let mut masks = PointerMasks::default();
+        let mut vectors = VectorTable::default();
         for region in &self.regions {
             let style = self.pointers.by_node.get(&region.node);
             let frame = region.frame_layer(allow, route);
@@ -197,6 +199,9 @@ impl HitMap {
             let mut area = region.pointer_geometry();
             if !masks.write(self, region.node, &mut area) {
                 continue;
+            }
+            if let Some(mask) = region.vector.as_ref() {
+                area["vector"] = json!(vectors.write(mask));
             }
             if let Some(policy) = style {
                 policy.write(&mut area);
@@ -225,10 +230,46 @@ impl HitMap {
         let mut layer = json!({});
         layer["areas"] = Value::Array(areas);
         layer["axes"] = Value::Array(axes);
+        if !vectors.entries.is_empty() {
+            layer["vectors"] = Value::Array(vectors.entries);
+        }
         if !masks.groups.is_empty() {
             layer["masks"] = Value::Array(masks.groups);
         }
         Some(layer)
+    }
+}
+
+// 每个图形的局部平面由区域给出，只有轮廓和祖先裁剪进入共享表。
+// 先写子项，再按引用顺序写集合运算。内存地址只用于本次去重，不进入协议。
+#[derive(Default)]
+struct VectorTable {
+    ids: BTreeMap<*const Mask, usize>,
+    entries: Vec<Value>,
+}
+
+impl VectorTable {
+    fn write(&mut self, mask: &std::sync::Arc<Mask>) -> usize {
+        let key = std::sync::Arc::as_ptr(mask);
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let item = match mask.as_ref() {
+            Mask::Path { rule, verbs, .. } => json!({"fill_rule":rule,"path":verbs}),
+            Mask::Box { rect, inverse } => json!({"bounds":rect,"inverse":inverse}),
+            Mask::Union(shapes) => {
+                let children: Vec<_> = shapes.iter().map(|v| self.write(v)).collect();
+                json!({"union":children})
+            }
+            Mask::Intersection(a, b) => {
+                let indices = [self.write(a), self.write(b)];
+                json!({"intersection":indices})
+            }
+        };
+        let id = self.entries.len();
+        self.ids.insert(key, id);
+        self.entries.push(item);
+        id
     }
 }
 

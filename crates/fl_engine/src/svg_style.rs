@@ -539,6 +539,7 @@ pub(crate) fn presentation(dom: &DomTree, id: NodeId) -> Vec<(&'static str, Stri
             "color" => Some("color"),
             "display" => Some("display"),
             "opacity" => Some("opacity"),
+            "pointer-events" => Some("pointer-events"),
             _ => None,
         } {
             out.push((key, value.trim().to_owned()));

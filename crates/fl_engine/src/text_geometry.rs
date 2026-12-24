@@ -27,7 +27,7 @@ struct Mask {
 }
 
 // 填充开放子路径时按规范隐式闭合。保留曲线控制点，不能按控制点多边形裁切。
-fn contour(verbs: &[PathVerb]) -> BezPath {
+pub(crate) fn contour(verbs: &[PathVerb]) -> BezPath {
     let mut p = BezPath::new();
     let mut open = false;
     for &op in verbs {
@@ -82,6 +82,14 @@ fn rounded(clip: &Clip, point: [f64; 2]) -> bool {
         })
 }
 
+pub(crate) fn path_contains(curve: &BezPath, rule: FillRule, [x, y]: [f64; 2]) -> bool {
+    let w = curve.winding(Point::new(x, y));
+    match rule {
+        FillRule::Nonzero => w != 0,
+        FillRule::Evenodd => w % 2 != 0,
+    }
+}
+
 impl Mask {
     fn covers(&self, [x, y]: [f64; 2]) -> bool {
         let Some(point) = self.inverse.as_ref().and_then(|inv| unproject(inv, x, y)) else {
@@ -95,11 +103,7 @@ impl Mask {
                 _,
             ) => rounded(clip, point),
             (Command::PushPath { fill_rule, .. }, Some(curve)) => {
-                let w = curve.winding(Point::new(point[0], point[1]));
-                match fill_rule {
-                    FillRule::Nonzero => w != 0,
-                    FillRule::Evenodd => w % 2 != 0,
-                }
+                path_contains(curve, *fill_rule, point)
             }
             _ => false,
         }

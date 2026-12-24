@@ -22,3 +22,11 @@
 原因与依据：Blink 的 SVG 圆 / 椭圆经 `Path::AddEllipse` → Skia `SkPath::addOval`（四段权重 √2/2 的圆锥曲线），Skia 在设备坐标里按 `SkAutoConicToQuads`（容差 0.25）把圆锥曲线拆成二次曲线再做 AAA 填充；三次曲线近似的轮廓与之不同。绘制端的使用见 `third_party/resvg/PATCHES.md` P5。回归用例 `shape-outside-gradient-image.html`。
 
 涉及文件：`src/tree/mod.rs`、`src/parser/shapes.rs`、`src/parser/converter.rs`。
+
+## P3 保留 SVG 2 §15.6 命中几何并统一嵌套视口
+
+- `src/parser/svgtree/names.rs` 和 `src/parser/svgtree/mod.rs` 识别可继承的 `pointer-events`。样式从展开后的实例树读取，引用的原始编号不进入影子树。
+- `src/tree/hit.rs`（新增）与 `src/tree/mod.rs` 提供关键字、图形填充规则、笔画几何和容器框的只读访问。`src/parser/style.rs` 让没有颜料的笔画也能按相同的单位、虚线、接合和端帽算法参与命中，不生成额外的绘制命令。
+- `src/parser/converter.rs` 在按 marker 拆开路径前保留命中信息。拆分时只保留一份编号和输入几何。`src/parser/image.rs` 保留 image 的完整视口矩形。
+- `src/parser/use_node.rs` 在外层组已处理元素变换和透明度时，内层只建立嵌套 svg 的视口裁剪与 viewBox 平面。以前会对同一元素重复建立效果组。
+- 规范见 [SVG 2 §15.6](https://www.w3.org/TR/SVG2/interact.html#PointerEventsProperty) 和 [§8.8](https://www.w3.org/TR/SVG2/coords.html#EstablishingANewSVGViewport)。回归测试在 `crates/fl_engine/tests/script/svg_input.rs`、`crates/fl_engine/src/inline_svg.rs` 和 `crates/fl_host/tests/pointer.rs`。

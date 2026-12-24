@@ -264,6 +264,14 @@ impl LayoutContext<'_> {
         GroupState::Pushed
     }
 
+    // 内部表单盒、伪元素和匿名盒沿用自己的几何，命中只向外返回源节点。
+    fn source_target(&self, mut id: NodeId, source_len: usize) -> Option<NodeId> {
+        while id >= source_len {
+            id = self.dom.node(id).parent?;
+        }
+        Some(id)
+    }
+
     /// 绘制结束后把 L1 几何映射为变换后的包围盒，并生成命中区域。
     pub(super) fn map_general_geometry(
         &mut self,
@@ -287,30 +295,29 @@ impl LayoutContext<'_> {
         for id in paint_order {
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
-            if !style.pointer_events || !style.visibility.paints() {
+            let Some((shape, plane, clips)) = regions.remove(id) else {
                 continue;
-            }
-            if let Some((shape, m, clips)) = regions.remove(id) {
-                // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
-                // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。
-                let mut target = Some(*id);
-                while let Some(node) = target {
-                    if node < source_len {
-                        match shape {
-                            HitShape::Single(rect) => map.push(node, rect, &m, &clips),
-                            HitShape::Fragments(parts) => {
-                                for rect in parts {
-                                    map.push(node, rect, &m, &clips)
-                                }
-                            }
-                        }
-                        if let Some(frame) = self.subframes.get_mut(id) {
-                            map.attach_frame(node, frame);
-                        }
-                        break;
-                    }
-                    target = self.dom.node(node).parent;
+            };
+            let hit = style.pointer_events.mode != crate::style::PointerMode::None
+                && style.visibility.paints();
+            // 外框不接收指针时，内部仍可单独恢复响应。图形按自身绘制顺序排在外框之前命中。
+            let vector = self.vector_images.get(id);
+            let target = hit.then(|| self.source_target(*id, source_len)).flatten();
+            let mut append = |rect: Rect| {
+                if let Some(node) = target {
+                    map.push(node, rect, &plane, &clips);
                 }
+                if let Some(image) = vector {
+                    let port = crate::inline_svg::content_box(rect, style);
+                    image.hit.append(&mut map, port, &plane, &clips, source_len);
+                }
+            };
+            match shape {
+                HitShape::Single(rect) => append(rect),
+                HitShape::Fragments(parts) => parts.into_iter().for_each(append),
+            }
+            if let (Some(node), Some(frame)) = (target, self.subframes.get_mut(id)) {
+                map.attach_frame(node, frame);
             }
         }
         map.pointers = std::mem::take(&mut self.pointer_styles);

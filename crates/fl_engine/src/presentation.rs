@@ -54,6 +54,7 @@ impl SizeAdjustment {
 
 pub(crate) fn canonical(key: &str) -> Option<&'static str> {
     match key {
+        "pointer-events" => Some("pointer-events"),
         "appearance" | "-webkit-appearance" => Some("appearance"),
         "text-size-adjust" | "-webkit-text-size-adjust" => Some("text-size-adjust"),
         _ => None,
@@ -66,6 +67,7 @@ fn appearance(value: &str) -> Option<&'static str> {
 
 pub(super) fn supports(key: &str, value: &str) -> Option<bool> {
     Some(match canonical(key)? {
+        "pointer-events" => super::PointerMode::parse(value).is_some(),
         "appearance" => appearance(value).is_some(),
         _ => SizeAdjustment::parse(value).is_some(),
     })

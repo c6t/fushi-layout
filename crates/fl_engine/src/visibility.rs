@@ -9,6 +9,29 @@
 
 use super::ComputedStyle;
 
+pub(crate) use resvg::usvg::PointerMode;
+
+/// use 实例从引用处继承，定义中的显式声明可以覆盖引用处。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct PointerEvents {
+    pub mode: PointerMode,
+    pub declared: bool,
+}
+impl PointerEvents {
+    pub(crate) fn inherited(self) -> Self {
+        Self {
+            declared: false,
+            ..self
+        }
+    }
+    fn specified(mode: PointerMode) -> Self {
+        Self {
+            mode,
+            declared: true,
+        }
+    }
+}
+
 /// 选择策略与可见性、指针命中分开。沿用 Chromium 的继承行为。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UserSelect {
@@ -94,10 +117,13 @@ pub(super) fn apply(
     }
     if key == "pointer-events" {
         match val.trim().to_ascii_lowercase().as_str() {
-            "inherit" | "unset" => style.pointer_events = parent.pointer_events,
-            "initial" | "auto" => style.pointer_events = true,
-            "none" => style.pointer_events = false,
-            _ => (),
+            "inherit" | "unset" => style.pointer_events = parent.pointer_events.inherited(),
+            "initial" => style.pointer_events = PointerEvents::specified(PointerMode::Auto),
+            value => {
+                if let Some(mode) = PointerMode::parse(value) {
+                    style.pointer_events = PointerEvents::specified(mode);
+                }
+            }
         }
         return true;
     }
@@ -123,18 +149,18 @@ mod tests {
     #[test]
     fn explicit_values_can_restore_interaction_after_inheritance() {
         let mut parent = ComputedStyle::root_default(16., super::super::LineHeight::Normal);
-        parent.pointer_events = false;
+        parent.pointer_events = PointerEvents::specified(PointerMode::None);
         parent.user_select = UserSelect::None;
         let mut style = parent.clone();
         apply(&mut style, &parent, "pointer-events", "inherit");
         apply(&mut style, &parent, "user-select", "unset");
-        assert!(!style.pointer_events);
+        assert_eq!(style.pointer_events.mode, PointerMode::None);
         assert_eq!(style.user_select, UserSelect::None);
         apply(&mut style, &parent, "pointer-events", "initial");
         apply(&mut style, &parent, "-webkit-user-select", "text");
         apply(&mut style, &parent, "user-select", "invalid");
         apply(&mut style, &parent, "pointer-events", "invalid");
-        assert!(style.pointer_events);
+        assert_eq!(style.pointer_events.mode, PointerMode::Auto);
         assert_eq!(style.user_select, UserSelect::Text);
     }
 

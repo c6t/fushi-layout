@@ -218,3 +218,67 @@ fn adjacent_targets_share_the_same_rounded_overflow_and_path() {
     assert!(chain.iter().any(|c|c["op"]=="push" && c["clip"]["radii"][0][0].as_f64().is_some_and(|v|v>0.)),"{mask}");
     assert!(chain.iter().any(|c| c["op"] == "push_path"), "{mask}");
 }
+
+#[test]
+fn vector_clips_are_shared_and_the_script_sees_the_same_target() {
+    let html = r##"<!doctype html><style>body{margin:0}svg{display:block;transform:translateX(10px);pointer-events:none}circle{pointer-events:fill}</style>
+    <svg width="140" height="100" viewBox="0 0 70 50">
+    <clipPath id="window"><rect x="10" y="10" width="45" height="20"/></clipPath>
+    <g clip-path="url(#window)">
+     <circle id="a" cx="20" cy="25" r="12" style="cursor:pointer"/>
+     <circle id="b" cx="45" cy="25" r="12" style="cursor:help"/>
+    </g></svg>
+    <script>document.onclick=e=>{if(e.target.id)location.href="entry://"+e.target.id}</script>"##;
+    let mut host = Endpoint::interactive(Arc::new(Child));
+    let mut call = |value: Value| {
+        host.dispatch(PROTOCOL, &serde_json::to_vec(&value).unwrap())
+            .unwrap()
+            .metadata
+    };
+    let loaded = call(
+        json!({"op":"load_interactive","html":html,"view":{"width":160,"height":120,"dpr":1,"font_size":16,"writing_mode":"horizontal-tb","theme":"light"}}),
+    );
+    let layer = &loaded["pointer"];
+    let table = layer["vectors"].as_array().unwrap();
+    let clip = |name| {
+        let index = by_cursor(layer, name)["vector"].as_u64().unwrap() as usize;
+        let operands = table[index]["intersection"].as_array().unwrap();
+        assert!(operands
+            .iter()
+            .all(|p| p.as_u64().unwrap() < (index as u64)));
+        let parent = operands[0].as_u64().unwrap() as usize;
+        assert!(table[parent]["path"].is_array());
+        parent
+    };
+    assert_eq!(clip("pointer"), clip("help"));
+    assert_eq!(table.len(), 5);
+    let mut version = json!({"document":loaded["document"],"revision":loaded["revision"]});
+    for (x, y, want) in [
+        (50, 50, Some("a")),
+        (50, 66, None),
+        (100, 50, Some("b")),
+        (29, 29, None),
+    ] {
+        let reply = call(json!({"op":"activate","version":version,"x":x,"y":y}));
+        assert_eq!(reply["action"]["target"].as_str(), want, "{x},{y}");
+        version["revision"] = reply["revision"].clone();
+    }
+}
+
+#[test]
+fn svg_input_data_only_travels_in_interactive_layers() {
+    let simple = page(r#"<svg><circle cx="20" cy="20" r="10"/></svg>"#);
+    assert!(simple.get("pointer").is_none());
+    let layer = &page(
+        r#"<svg><g style="cursor:help;pointer-events:bounding-box" transform="translate(25 30) rotate(30)"><rect width="10" height="20" style="pointer-events:none"/></g></svg>"#,
+    )["pointer"];
+    let shape = by_cursor(layer, "help")["vector"].as_u64().unwrap() as usize;
+    assert_eq!(layer["vectors"][shape]["bounds"], json!([0., 0., 10., 20.]));
+    assert!(
+        layer["vectors"][shape]["inverse"][1]
+            .as_f64()
+            .unwrap()
+            .abs()
+            > 0.4
+    );
+}

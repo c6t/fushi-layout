@@ -200,7 +200,14 @@ pub(crate) fn convert(
         rect,
         cache,
         parent,
-    )
+    )?;
+    // SVG 2 §15.6：命中使用 image 的整个矩形，包括 preserveAspectRatio 留白。
+    if state.parent_markers.is_empty() && node.pointer_mode().active(visible) {
+        if let Some(Node::Group(g)) = parent.children.last_mut() {
+            g.hit_box = g.transform.invert().map(|local| (rect.to_rect(), local));
+        }
+    }
+    Some(())
 }
 
 pub(crate) fn convert_inner(

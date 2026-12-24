@@ -146,6 +146,132 @@ final class _MaskShape implements _ClipRegion {
   }
 }
 
+// SVG 轮廓与区域框共享一张局部平面。子节点只能引用已经解析的项。
+// 命中逐路径判断，按压高亮才求几何并集或交集，避免合并曲线时的精度损失改变命中。
+final class _VectorShape {
+  _VectorShape.path(this._path)
+      : bounds = null,
+        plane = _Plane.identity,
+        parts = const [],
+        intersect = false;
+  _VectorShape.box(this.bounds, this.plane)
+      : _path = null,
+        parts = const [],
+        intersect = false;
+  _VectorShape.group(this.parts, this.intersect)
+      : bounds = null,
+        plane = _Plane.identity,
+        _path = null;
+  final Rect? bounds;
+  final _Plane plane;
+  final List<_VectorShape> parts;
+  final bool intersect;
+  Path? _path;
+
+  static _VectorShape lookup(Object? id, List<_VectorShape> items) {
+    if (id is! int || id < 0 || id >= items.length) _invalidPointer();
+    return items[id];
+  }
+
+  static _VectorShape read(Object? raw, List<_VectorShape> items) {
+    switch (raw) {
+      case {'path': List verbs, 'fill_rule': String rule} when raw.length == 2:
+        return _VectorShape.path(_contour(rule, verbs));
+      case {'bounds': final corners, 'inverse': List _} when raw.length == 2:
+        final v = _numbers(corners, 4);
+        if (v[0] > v[2] || v[1] > v[3]) _invalidPointer();
+        return _VectorShape.box(
+            Rect.fromLTRB(v[0], v[1], v[2], v[3]), _Plane.parse(raw));
+      case {'union': List ids} when raw.length == 1:
+        return _VectorShape.group(
+            [for (final id in ids) lookup(id, items)], false);
+      case {'intersection': [final left, final right]} when raw.length == 1:
+        return _VectorShape.group(
+            [lookup(left, items), lookup(right, items)], true);
+      default:
+        _invalidPointer();
+    }
+  }
+
+  static List<_VectorShape> parse(Object? rows) {
+    if (rows is! List) _invalidPointer();
+    final items = <_VectorShape>[];
+    for (final row in rows) {
+      items.add(read(row, items));
+    }
+    return items;
+  }
+
+  // 外部帧可能有很深的合法链或重复引用。用显式栈后序遍历，每次只处理可达项一次。
+  T _evaluate<T extends Object>(T Function(_VectorShape, Iterable<T>) visit) {
+    final values = <_VectorShape, T>{};
+    final stack = [this];
+    while (stack.isNotEmpty) {
+      final current = stack.removeLast();
+      if (values.containsKey(current)) continue;
+      final pending = current.parts.where((n) => !values.containsKey(n));
+      if (pending.isNotEmpty) {
+        stack.add(current);
+        stack.addAll(pending);
+      } else {
+        values[current] =
+            visit(current, current.parts.map((part) => values[part]!));
+      }
+    }
+    return values[this]!;
+  }
+
+  bool contains(Offset point) {
+    if (parts.isEmpty) return _leafContains(point);
+    return _evaluate<bool>((shape, children) {
+      if (shape.parts.isEmpty) return shape._leafContains(point);
+      return shape.intersect
+          ? children.every((v) => v)
+          : children.any((v) => v);
+    });
+  }
+
+  bool _leafContains(Offset point) {
+    final rect = bounds;
+    if (rect == null) return _path?.contains(point) ?? false;
+    final p = plane.local(point);
+    return p != null &&
+        p.dx >= rect.left &&
+        p.dx <= rect.right &&
+        p.dy >= rect.top &&
+        p.dy <= rect.bottom;
+  }
+
+  Path get outline => _path ??= _evaluate<Path>((shape, children) {
+        final ready = shape._path;
+        if (ready != null) return ready;
+        final box = shape.bounds;
+        if (box != null)
+          return (Path()..addRect(box)).transform(shape.plane.forward.storage);
+        if (children.isEmpty) return Path();
+        final op = shape.intersect
+            ? ui.PathOperation.intersect
+            : ui.PathOperation.union;
+        return children.reduce((a, b) => Path.combine(op, a, b));
+      });
+}
+
+final class _VectorClip implements _ClipRegion {
+  const _VectorClip(this.shape, this.plane);
+  final _VectorShape shape;
+  final _Plane plane;
+  @override
+  Offset? hit(Offset point) {
+    final p = plane.local(point);
+    return p != null && shape.contains(p) ? p : null;
+  }
+
+  @override
+  void clip(Canvas canvas) {
+    _MaskShape(shape.outline, plane).clip(canvas);
+  }
+}
+
 final class _HitBox implements _ClipRegion {
   const _HitBox(this.rect, this.plane);
   final Rect rect;
@@ -257,7 +383,7 @@ final class _Area {
   final _FrameBox? frame;
 
   factory _Area.parse(Object? raw, List<_AxisRule> rules,
-      List<List<_ClipRegion>> masks, int depth) {
+      List<List<_ClipRegion>> masks, List<_VectorShape> vectors, int depth) {
     if (raw is! Map) _invalidPointer();
     final cursor = _cursors[raw.containsKey('cursor') ? raw['cursor'] : 'auto'];
     final clips = raw.containsKey('clips') ? raw['clips'] : const [];
@@ -273,10 +399,15 @@ final class _Area {
           v.any((n) => n is! int || n < 0 || n > 255)) _invalidPointer();
       color = Color.fromARGB(v[3], v[0], v[1], v[2]);
     }
+    final box = _HitBox.parse(raw);
     return _Area(
-        _HitBox.parse(raw),
-        List.unmodifiable(
-            [...clips.map(_HitBox.parse), if (mask is int) ...masks[mask]]),
+        box,
+        List.unmodifiable([
+          ...clips.map(_HitBox.parse),
+          if (mask is int) ...masks[mask],
+          if (raw.containsKey('vector'))
+            _VectorClip(_VectorShape.lookup(raw['vector'], vectors), box.plane)
+        ]),
         cursor,
         _flag(raw, 'callout', true),
         _flag(raw, 'drag', false),
@@ -296,12 +427,14 @@ final class FlPointerLayer {
       final groups = raw.containsKey('masks') ? raw['masks'] : const [];
       if (groups is! List) _invalidPointer();
       final masks = groups.map(_MaskShape.parse).toList(growable: false);
+      final vectors = _VectorShape.parse(
+          raw.containsKey('vectors') ? raw['vectors'] : const []);
       final rules = <_AxisRule>[];
       for (final row in axes) {
         rules.add(_AxisRule.parse(row, rules));
       }
       return FlPointerLayer._(List.unmodifiable(
-          areas.map((a) => _Area.parse(a, rules, masks, depth))));
+          areas.map((a) => _Area.parse(a, rules, masks, vectors, depth))));
     }
     _invalidPointer();
   }

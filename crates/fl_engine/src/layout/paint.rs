@@ -960,7 +960,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             let image = match tag {
-                Some("svg") => self.vector_images.get(&id).map(String::as_str),
+                Some("svg") => self.vector_images.get(&id).map(|image| image.url.as_str()),
                 _ => None,
             };
             if let Some(src) = image {

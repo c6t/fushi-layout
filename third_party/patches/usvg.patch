@@ -220,10 +220,31 @@ index b608319802b7f787def5c382abe7e7534422399f..32c35ea90e7e5ac4838a7d1f3cd79abe
  #[cfg(feature = "text")]
  mod text;
 diff --git a/src/parser/converter.rs b/src/parser/converter.rs
-index abd41c89605cedc6928a9bc5ddea25ac5038a928..0f53f3df2908270eb51392a55214edf150d8c7f6 100644
+index abd41c89605cedc6928a9bc5ddea25ac5038a928..8c07cd0bb2e3cf0142ed276ee225f2072b50d2b5 100644
 --- a/src/parser/converter.rs
 +++ b/src/parser/converter.rs
-@@ -926,10 +926,12 @@ fn convert_path(
+@@ -706,6 +706,7 @@ pub(crate) fn convert_group(
+     let abs_transform = parent.abs_transform.pre_concat(transform);
+     let dummy = Rect::from_xywh(0.0, 0.0, 0.0, 0.0).unwrap();
+     let mut g = Group {
++        hit_box: None,
+         id,
+         transform,
+         abs_transform,
+@@ -801,6 +802,12 @@ pub(crate) fn convert_group(
+ 
+     // Must be called after we set Group::filters
+     g.calculate_bounding_boxes();
++    if is_g_or_use
++        && state.parent_markers.is_empty()
++        && node.pointer_mode() == crate::PointerMode::BoundingBox
++    {
++        g.hit_box = Some((g.bounding_box(), Transform::identity()));
++    }
+ 
+     Some(g)
+ }
+@@ -926,10 +933,31 @@ fn convert_path(
          path_transform,
      );
  
@@ -234,9 +255,91 @@ index abd41c89605cedc6928a9bc5ddea25ac5038a928..0f53f3df2908270eb51392a55214edf1
      };
 +    // fushi-layout P2：记下圆 / 椭圆的几何，绘制端按 Skia `addOval` 在设备坐标里重建填充轮廓。
 +    path.oval = super::shapes::oval(node, state);
++    // 命中策略在拆分 marker / paint-order 前求值。visibility 与是否有颜料无关。
++    let mode = node.pointer_mode();
++    if state.parent_markers.is_empty()
++        && state.parent_clip_path.is_none()
++        && mode.active(visibility == Visibility::Visible)
++    {
++        path.input.bounds = mode == crate::PointerMode::BoundingBox;
++        if mode.fill(path.fill.is_some()) {
++            path.input.fill = Some(node.find_attribute(AId::FillRule).unwrap_or_default());
++        }
++        if mode.stroke(path.stroke.is_some()) {
++            path.input.stroke = true;
++            path.input.non_scaling =
++                node.attribute::<&str>(AId::VectorEffect) == Some("non-scaling-stroke");
++            if path.stroke.is_none() {
++                path.input.unpainted = super::style::unpainted_stroke(node, state);
++            }
++        }
++    }
  
      match (raw_paint_order.order, marker) {
          ([PaintOrderKind::Markers, _, _], Some(markers_node)) => {
+@@ -937,9 +965,26 @@ fn convert_path(
+             parent.children.push(Node::Path(Box::new(path.clone())));
+         }
+         ([first, PaintOrderKind::Markers, last], Some(markers_node)) => {
++            let start = parent.children.len();
+             append_single_paint_path(first, &path, parent);
+             parent.children.push(Node::Group(Box::new(markers_node)));
+             append_single_paint_path(last, &path, parent);
++            // 拆开的两个绘制步骤仍属于同一个图形。只在首条路径保留一次
++            // 原始命中信息。两种颜料都没有时仍可能响应 fill 或 stroke。
++            if let Some(Node::Path(p)) = parent.children[start..]
++                .iter_mut()
++                .find(|n| matches!(n, Node::Path(_)))
++            {
++                if path.input.stroke && p.stroke.is_none() {
++                    if let Some(pen) = path.stroke() {
++                        path.input.unpainted = Some(Box::new(pen.to_tiny_skia()));
++                    }
++                }
++                p.id = path.id;
++                p.input = path.input;
++            } else {
++                parent.children.push(Node::Path(Box::new(path)));
++            }
+         }
+         ([_, _, PaintOrderKind::Markers], Some(markers_node)) => {
+             parent.children.push(Node::Path(Box::new(path.clone())));
+@@ -956,6 +1001,7 @@ fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, paren
+                 let mut fill_path = path.clone();
+                 fill_path.stroke = None;
+                 fill_path.id = String::new();
++                fill_path.input = Default::default();
+                 parent.children.push(Node::Path(Box::new(fill_path)));
+             }
+         }
+@@ -964,6 +1010,7 @@ fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, paren
+                 let mut stroke_path = path.clone();
+                 stroke_path.fill = None;
+                 stroke_path.id = String::new();
++                stroke_path.input = Default::default();
+                 parent.children.push(Node::Path(Box::new(stroke_path)));
+             }
+         }
+diff --git a/src/parser/image.rs b/src/parser/image.rs
+index 37787291c84bfd05a001e34e0e02c801a0ea578f..c2c58be6dd880bf7e4ec5b35e3fba067486beffd 100644
+--- a/src/parser/image.rs
++++ b/src/parser/image.rs
+@@ -200,7 +200,14 @@ pub(crate) fn convert(
+         rect,
+         cache,
+         parent,
+-    )
++    )?;
++    // SVG 2 §15.6：命中使用 image 的整个矩形，包括 preserveAspectRatio 留白。
++    if state.parent_markers.is_empty() && node.pointer_mode().active(visible) {
++        if let Some(Node::Group(g)) = parent.children.last_mut() {
++            g.hit_box = g.transform.invert().map(|local| (rect.to_rect(), local));
++        }
++    }
++    Some(())
+ }
+ 
+ pub(crate) fn convert_inner(
 diff --git a/src/parser/marker.rs b/src/parser/marker.rs
 index d577ae0907f2b9d09efff1d331cbb56d05f6ab4a..65ccc8d98acc3ecfe3e170bcae7f6e396bac0a6f 100644
 --- a/src/parser/marker.rs
@@ -284,6 +387,100 @@ index 6cfbfb3051070e08827ceb17d9688f220095b20d..09fa345a27431e6aef9de4946ac97003
  fn ellipse_to_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Arc<Path>> {
      let mut builder = tiny_skia_path::PathBuilder::new();
      builder.move_to(cx + rx, cy);
+diff --git a/src/parser/style.rs b/src/parser/style.rs
+index 1bedb8a7d524a1f1eec933a70c2081d745e456e0..24aaad15f2df5a19c4c45e90a056332f15d233de 100644
+--- a/src/parser/style.rs
++++ b/src/parser/style.rs
+@@ -98,6 +98,31 @@ pub(crate) fn resolve_stroke(
+             return None;
+         };
+ 
++    stroke_geometry(node, state, paint, context_element, sub_opacity)
++}
++
++// 非绘制命中仍使用相同的长度、断续、端点和拐角解析。
++pub(crate) fn unpainted_stroke(
++    node: SvgNode,
++    state: &converter::State,
++) -> Option<Box<tiny_skia_path::Stroke>> {
++    let pen = stroke_geometry(
++        node,
++        state,
++        Paint::Color(Color::black()),
++        None,
++        Opacity::ONE,
++    )?;
++    Some(Box::new(pen.to_tiny_skia()))
++}
++
++fn stroke_geometry(
++    node: SvgNode,
++    state: &converter::State,
++    paint: Paint,
++    context_element: Option<ContextElement>,
++    sub_opacity: Opacity,
++) -> Option<Stroke> {
+     let width = node.resolve_valid_length(AId::StrokeWidth, state, 1.0)?;
+ 
+     // Must be bigger than 1.
+diff --git a/src/parser/svgtree/mod.rs b/src/parser/svgtree/mod.rs
+index 30308dcb808b7018c82287f080ff0f99daa8a6d3..7e5566aef3c6d93fc5089f816e35e5d570c6a535 100644
+--- a/src/parser/svgtree/mod.rs
++++ b/src/parser/svgtree/mod.rs
+@@ -316,6 +316,13 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+         self.document().element_by_id(id)
+     }
+ 
++    // 此时 use 的继承链已展开，禁止通过原定义的父节点推测实际值。
++    pub(crate) fn pointer_mode(&self) -> crate::PointerMode {
++        self.find_attribute::<&str>(AId::PointerEvents)
++            .and_then(crate::PointerMode::parse)
++            .unwrap_or_default()
++    }
++
+     /// Checks if an attribute is present.
+     #[inline]
+     pub fn has_attribute(&self, aid: AId) -> bool {
+@@ -714,6 +721,7 @@ impl AId {
+                 | AId::Opacity
+                 | AId::Overflow
+                 | AId::PaintOrder
++                | AId::PointerEvents
+                 | AId::ShapeRendering
+                 | AId::StopColor
+                 | AId::StopOpacity
+diff --git a/src/parser/svgtree/names.rs b/src/parser/svgtree/names.rs
+index 1e6e2590ccb4e3970f3293528b438e3667e796be..5cd675d6ca85dabe7bbeda77a34ad0654f904ca8 100644
+--- a/src/parser/svgtree/names.rs
++++ b/src/parser/svgtree/names.rs
+@@ -279,6 +279,7 @@ pub enum AId {
+     Orient,
+     Overflow,
+     PaintOrder,
++    PointerEvents,
+     Path,
+     PathLength,
+     PatternContentUnits,
+@@ -635,12 +636,19 @@ static ATTRIBUTES: Map<AId> = Map {
+ 
+ impl AId {
+     pub(crate) fn from_str(text: &str) -> Option<AId> {
++        // 本地扩展单独匹配，保留上游生成的完美哈希表。
++        if text == "pointer-events" {
++            return Some(AId::PointerEvents);
++        }
+         ATTRIBUTES.get(text).cloned()
+     }
+ 
+     /// Returns the original string.
+     #[inline(never)]
+     pub fn to_str(self) -> &'static str {
++        if self == AId::PointerEvents {
++            return "pointer-events";
++        }
+         ATTRIBUTES.key(&self)
+     }
+ }
 diff --git a/src/parser/units.rs b/src/parser/units.rs
 index ce2c7dd247382d20e6e78e68e1acf12ecbefede9..2b6ebb6e66735c178cffe13c3894e702a4dc6e3c 100644
 --- a/src/parser/units.rs
@@ -312,11 +509,227 @@ index ce2c7dd247382d20e6e78e68e1acf12ecbefede9..2b6ebb6e66735c178cffe13c3894e702
 -    parent_font_size * 1.2f32.powi(factor)
 +    parent_font_size * 1.2f32.det_powi(factor)
  }
+diff --git a/src/parser/use_node.rs b/src/parser/use_node.rs
+index 74e540f465bd036d351d2368f880e3e4747e473c..45320b465b2701d365dd321c67d04708722dadd1 100644
+--- a/src/parser/use_node.rs
++++ b/src/parser/use_node.rs
+@@ -166,8 +166,6 @@ pub(crate) fn convert_svg(
+     cache: &mut converter::Cache,
+     parent: &mut Group,
+ ) {
+-    // We require original transformation to setup 'clipPath'.
+-    let mut orig_ts = node.resolve_transform(AId::Transform, state);
+     let mut new_ts = Transform::default();
+ 
+     let x = node.convert_user_length(AId::X, state, Length::zero());
+@@ -198,16 +196,34 @@ pub(crate) fn convert_svg(
+         }
+     };
+ 
+-    if let Some(clip_rect) = get_clip_rect(node, node, state) {
+-        let mut g = clip_element(node, clip_rect, orig_ts, state, cache);
+-        g.abs_transform = parent.abs_transform;
+-        convert_children(node, new_ts, &new_state, cache, false, &mut g);
+-        g.calculate_bounding_boxes();
+-        parent.children.push(Node::Group(Box::new(g)));
++    // 外层 convert_element 已建立元素的变换、透明度和滤镜组。这里只建
++    // 视口裁剪与 viewBox 内容平面，不能再次对同一节点执行 convert_group。
++    let mut viewport = if let Some(rect) = get_clip_rect(node, node, state) {
++        clip_element(node, rect, Transform::identity(), state, cache)
+     } else {
+-        orig_ts = orig_ts.pre_concat(new_ts);
+-        convert_children(node, orig_ts, &new_state, cache, false, parent);
++        let mut g = Group::empty();
++        if state.parent_markers.is_empty() {
++            g.id = node.element_id().to_string();
++        }
++        g
++    };
++    viewport.abs_transform = parent.abs_transform;
++    let mut content = Group {
++        transform: new_ts,
++        abs_transform: parent.abs_transform.pre_concat(new_ts),
++        ..Group::empty()
++    };
++    converter::convert_children(node, &new_state, cache, &mut content);
++    if content.children.is_empty() {
++        return;
++    }
++    content.calculate_bounding_boxes();
++    if state.parent_markers.is_empty() && node.pointer_mode() == crate::PointerMode::BoundingBox {
++        viewport.hit_box = Some((content.bounding_box(), new_ts));
+     }
++    viewport.children.push(Node::Group(Box::new(content)));
++    viewport.calculate_bounding_boxes();
++    parent.children.push(Node::Group(Box::new(viewport)));
+ }
+ 
+ fn clip_element(
+diff --git b/src/tree/hit.rs b/src/tree/hit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..805ebf6fb841bca05030d99d2b9184cc6a289cc5
+--- /dev/null
++++ b/src/tree/hit.rs
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++//! SVG 2 §15.6。命中和绘制有不同的可见性、填充与描边条件。
++//! 在解析 use 实例时保留应用其自身继承链后的结果，不改变绘制树的节点编号。
++use super::{FillRule, Group, Path, Rect, Transform};
++
++/// SVG 2 §15.6 定义的指针响应方式。未声明时按 visiblePainted 处理。
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum PointerMode {
++    /// 初始值。
++    #[default]
++    Auto,
++    /// 不响应。
++    None,
++    /// 使用对象包围盒。
++    BoundingBox,
++    /// 可见且已绘制。
++    VisiblePainted,
++    /// 可见的填充区域。
++    VisibleFill,
++    /// 可见的描边区域。
++    VisibleStroke,
++    /// 可见的填充和描边区域。
++    Visible,
++    /// 已绘制区域。
++    Painted,
++    /// 填充区域。
++    Fill,
++    /// 描边区域。
++    Stroke,
++    /// 填充和描边区域。
++    All,
++}
++
++impl PointerMode {
++    const KEYWORDS: [(Self, &'static str); 11] = [
++        (Self::Auto, "auto"),
++        (Self::None, "none"),
++        (Self::BoundingBox, "bounding-box"),
++        (Self::VisiblePainted, "visiblepainted"),
++        (Self::VisibleFill, "visiblefill"),
++        (Self::VisibleStroke, "visiblestroke"),
++        (Self::Visible, "visible"),
++        (Self::Painted, "painted"),
++        (Self::Fill, "fill"),
++        (Self::Stroke, "stroke"),
++        (Self::All, "all"),
++    ];
++    /// CSS 关键字按 ASCII 大小写不敏感匹配。
++    pub fn parse(key: &str) -> Option<Self> {
++        Self::KEYWORDS
++            .iter()
++            .find_map(|&(v, k)| key.eq_ignore_ascii_case(k).then_some(v))
++    }
++    /// CSSOM 返回的小写形式。
++    pub fn keyword(self) -> &'static str {
++        Self::KEYWORDS[self as usize].1
++    }
++    pub(crate) fn active(self, visible: bool) -> bool {
++        match self {
++            Self::None => false,
++            Self::Visible
++            | Self::Auto
++            | Self::VisiblePainted
++            | Self::VisibleFill
++            | Self::VisibleStroke => visible,
++            _ => true,
++        }
++    }
++    pub(crate) fn fill(self, painted: bool) -> bool {
++        match self {
++            Self::Auto | Self::VisiblePainted | Self::Painted => painted,
++            Self::Fill | Self::VisibleFill | Self::All | Self::Visible => true,
++            _ => false,
++        }
++    }
++    pub(crate) fn stroke(self, painted: bool) -> bool {
++        match self {
++            Self::Auto | Self::VisiblePainted | Self::Painted => painted,
++            Self::Stroke | Self::VisibleStroke | Self::All | Self::Visible => true,
++            _ => false,
++        }
++    }
++}
++
++#[derive(Clone, Debug, Default)]
++pub(crate) struct Input {
++    pub(crate) bounds: bool,
++    pub(crate) fill: Option<FillRule>,
++    pub(crate) stroke: bool,
++    pub(crate) unpainted: Option<Box<tiny_skia_path::Stroke>>,
++    pub(crate) non_scaling: bool,
++}
++
++impl Path {
++    /// 命中时是否按未变换的对象包围盒判断。
++    pub fn hit_bounds(&self) -> bool {
++        self.input.bounds
++    }
++    /// 命中时应采用的填充规则，未绘制时也可能有效。
++    pub fn hit_fill(&self) -> Option<FillRule> {
++        self.input.fill
++    }
++    /// 命中所用的笔画参数，及是否应在宿主坐标系描边。
++    pub fn hit_stroke(&self) -> Option<(tiny_skia_path::Stroke, bool)> {
++        if !self.input.stroke {
++            return None;
++        }
++        let style = self
++            .stroke()
++            .map(|s| s.to_tiny_skia())
++            .or_else(|| self.input.unpainted.as_deref().cloned())?;
++        Some((style, self.input.non_scaling))
++    }
++}
++
++impl Group {
++    /// 容器对象包围盒或位图视口及其到当前组的变换。
++    pub fn hit_box(&self) -> Option<(Rect, Transform)> {
++        self.hit_box
++    }
++}
 diff --git a/src/tree/mod.rs b/src/tree/mod.rs
-index f9203dda58a4cd801b0eb6c70579ad2bf830ab84..900807f43176369e73eee486ce02e2df3efc827e 100644
+index f9203dda58a4cd801b0eb6c70579ad2bf830ab84..67378a33cdba274a9d46882d85a29a80a0daf247 100644
 --- a/src/tree/mod.rs
 +++ b/src/tree/mod.rs
-@@ -1252,6 +1252,8 @@ pub struct Path {
+@@ -3,6 +3,8 @@
+ 
+ pub mod filter;
+ mod geom;
++mod hit;
++pub use hit::PointerMode;
+ mod text;
+ 
+ use std::sync::Arc;
+@@ -993,6 +995,7 @@ impl Node {
+ /// `g` element in SVG.
+ #[derive(Clone, Debug)]
+ pub struct Group {
++    pub(crate) hit_box: Option<(Rect, Transform)>,
+     pub(crate) id: String,
+     pub(crate) transform: Transform,
+     pub(crate) abs_transform: Transform,
+@@ -1017,6 +1020,7 @@ impl Group {
+     pub(crate) fn empty() -> Self {
+         let dummy = Rect::from_xywh(0.0, 0.0, 0.0, 0.0).unwrap();
+         Group {
++            hit_box: None,
+             id: String::new(),
+             transform: Transform::default(),
+             abs_transform: Transform::default(),
+@@ -1240,6 +1244,7 @@ impl Default for PaintOrder {
+ /// A path element.
+ #[derive(Clone, Debug)]
+ pub struct Path {
++    pub(crate) input: hit::Input,
+     pub(crate) id: String,
+     pub(crate) visible: bool,
+     pub(crate) fill: Option<Fill>,
+@@ -1252,6 +1257,8 @@ pub struct Path {
      pub(crate) abs_bounding_box: Rect,
      pub(crate) stroke_bounding_box: Rect,
      pub(crate) abs_stroke_bounding_box: Rect,
@@ -325,15 +738,16 @@ index f9203dda58a4cd801b0eb6c70579ad2bf830ab84..900807f43176369e73eee486ce02e2df
  }
  
  impl Path {
-@@ -1310,6 +1312,7 @@ impl Path {
+@@ -1310,6 +1317,8 @@ impl Path {
              abs_bounding_box,
              stroke_bounding_box,
              abs_stroke_bounding_box,
 +            oval: None,
++            input: hit::Input::default(),
          })
      }
  
-@@ -1362,6 +1365,12 @@ impl Path {
+@@ -1362,6 +1371,12 @@ impl Path {
          self.data.as_ref()
      }
  

@@ -839,10 +839,7 @@ fn resolved_style(
     );
     put("user-select", s.user_select.keyword().to_owned());
     put("-webkit-user-select", s.user_select.keyword().to_owned());
-    put(
-        "pointer-events",
-        if s.pointer_events { "auto" } else { "none" }.to_owned(),
-    );
+    put("pointer-events", s.pointer_events.mode.keyword().to_owned());
     put(
         "position",
         match s.position {

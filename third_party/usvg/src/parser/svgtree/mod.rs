@@ -316,6 +316,13 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
         self.document().element_by_id(id)
     }
 
+    // 此时 use 的继承链已展开，禁止通过原定义的父节点推测实际值。
+    pub(crate) fn pointer_mode(&self) -> crate::PointerMode {
+        self.find_attribute::<&str>(AId::PointerEvents)
+            .and_then(crate::PointerMode::parse)
+            .unwrap_or_default()
+    }
+
     /// Checks if an attribute is present.
     #[inline]
     pub fn has_attribute(&self, aid: AId) -> bool {
@@ -714,6 +721,7 @@ impl AId {
                 | AId::Opacity
                 | AId::Overflow
                 | AId::PaintOrder
+                | AId::PointerEvents
                 | AId::ShapeRendering
                 | AId::StopColor
                 | AId::StopOpacity

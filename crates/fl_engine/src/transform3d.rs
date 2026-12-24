@@ -433,12 +433,15 @@ fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
 
 #[path = "text_geometry.rs"]
 mod text_geometry;
+pub(crate) use text_geometry::{contour, path_contains};
+type VectorMask = std::sync::Arc<crate::inline_svg::input::Mask>;
 
 /// 一个可命中的盒：局部（变换前）边框盒、局部到视口的逆矩阵，以及所有祖先裁剪。
 #[derive(Debug, Clone)]
 pub struct HitRegion {
     pub node: crate::dom::NodeId,
     pub rect: Rect,
+    vector: Option<VectorMask>,
     child: Option<std::sync::Arc<(FramePlacement, crate::export::EmbeddedDocument)>>,
     inverse: Projective,
     clips: Vec<(Projective, Rect)>,
@@ -515,6 +518,17 @@ impl HitMap {
         to_viewport: &Projective,
         clips: &[(Projective, Rect)],
     ) {
+        self.push_region(node, rect, to_viewport, clips, None);
+    }
+
+    pub(crate) fn push_region(
+        &mut self,
+        node: crate::dom::NodeId,
+        rect: Rect,
+        to_viewport: &Projective,
+        clips: &[(Projective, Rect)],
+        vector: Option<VectorMask>,
+    ) {
         let Some(inverse) = projective_inverse(to_viewport) else {
             // 不可逆的变换不产生可见内容，也不可命中。
             return;
@@ -524,6 +538,7 @@ impl HitMap {
             .filter_map(|(m, r)| projective_inverse(m).map(|inv| (inv, *r)))
             .collect();
         self.regions.push(HitRegion {
+            vector,
             node,
             rect,
             child: None,
@@ -609,7 +624,10 @@ impl HitMap {
     ) -> impl Iterator<Item = (&HitRegion, [f64; 2])> {
         self.regions.iter().rev().filter_map(move |region| {
             let local = unproject(&region.inverse, x, y)?;
-            if !contains(&region.rect, local) || !self.masks.contains(region.node, [x, y]) {
+            if !contains(&region.rect, local)
+                || !self.masks.contains(region.node, [x, y])
+                || region.vector.as_ref().is_some_and(|v| !v.contains(local))
+            {
                 return None;
             }
             region
