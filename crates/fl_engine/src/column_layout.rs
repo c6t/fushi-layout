@@ -126,9 +126,8 @@ impl Tracks {
     }
 }
 
-/// 文档的主书写模式与方向（CSS Writing Modes 3 §8）。根元素为初始值 `horizontal-tb` 而 body
-/// 竖排时取 body 的书写模式与方向；根元素自身声明了竖排时取根元素的。分页与根元素的排版都用它，
-/// 根元素按这个**使用值**参与碎片化（不因计算值与 body 不同而成为正交的不可分盒）。
+/// 文档的主书写模式与方向。根元素的使用值决定分页和脚本滚动的逻辑轴，
+/// 不改变子元素继承的计算值（CSS Writing Modes §8）。
 pub(crate) fn principal_writing_mode(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
