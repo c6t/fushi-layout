@@ -31,6 +31,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Collector>> = const { RefCell::new(None) };
 }
 
+/// 诊断需要本轮实际匹配的属性与资源拒绝，不能跳过排版。
+pub(crate) fn collecting() -> bool {
+    ACTIVE.with(|state| state.borrow().is_some())
+}
+
 /// 限定到当前渲染线程；提前返回或 panic 时也恢复外层采集状态。
 struct Scope(Option<Collector>, std::marker::PhantomData<std::rc::Rc<()>>);
 

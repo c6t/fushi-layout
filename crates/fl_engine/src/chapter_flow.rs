@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 
 /// 配对同一静态章节的连续布局和原生分页。每次加载或重排分配一个独立槽位。
 #[derive(Clone, Default)]
-pub struct ChapterFlow(Arc<Mutex<Option<Snapshot>>>);
+pub struct ChapterFlow {
+    flow: Arc<Mutex<Option<Snapshot>>>,
+    pub(crate) initial: crate::style::InitialStyles,
+}
 
 // 这些是缓存的准入预算。超出后仍对整章按原算法完整求解。
 const MAX_SOURCE_BYTES: usize = 1 << 20;
@@ -21,26 +24,38 @@ const MAX_CLUSTERS: usize = 65_536;
 pub(super) fn candidate<'a>(env: &'a RunEnv<'_>) -> Option<&'a ChapterFlow> {
     let resources = env.resources?;
     let slot = resources.root.chapter_flow.as_ref()?;
-    if !resources.frame_sizes.is_empty() || env.dom.nodes.len() > MAX_NODES {
+    if !resources.frame_sizes.is_empty() {
         return None;
     }
-    let mut remaining = MAX_SOURCE_BYTES;
-    for node in &env.dom.nodes {
-        match &node.kind {
-            NodeKind::Element { tag, attrs } => {
-                if matches!(tag.as_str(), "iframe" | "object" | "embed") {
-                    return None;
-                }
-                remaining = remaining.checked_sub(tag.len())?;
-                for (k, v) in attrs {
-                    remaining = remaining.checked_sub(k.len())?.checked_sub(v.len())?;
-                }
-            }
-            NodeKind::Text(text) => remaining = remaining.checked_sub(text.len())?,
-            _ => {}
-        }
-    }
+    ChapterFlow::source_budget(env.dom)?;
     Some(slot)
+}
+
+impl ChapterFlow {
+    pub(crate) fn source_budget(dom: &DomTree) -> Option<usize> {
+        if dom.nodes.len() > MAX_NODES {
+            return None;
+        }
+        let mut remaining = MAX_SOURCE_BYTES
+            .checked_sub(dom.host_matrix_css.as_ref().map_or(0, String::len))?
+            .checked_sub(dom.default_lang.as_ref().map_or(0, String::len))?;
+        for node in &dom.nodes {
+            match &node.kind {
+                NodeKind::Element { tag, attrs } => {
+                    if matches!(tag.as_str(), "iframe" | "object" | "embed") {
+                        return None;
+                    }
+                    remaining = remaining.checked_sub(tag.len())?;
+                    for (k, v) in attrs {
+                        remaining = remaining.checked_sub(k.len())?.checked_sub(v.len())?;
+                    }
+                }
+                NodeKind::Text(text) => remaining = remaining.checked_sub(text.len())?,
+                _ => {}
+            }
+        }
+        Some(remaining)
+    }
 }
 
 struct Snapshot {
@@ -49,7 +64,7 @@ struct Snapshot {
     flow: Flow,
 }
 
-/// 样式级联、字体授权、选图、生成内容及页面区域求值均已由本次请求独立执行。
+/// 本次请求已完成资源授权、级联输入核对、选图、生成内容及页面区域求值。
 /// 比较的是分片前整份布局的输入，章节标识或路径相同并不能证明等价。
 struct Inputs {
     viewport: [f64; 2],
@@ -181,7 +196,7 @@ flow_fields! {
 impl ChapterFlow {
     pub(super) fn save(&self, env: &RunEnv<'_>, ctx: &LayoutContext<'_>, size: (f64, f64)) {
         let next = Snapshot::capture(env, ctx, size);
-        if let Ok(mut slot) = self.0.lock() {
+        if let Ok(mut slot) = self.flow.lock() {
             let previous = std::mem::replace(&mut *slot, next);
             drop(slot);
             drop(previous);
@@ -193,7 +208,7 @@ impl ChapterFlow {
         env: &RunEnv<'_>,
         ctx: &mut LayoutContext<'_>,
     ) -> Option<(f64, f64)> {
-        let saved = self.0.lock().ok()?.take()?;
+        let saved = self.flow.lock().ok()?.take()?;
         if !ctx.image_sources.is_empty() || !saved.inputs.matches(env, ctx) {
             return None;
         }

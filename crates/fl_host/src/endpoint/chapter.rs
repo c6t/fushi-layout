@@ -5,6 +5,7 @@ mod fragment;
 mod freeze;
 pub(crate) mod pages;
 mod refresh;
+mod source;
 use super::{Endpoint, Reply};
 use crate::{
     text::{Position, Span},
@@ -70,13 +71,6 @@ fn axis(s: &Snapshot) -> (f64, f64, f64, bool) {
 
 impl Geometry {
     fn build(index: &Index, s: &Snapshot) -> Self {
-        let spans = &s.text.body.spans;
-        let mut runs = std::collections::HashMap::new();
-        for (n, span) in spans.iter().enumerate() {
-            runs.entry((span.source.path.as_str(), span.source.node_index))
-                .or_insert(n..n + 1)
-                .end = n + 1;
-        }
         let mut g = Self {
             heads: vec![None; index.units.len()],
             edges: Vec::new(),
@@ -85,29 +79,11 @@ impl Geometry {
         let (scroll, _, _, _) = axis(s);
         let mut far = f64::NEG_INFINITY;
         let mut line_far = far;
-        for (i, u) in index.units.iter().enumerate() {
-            let Some(path) = s.text.paths.get(&u.parent) else {
+        for (i, placement) in index.placements(&s.text).enumerate() {
+            g.heads[i] = placement.head.map(|(index, _)| index);
+            let Some(tail) = placement.tail else {
                 continue;
             };
-            let Some(range) = runs.get(&(path.as_str(), u.node)) else {
-                continue;
-            };
-            let run = &spans[range.clone()];
-            let first = run.partition_point(|v| v.source.offset < u.start);
-            if run.get(first).is_some_and(|v| {
-                v.source.offset == u.start && v.rects.iter().any(|r| r.width > 0. && r.height > 0.)
-            }) {
-                g.heads[i] = Some(range.start + first);
-            }
-            // 跨行单词只在末字母完全越过边界后计数，透明后缀不参与结算。
-            let last = run.partition_point(|v| v.source.offset <= u.tail);
-            if last == 0 {
-                continue;
-            }
-            let tail = &run[last - 1];
-            if u.tail >= tail.source.offset + tail.range.len() as u32 {
-                continue;
-            }
             // 视口可以沿章节平移，祖先裁剪则随其容器一起移动。不能用滚动口外的
             // 隐藏文字抬高后续各段的末边，导致已读数与重开位置长期停在不可见段落。
             let Some((r, leading)) = tail.rects.iter().find_map(|raw| {

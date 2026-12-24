@@ -260,6 +260,20 @@ impl StyleEngine {
         href: &str,
         base_dir: &Path,
     ) -> Option<(Rc<str>, PathBuf, Option<PathBuf>)> {
+        let result = self.read_sheet(href, base_dir);
+        if let Some(sheets) = self.sheet_inputs.as_mut() {
+            if sheets.record(result.as_ref()).is_none() {
+                self.sheet_inputs = None;
+            }
+        }
+        result
+    }
+
+    fn read_sheet(
+        &mut self,
+        href: &str,
+        base_dir: &Path,
+    ) -> Option<(Rc<str>, PathBuf, Option<PathBuf>)> {
         if is_data_url(href) {
             let data = parse_data_url(href)
                 .map_err(|_| super::unsupported::resource_error())

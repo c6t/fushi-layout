@@ -133,18 +133,6 @@ impl Deck {
             return Err(Error::InvalidRange);
         }
         let model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
-        let mut rects = std::collections::HashMap::new();
-        for span in &model.body.spans {
-            if let Some(r) = span.rects.iter().find(|r| r.width > 0. && r.height > 0.) {
-                rects
-                    .entry((
-                        span.source.path.as_str(),
-                        span.source.node_index,
-                        span.source.offset,
-                    ))
-                    .or_insert(*r);
-            }
-        }
         let reverse = pages
             .get(1)
             .is_some_and(|p| p.page_box.x < pages[0].page_box.x);
@@ -156,12 +144,8 @@ impl Deck {
         let mut unplaced = 0;
         let mut ordered = true;
         let mut prev = 0;
-        for (i, u) in index.units.iter().enumerate() {
-            let Some(&original) = model
-                .paths
-                .get(&u.parent)
-                .and_then(|path| rects.get(&(path.as_str(), u.node, u.start)))
-            else {
+        for (i, placement) in index.placements(&model).enumerate() {
+            let Some((_, original)) = placement.head else {
                 unplaced += 1;
                 continue;
             };

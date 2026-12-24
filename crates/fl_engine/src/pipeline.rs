@@ -854,10 +854,12 @@ impl<'a> FrameEnv<'a> {
         style_engine.pointers = self.pointers;
         // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
         // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
-        let mut styles = style_engine.compute_tree_with_viewport(
+        let mut styles = style_engine.initial_styles(
             &dom,
-            opts.viewport_width,
-            opts.viewport_height,
+            base_dir,
+            adopted.as_ref(),
+            [opts.viewport_width, opts.viewport_height],
+            page.is_some(),
         );
         let page_model = page.and_then(|options| {
             let root = dom.document_element()?;

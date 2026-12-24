@@ -156,10 +156,13 @@ pub use container_query::ContainerSizes;
 mod css_scope;
 #[path = "custom_props.rs"]
 mod custom_props;
+#[path = "initial_styles.rs"]
+mod initial_styles;
 #[path = "query_cond.rs"]
 mod query_cond;
 #[path = "sheet_items.rs"]
 mod sheet_items;
+pub(crate) use initial_styles::InitialStyles;
 #[path = "stylesheet.rs"]
 mod stylesheet;
 pub(crate) use container_query::measure as measure_containers;
@@ -1741,6 +1744,7 @@ fn ua_rules_template() -> &'static (Vec<StyleRule>, RuleIndex) {
             image_dirs: BTreeMap::new(),
             imports_left: 0,
             sheet_cache: HashMap::new(),
+            sheet_inputs: None,
             verified_dirs: std::collections::HashSet::new(),
             quirks: false,
             scripting: true,
@@ -1809,6 +1813,7 @@ pub struct StyleEngine {
     /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
     /// `StyleSheetContents`）。读取失败也缓存（`None`）。
     pub(crate) sheet_cache: HashMap<PathBuf, Option<std::rc::Rc<str>>>,
+    sheet_inputs: Option<initial_styles::Sheets>,
     /// 同一次样式加载期间已确认位于 `resource_root` 下且非重解析点的中间目录缓存。
     pub(crate) verified_dirs: std::collections::HashSet<PathBuf>,
 }
@@ -1887,6 +1892,10 @@ pub fn load_document_styles_in(
     let (ua_rules, ua_index) = ua_rules_template();
     let mut engine = StyleEngine {
         resource_root: root.clone(),
+        sheet_inputs: root
+            .chapter_flow
+            .as_ref()
+            .and_then(|_| initial_styles::Sheets::new(dom, adopted, base_dir)),
         image_dirs: BTreeMap::new(),
         imports_left: stylesheet::MAX_IMPORTS,
         sheet_cache: HashMap::new(),
@@ -1950,6 +1959,10 @@ pub fn load_document_styles_in(
     Ok(engine)
 }
 
+#[cfg(test)]
+thread_local! {
+ pub(crate) static TREE_CALLS: std::cell::Cell<usize>= const {std::cell::Cell::new(0)};
+}
 impl StyleEngine {
     /// 取（必要时登记）顶层具名级联层的 id（名字可带点号）。
     fn layer_index(&mut self, name: &str) -> u32 {
@@ -2100,6 +2113,8 @@ impl StyleEngine {
         env: &MediaEnv,
         containers: &ContainerSizes,
     ) -> BTreeMap<NodeId, ComputedStyle> {
+        #[cfg(test)]
+        TREE_CALLS.set(TREE_CALLS.get() + 1);
         let (viewport_w, viewport_h) = (env.width, env.height);
         let media_ok = self.media_results(env);
         let layer_ranks = self.layers.ranks();
