@@ -8,3 +8,12 @@
 #   ruling   = "chromium" | "webkit" | "spec"      # 以谁为准
 #   decided_by = "hajisensai"
 #   date     = "2026-12-11"
+
+# 原生分页 #44，待维护者复核 aef35a6 的 Blink 裁定。以下是打印对照记录，
+# 不写入可自动沿用的 [[divergence]]，不豁免连续布局的任何矩阵差异。
+# case = crates/fl_engine/tests/paged.rs::side_breaks_insert_exactly_the_required_blank_pages
+# 水平 LTR 文档，两个流内块，第二块 break-before:right。首张为右页。
+# Chromium 158.0.8127.88 与 macOS WebKit 21623 的 PDF 各为两页，正文分别在第 1、2 页。
+# 规范预期三页，第二页为 :left:blank，第二块在第 3 页。见 docs/pagination.md「左右页」。
+# https://www.w3.org/TR/css-break-3/#break-between
+# https://www.w3.org/TR/css-page-3/#progression

@@ -48,7 +48,10 @@ impl Cursor {
 
     /// 当前位置是否开始一个合法转义（`\` 后不是换行）。
     fn starts_escape_at(&self, off: usize) -> bool {
-        self.peek_at(off) == Some('\\') && self.peek_at(off + 1).is_some_and(|c| c != '\n')
+        self.peek_at(off) == Some('\\')
+            && self
+                .peek_at(off + 1)
+                .is_some_and(|c| !matches!(c, '\n' | '\r' | '\x0c'))
     }
 
     /// 当前位置是否开始一个标识符（§4.3.10）。
@@ -109,7 +112,10 @@ impl Cursor {
                 _ => break,
             }
         }
-        if self.peek().is_some_and(is_ws) {
+        // CSS Syntax §3.3：十六进制转义后的 CRLF 只算一个空白。
+        if self.peek() == Some('\r') && self.peek_at(1) == Some('\n') {
+            self.pos += 2;
+        } else if self.peek().is_some_and(is_ws) {
             self.pos += 1;
         }
         if v == 0 || (0xD800..=0xDFFF).contains(&v) {

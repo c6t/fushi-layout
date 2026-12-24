@@ -103,7 +103,18 @@ impl<'a> LayoutContext<'a> {
     /// 新的排版上下文。`tracks` 为是否记录行盒供碎片化使用。
     pub(super) fn new(env: &RunEnv<'a>, viewport: [f64; 2], tracks: bool) -> Self {
         let (dom, cfg) = (env.dom, env.cfg);
+        let (wm, direction) =
+            super::column_layout::principal_writing_mode(dom, env.styles, env.root);
+        let computed = &env.styles[&env.root];
+        let principal =
+            (wm != computed.writing_mode || direction != computed.direction).then(|| {
+                let mut used = Box::new(computed.clone());
+                used.writing_mode = wm;
+                used.direction = direction;
+                (env.root, used)
+            });
         LayoutContext {
+            principal,
             ink: decoration_paint::InkSource::new(env.mode),
             dom,
             styles: env.styles,
@@ -195,6 +206,12 @@ impl<'a> LayoutContext<'a> {
         self.lines
             .overlay
             .get(&id)
+            .or_else(|| {
+                self.principal
+                    .as_ref()
+                    .filter(|(root, _)| *root == id)
+                    .map(|(_, style)| style.as_ref())
+            })
             .unwrap_or_else(|| &self.styles[&id])
     }
 

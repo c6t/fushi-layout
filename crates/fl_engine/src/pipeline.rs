@@ -838,7 +838,7 @@ impl<'a> FrameEnv<'a> {
         });
         let viewport = match (&page_model, dom.document_element()) {
             (Some(model), Some(root)) => {
-                let key = crate::paged::first_page_key(&dom, &styles, root);
+                let key = crate::layout::first_page_key(&dom, &styles, root);
                 model.setup(&key).area()
             }
             _ => [opts.viewport_width, opts.viewport_height],

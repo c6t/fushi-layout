@@ -307,9 +307,11 @@ fn by_unit(n: usize, cp: u32) -> Value {
 #[test]
 fn native_forced_break_blank_page_and_byte_exact_repeated_paint() {
     let mut host = Endpoint::package(Arc::new(Pack));
-    let page=call(&mut host,chapter("<style>body{background:#efefef}p{background:green}</style><p>one</p><div style='break-before:right;height:2px'></div><p style='break-before:page'>one</p>",2)).unwrap();
+    let start = "<style>body{background:#efefef}p{background:green}</style><p>one</p>";
+    let body = format!("{start}<p style='break-before:right'>one</p>");
+    let page = call(&mut host, chapter(&body, 2)).unwrap();
     let first = native(&mut host, &page, by_page(0)).unwrap();
-    // 仓库按 Blink 的断页规则，right 只换页。中间页由空块显式占用。
+    // 两个右页之间由强制断点产生的空白页没有阅读单元，但能独立寻址、栅格化。
     assert_eq!(first.metadata["pages"], 3);
     assert_eq!(first.metadata["count"], 1);
     assert_eq!(first.metadata["side"], "right");
@@ -332,6 +334,14 @@ fn native_forced_break_blank_page_and_byte_exact_repeated_paint() {
         Err(Error::InvalidRange)
     ));
     assert_eq!(window(&mut host, &page).unwrap()["point"]["unit"], 0);
+    // 用两次普通强制断页和一个空块独立构造同一版面，逐页比较完整 PNG。
+    let reference=format!("{start}<div style='break-before:page;height:2px'></div><p style='break-before:page'>one</p>");
+    let control = call(&mut host, chapter(&reference, 2)).unwrap();
+    for (n, actual) in [first, blank, last].into_iter().enumerate() {
+        let expected = native(&mut host, &control, by_page(n)).unwrap();
+        assert_eq!(actual.metadata["count"], expected.metadata["count"]);
+        assert!(actual.png == expected.png, "第 {} 页的像素不同", n + 1);
+    }
 }
 
 #[test]

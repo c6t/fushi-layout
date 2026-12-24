@@ -33,6 +33,7 @@ use aspect_ratio::InlineSpace;
 mod cjk_spacing_layout;
 #[path = "column_layout.rs"]
 mod column_layout;
+pub(crate) use column_layout::first_page_key;
 #[path = "inline_clone.rs"]
 mod inline_clone;
 #[path = "page_margin_layout.rs"]
@@ -347,6 +348,8 @@ impl InlineItem {
 
 /// 排版上下文（贯穿整棵树的盒几何、文本字素簇矩形与显示列表收集）。
 struct LayoutContext<'a> {
+    /// HTML 根盒采用 body 传播来的使用值，避免反过来改变继承或污染样式缓存。
+    principal: Option<(NodeId, Box<ComputedStyle>)>,
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
@@ -1027,6 +1030,9 @@ fn layout_run(
         viewport,
         paged.is_some() || styles.values().any(|s| s.columns.active()),
     );
+    if ctx.tracks.enabled && paged.is_none() {
+        ctx.link_nested_columns();
+    }
     // 接续排版在上一段排版断开的行首处强制断行（Blink 从 InlineBreakToken 的文本偏移续排）。
     if let Some((_, Some(resume))) = paged {
         if let column_layout::ResumeAt::Line(id, offset) = resume.at {
@@ -1034,9 +1040,8 @@ fn layout_run(
         }
     }
 
-    // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
-    // 书写方向传播到初始包含块（<html>）。分页时根元素按同一个使用值参与碎片化。
-    let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
+    // CSS Writing Modes 4 §8。初始包含块、根盒和分页采用相同的主书写模式。
+    let root_wm = ctx.style(root_id).writing_mode;
     if let Some((shared, window)) = reflow {
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }

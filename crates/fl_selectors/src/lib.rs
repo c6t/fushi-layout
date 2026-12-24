@@ -14,6 +14,7 @@
 pub mod ast;
 mod ident;
 mod nth;
+pub mod page;
 pub mod parse;
 pub mod tree;
 
@@ -23,3 +24,10 @@ pub use ast::{
 };
 pub use nth::Nth;
 pub use parse::{parse_selector_list, ParseError, ParseOptions};
+
+/// CSS Syntax §4.3.10–12。按选择器相同的规则解码完整标识符，拒绝尾随记号。
+pub fn parse_identifier(input: &str) -> Option<String> {
+    let mut cursor = ident::Cursor::new(input);
+    let name = cursor.try_ident()?;
+    cursor.at_end().then_some(name)
+}

@@ -29,7 +29,7 @@ use super::{
     union_rect, ComputedStyle, Direction, Display, DomTree, FloatSide, LayoutContext, LengthOrAuto,
     NodeId, NodeKind, Rect, WritingMode,
 };
-use crate::paged::{first_page_left, is_left_page, Page, PageKey, PageModel, PageSetup, PageSide};
+use crate::paged::{is_left_page, Page, PageKey, PageModel, PageSetup, PageSide};
 use crate::style::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
 use crate::text::ceil_layout_unit;
 use std::cell::RefCell;
@@ -45,6 +45,8 @@ use column_pages::Rows;
 #[derive(Default, Clone)]
 pub(super) struct Tracks {
     pub enabled: bool,
+    /// 连续媒体里需要响应 all 的内层多栏。由外层按排分片，避免分别排版丢失外层断点。
+    pub(super) through: BTreeSet<NodeId>,
     /// 只在正式碎片化后记录。坐标相对于每个容器片段，外部平移和变换由绘制阶段施加。
     pub rules: BTreeMap<NodeId, Vec<super::column_rules::Mark>>,
     /// 记录实际使用连字符的行，碎片化时才知道下一行是否换栏、翻页或跨对页。
@@ -184,27 +186,116 @@ impl Tracks {
     }
 }
 
-/// 文档的主书写模式与方向（CSS Writing Modes 3 §8）。根元素为初始值 `horizontal-tb` 而 body
-/// 竖排时取 body 的书写模式与方向；根元素自身声明了竖排时取根元素的。分页与根元素的排版都用它，
-/// 根元素按这个**使用值**参与碎片化（不因计算值与 body 不同而成为正交的不可分盒）。
+/// 主书写模式取根的使用值。HTML 从第一个 body 传播书写模式和方向，
+/// 不修改继承所用的计算值（CSS Writing Modes 4 §8）。
 pub(super) fn principal_writing_mode(
     dom: &DomTree,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     root: NodeId,
 ) -> (WritingMode, Direction) {
-    let root_style = &styles[&root];
-    let body = dom.node(root).children.iter().copied().find_map(|c| {
-        if dom.tag_name(c) == Some("body") {
-            styles.get(&c)
+    let style = dom
+        .node(root)
+        .children
+        .iter()
+        .find(|&&id| dom.tag_name(id) == Some("body"))
+        .and_then(|id| styles.get(id))
+        .unwrap_or(&styles[&root]);
+    (style.writing_mode, style.direction)
+}
+
+fn progresses_left(wm: WritingMode, direction: Direction) -> bool {
+    match Flow::of(wm) {
+        Flow::Down => direction == Direction::Rtl,
+        Flow::Left => true,
+        Flow::Right => false,
+    }
+}
+
+/// 找到首个流内盒，行内内容先于块时停在该处（匿名块没有强制断点或独立页名）。
+/// `display: contents` 自身没有盒，只把它的子盒接入当前层。
+fn first_in_flow(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    parent: NodeId,
+) -> Option<NodeId> {
+    dom.node(parent)
+        .children
+        .iter()
+        .copied()
+        .find_map(|id| match &dom.node(id).kind {
+            NodeKind::Text(t) => {
+                super::page_anon::significant(t, styles[&parent].white_space).then_some(id)
+            }
+            NodeKind::Element { .. } => {
+                let style = styles.get(&id)?;
+                match style.display {
+                    Display::None => None,
+                    Display::Contents => first_in_flow(dom, styles, id),
+                    _ if style.float != FloatSide::None || style.position.out_of_flow() => None,
+                    _ => Some(id),
+                }
+            }
+            _ => None,
+        })
+}
+
+/// 首页前的断点遵循 CSS Paged Media 3 §3.3，抑制前置空页，第一张输出的页仍是 :first。
+/// 预先选择排版视口和实际碎片化共用此计算，避免按错误一侧的页宽排首段。
+pub(crate) fn first_page_key(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> PageKey {
+    let (wm, direction) = principal_writing_mode(dom, styles, root);
+    let rtl = progresses_left(wm, direction);
+    let mut id = root;
+    let mut name = styles[&root].columns.page.clone();
+    let mut before = styles[&root]
+        .columns
+        .before
+        .applicable(FragmentationKind::Page, true);
+    let mut in_columns = false;
+    while let Some(next) = first_in_flow(dom, styles, id) {
+        let Some(child) = styles.get(&next) else {
+            break;
+        };
+        if !matches!(
+            child.display,
+            Display::Block | Display::ListItem | Display::Flex
+        ) {
+            break;
+        }
+        if child.columns.page.is_some() {
+            name.clone_from(&child.columns.page);
+        }
+        in_columns |= styles[&id].columns.active();
+        let at = child
+            .columns
+            .before
+            .applicable(FragmentationKind::Page, true);
+        before = before.join(if in_columns { at.through_columns() } else { at });
+        if child.writing_mode != wm
+            || child.display == Display::Flex
+            || child.grid.active
+            || crate::images::is_replaced(dom.tag_name(next))
+            || dom.tag_name(next) == Some("table")
+        {
+            break;
+        }
+        id = next;
+    }
+    let left = before.required_left(rtl).unwrap_or_else(|| {
+        if before.forces(FragmentationKind::Page) {
+            !rtl
         } else {
-            None
+            rtl
         }
     });
-    match (root_style.writing_mode, body) {
-        (WritingMode::HorizontalTb, Some(b)) if b.writing_mode != WritingMode::HorizontalTb => {
-            (b.writing_mode, b.direction)
-        }
-        (wm, _) => (wm, root_style.direction),
+    PageKey {
+        name,
+        left,
+        first: true,
+        blank: false,
     }
 }
 
@@ -306,6 +397,7 @@ impl Flow {
 #[derive(Clone, Debug)]
 pub(super) struct PageFrame {
     name: Option<String>,
+    blank: bool,
     setup: PageSetup,
     /// 页盒左边沿的物理 x。
     box_x: f64,
@@ -402,14 +494,13 @@ pub(super) struct PagedFragments {
 /// 内容按排版视口（本次排版第一页的页面区域）的行内尺寸排版；行内尺寸不同的后续页由
 /// `page_reflow` 从该页起接续重排（Blink 逐页按各自的页面区域排版）。
 ///
-/// 碎片容器序号 `c` 对应真实页序号 `base + c`。接续排版时 `base = k - 1`，碎片容器 0 是前导区。
+/// 真实页序号为 `base + c` 加上碎片容器 `c` 前的新增空白页数。接续排版时 `base = k - 1`，碎片容器 0 是前导区。
 pub(super) struct PageChain<'m> {
     model: &'m PageModel,
     flow: Flow,
-    /// 胶片带向左排（横排 RTL、`vertical-rl`）。只决定页盒的物理位置。
+    /// 胶片带向左排（横排 RTL、`vertical-rl`）。决定页盒位置和 recto / verso。
     rtl: bool,
-    /// 首页为左页（Blink `IsLeftPage`：根元素的 `direction` 为 rtl）。决定 `:left` / `:right`
-    /// 与左右页强制断点。
+    /// 首页页侧可能由传播到根的强制断点指定。
     first_left: bool,
     /// 主方向为 rtl：横排的行内起始边在右，竖排在下。
     inline_rtl: bool,
@@ -422,22 +513,64 @@ pub(super) struct PageChain<'m> {
     seed: usize,
     /// 按真实页序号排列的页框。
     frames: RefCell<Vec<PageFrame>>,
+    /// 每张新增空白页后面的首个碎片容器序号。空白页没有排版容量，不参与行、栏、
+    /// 浮动与跨页盒的几何运算；只有映射到实际页框时才计入。
+    blanks: RefCell<Vec<usize>>,
     column_trials: Option<RefCell<column_pages::Trials>>,
 }
 
 impl PageChain<'_> {
     fn real(&self, column: usize) -> usize {
-        self.base + column
+        self.base + column + self.blanks.borrow().partition_point(|&at| at <= column)
+    }
+
+    /// 平衡试排和嵌套分栏会回退到不同的页框前缀，页框与空页映射必须一起回退。
+    fn truncate(&self, len: usize) {
+        self.frames.borrow_mut().truncate(len);
+        let mut blanks = self.blanks.borrow_mut();
+        while blanks
+            .last()
+            .is_some_and(|&at| self.base + at + blanks.len() > len)
+        {
+            blanks.pop();
+        }
     }
 
     fn reset(&self) {
-        self.frames.borrow_mut().truncate(self.seed);
+        self.truncate(self.seed);
     }
 
-    fn make(&self, real: usize, name: Option<String>, prev: Option<&PageFrame>) -> PageFrame {
+    fn force_page(&self, current: usize, at: BreakBetween) {
+        let Some(left) = at.required_left(self.rtl) else {
+            return;
+        };
+        // 前导区后的参照页和它前面的空页已在续排种子中。
+        if self.is_preamble(current) {
+            return;
+        }
+        let next = self.real(current) + 1;
+        if is_left_page(next, self.first_left) == left {
+            return;
+        }
+        self.frame(current);
+        self.truncate(next);
+        let mut frames = self.frames.borrow_mut();
+        let blank = self.make(next, None, true, frames.last());
+        frames.push(blank);
+        self.blanks.borrow_mut().push(current + 1);
+    }
+
+    fn make(
+        &self,
+        real: usize,
+        name: Option<String>,
+        blank: bool,
+        prev: Option<&PageFrame>,
+    ) -> PageFrame {
         let key = PageKey {
             name,
             first: real == 0,
+            blank,
             left: is_left_page(real, self.first_left),
         };
         let setup = self.model.setup(&key);
@@ -448,6 +581,7 @@ impl PageChain<'_> {
         };
         PageFrame {
             name: key.name,
+            blank,
             setup,
             box_x,
         }
@@ -466,7 +600,7 @@ impl PageChain<'_> {
                     .last()
                     .map_or_else(|| name.map(str::to_owned), |f| f.name.clone())
             };
-            let frame = self.make(i, n, frames.last());
+            let frame = self.make(i, n, false, frames.last());
             frames.push(frame);
         }
     }
@@ -569,6 +703,7 @@ impl PageChain<'_> {
                     },
                     page_area: frame.area(),
                     name: frame.name.clone(),
+                    blank: frame.blank,
                 }
             })
             .collect()
@@ -634,6 +769,15 @@ impl Columns<'_> {
             || self.pages.is_some_and(|p| p.is_preamble(index)),
             |rows| rows.in_preamble(index),
         )
+    }
+
+    /// 页级指令穿过嵌套分栏，最终由页链决定下一张正文页的页侧。
+    fn force_page(self, current: usize, at: BreakBetween) {
+        if let Some(rows) = self.rows {
+            rows.force_page(current, at);
+        } else if let Some(pages) = self.pages {
+            pages.force_page(current, at);
+        }
     }
 
     /// 内容放进碎片容器 `index`：分页时若该页尚未确定，按内容的页名确定它。
@@ -935,6 +1079,7 @@ impl LayoutContext<'_> {
         }
         for (&id, style) in self.styles {
             if !style.columns.active()
+                || self.tracks.through.contains(&id)
                 || page_mode.is_some_and(|wm| self.page_column_path(id, wm))
                 || !matches!(
                     style.display,
@@ -1106,7 +1251,8 @@ impl LayoutContext<'_> {
         model: &PageModel,
         resume: Option<&Resume>,
     ) -> Option<PagedFragments> {
-        let (wm, direction) = principal_writing_mode(self.dom, self.styles, root);
+        let root_style = self.style(root);
+        let (wm, direction) = (root_style.writing_mode, root_style.direction);
         let flow = Flow::of(wm);
         let area = Rect {
             x: 0.,
@@ -1114,11 +1260,7 @@ impl LayoutContext<'_> {
             width: self.viewport_width,
             height: self.viewport_height,
         };
-        let rtl = match flow {
-            Flow::Down => direction == Direction::Rtl,
-            Flow::Left => true,
-            Flow::Right => false,
-        };
+        let rtl = progresses_left(wm, direction);
         let early: BTreeSet<BreakAt> = match resume.map(|r| r.at) {
             None => BTreeSet::new(),
             Some(ResumeAt::Before(id)) => BTreeSet::from([BreakAt::Before(id)]),
@@ -1140,13 +1282,14 @@ impl LayoutContext<'_> {
             model,
             flow,
             rtl,
-            first_left: first_page_left(&self.styles[&root]),
+            first_left: first_page_key(self.dom, self.styles, root).left,
             inline_rtl: direction == Direction::Rtl,
             layout_area: [area.width, area.height],
             base: resume.map_or(0, |r| r.first - 1),
             preamble: resume.is_some(),
             seed,
             frames: RefCell::new(frames),
+            blanks: RefCell::default(),
             column_trials: (resume.is_none()
                 && !self.styles.values().any(|s| s.columns.page.is_some()))
             .then(RefCell::default),
@@ -1163,7 +1306,7 @@ impl LayoutContext<'_> {
             rows: None,
             aligned: false,
         };
-        // 根元素按主书写模式参与碎片化（`used_writing_mode`），与 body 竖排时同样整体分页。
+        // 根元素按主书写模式参与碎片化，与 body 竖排时同样整体分页。
         let target = Root::Block(root);
         let settled = self.settle_from(target, cols, early);
         let pass = self.run_pass(target, cols, false, false, settled.early);
@@ -1374,15 +1517,6 @@ impl LayoutContext<'_> {
         out
     }
 
-    /// 盒的书写模式使用值：根元素取主书写模式（CSS Writing Modes 3 §8 的传播），其余取计算值。
-    fn used_writing_mode(&self, id: NodeId) -> WritingMode {
-        if self.dom.document_element() == Some(id) {
-            principal_writing_mode(self.dom, self.styles, id).0
-        } else {
-            self.style(id).writing_mode
-        }
-    }
-
     /// 不可在内部断开的盒：嵌套碎片化上下文、与碎片化上下文正交的书写模式、非块容器、网格、
     /// 替换元素与表格。断点值也不跨过它们向上传播。
     pub(super) fn is_monolithic(&self, id: NodeId, wm: WritingMode) -> bool {
@@ -1395,7 +1529,7 @@ impl LayoutContext<'_> {
             d => d,
         };
         style.columns.active()
-            || self.used_writing_mode(id) != wm
+            || style.writing_mode != wm
             || !matches!(display, Display::Block | Display::ListItem)
             || style.grid.active
             || crate::images::is_replaced(self.dom.tag_name(id))
@@ -1437,26 +1571,26 @@ impl LayoutContext<'_> {
 
     /// 盒前方断点的有效取值：首个流内块子盒的 `break-before` 传播到父盒（§4.1），
     /// 与父盒自身的取值按优先级合并，流中较后者（子盒）在平级时胜出。
-    fn break_before(&self, id: NodeId, wm: WritingMode) -> BreakBetween {
-        let own = self.style(id).columns.before;
-        if self.is_monolithic(id, wm) && !self.column_box(id, wm) {
+    fn break_before(&self, id: NodeId, cols: Columns<'_>) -> BreakBetween {
+        let own = cols.applicable(self.style(id).columns.before);
+        if self.is_monolithic(id, cols.wm) && !self.column_box(id, cols.wm) {
             return own;
         }
         match self.column_blocks(id).and_then(|b| b.first().copied()) {
-            Some(first) => own.join(self.propagate_break(id, self.break_before(first, wm))),
+            Some(first) => own.join(self.propagate_break(id, self.break_before(first, cols))),
             None => own,
         }
     }
 
     /// 盒后方断点的有效取值：末个流内块子盒的 `break-after` 传播到父盒，父盒自身的取值在流中更晚。
-    fn break_after(&self, id: NodeId, wm: WritingMode) -> BreakBetween {
-        let own = self.style(id).columns.after;
-        if self.is_monolithic(id, wm) && !self.column_box(id, wm) {
+    fn break_after(&self, id: NodeId, cols: Columns<'_>) -> BreakBetween {
+        let own = cols.applicable(self.style(id).columns.after);
+        if self.is_monolithic(id, cols.wm) && !self.column_box(id, cols.wm) {
             return own;
         }
         match self.column_blocks(id).and_then(|b| b.last().copied()) {
             Some(last) => self
-                .propagate_break(id, self.break_after(last, wm))
+                .propagate_break(id, self.break_after(last, cols))
                 .join(own),
             None => own,
         }
@@ -1476,8 +1610,8 @@ impl LayoutContext<'_> {
         };
         children.windows(2).any(|w| {
             let at = self
-                .break_after(w[0], cols.wm)
-                .join(self.break_before(w[1], cols.wm));
+                .break_after(w[0], cols)
+                .join(self.break_before(w[1], cols));
             at.forces(cols.kind) || self.forces_page(w[0], w[1], cols, at)
         }) || children.iter().any(|&c| self.has_forced_break(c, cols))
     }
@@ -1788,8 +1922,8 @@ impl LayoutContext<'_> {
             for &child in &children {
                 if let (Some(p), Some(&c)) = (prev, self.box_rects.get(&child)) {
                     let junction = self
-                        .break_after(p, cols.wm)
-                        .join(self.break_before(child, cols.wm));
+                        .break_after(p, cols)
+                        .join(self.break_before(child, cols));
                     if flow.start(c) + dy > cols.top {
                         let appeal = if cols.avoid_break(junction, column) {
                             Appeal::ViolatingAvoid
@@ -1827,8 +1961,8 @@ impl LayoutContext<'_> {
                 continue;
             };
             let junction = before.map_or(BreakBetween::Auto, |p| {
-                self.break_after(p, cols.wm)
-                    .join(self.break_before(child, cols.wm))
+                self.break_after(p, cols)
+                    .join(self.break_before(child, cols))
             });
             let page_break = before.is_some_and(|p| self.forces_page(p, child, cols, junction));
             let forced = index > 0
@@ -1841,17 +1975,11 @@ impl LayoutContext<'_> {
             } else {
                 Appeal::Perfect
             };
-            if forced {
-                // left / right / recto / verso 与 page 一样只是强制分页，不插入空白页：
-                // Blink `IsForcedBreakValue` 把它们都当作分页断点，`PaginatedRootLayoutAlgorithm`
-                // 没有空白页（branch-heads/8127）。
-            } else if index > 0 && cols.flow.start(r) + pos.dy > cols.top {
+            if !forced && index > 0 && cols.flow.start(r) + pos.dy > cols.top {
                 pass.offer(BreakAt::Before(child), appeal, pos.column);
             }
             if forced && page_break {
-                if let Some(rows) = cols.rows {
-                    rows.force_page(pos.column);
-                }
+                cols.force_page(pos.column, junction);
             }
             self.fragment_block(child, cols, pos, forced, appeal, pass);
         }

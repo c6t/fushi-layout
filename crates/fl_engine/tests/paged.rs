@@ -93,7 +93,7 @@ fn caller_margins_and_gap_override_the_page_rule() {
 }
 
 #[test]
-fn page_and_side_breaks_force_a_page_without_blank_pages() {
+fn side_breaks_insert_exactly_the_required_blank_pages() {
     let out = paged(
         "",
         "<div style='height:10px'></div><div style='height:10px;break-before:page'></div><div style='height:10px;break-before:right'></div>",
@@ -105,18 +105,19 @@ fn page_and_side_breaks_force_a_page_without_blank_pages() {
     assert_eq!(body.children[1].rect.x, 200.);
     assert_eq!(body.children[2].rect.x, 400.);
 
-    // 左右页的取值与 page 一样只强制分页：Blink（branch-heads/8127）`IsForcedBreakValue` 把
-    // left / right / recto / verso 都当作分页断点，`PaginatedRootLayoutAlgorithm` 不插入空白页。
-    // 所以 right 之后的内容落在下一页（第 1 页，左页）。
+    // 两次右页之间补一个左页。空白页占据胶片带位置，但不生成正文或父盒装饰片段。
     let out = paged(
         "",
         "<div style='height:10px'></div><div style='height:10px;break-before:right'></div>",
         &PageOptions::default(),
     );
-    assert_eq!(out.pages.len(), 2);
+    assert_eq!(out.pages.len(), 3);
     assert_eq!(out.pages[1].side, PageSide::Left);
+    assert_eq!(out.pages[2].side, PageSide::Right);
     let body = &out.output.layout_dump.root.children[1];
-    assert_eq!(body.children[1].rect.x, 200.);
+    assert_eq!(body.children[1].rect.x, 400.);
+    assert_eq!(body.fragment_rects().len(), 2);
+    assert_eq!(body.fragment_rects()[1].x, 400.);
 }
 
 #[test]
@@ -239,19 +240,25 @@ fn page_rules_cascade_by_specificity_before_source_order() {
 }
 
 #[test]
-fn unsupported_page_selectors_drop_the_rule_like_blink() {
-    // Blink `ParsePageSelector` 只接受「页名? 加至多一个 :first / :left / :right」，`:blank`、
-    // 选择器列表、叠加伪类都让整条规则无效。
+fn page_selector_lists_match_per_page_and_reject_invalid_members() {
     let two = "<div style='height:10px'></div><div style='height:10px;break-before:page'></div>";
-    for head in [
-        "@page :blank { margin-top: 20px }",
-        "@page :first, :blank { margin-top: 20px }",
-        "@page :left, :right { margin-top: 20px }",
-        "@page :first:right { margin-top: 20px }",
+    for (selector, expected) in [
+        (":blank", [0., 0.]),
+        (":first, :blank", [20., 0.]),
+        (":left, :right", [20., 20.]),
+        (":first:right", [20., 0.]),
+        (":left:right", [0., 0.]),
+        (":first, :unknown", [0., 0.]),
+        (":right,", [0., 0.]),
+        (",:left", [0., 0.]),
     ] {
-        let out = paged(head, two, &PageOptions::default());
-        assert_eq!(out.pages.len(), 2, "{head}");
-        assert!(out.pages.iter().all(|p| p.page_area.y == 0.), "{head}");
+        let head = format!("@page {selector} {{ margin-top: 20px }}");
+        let out = paged(&head, two, &PageOptions::default());
+        assert_eq!(
+            out.pages.iter().map(|p| p.page_area.y).collect::<Vec<_>>(),
+            expected,
+            "{head}"
+        );
     }
     // 单个伪类照常生效：第 1 页是左页，匹配 :left。
     let out = paged(
@@ -264,21 +271,18 @@ fn unsupported_page_selectors_drop_the_rule_like_blink() {
 }
 
 #[test]
-fn page_sides_follow_the_root_direction_not_the_writing_mode() {
-    // Blink `PageRuleCollector::IsLeftPage` 只看根元素的 direction：vertical-rl 的文档首页仍是右页，
-    // 根元素 direction: rtl 时首页是左页。胶片带仍沿块流方向（vertical-rl 向左）排开。
+fn page_sides_follow_the_principal_writing_mode() {
     let out = paged(
         "@page { size: 100px 100px } @page :right { margin-top: 7px }
          html { writing-mode: vertical-rl } div { width: 30px }",
         "<div></div><div style='break-before:right'></div>",
         &PageOptions::default(),
     );
-    // 第 0 页是右页；right 只强制分页（不插空白页），第 1 页是左页。
     assert_eq!(out.pages.len(), 2);
-    assert_eq!(out.pages[0].side, PageSide::Right);
-    assert_eq!(out.pages[0].page_area.y, 7.);
-    assert_eq!(out.pages[1].side, PageSide::Left);
-    assert_eq!(out.pages[1].page_area.y, 0.);
+    assert_eq!(out.pages[0].side, PageSide::Left);
+    assert_eq!(out.pages[0].page_area.y, 0.);
+    assert_eq!(out.pages[1].side, PageSide::Right);
+    assert_eq!(out.pages[1].page_area.y, 7.);
     assert_eq!(out.pages[1].page_box.x, -100.);
 
     let out = paged(
@@ -402,8 +406,7 @@ fn root_with_vertical_body_paginates_as_a_whole() {
         &PageOptions::default(),
     );
     assert_eq!(out.pages.len(), 2);
-    // 左右页只看根元素的 direction（ltr），与 body 传播来的书写模式无关：首页是右页。
-    assert_eq!(out.pages[0].side, PageSide::Right);
+    assert_eq!(out.pages[0].side, PageSide::Left);
     assert_eq!(out.pages[1].page_box.x, -100.);
     let html = &out.output.layout_dump.root;
     // 根元素跨两页，并集伸进第 1 页（x < 0）。
@@ -471,15 +474,16 @@ fn corpus_page_reflow_document_lays_out_each_page_at_its_width() {
 }
 
 #[test]
-fn corpus_page_sides_document_starts_on_a_right_page() {
+fn corpus_vertical_rl_respects_the_first_heading_forcing_right() {
+    // 首个流内标题声明 break-before:right，传播到根后覆盖 vertical-rl 的默认左页。
     let out = corpus_paged("fragmentation-page-sides.html", 260., 300.);
-    // 根元素 vertical-rl、direction: ltr：首页是右页（Blink `IsLeftPage` 只看根元素的
-    // direction），右边距 36；第二页是左页，左边距 36。
+    assert!(out.pages.len() >= 2);
     assert_eq!(out.pages[0].side, PageSide::Right);
     assert_eq!(out.pages[0].page_area.width, 260. - 20. - 36.);
-    assert!(out.pages.len() >= 2);
+    assert_eq!(out.pages[0].page_area.x - out.pages[0].page_box.x, 20.);
     assert_eq!(out.pages[1].side, PageSide::Left);
     assert_eq!(out.pages[1].page_area.x - out.pages[1].page_box.x, 36.);
+    assert_eq!(out.pages[1].page_box.x, -260.);
 }
 
 #[test]
@@ -624,4 +628,248 @@ fn resumed_ruby_uses_original_offsets_after_first_line_full_width_conversion() {
     assert_eq!(cs[0].text, "a");
     assert_eq!(cs[0].rects[0].width, 20.);
     assert!(cs[9].rects[0].width < 20.);
+}
+
+#[test]
+fn recto_and_verso_follow_progression_even_with_an_overridden_first_side() {
+    use PageSide::{Left, Right};
+    for (style, recto, sign) in [
+        ("body {direction:ltr}", Right, 1.),
+        ("body {direction:rtl}", Left, -1.),
+        ("body {writing-mode:vertical-rl;direction:ltr}", Left, -1.),
+        ("body {writing-mode:vertical-lr;direction:rtl}", Right, 1.),
+        (
+            "html {writing-mode:vertical-rl} body {writing-mode:horizontal-tb;direction:ltr}",
+            Right,
+            1.,
+        ),
+    ] {
+        let verso = if recto == Right { Left } else { Right };
+        for (value, side) in [
+            ("left", Left),
+            ("right", Right),
+            ("recto", recto),
+            ("verso", verso),
+        ] {
+            let css=format!("{style} @page {{size:160px 160px}} @page :blank {{margin-top:25px}} div {{width:10px;height:10px}}");
+            for start in ["auto", "recto", "verso", "page"] {
+                let first = if matches!(start, "verso" | "page") {
+                    verso
+                } else {
+                    recto
+                };
+                for (a, b) in [("auto", value), (value, "auto")] {
+                    let html=format!("<section><div style='break-before:{start};break-after:{a}'></div></section><section><div style='break-before:{b}'></div></section>");
+                    let out = paged(&css, &html, &PageOptions::default());
+                    let last = if first == side { 2 } else { 1 };
+                    let ctx = format!("{style}, {start} -> {a}/{b}");
+                    assert_eq!(out.pages.len(), last + 1, "{ctx}");
+                    assert_eq!(out.pages[0].side, first, "{ctx}");
+                    assert_eq!(out.pages[last].side, side, "{ctx}");
+                    assert_eq!(
+                        out.pages[last].page_box.x,
+                        sign * 160. * last as f64,
+                        "{ctx}"
+                    );
+                    for (i, page) in out.pages.iter().enumerate() {
+                        assert_eq!(
+                            page.page_area.y,
+                            if i == 1 && last == 2 { 25. } else { 0. },
+                            "{ctx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_printed_page_is_selected_before_laying_out_its_content() {
+    let css = "@page {size:240px 100px} @page chapter:first:left, appendix {margin:5px 40px}
+               @page :first:first:first:first {margin-top:14px}
+               @page :left:left:left:left:left {margin-top:21px}
+               body {break-before:right} div {height:10px;page:chapter;break-before:left}";
+    let html = "<aside style='display:none'></aside><section style='display:contents'><div></div></section>";
+    let out = paged(css, html, &PageOptions::default());
+    assert_eq!(out.pages.len(), 1);
+    assert_eq!(out.pages[0].side, PageSide::Left);
+    assert_eq!(out.pages[0].name.as_deref(), Some("chapter"));
+    assert_eq!(out.pages[0].page_area.y, 5.);
+    assert_eq!(out.output.layout_dump.root.rect.width, 160.);
+    let out = paged(css, "intro<div></div>", &PageOptions::default());
+    assert_eq!(out.pages.len(), 2);
+    assert_eq!(out.pages[0].side, PageSide::Right);
+    assert_eq!(out.pages[0].name, None);
+    assert_eq!(out.pages[1].name.as_deref(), Some("chapter"));
+}
+
+#[test]
+fn conflicting_side_breaks_and_page_names_share_a_single_boundary() {
+    let out = paged(
+        r"@page {size:200px 100px} @page :blank:left {size:88px 150px; margin:9px}
+          @page :left:left:left {margin:17px} @page part\,two:right {size:132px 100px}
+          div {height:20px} section {box-decoration-break:clone; border:1px solid}",
+        r"<section><div style='page:one;break-after:left'></div><div style='page:part\,two;break-before:right'></div><div style='page:part\,two;break-before:right'></div></section>",
+        &PageOptions::default(),
+    );
+    assert_eq!(out.pages.len(), 5);
+    for (i, p) in out.pages.iter().enumerate() {
+        assert_eq!(p.index, i);
+        assert_eq!(p.page_box.x, [0., 200., 288., 420., 508.][i]);
+        assert_eq!(p.page_area.y, [0., 9., 0., 9., 0.][i]);
+        assert_eq!(
+            p.name.as_deref(),
+            [Some("one"), None, Some("part,two"), None, Some("part,two")][i]
+        );
+    }
+    let dump = &out.output.layout_dump;
+    let section = &dump.root.children[1].children[0];
+    let xs = section
+        .fragment_rects()
+        .iter()
+        .map(|r| r.x)
+        .collect::<Vec<_>>();
+    assert_eq!(xs, [0., 288., 508.]);
+    assert_eq!(section.children[1].rect.width, 130.);
+    // 分段矩形通过公开 L1 输出往返，单独移动中间片段应被几何比较捕获。
+    use fl_conformance::diff::{compare, Mismatch};
+    let mut stored = fl_tree::LayoutDump::from_json(&dump.to_json()).unwrap();
+    assert!(compare(dump, &stored, 0.).is_empty());
+    stored.root.children[1].children[0].fragments[1].x += 1.;
+    assert!(matches!(
+        compare(dump, &stored, 0.).as_slice(),
+        [Mismatch::FragmentRect { index: 1, .. }]
+    ));
+}
+
+#[test]
+fn nested_columns_skip_blank_pages_during_trial_and_final_layout() {
+    for fill in ["auto", "balance"] {
+        for nested in ["", "article {columns:2}"] {
+            let css=format!("@page {{size:240px 120px}} @page :blank {{size:80px 80px; margin:10px}} section {{columns:2; column-fill:{fill}}} div {{height:15px}} {nested}");
+            let out=paged(&css,"<section><article><div></div><div style='break-before:right'></div><div style='break-before:recto'></div></article></section>",&PageOptions::default());
+            assert_eq!(out.pages.len(), 5, "{css}");
+            assert_eq!(
+                out.pages.iter().map(|p| p.page_box.x).collect::<Vec<_>>(),
+                [0., 240., 320., 560., 640.]
+            );
+            let section = &out.output.layout_dump.root.children[1].children[0];
+            for child in [section, &section.children[0]] {
+                // 最后一块可以在平衡时拆到同一页的下一栏，但不能进入空白页。
+                let mut physical = child
+                    .fragment_rects()
+                    .iter()
+                    .map(|rect| {
+                        out.pages
+                            .iter()
+                            .position(|p| {
+                                let b = p.page_box;
+                                rect.x >= b.x && rect.x + rect.width <= b.x + b.width
+                            })
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                physical.dedup();
+                assert_eq!(physical, [0, 2, 4], "{css}");
+            }
+        }
+    }
+}
+
+#[test]
+fn blank_margin_content_and_page_counters_use_physical_page_numbers() {
+    use fl_engine::display_list::DisplayItem;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = r#"<!doctype html><style>
+      @font-face{font-family:A;src:url(assets/ahem.woff)}
+      @page{size:200px 120px;margin:20px;font-family:A;font-size:10px;@top-center{content:counter(page) "/" counter(pages)}}
+      @page :blank{@bottom-center{content:"X"}}
+      @page :left{@bottom-center{content:"YY"}}
+      body{margin:0;font:10px/10px A} div{height:8px}
+    </style><div></div>"#;
+    let html = html.to_string() + &r#"<div style="break-before:right"></div>"#.repeat(5);
+    let out = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html_paged(&html, &base, &options(), &PageOptions::default())
+    })
+    .unwrap();
+    assert_eq!(out.pages.len(), 11);
+    let glyphs = out
+        .output
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    // 第 10 页为空白页。页眉从 9/11 的四个字变成 10/11 的五个字。
+    for i in 0..11 {
+        let header = glyphs
+            .iter()
+            .filter(|g| g.y < 20. && (g.x / 200.).floor() == i as f64)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            header.len(),
+            format!("{}/11", i + 1).len(),
+            "page {}",
+            i + 1
+        );
+    }
+    let footers = glyphs.iter().filter(|g| g.y >= 100.).collect::<Vec<_>>();
+    let on_pages = footers
+        .iter()
+        .map(|g| (g.x / 200.).floor() as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(on_pages, [1, 3, 5, 7, 9]);
+}
+
+#[test]
+fn out_of_flow_siblings_do_not_create_breaks_or_choose_the_opening_page() {
+    for pos in ["absolute", "fixed"] {
+        let html=format!("<aside style='position:{pos}'></aside><div></div><aside style='position:{pos}'></aside><div></div>");
+        let out = paged(
+            "@page {size:200px 140px} @page chapter:first:left {margin-left:40px}
+            aside {display:block;page:overlay;break-after:right; width:5px; height:5px}
+            div {height:15px; page:chapter} div:first-of-type {break-before:left}",
+            &html,
+            &PageOptions::default(),
+        );
+        assert_eq!(out.pages.len(), 1, "{pos}");
+        assert_eq!(out.pages[0].name.as_deref(), Some("chapter"));
+        assert_eq!(out.pages[0].side, PageSide::Left);
+        assert_eq!(out.pages[0].page_area.width, 160.);
+    }
+}
+
+#[test]
+fn break_context_distinguishes_always_from_its_page_alias_and_all() {
+    let css="@page {size:200px 140px} article{columns:2;column-gap:20px;column-fill:auto} div{height:20px}";
+    for (at, x) in [
+        ("break-before:always", 110.),
+        ("break-before:column", 110.),
+        ("page-break-before:always", 200.),
+        ("break-before:all", 200.),
+        ("break-before:page", 200.),
+    ] {
+        let body = format!("<article><div></div><div style='{at}'></div></article>");
+        let out = paged(css, &body, &PageOptions::default());
+        let child = &out.output.layout_dump.root.children[1].children[0].children[1];
+        assert_eq!(child.rect.x, x, "{at}");
+        assert_eq!(child.rect.y, 0., "{at}");
+    }
+}
+
+#[test]
+fn nested_first_column_break_stays_local_while_all_reaches_the_page() {
+    let css = "@page {size:240px 120px} article{columns:2;column-fill:auto} div{height:15px}";
+    for (at, side) in [("always", PageSide::Right), ("all", PageSide::Left)] {
+        let body =
+            format!("<article><article><div style='break-before:{at}'></div></article></article>");
+        let out = paged(css, &body, &PageOptions::default());
+        assert_eq!(out.pages.len(), 1, "{at}");
+        assert_eq!(out.pages[0].side, side, "{at}");
+    }
 }

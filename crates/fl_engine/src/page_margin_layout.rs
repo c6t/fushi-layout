@@ -29,6 +29,7 @@ fn page_key(page: &Page) -> PageKey {
         name: page.name.clone(),
         first: page.index == 0,
         left: page.side == PageSide::Left,
+        blank: page.blank,
     }
 }
 

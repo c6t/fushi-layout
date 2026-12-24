@@ -67,6 +67,8 @@ pub(crate) enum BreakBetween {
     AvoidPage,
     AvoidColumn,
     Column,
+    Always,
+    All,
     Page,
     Left,
     Right,
@@ -82,8 +84,9 @@ impl BreakBetween {
             "avoid-page" => Self::AvoidPage,
             "avoid-column" => Self::AvoidColumn,
             "column" => Self::Column,
-            // css-break-4 的 always 在分页上下文里等同 page；Blink 对旧别名也映射到 page。
-            "page" | "always" => Self::Page,
+            "always" => Self::Always,
+            "all" => Self::All,
+            "page" => Self::Page,
             "left" => Self::Left,
             "right" => Self::Right,
             "recto" => Self::Recto,
@@ -110,8 +113,7 @@ impl BreakBetween {
         }
     }
 
-    /// 同一断点上多个取值的优先级（Blink `FragmentainerBreakPrecedence`）：
-    /// auto < avoid-column < avoid-page < avoid < column < page < left/right/recto/verso。
+    /// 已滤掉不适用的取值。向外层强制断开同时结束内层，指定页侧还会约束落页。
     fn precedence(self) -> u8 {
         match self {
             Self::Auto => 0,
@@ -119,8 +121,10 @@ impl BreakBetween {
             Self::AvoidPage => 2,
             Self::Avoid => 3,
             Self::Column => 4,
-            Self::Page => 5,
-            Self::Left | Self::Right | Self::Recto | Self::Verso => 6,
+            Self::Always => 5,
+            Self::Page => 6,
+            Self::All => 7,
+            Self::Left | Self::Right | Self::Recto | Self::Verso => 8,
         }
     }
 
@@ -134,9 +138,42 @@ impl BreakBetween {
         }
     }
 
+    /// CSS Fragmentation 3 §3.1。recto / verso 由书页推进方向决定，与实际首页的覆盖无关。
+    pub(crate) fn required_left(self, rtl: bool) -> Option<bool> {
+        match self {
+            Self::Left => Some(true),
+            Self::Right => Some(false),
+            Self::Recto => Some(rtl),
+            Self::Verso => Some(!rtl),
+            _ => None,
+        }
+    }
+
+    /// 先去掉不适用的页级或栏级值，再合并同一个断点。连续媒体上单独的
+    /// page 指令不能覆盖对侧的 column。always 只在最近的碎片化上下文生效。
+    pub(crate) fn applicable(self, kind: FragmentationKind, paged: bool) -> Self {
+        match self {
+            Self::Column | Self::AvoidColumn if kind == FragmentationKind::Page => Self::Auto,
+            Self::Page | Self::Left | Self::Right | Self::Recto | Self::Verso | Self::AvoidPage
+                if !paged =>
+            {
+                Self::Auto
+            }
+            _ => self,
+        }
+    }
+
+    pub(crate) fn through_columns(self) -> Self {
+        match self {
+            Self::Column | Self::AvoidColumn | Self::Always => Self::Auto,
+            _ => self,
+        }
+    }
+
     /// 在给定种类的碎片化上下文里是否构成强制断点。
     pub(crate) fn forces(self, kind: FragmentationKind) -> bool {
         match self {
+            Self::Always | Self::All => true,
             Self::Column => kind == FragmentationKind::Column,
             Self::Page | Self::Left | Self::Right | Self::Recto | Self::Verso => {
                 kind == FragmentationKind::Page
@@ -335,21 +372,6 @@ impl ColumnStride {
     }
 }
 
-/// `<custom-ident>`：不以数字开头，只含字母、数字、`-`、`_` 与非 ASCII 字符，且不是 CSS 全局关键字。
-fn is_page_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let ident = |c: char| c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
-    (first.is_alphabetic() || first == '-' || first == '_' || !first.is_ascii())
-        && chars.all(ident)
-        && !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "auto" | "initial" | "inherit" | "unset" | "revert" | "default"
-        )
-}
-
 fn width(value: &str, ctx: LengthContext) -> Option<f64> {
     // 非零的无单位数不能当成长度，简写里它只能表示列数。
     if value.parse::<f64>().is_ok_and(|v| v != 0.) {
@@ -416,14 +438,14 @@ pub(super) fn apply(
             _ => {}
         },
         "page" => {
-            let v = value.trim();
-            if v.eq_ignore_ascii_case("inherit") {
-                cols.page.clone_from(&parent.columns.page);
-            } else if auto {
-                cols.page = None;
-            } else if is_page_name(v) {
-                // 页名是区分大小写的自定义标识符。
-                cols.page = Some(v.to_owned());
+            let Some(name) = fl_selectors::parse_identifier(value.trim()) else {
+                return true;
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "inherit" => cols.page.clone_from(&parent.columns.page),
+                "initial" | "unset" | "auto" => cols.page = None,
+                "revert" | "revert-layer" | "default" => {}
+                _ => cols.page = Some(name),
             }
         }
         "box-decoration-break" => match value.to_ascii_lowercase().as_str() {

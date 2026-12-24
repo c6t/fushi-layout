@@ -170,6 +170,10 @@ fn forced_column_breaks_use_every_spelling_and_ignore_page_values() {
     let two = "columns:2;column-gap:20px";
     for (first, second, expected) in [
         ("", "break-before:column", (170., 0.)),
+        ("", "break-before:always", (170., 0.)),
+        ("break-after:all", "", (170., 0.)),
+        ("break-after:column", "break-before:right", (170., 0.)),
+        ("break-after:page", "break-before:always", (170., 0.)),
         ("break-after:column", "", (170., 0.)),
         ("-webkit-column-break-after:always", "", (170., 0.)),
         ("", "-webkit-column-break-before:always", (170., 0.)),
@@ -547,4 +551,14 @@ fn vertical_inline_boxes_follow_their_own_lines_across_columns() {
         (span.rect.x, span.rect.y, span.rect.width, span.rect.height),
         (0., 0., 40., 90.)
     );
+}
+
+#[test]
+fn nested_all_breaks_through_outer_columns_in_continuous_media() {
+    for (directive, expected) in [("always", 80.), ("all", 170.)] {
+        let fragment=format!("<article style='columns:2;column-gap:10px;column-fill:auto;height:100px'><div style='height:20px'></div><div style='height:20px;break-before:{directive}'></div></article>");
+        let out = layout("columns:2;column-gap:20px", &fragment);
+        let r = out.children[0].children[1].rect;
+        assert_eq!((r.x, r.y), (expected, 0.), "{directive}");
+    }
 }

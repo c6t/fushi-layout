@@ -46,6 +46,10 @@ struct Bounds {
 }
 
 impl<'p> Columns<'p> {
+    pub(super) fn applicable(self, at: BreakBetween) -> BreakBetween {
+        at.applicable(self.kind, self.chain().is_some())
+    }
+
     /// 同一个栏目断点是否也是页尾。返回真实页号以便区分对页的两侧。
     pub(super) fn page_edge(self, index: usize) -> Option<usize> {
         if let Some(chain) = self.pages {
@@ -102,7 +106,7 @@ impl Rows<'_> {
 
     pub(super) fn reset(&self) {
         if let Some(chain) = self.parent.chain() {
-            chain.frames.borrow_mut().truncate(self.seed);
+            chain.truncate(self.seed);
         }
         self.consumed.borrow_mut().clear();
         self.terminal.set(None);
@@ -133,12 +137,10 @@ impl Rows<'_> {
         }
     }
 
-    pub(super) fn force_page(&self, current: usize) {
+    pub(super) fn force_page(&self, current: usize, at: BreakBetween) {
         self.observations.forced.set(true);
         let outer = self.position(current).outer;
-        if let Some(parent) = self.parent.rows {
-            parent.force_page(outer);
-        }
+        self.parent.force_page(outer, at);
         self.breaks.borrow_mut().insert(current + 1, outer + 1);
     }
 
@@ -316,10 +318,8 @@ impl HeightSearch {
 impl LayoutContext<'_> {
     /// CSS Fragmentation 3 §3.1.1。栏级指令止于最近的栏容器，页级指令继续传播。
     pub(super) fn propagate_break(&self, id: NodeId, at: BreakBetween) -> BreakBetween {
-        if self.style(id).columns.active()
-            && matches!(at, BreakBetween::Column | BreakBetween::AvoidColumn)
-        {
-            BreakBetween::Auto
+        if self.style(id).columns.active() {
+            at.through_columns()
         } else {
             at
         }
@@ -332,15 +332,19 @@ impl LayoutContext<'_> {
         cols: Columns<'_>,
         at: BreakBetween,
     ) -> bool {
-        (cols.pages.is_some() || cols.rows.is_some())
-            && (at.forces(FragmentationKind::Page)
+        // all 还会穿过连续媒体中的嵌套栏。always 由最近一层的 forces 处理。
+        if at == BreakBetween::All && cols.rows.is_some() {
+            return true;
+        }
+        cols.chain().is_some()
+            && ((at != BreakBetween::Always && at.forces(FragmentationKind::Page))
                 || self.page_name_changes(a, b, FragmentationKind::Page))
     }
 
     pub(super) fn column_box(&self, id: NodeId, wm: WritingMode) -> bool {
         let s = self.style(id);
         s.columns.active()
-            && self.used_writing_mode(id) == wm
+            && s.writing_mode == wm
             && matches!(s.display, Display::Block | Display::ListItem)
             && !s.grid.active
             && !self.is_float(id)
@@ -372,7 +376,42 @@ impl LayoutContext<'_> {
     }
 
     pub(super) fn needs_page_columns(&self, id: NodeId, cols: Columns<'_>) -> bool {
-        (cols.rows.is_some() || cols.pages.is_some()) && self.column_box(id, cols.wm)
+        (cols.chain().is_some() || self.tracks.through.contains(&id))
+            && self.column_box(id, cols.wm)
+    }
+
+    /// CSS Fragmentation 4 §3.1。沿 all 所在的流向上寻找同轴多栏。只让确有外层
+    /// 栏容器的内层盒延迟到外层分片，正常的独立多栏仍由原路径处理。
+    pub(in crate::layout) fn link_nested_columns(&mut self) {
+        for (&id, style) in self.styles {
+            if style.columns.before != BreakBetween::All && style.columns.after != BreakBetween::All
+            {
+                continue;
+            }
+            if style.display == Display::None || style.position.out_of_flow() || self.is_float(id) {
+                continue;
+            }
+            let mut cursor = self.dom.node(id).parent;
+            let Some(wm) = cursor
+                .filter(|&n| n != self.dom.document)
+                .map(|n| self.style(n).writing_mode)
+            else {
+                continue;
+            };
+            let mut inner = None;
+            while let Some(parent) = cursor.filter(|&n| n != self.dom.document) {
+                if self.column_box(parent, wm) {
+                    if let Some(nested) = inner.replace(parent) {
+                        self.tracks.through.insert(nested);
+                    }
+                } else if self.style(parent).display != Display::Contents
+                    && self.is_monolithic(parent, wm)
+                {
+                    break;
+                }
+                cursor = self.dom.node(parent).parent;
+            }
+        }
     }
 
     pub(super) fn first_column_extent(&self, id: NodeId, wm: WritingMode) -> f64 {
