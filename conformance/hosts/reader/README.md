@@ -2,6 +2,8 @@
 
 基于 [PR #47](https://github.com/hajisensai/fushi-layout/pull/47) 的 `12c4848`，适配 Fushi 的 `ReaderEngineBundle`、`ReaderViewMode`、原生净化接口和事件桥。Fushi 提供输入，验收顺序见 [GOVERNANCE](../../../GOVERNANCE.md)。
 
+本机 Flutter 与 WKWebView 使用同一份原创注音章节。运行要求、设备与计时口径见[阅读器同机对照](../../../docs/reader-device.md)。该诊断独立于下方的 Fushi 接入测试，两者的结果不能相互替代。
+
 ## 运行
 
 依赖 Node 24、Python 3.10+、Chromium 和本仓库两支 release 程序。Fushi 检出应已按自身流程完成依赖、补丁、i18n 和原生库构建。用与该检出匹配的 Flutter 和 Dart SDK 运行。检测到 `fushi/tool/heavy.dart` 时通过它的 `--here` 模式执行定向 Flutter 测试。每次 prepare 使用独立批次号，防止命中另一批输入的测试缓存。较早的检出仍可直接执行 `flutter test --no-pub`。Flutter 可写自身编译缓存，无需把测试文件复制进 Fushi 仓库。
@@ -29,6 +31,26 @@ node "$reader/host.mjs" verify --out $out
 * `verify` 和 `summary` 都写脱敏报告。只有六组连续模式全部得到可信参考、全部严格通过，`verify` 才返回 0。缺组合、未判定或引擎差异返回非零。用例必须对应同一批次和同一次渲染。脚本报错、未完成恢复、字体回退、字体加载失败、外网请求在参考端单独记为不可判定。诊断副本只用于归类。
 * 桌面和手机为 Chromium 的两套模拟视口。连续模式按横排、竖排、跟随原书的深色分组，保留 Fushi 样式与净化，采用标准模式和锁定字体。分页参考组保留阅读器引擎与多栏布局，检查静态定格前后 L1 保真。它独立汇总，不参与主对照通过率。这些结果不含移动真机、L2、L3，也不足以批准 WebView 切换。
 
+## 多语种插图书
+
+要求 Fushi 的章节净化和样式入口支持 `contentLanguage`（在 `cdde696a517` 实测）。书籍语种交给 Fushi 解析。读取净化后的根元素及正文 `lang`，保留章节覆盖和段内语言，按公共字体表补足回退。静态页复现阅读器按逻辑视口取整的边距，分页页仍由真实脚本计算。跨目录合页从原插图章解析地址，按接收正文的路径重新编码。
+
+```powershell
+$reader = 'conformance/hosts/reader'
+$out = 'conformance/out/reader-illustrated'
+python "$reader/smoke.py" --illustrated
+node "$reader/host.mjs" prepare --codehibiki $env:FUSHI_REPO --out $out --samples 3 --study-samples 16 conformance/out/reader-source/illustrated.epub
+node "$reader/host.mjs" render --out $out --chrome $env:CHROME --concurrency 2
+node "$reader/host.mjs" baseline --out $out --engine target/release/fl-engine.exe --differ target/release/fl-conformance.exe --hyphen-data (Join-Path (Split-Path $env:CHROME) 'hyphen-data')
+node "$reader/host.mjs" verify --out $out
+node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
+python "$reader/smoke.py" --check-illustrated $out
+```
+
+- 严格和诊断对照都用 `--local-images --resource-root <本书解包目录>`，按宿主的图片限额和解码规则排版静态快照。命令行默认不开启本地图片。该选项要求显式指定资源根，限定可移植绘制端的静态文档，不能与脚本执行共用。引擎逐请求验证主文档和图片的文件边界。
+- 纯插图章节必须由 Fushi 标记，学习单位为零。它单列 `imageCases`、`imagePassed` 和 `image-map.json`，检查脚本恢复、图片解码、实际图片盒与严格几何。零样本不计入文字命中，每组仍须包含正文。最终检查另行读取 HTML 和两端转储，核对 3 章 × 8 组的语言、图片地址、48 × 32 固有尺寸、合页居中和分页定格。
+- [CSS 2.2 §10.3.4](https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width) 要求替换元素先求使用宽度再分配外边距。按[书写模式的轴映射](https://www.w3.org/TR/css-writing-modes-3/#dimension-mapping)，竖排行内轴沿物理高度。见 `aspect_ratio_vertical.rs` 中的自动外边距和正交包含块回归。
+
 ## 阅读位置回归（C0-6）
 
 `prepare --study-samples N` 按每章原生学习单位数等距抽取至多 N 项（1–64，超过一项时包含首尾）。不指定时跳过这项导出。沿用 Fushi 的 chapterPlainText、chapterCharacterCount 和 studyCharClassOf。首码点可还原内容，含此信息的 manifest.json 和原始转储只留在本机。
@@ -50,6 +72,12 @@ node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
 `anchors` 在单独页面中运行导出的真实 ReaderEngineBundle 和启动配置，不改变 render 的静态主对照。它检查当前批次、浏览器版本和用例标识。每个位置经阅读器 textNodeAtCharOffset、unitStartOffset 和节点基址核对，再按元素路径、文本节点序号、UTF-16 字素偏移与首码点在引擎转储中查找有面积的矩形。注音等非正文子树不能提供命中。每章依次恢复抽样首项、中项、末项和首项，等待两帧后检查定位结果仍在视口内。
 
 只有八个组合完整、每章都有可测单位、每个抽样位置和四次跳转都成功且没有页面错误时，anchors 才返回 0。anchors.json 只记录批次与各组计数。该命令独立于 verify，不比较像素、翻页几何或原生宿主的持久化。分页参考组可能通过锚点核验而存在布局差异。真实文件的日志和原始数据不能提交。
+
+### 扩展书的严格对照
+
+原始两本书共 32 组。Fushi `cdde696a517` 下学习单位、位置回跳和旧书签可独立核验。扩展书的 16 个页面仍有严格文字差异，`verify` 应报告差异。仅在另存的诊断副本中对 `body` 设 `text-autospace:no-autospace`，可分离[混排自动空隙](../../../docs/typography-specs.md)与字形度量的影响。该样本中，除手机分页第一章外，残余字素坐标和尺寸差均不超过 1/32 CSS 像素。
+
+手机分页第一章第七段共有三行，栏尾能放两行，继承 `orphans:2; widows:2`。Chromium 将它拆为两行加一行。段前存在可用断点，整段移至新栏即可容纳，因此按 [CSS Fragmentation 3 §4.4 规则 3](https://www.w3.org/TR/css-break-3/#unforced-breaks) 保持三行一起换栏。对应 `multicol.rs` 的三行用例也验证降至 `widows:1` 时允许拆分。此判定未改动主对照的输入、阈值或结果。
 
 ### 连续阅读宿主实测
 

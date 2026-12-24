@@ -119,6 +119,8 @@ pub(crate) struct Extras {
     pub(crate) scrollbar_gutter_stable: bool,
     pub(crate) scrollbar_gutter_both: bool,
     pub(crate) scrollbar_width: ScrollbarWidth,
+    pub(crate) scroll_smooth: bool,
+    pub(crate) scroll_insets: Option<Box<super::scroll_style::Insets>>,
     pub(crate) clip_margin: Option<(ClipBox, f64)>,
     /// `filter` 取非初始值（含颜色矩阵以外的 blur / drop-shadow 等）。
     pub(crate) filter: bool,
@@ -151,6 +153,12 @@ impl Extras {
 }
 
 impl ComputedStyle {
+    /// CSS Containment 2。宿主定位时不可把作者明确隐藏的后代解释成空书签。
+    pub fn hides_contents(&self) -> bool {
+        self.eligible_for_size_containment()
+            && self.overflow_ext.content_visibility == ContentVisibility::Hidden
+    }
+
     /// Blink `IsEligibleForPaintOrLayoutContainment`：非原子行内盒、表格内部盒（单元格除外）
     /// 与 ruby 内部盒上的 layout / paint 包含无效。
     pub(crate) fn eligible_for_layout_containment(&self) -> bool {
@@ -196,11 +204,14 @@ impl ComputedStyle {
     /// filter / backdrop-filter、变换相关属性、`transform-style: preserve-3d`、
     /// layout / paint 包含与 `will-change: contain` 都为固定定位后代建立包含块。
     pub(crate) fn contains_fixed(&self) -> bool {
+        self.contains_fixed_at(false)
+    }
+
+    /// 根元素的滤镜与背景滤镜不为固定定位后代建立包含块。
+    pub(crate) fn contains_fixed_at(&self, root: bool) -> bool {
         let x = &self.overflow_ext;
         let boxed = !matches!(self.display, Display::Inline | Display::Contents);
-        x.filter
-            || !self.color_filters.is_empty()
-            || x.backdrop_filter
+        (!root && (x.filter || !self.color_filters.is_empty() || x.backdrop_filter))
             || ((!self.transforms.is_empty() || x.transform_related || x.preserve_3d) && boxed)
             || (self.eligible_for_layout_containment()
                 && (self.contains_layout() || self.contains_paint() || x.will_change_contain))

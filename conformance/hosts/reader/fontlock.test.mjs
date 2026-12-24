@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  completeLockStack,
   embeddedFamilies,
+  languageRules,
   lockCss,
   lockHtml,
   lockedFontFaces,
@@ -107,4 +109,23 @@ test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('按文字、地区及章节 lang 锁定混排回退，非语言字符串不得拼入选择器', () => {
+  assert.equal(lockStack('zh-MO')[0], 'FL Noto Sans HK');
+  assert.equal(lockStack('zh-Hans-HK')[0], 'FL Noto Sans SC');
+  assert.equal(lockStack('zh-Hant-CN')[0], 'FL Noto Sans HK');
+  assert.equal(lockStack('lo')[0], 'FL Noto Sans Lao');
+  assert.equal(lockStack('ur-PK')[0], 'FL Noto Nastaliq Urdu');
+  assert.equal(lockStack('pa-Guru')[0], 'FL Noto Serif');
+  assert.equal(lockStack('ja-Latn')[0], 'FL Noto Serif');
+  const stack = completeLockStack('ja');
+  assert.deepEqual(stack.slice(0, 2), JA);
+  assert.equal(stack.length, new Set(stack).size);
+  for (const name of [...supplementalFamilies, 'FL Noto Sans SC', 'FL Noto Sans KR']) assert.ok(stack.includes(name));
+  assert.ok(!stack.includes('FL Ahem'));
+  const css = languageRules(['ko', 'ko', 'ko-KR', 'zh-TW', 'ja"] { color:red } /*']);
+  assert.match(css, /:where\(\[lang="ko"\], \[lang="ko-KR"\]\) \{ font-family: "FL Noto Sans KR"/);
+  assert.match(css, /\[lang="zh-TW"\]\) \{ font-family: "FL Noto Sans HK"/);
+  assert.doesNotMatch(css, /color:red/);
 });

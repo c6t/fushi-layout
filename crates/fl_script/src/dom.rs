@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -316,6 +316,11 @@ pub struct ScriptDom {
     pub(crate) template_contents: BTreeMap<NodeId, NodeId>,
     /// 滚动容器 → 脚本写入的滚动偏移 `(x, y)`（见 `node_state.rs`）。
     pub(crate) scroll_offsets: BTreeMap<NodeId, [f64; 2]>,
+    /// 禁用状态从属于当前样式表。样式块重建或节点被摘除后清除。
+    pub(crate) disabled_styles: BTreeSet<NodeId>,
+    /// 仅登记已由宿主发现的 iframe。元素句柄在再次插入后不变，文档身份必须变化。
+    pub(crate) frame_revisions: BTreeMap<NodeId, u64>,
+    next_frame_revision: u64,
     /// 页面级共用的配额记账（[`ScriptDom::join_pool`]）；不在记账里时只按本文档计。
     pool: PoolLink,
 }
@@ -907,6 +912,21 @@ impl ScriptDom {
         }
     }
 
+    pub(crate) fn frame_revision(&mut self, id: NodeId) -> u64 {
+        *self.frame_revisions.entry(id).or_insert_with(|| {
+            self.next_frame_revision += 1;
+            self.next_frame_revision
+        })
+    }
+
+    /// HTML iframe attribute change steps：srcdoc 遮蔽 src，sandbox 由下次导航读取。
+    /// 同值重写也会重新处理属性。失效的旧文档不能在下一轮任务中复活。
+    fn frame_attribute_changed(&mut self, id: NodeId, key: &str) {
+        if key == "srcdoc" || (key == "src" && !self.has_attr(id, "srcdoc")) {
+            self.frame_revisions.remove(&id);
+        }
+    }
+
     /// 设置属性（受字符串字节与属性条数上限约束；超限时属性保持原值）。非元素节点忽略。
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), DomError> {
         let key = name.to_ascii_lowercase();
@@ -919,6 +939,7 @@ impl ScriptDom {
             None => (key.len() + value.len(), 1),
         };
         self.check_room(0, add_bytes, add_attrs)?;
+        self.frame_attribute_changed(id, &key);
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id].kind {
             attrs.set(key, value.to_owned());
         }
@@ -938,6 +959,7 @@ impl ScriptDom {
         if let Some(NodeKind::Element { attrs, .. }) = self.nodes.get_mut(id).map(|n| &mut n.kind) {
             if let Some(old) = attrs.get(&key).map(str::len) {
                 attrs.remove(&key);
+                self.frame_attribute_changed(id, &key);
                 self.string_bytes -= key.len() + old;
                 self.attributes -= 1;
                 self.sync_pool();
@@ -963,7 +985,8 @@ impl ScriptDom {
     pub fn detach(&mut self, child: NodeId) {
         if let Some(old_parent) = self.nodes.get_mut(child).and_then(|n| n.parent.take()) {
             self.nodes[old_parent].children.retain(|&c| c != child);
-            self.forget_scroll_offsets(child);
+            self.disabled_styles.remove(&old_parent);
+            self.forget_detached_state(child);
         }
     }
 
@@ -1070,6 +1093,7 @@ impl ScriptDom {
             .unwrap_or(self.nodes[parent].children.len());
         self.nodes[node].parent = Some(parent);
         self.nodes[parent].children.insert(pos, node);
+        self.disabled_styles.remove(&parent);
     }
 
     /// 插入并返回实际挂到树上的节点（片段展开为其子节点）。
@@ -1225,6 +1249,9 @@ impl ScriptDom {
                 if let NodeKind::Text(s) | NodeKind::Comment(s) = &mut self.nodes[id].kind {
                     *s = value.to_owned();
                 }
+                if let Some(parent) = self.nodes[id].parent {
+                    self.disabled_styles.remove(&parent);
+                }
                 self.string_bytes = self.string_bytes - old_len + value.len();
                 self.sync_pool();
             }
@@ -1243,13 +1270,7 @@ impl ScriptDom {
                         0,
                     )?;
                 }
-                let old = std::mem::take(&mut self.nodes[id].children);
-                for &c in &old {
-                    self.nodes[c].parent = None;
-                }
-                for c in old {
-                    self.release_if_unreachable(c);
-                }
+                self.drop_children(id);
                 if !value.is_empty() {
                     let tid = self.create_text(value)?;
                     self.insert_raw(id, tid, None);
@@ -1258,6 +1279,14 @@ impl ScriptDom {
             NodeKind::Document => {}
         }
         Ok(())
+    }
+
+    /// 替换全部子节点的提交阶段。保持线性代价，并使持有脚本引用的旧子树也丢弃滚动状态。
+    fn drop_children(&mut self, id: NodeId) {
+        for child in std::mem::take(&mut self.nodes[id].children) {
+            self.detach(child);
+            self.release_if_unreachable(child);
+        }
     }
 
     /// 子树若可回收（无已暴露节点、无 `<script>`），回收能腾出的 `(节点数, 字符串字节数)`；否则 `(0, 0)`。
@@ -1314,13 +1343,7 @@ impl ScriptDom {
         }) {
             return Err(DomError::DepthLimit(self.limits.max_depth));
         }
-        let old = std::mem::take(&mut self.nodes[id].children);
-        for &c in &old {
-            self.nodes[c].parent = None;
-        }
-        for c in old {
-            self.release_if_unreachable(c);
-        }
+        self.drop_children(id);
         for &c in &parsed {
             self.insert_raw(id, c, None);
         }
@@ -1370,11 +1393,16 @@ impl ScriptDom {
     /// 文档没有 `<head>` 时写在根元素开始标签之后（重新解析时进入隐式的 `<head>`）；连根元素都没有时
     /// 写在末尾（DOCTYPE 之后）。
     pub fn serialize_document_with(&self, marker: Option<&str>) -> String {
+        self.serialize_snapshot(marker).into_html()
+    }
+
+    pub(crate) fn serialize_snapshot(&self, marker: Option<&str>) -> SerializedDocument {
         let mut out = match &self.doctype {
             Some((name, public_id, system_id)) => doctype_markup(name, public_id, system_id),
             None => String::new(),
         };
         let mut snapshot = Snapshot {
+            viewport: None,
             marker,
             head: self.head(),
             root: self.document_element(),
@@ -1385,7 +1413,15 @@ impl ScriptDom {
         if let Some(marker) = snapshot.marker.take() {
             out.push_str(marker);
         }
-        out
+        SerializedDocument {
+            offset: snapshot
+                .viewport
+                .as_ref()
+                .map(|_| self.viewport_scroll())
+                .unwrap_or_default(),
+            html: out,
+            viewport: snapshot.viewport,
+        }
     }
 
     /// HTML 重解析会拼接相邻文本并丢弃空节点。仅在确实需要时记录各直接子节点的
@@ -1503,6 +1539,9 @@ impl ScriptDom {
                                 crate::node_state::VIEWPORT_SCROLL_ATTR,
                             ),
                             crate::node_state::reserved_name(crate::node_state::TEXT_RUNS_ATTR),
+                            crate::node_state::reserved_name(
+                                crate::node_state::SHEET_DISABLED_ATTR,
+                            ),
                         ]
                     });
                     for (k, v) in attrs.iter() {
@@ -1521,14 +1560,24 @@ impl ScriptDom {
                             (names[0], self.scroll_offset_attr(id)),
                             (names[1], self.viewport_scroll_attr(id)),
                             (names[2], self.snapshot_text_runs(id)),
+                            (
+                                names[3],
+                                self.disabled_styles.contains(&id).then(String::new),
+                            ),
                         ];
                         for (name, value) in reserved {
                             if let Some(value) = value {
+                                let start = out.len();
                                 out.push(' ');
                                 out.push_str(name);
                                 out.push_str("=\"");
                                 out.push_str(&value);
                                 out.push('"');
+                                if name == names[1] {
+                                    if let Some(snap) = snapshot.as_deref_mut() {
+                                        snap.viewport = Some(start..out.len());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1847,7 +1896,10 @@ impl ScriptDom {
     fn collect_inline_css_rules(&self) -> Vec<CssRule> {
         let mut rules = Vec::new();
         self.walk_descendant_elements(self.document, false, &mut |nid| {
-            if self.tag_name(nid) == Some("style") {
+            if self.tag_name(nid) == Some("style")
+                && !self.disabled_styles.contains(&nid)
+                && crate::node_state::css_style_block(self.attr(nid, "type"))
+            {
                 let css = self.text_content(nid);
                 parse_simple_stylesheet(&css, &mut rules);
             }
@@ -2083,8 +2135,45 @@ fn escape_html_text(s: &str, out: &mut String) {
     }
 }
 
+/// 同一时刻序列化的活动文档和视口。只有序列化器亲自写入的视口属性可从比较中排除，
+/// 其余内容（含脚本的字符串、样式状态、动画、嵌套滚动和文本节点边界）逐字节比较。
+pub struct SerializedDocument {
+    html: String,
+    offset: [f64; 2],
+    viewport: Option<std::ops::Range<usize>>,
+}
+
+impl SerializedDocument {
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+
+    pub fn into_html(self) -> String {
+        self.html
+    }
+
+    /// 同一文档上次发布的排版输入。移动原有缓冲区，无须保留第二份 HTML。
+    pub fn into_content(mut self) -> String {
+        if let Some(span) = self.viewport {
+            self.html.replace_range(span, "");
+        }
+        self.html
+    }
+
+    pub fn is_scroll_of(&self, previous: &str, to: [f64; 2]) -> bool {
+        if self.offset != to {
+            return false;
+        }
+        let Some(span) = &self.viewport else {
+            return self.html == previous;
+        };
+        previous.strip_prefix(&self.html[..span.start]) == Some(&self.html[span.end..])
+    }
+}
+
 /// 完整文档序列化（排版快照）的附加状态：要写进 `<head>` 的标记与它的落点。
 struct Snapshot<'a> {
+    viewport: Option<std::ops::Range<usize>>,
     marker: Option<&'a str>,
     head: Option<NodeId>,
     root: Option<NodeId>,
@@ -2325,6 +2414,9 @@ impl TreeSink for ArenaSink {
             quirks_mode: self.quirks_mode.get(),
             template_contents: self.template_contents.into_inner(),
             scroll_offsets: BTreeMap::new(),
+            disabled_styles: BTreeSet::new(),
+            frame_revisions: BTreeMap::new(),
+            next_frame_revision: 0,
             pool: PoolLink::default(),
         };
         dom.recount();

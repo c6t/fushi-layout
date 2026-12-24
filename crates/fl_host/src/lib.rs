@@ -1,6 +1,7 @@
 //! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
 pub mod endpoint;
 pub mod overlay;
+mod reveal;
 pub mod semantics;
 pub mod text;
 use fl_engine::{
@@ -43,6 +44,15 @@ fn allocate_document(counter: &AtomicU64) -> Result<u64, Error> {
 pub struct Version {
     pub document: u64,
     pub revision: u64,
+}
+
+impl Version {
+    fn next(self) -> Result<Self, Error> {
+        Ok(Self {
+            revision: self.revision.checked_add(1).ok_or(Error::Exhausted)?,
+            ..self
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,6 +127,7 @@ pub struct Snapshot {
     pub fonts: FontRegistry,
     pub frame: Frame,
     pub text: text::Model,
+    scroll_context: fl_script::scroll_view::Context,
     scroll_plan: Option<fl_engine::ScrollPlan>,
     layout_revision: u64,
     rasters: fl_engine::RasterCache,
@@ -130,40 +141,42 @@ struct ScrollBase {
 
 impl Snapshot {
     fn scroll_base(&self) -> Option<ScrollBase> {
-        (self.scroll_plan.is_some() && self.layout.script_geometry.viewport_scroll == [0., 0.])
-            .then(|| ScrollBase {
-                layout: self.layout.clone(),
-                frame: self.frame.clone(),
-                text: self.text.clone(),
-            })
+        self.scroll_plan.as_ref().map(|_| ScrollBase {
+            layout: self.layout.clone(),
+            frame: self.frame.clone(),
+            text: self.text.clone(),
+        })
     }
 
-    fn project(
-        &self,
-        base: Option<&ScrollBase>,
-        version: Version,
-        scroll: [f64; 2],
-    ) -> Option<Self> {
-        let (src_layout, src_frame, src_text) = match base {
-            Some(b) => (&b.layout, &b.frame, &b.text),
-            None => (&self.layout, &self.frame, &self.text),
-        };
-        let (layout, frame) = self
-            .scroll_plan
-            .as_ref()?
-            .project(src_layout, src_frame, scroll)?;
-        let [x, y] = src_layout.script_geometry.viewport_scroll;
-        Some(Self {
-            layout,
-            frame,
-            version,
-            text: src_text.translated(x - scroll[0], y - scroll[1]),
-            view: self.view.clone(),
-            fonts: self.fonts.clone(),
-            scroll_plan: self.scroll_plan.clone(),
-            layout_revision: self.layout_revision,
-            rasters: self.rasters.clone(),
-        })
+    fn project(&mut self, base: &ScrollBase, version: Version, scroll: [f64; 2]) -> Option<()> {
+        self.frame = self.scroll_plan.as_ref()?.project_into(
+            &base.layout,
+            &base.frame,
+            scroll,
+            &mut self.layout,
+        )?;
+        let [x, y] = base.layout.script_geometry.viewport_scroll;
+        self.text
+            .position_from(&base.text, x - scroll[0], y - scroll[1]);
+        self.version = version;
+        Some(())
+    }
+}
+
+// 制作补片或回复失败时，客户端仍持有旧版本。回到同一绝对位置，不反向累加偏移。
+struct PendingScroll<'a> {
+    base: &'a ScrollBase,
+    current: &'a mut Snapshot,
+    previous: Option<(Version, [f64; 2])>,
+}
+
+impl Drop for PendingScroll<'_> {
+    fn drop(&mut self) {
+        if let Some((version, scroll)) = self.previous {
+            self.current
+                .project(self.base, version, scroll)
+                .expect("上次已提交的位置必须仍可投影");
+        }
     }
 }
 
@@ -172,6 +185,7 @@ struct Resources {
     dir: PathBuf,
     source: ResourceRoot,
     frames: Option<Vec<Option<fl_engine::subframe::SubframeDoc>>>,
+    frame_access: semantics::FrameAccess,
 }
 
 impl Resources {
@@ -181,6 +195,7 @@ impl Resources {
             dir,
             source,
             frames: None,
+            frame_access: Default::default(),
         })
     }
 
@@ -189,6 +204,7 @@ impl Resources {
             dir: PathBuf::new(),
             source: ResourceRoot::package(provider),
             frames: None,
+            frame_access: Default::default(),
         }
     }
 }
@@ -320,17 +336,30 @@ fn render(
         view.pointers,
     )
     .map_err(Error::Render)?;
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
+        scroll_context: Default::default(),
         layout_revision: version.revision,
         rasters,
         scroll_plan,
-        text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
+        text: text::Model::with_context(
+            &parsed.dom,
+            &layout.layout_dump.root,
+            &styles,
+            semantics::Context::for_frames(&layout.hit_map, &root.frame_access),
+        ),
         version,
         view,
         layout,
         fonts,
         frame,
-    })
+    };
+    snapshot.scroll_context = fl_engine::scroll_context::collect(
+        &parsed.dom,
+        &styles,
+        &snapshot.layout,
+        &snapshot.text.paths,
+    );
+    Ok(snapshot)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -517,37 +546,38 @@ impl Session {
         scroll: [f64; 2],
         prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let doc = self.current(version)?;
-        let next = Version {
-            revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
-            ..version
-        };
-        let projected = if doc.snapshot.view == view {
-            doc.snapshot.project(doc.base.as_ref(), next, scroll)
-        } else {
-            None
-        };
-        let used_projection = projected.is_some();
-        let snapshot = match projected {
-            Some(snapshot) => snapshot,
-            None => render(
-                &doc.parsed,
-                &doc.root,
-                view,
-                next,
-                scroll,
-                doc.snapshot.rasters.clone(),
-                None,
-            )?,
-        };
+        self.current(version)?;
+        let next = version.next()?;
+        let doc = self.document.as_mut().ok_or(Error::Empty)?;
+        if let Some(base) = doc.base.as_ref().filter(|_| doc.snapshot.view == view) {
+            let old = doc.snapshot.layout.script_geometry.viewport_scroll;
+            if doc.snapshot.project(base, next, scroll).is_some() {
+                let mut change = PendingScroll {
+                    base,
+                    current: &mut doc.snapshot,
+                    previous: Some((version, old)),
+                };
+                let result = prepare(change.current)?;
+                change.previous = None;
+                self.inputs.clear();
+                return Ok(result);
+            }
+        }
+        let snapshot = render(
+            &doc.parsed,
+            &doc.root,
+            view,
+            next,
+            scroll,
+            doc.snapshot.rasters.clone(),
+            None,
+        )?;
         let reply = prepare(&snapshot)?;
         let active = self.document.as_mut().ok_or(Error::Empty)?;
         if active.snapshot.view != snapshot.view {
             active.pages = None;
         }
-        if !used_projection {
-            active.base = snapshot.scroll_base();
-        }
+        active.base = snapshot.scroll_base();
         active.snapshot = snapshot;
         self.inputs.clear();
         Ok(reply)
@@ -726,7 +756,7 @@ mod tests {
         let mut v = s.load(html, &root, view.clone()).unwrap();
         assert!(
             s.snapshot(v).unwrap().scroll_plan.is_some(),
-            "该用例应复用已有排版"
+            "该用例应复用已有排版 {mode} {html}"
         );
         for offset in [delta, [delta[0] * 2., delta[1] * 2.], [0., 0.]] {
             let previous = v;
@@ -757,12 +787,22 @@ mod tests {
             assert_eq!(fast.frame, full.frame);
             assert_eq!(fast.layout.display_list, full.layout.display_list);
             assert_eq!(fast.text.body.value, full.text.body.value);
-            for (a, b) in fast.text.body.spans.iter().zip(&full.text.body.spans) {
+            assert_eq!(fast.text.body.spans.len(), full.text.body.spans.len());
+            assert_eq!(fast.text.ruby.spans.len(), full.text.ruby.spans.len());
+            for (a, b) in fast
+                .text
+                .body
+                .spans
+                .iter()
+                .chain(&fast.text.ruby.spans)
+                .zip(full.text.body.spans.iter().chain(&full.text.ruby.spans))
+            {
                 assert_eq!(a.rects, b.rects);
             }
             assert_eq!(fast.text.semantics.len(), full.text.semantics.len());
             for (a, b) in fast.text.semantics.iter().zip(&full.text.semantics) {
                 assert_eq!(a.bounds, b.bounds);
+                assert_eq!((&a.path, &a.label, a.role), (&b.path, &b.label, b.role));
             }
             for x in (0..240).step_by(11) {
                 for y in (0..220).step_by(13) {
@@ -772,8 +812,70 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(fast.png().unwrap(), full.png().unwrap());
+            assert!(
+                fast.png().unwrap() == full.png().unwrap(),
+                "复用和重排的整帧 PNG 应逐字节相等 {mode} {offset:?} {html}"
+            );
         }
+    }
+
+    #[test]
+    fn scroll_failure_restores_the_last_absolute_projection_and_inputs() {
+        let mut session = Session::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus/assets");
+        let html = format!(
+            r#"<!doctype html><style>@font-face{{font-family:T;src:url(ahem.woff)}}body{{margin:0;font:17.125px/1.35 T}}p{{margin:0 3.125px}}</style>{}"#,
+            "<p><a href='entry:x'>abcd</a> <ruby>cd<rt>ef</rt></ruby></p>".repeat(120)
+        );
+        let view = View {
+            width: 230.,
+            height: 170.,
+            dpr: 2.,
+            ..View::default()
+        };
+        let v = session.load(&html, &root, view).unwrap();
+        let v = session.scroll_to(v, [0., 47.]).unwrap();
+        let original = session.snapshot(v).unwrap();
+        assert_eq!(original.layout_revision, 0);
+        assert!(!original.text.body.spans.is_empty());
+        let storage = original.text.body.spans.as_ptr();
+        let tree = original.layout.layout_dump.root.children.as_ptr();
+        let png = original.png().unwrap();
+        let metadata = original.metadata();
+        let dump = original.layout.layout_dump.clone();
+        let hit = original.layout.hit_map.hit_test(15., 19.);
+        let cluster = original.text.body.spans[0].rects.clone();
+        session.enqueue(v, TAP).unwrap();
+        let rejected = session.scroll_with(v, [0., 72.], |next| {
+            assert_eq!(next.layout.script_geometry.viewport_scroll, [0., 72.]);
+            assert_eq!(next.text.body.spans.as_ptr(), storage);
+            assert_eq!(next.layout.layout_dump.root.children.as_ptr(), tree);
+            assert_ne!(next.text.body.spans[0].rects, cluster);
+            Err::<(), _>(Error::Render("模拟编码失败".into()))
+        });
+        assert!(matches!(rejected, Err(Error::Render(_))));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.scroll_with(v, [0., 128.], |_| -> Result<(), Error> {
+                panic!("模拟准备阶段中断")
+            })
+        }));
+        assert!(failed.is_err());
+        assert_eq!(session.next_input(v), Ok(Some(TAP)));
+        let restored = session.snapshot(v).unwrap();
+        assert_eq!(restored.metadata(), metadata);
+        let mut version = v;
+        for i in 0..64 {
+            version = session
+                .scroll_to(version, [0., if i % 2 == 0 { 1653. } else { 47. }])
+                .unwrap();
+        }
+        let current = session.snapshot(version).unwrap();
+        assert_eq!(current.layout_revision, 0);
+        assert_eq!(current.layout.layout_dump, dump);
+        assert_eq!(current.text.body.spans.as_ptr(), storage);
+        assert_eq!(current.text.body.spans[0].rects, cluster);
+        assert_eq!(current.layout.hit_map.hit_test(15., 19.), hit);
+        assert_eq!(current.png().unwrap(), png);
     }
 
     #[test]
@@ -786,12 +888,236 @@ mod tests {
     }
 
     #[test]
+    fn scroll_preserves_translation_and_all_local_geometry() {
+        // 同时检查绝对、百分比、负数和嵌套位移。移动后再返回原点，逐点与完整重排对照。
+        for transform in [
+            "translate:1.25px -10%",
+            "transform:translate(1.25px,-10%)",
+            "transform:translate(13.75%,23.3%);translate:-9% 7.8%",
+            "transform:translateX(12px)",
+            "transform:translate(4px,4px)",
+            "transform:translate(-1.25px,12.5%)",
+            "transform:matrix(1,0,0,1,4,2)",
+        ] {
+            let html = format!(r#"<!doctype html><html lang="ja" data-fl-flow="neutral">
+                <link rel="stylesheet" href="fonts.css">
+                <style>body{{margin:0;font:18px/1.6 var(--fl-font-japanese)}}
+                p{{margin:12px;width:132px;height:136px;padding:8px;{transform};
+                border:2px solid;border-radius:16px;background:#eee}}
+                a{{display:block;transform:translateX(-3.5px)}}</style><body>{}"#,
+                "<p><a href='entry://word'>港の朝</a>船は<ruby>出航<rt>しゅっこう</rt></ruby>した。</p>".repeat(8));
+            assert_projected_matches_layout(&html, "horizontal-tb", [0., 83.]);
+            assert_projected_matches_layout(&html, "vertical-rl", [-107., 0.]);
+            assert_projected_matches_layout(&html, "vertical-lr", [107., 0.]);
+        }
+        let html = "<!doctype html><div style='transform:translateX(12px);height:24px;background:red'></div><div style='height:1800px'></div>";
+        assert_projected_matches_layout(html, "horizontal-tb", [0., 80.]);
+    }
+
+    /// 横排按连续的整行拼，竖排按每行内的列拼，回滚补片出现在相反的一端。
+    fn join_strip(old: &[u8], patch: &[u8], row: usize, band: usize, leading: bool) -> Vec<u8> {
+        let mut joined = Vec::with_capacity(old.len());
+        assert_eq!(old.len() / row, patch.len() / band);
+        for (prior, tile) in old.chunks_exact(row).zip(patch.chunks_exact(band)) {
+            if leading {
+                joined.extend_from_slice(tile);
+                joined.extend_from_slice(&prior[..row - band]);
+            } else {
+                joined.extend_from_slice(&prior[band..]);
+                joined.extend_from_slice(tile);
+            }
+        }
+        joined
+    }
+
+    fn assert_retained_pixels(mode: &str, dpr: f64, decoration: &str) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+        let html = format!(
+            r#"<!doctype html><html lang="ja" data-fl-flow="neutral">
+        <style>@font-face{{font-family:T;src:url(files/NotoSansJP.ttf)}}
+        html{{background:white}}body{{margin:0;font:1rem/1.75 T;color:#242424;background:white}}
+        p{{margin:0;width:132px;height:136px;padding:8px;{decoration}}}
+        </style><body>{}"#,
+            "<p>港まで少し急ごう</p><p>次の角を右に曲がると船着き場だ。</p>".repeat(6)
+        );
+        let mut s = Session::default();
+        let mut v = s
+            .load(
+                &html,
+                &root,
+                View {
+                    width: 440.,
+                    height: 620.,
+                    dpr,
+                    font_size: 16.,
+                    writing_mode: mode.into(),
+                    ..View::default()
+                },
+            )
+            .unwrap();
+        let page = s.snapshot(v).unwrap();
+        let plan = page.scroll_plan.as_ref().unwrap();
+        let step = match mode {
+            "horizontal-tb" => [0., 16.],
+            "vertical-lr" => [16., 0.],
+            "vertical-rl" => [-16., 0.],
+            _ => unreachable!(),
+        };
+        // CSS 像素或设备像素相位变化时不能拼接。
+        for delta in [0.5, 1.]
+            .into_iter()
+            .filter(|v| *v == 0.5 || (dpr * v).fract() != 0.)
+        {
+            assert!(plan
+                .project_frame(&page.layout, &page.frame, step.map(|x| x * delta / 16.))
+                .is_none());
+            assert!(plan.strip(&page.frame, [delta, 0., 16., 16.]).is_none());
+        }
+        let mut old = plan.rasterize(&page.frame, &page.fonts, [0.; 2]).unwrap();
+        // 计划只复用已有像素。整帧首次显示必须与独立光栅化相同，包含视口边缘的半个圆角。
+        let independent = page.rasters.rasterize(&page.frame, &page.fonts).unwrap();
+        assert!(
+            old.data() == independent.data(),
+            "首帧 {mode} DPR={dpr} {decoration}"
+        );
+        // 每种方向都跨越首帧的网格边界，返回原点后必须仍与首帧一致。
+        let mut previous = [0.; 2];
+        for i in (1..=48).chain((0..48).rev()) {
+            let offset = step.map(|x| x * f64::from(i));
+            v = s.scroll_to(v, offset).unwrap();
+            let page = s.snapshot(v).unwrap();
+            assert_eq!(page.layout.script_geometry.viewport_scroll, offset);
+            let plan = page.scroll_plan.as_ref().unwrap();
+            let full = plan.rasterize(&page.frame, &page.fonts, offset).unwrap();
+            let leading = offset[0] < previous[0] || offset[1] < previous[1];
+            let horizontal = mode == "horizontal-tb";
+            let strip = if horizontal {
+                [0., if leading { 0. } else { 604. }, 440., 16.]
+            } else {
+                [if leading { 0. } else { 424. }, 0., 16., 620.]
+            };
+            let piece = plan.strip(&page.frame, strip).unwrap();
+            let new = plan
+                .rasterize(
+                    &piece,
+                    &page.fonts,
+                    [offset[0] + strip[0], offset[1] + strip[1]],
+                )
+                .unwrap();
+            let stride = old.width() as usize * 4;
+            let (row, band) = if horizontal {
+                (old.data().len(), new.data().len())
+            } else {
+                (stride, new.width() as usize * 4)
+            };
+            let joined = join_strip(old.data(), new.data(), row, band, leading);
+            previous = offset;
+            assert_eq!(joined.len(), full.data().len());
+            let first = joined
+                .iter()
+                .zip(full.data())
+                .position(|(a, b)| a != b)
+                .map(|n| ((n % stride) / 4, n / stride, joined[n], full.data()[n]));
+            assert_eq!(first, None, "{mode} DPR={dpr} step={i} {decoration}");
+            old = full;
+        }
+        assert!(
+            old.data() == independent.data(),
+            "回到原点 {mode} DPR={dpr} {decoration}"
+        );
+    }
+
+    #[test]
+    fn repaint_is_independent_of_scroll_at_layout_time() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+        let html = format!(
+            r#"<!doctype html><html data-fl-flow="neutral"><style>
+            body{{margin:0}}p{{margin:0;width:145px;height:121px;border-radius:14.5px;
+            border:3px solid #a7426daa;background:#dde;translate:-1.25px 13.75%}}</style><body>{}"#,
+            "<p></p>".repeat(20)
+        );
+        for (mode, axis) in [
+            ("horizontal-tb", [0., 1.]),
+            ("vertical-lr", [1., 0.]),
+            ("vertical-rl", [-1., 0.]),
+        ] {
+            for dpr in [1.25, 1.5, 2.] {
+                let mut session = Session::default();
+                let view = View {
+                    width: 240.,
+                    height: 220.,
+                    dpr,
+                    writing_mode: mode.into(),
+                    ..View::default()
+                };
+                let v = session.load(&html, &root, view.clone()).unwrap();
+                let doc = session.current(v).unwrap();
+                let at = |offset| {
+                    render(
+                        &doc.parsed,
+                        &doc.root,
+                        view.clone(),
+                        v,
+                        offset,
+                        Default::default(),
+                        None,
+                    )
+                    .unwrap()
+                };
+                for start in [3., 3.5] {
+                    let from = axis.map(|a| a * start);
+                    let to = axis.map(|a| a * (start + 260.));
+                    let source = at(from);
+                    let expected = at(to);
+                    assert_eq!(source.layout.script_geometry.viewport_scroll, from);
+                    assert_eq!(expected.layout.script_geometry.viewport_scroll, to);
+                    let plan = source.scroll_plan.as_ref().unwrap();
+                    let moved = plan
+                        .project_frame(&source.layout, &source.frame, to)
+                        .unwrap();
+                    let actual = plan.rasterize(&moved, &source.fonts, to).unwrap();
+                    let fresh = expected
+                        .scroll_plan
+                        .as_ref()
+                        .unwrap()
+                        .rasterize(&expected.frame, &expected.fonts, to)
+                        .unwrap();
+                    assert!(
+                        actual.data() == fresh.data(),
+                        "{mode} DPR={dpr} {from:?} → {to:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translated_borders_and_ink_survive_retained_repainting() {
+        for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+            assert_retained_pixels(
+                mode,
+                2.,
+                "transform:translate(4px,4px);border:2px solid;border-radius:16px",
+            );
+            assert_retained_pixels(
+                mode,
+                1.25,
+                "translate:-1.25px 12.5%;border:2px solid;border-radius:17px 12px;background:#eed",
+            );
+            assert_retained_pixels(mode,1., "transform:translate(1.5px,-2.25px);border:3px solid #b21457aa;border-radius:25%;background:#cde");
+        }
+    }
+
+    #[test]
     fn viewport_dependent_styles_use_full_layout() {
         for css in [
             "position:fixed;top:0",
             "position:sticky;top:0",
             "content-visibility:auto",
-            "transform:translateX(12px)",
+            "transform:scale(1.1)",
+            "transform:rotate(4deg)",
+            "transform:translateX(12px) scale(2)",
+            "transform:translateX(12px);position:sticky;top:0",
         ] {
             let html=format!("<!doctype html><div style='{css};height:24px;background:red'></div><div style='height:1800px'></div>");
             let mut s = Session::default();

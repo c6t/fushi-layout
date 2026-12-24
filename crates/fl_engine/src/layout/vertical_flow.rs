@@ -250,6 +250,7 @@ impl<'a> LayoutContext<'a> {
             ..
         } = self.collect_paragraph(container_id, children, None, true, first_line.as_mut());
         let is_lr = writing_mode == WritingMode::VerticalLr;
+        let marker_origin = content_y;
         if items.is_empty() {
             // 只有浮动：都是前导浮动，从本容器的块起始边放置。
             let base = self.vertical_flow_base;
@@ -391,6 +392,9 @@ impl<'a> LayoutContext<'a> {
         } else {
             Vec::new()
         };
+        // 网格已把正文与注音对齐。标记作为独立原子盒参与首列的最终边界。
+        let (column_extents, column_widths) =
+            self.fit_marker_to_grid(container_id, &items, column_extents, column_widths);
         // 浮动逐列区间：列被推过浮动时的块向下移量也计入自然宽度。
         let natural_w = column_widths.iter().sum::<f64>()
             + annotations.iter().map(|a| a.gap_before).sum::<f64>()
@@ -520,6 +524,7 @@ impl<'a> LayoutContext<'a> {
                 container_id,
                 vertical_pass_sides(container_style)[0],
             );
+            self.record_caret_runs(col_items, &visual);
             let col_items = relocated.as_ref();
             // 竖排同样两端对齐与悬挂标点：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
             // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。
@@ -743,7 +748,7 @@ impl<'a> LayoutContext<'a> {
             let paint_start = self.display_items.len();
             let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
             let before = self.cluster_rect_counts(col_items);
-            let col_end = self.place_single_vertical_column(
+            let (col_end, marker_slot) = self.place_single_vertical_column(
                 col_items,
                 ParagraphContext::around(&items, range.start, trim_end),
                 container_style,
@@ -757,6 +762,23 @@ impl<'a> LayoutContext<'a> {
                 &visual,
                 &mut inline_elem_bounds,
             );
+            // 占位与正文一起经历缩进、对齐、双向重排和自下而上的镜像。
+            // 记录相对内容盒的物理上缘和距块起点的列中线，后续移动父盒时不积累误差。
+            if let Some((y, advance)) = marker_slot {
+                let top = if reversed {
+                    mirror_sum - y - advance
+                } else {
+                    y
+                };
+                self.marker_edges
+                    .insert(container_id, (top - marker_origin, central));
+            } else if container_style.display == Display::ListItem
+                && container_style.list_style_position == ListStylePosition::Outside
+            {
+                self.marker_edges
+                    .entry(container_id)
+                    .or_insert((0., central));
+            }
             if visual.has_rtl {
                 self.display_items.record_visual_line(paint_start);
             }
@@ -786,7 +808,7 @@ impl<'a> LayoutContext<'a> {
                 self.display_items
                     .record_vertical_column(paint_start, col_y);
             }
-            for (elem_id, rect) in inline_elem_bounds {
+            for (elem_id, rect) in self.visual_box_parts(inline_elem_bounds) {
                 if elem_id != container_id {
                     // 行内方向自下而上时，片段沿列方向镜像（与绘制项的 mirror_inline_axis 同一镜像和）。
                     let rect = if reversed {

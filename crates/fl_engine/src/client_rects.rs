@@ -395,6 +395,7 @@ impl LayoutContext<'_> {
         flat_text_items(items, &mut flat);
         let mut current: Option<(NodeId, Vec<(usize, usize)>)> = None;
         let mut done: Vec<(NodeId, Vec<(usize, usize)>)> = Vec::new();
+        let runs = self.caret_runs.borrow();
         for (item, &count) in flat.iter().zip(before) {
             let Some(InlinePayload::Text {
                 text_node_id,
@@ -417,7 +418,14 @@ impl LayoutContext<'_> {
             }
             let id = (cluster_idx, count);
             match current.as_mut() {
-                Some((node, ids)) if *node == text_node_id => ids.push(id),
+                // 一个源节点可跨越多个视觉段。跨段合并会把中间其他节点的
+                // 可见文字纳入该节点的命中区域。
+                Some((node, ids))
+                    if *node == text_node_id
+                        && !runs.starts.contains(&(text_node_id, cluster_idx)) =>
+                {
+                    ids.push(id)
+                }
                 _ => {
                     done.extend(current.take());
                     current = Some((text_node_id, vec![id]));

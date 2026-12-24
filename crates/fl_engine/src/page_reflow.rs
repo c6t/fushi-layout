@@ -777,6 +777,17 @@ pub(super) fn layout_pages(
 
     // 页边距盒在页面内容之后绘制（Blink 的页容器先排页盒边框盒，再排页边距盒）。
     page_margin_layout::paint_margin_boxes(env, model, &pages, &mut scene);
+    crate::style::generated::speech::collect(
+        &mut scene.speech,
+        env.dom,
+        env.styles,
+        env.source_len,
+        crate::style::generated::speech::Geometry {
+            box_rects: &box_rects,
+            box_fragments: &box_fragments,
+            text_clusters: &text_clusters,
+        },
+    );
     let display_list = DisplayList {
         width: doc_size.0,
         height: doc_size.1,
@@ -967,7 +978,14 @@ fn stitch(env: &RunEnv<'_>, segments: Vec<Segment>) -> Stitched {
     let script_geometry = std::mem::take(&mut segments[0].run.script_geometry);
     let observations = std::mem::take(&mut segments[0].run.observations);
     let mut scene = Scene::new(env.dpr, env.mode);
-    for (segment, span) in segments.into_iter().zip(spans) {
+    for (mut segment, span) in segments.into_iter().zip(spans) {
+        // 只取当前接续段负责的标记。其他伪元素在拼接后的最终片段上统一收集。
+        let markers = std::mem::take(&mut segment.run.scene.speech);
+        scene.speech.extend(
+            markers
+                .into_iter()
+                .filter(|(_, label)| label.marker_bounds().is_some_and(|r| span.contains_rect(r))),
+        );
         let lo = span.lo.max(-CLIP_LIMIT);
         let hi = span.hi.min(CLIP_LIMIT);
         let clip = Clip {

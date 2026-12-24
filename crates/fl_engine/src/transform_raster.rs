@@ -23,6 +23,8 @@ use tiny_skia::{Pixmap, Transform};
 
 /// 一次绘制共享的资源与画布参数。
 pub(crate) struct Target<'a> {
+    /// 可拼接视口的完整帧和补片使用同一种路径坐标系。
+    pub grid: Option<crate::layers::ScrollGrid>,
     pub cache: Option<&'a crate::RasterCache>,
     pub images: &'a [String],
     pub faces: &'a [&'a LoadedFont],

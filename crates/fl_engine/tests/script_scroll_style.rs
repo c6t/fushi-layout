@@ -491,3 +491,12 @@ fn damaged_text_boundary_records_never_split_only_half_a_document_element() {
         assert!(dom.attr(parent.id, marker).is_none());
     }
 }
+
+#[path = "script/point.rs"]
+mod point;
+
+#[path = "script/sheet.rs"]
+mod sheet;
+
+#[path = "script/pointer.rs"]
+mod pointer;

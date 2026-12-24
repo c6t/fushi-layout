@@ -17,18 +17,7 @@ impl<'a> LayoutContext<'a> {
 
     pub(super) fn resolve_font_metrics(&self, style: &ComputedStyle) -> FontMetrics {
         self.fonts.primary_font(&style.font_family).map_or_else(
-            || {
-                let asc = (style.font_size * 0.8).round();
-                let desc = (style.font_size * 0.2).round();
-                FontMetrics {
-                    ascent: asc,
-                    descent: desc,
-                    line_gap: 0.0,
-                    line_height_normal: (style.font_size * 1.2).round(),
-                    typo_ascent: asc,
-                    typo_descent: desc,
-                }
-            },
+            || FontMetrics::fallback(style.font_size),
             |f| f.metrics(style.font_size),
         )
     }

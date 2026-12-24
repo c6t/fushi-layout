@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 import 'fushi_layout.dart';
@@ -10,8 +11,9 @@ final class FlSpread {
   final FlNativePage? second;
   final bool paired, reverse;
 
+  /// 传入预取方向时，在页组完全可用后开始准备相邻一页。不预取其他章节。
   static Future<FlSpread> open(FlSession session, FlVersion version, int index,
-      {required bool paired, bool? reverse}) async {
+      {required bool paired, bool? reverse, bool? prefetchForward}) async {
     if (index < 0) throw ArgumentError.value(index);
     final start = paired ? index - index % 2 : index;
     final first = await session.pageAt(version, start);
@@ -24,7 +26,15 @@ final class FlSpread {
         if (second.pages != first.pages || second.reverse != first.reverse)
           throw StateError('对开页排版不一致');
       }
-      return FlSpread._(first, second, paired, reverse ?? first.reverse);
+      final spread =
+          FlSpread._(first, second, paired, reverse ?? first.reverse);
+      if (prefetchForward != null) {
+        final adjacent = prefetchForward ? spread.next : spread.previous;
+        if (adjacent != null) {
+          unawaited(session.preparePage(first, adjacent, companion: second));
+        }
+      }
+      return spread;
     } catch (_) {
       first.image.dispose();
       second?.image.dispose();

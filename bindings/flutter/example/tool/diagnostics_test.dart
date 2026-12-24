@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
+import 'package:fushi_layout/device_fonts.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fl_view_example/preview_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +12,41 @@ import 'mdx_comparison.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('旧版八字段加载诊断、显式控制台计数与静态回退互不混淆', () async {
+    final root = Directory.current.parent.parent.parent.path;
+    final suffix = Platform.isWindows ? ".exe" : "";
+    final session = FlSession(await PreviewTransport.start(
+        executable: Platform.environment['FL_TEST_EXE'] ??
+            '$root/target/release/examples/fl_view_host$suffix',
+        interactive: true,
+        read: (kind, key, limit) async => null));
+    addTearDown(session.close);
+    const view = FlSettings();
+    const error =
+        "<!doctype html><script>console.error('private');console.assert(false)</script>";
+    await expectLater(session.loadResilient(error, view, reportConsole: true),
+        throwsArgumentError);
+    for (final (html, requested, errors, fallback) in [
+      (error, false, null, false),
+      (error, true, 2, false),
+      ("<!doctype html><script>console.warn('warn')</script>", true, 0, false),
+      (
+        "<!doctype html><script>console.error('private');throw Error()</script>",
+        true,
+        null,
+        true
+      ),
+      (error, false, null, false),
+    ]) {
+      final result = await session.loadResilient(html, view,
+          scripts: true, reportConsole: requested);
+      addTearDown(result.page.image.dispose);
+      expect(result.diagnostics.consoleErrors, errors);
+      expect(result.diagnostics.staticFallback, fallback);
+      expect(result.diagnostics.scriptErrors,
+          fallback ? greaterThan(0) : equals(0));
+    }
+  });
   final frames = Platform.environment['FL_TEST_FRAME_REFERENCE'];
   test('Chrome 子框架正文、消息顺序、移除和再交互', () async {
     final root = Directory.current.parent.parent.parent.path;
@@ -36,16 +72,66 @@ void main() {
       for (final child in frameFiles)
         ('frame', child): utf8.encode(await source(child))
     };
-    final session = FlSession(await PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        interactive: true,
-        read: (kind, key, limit) async {
-          final bytes = assets[(kind, key)];
-          return bytes != null && bytes.length <= limit ? bytes : null;
-        }));
+    Future<FlSession> openSession() async =>
+        FlSession(await PreviewTransport.start(
+            executable: Platform.environment['FL_TEST_EXE'] ??
+                '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
+            // 孙文档仅有默认字体，不继承父页注册的 @font-face。单独授权锁定的宿主后备。
+            deviceFonts: [FlDeviceFont(File('$dir/$fontKey'))],
+            interactive: true,
+            read: (kind, key, limit) async {
+              final bytes = assets[(kind, key)];
+              return bytes != null && bytes.length <= limit ? bytes : null;
+            }));
+    final session = await openSession();
     addTearDown(session.close);
     const view = FlSettings(size: ui.Size(360, 640), dpr: 2);
+    // 以同一文件的独立章节排版测量各词首字。用 Chrome 给出的内容盒裁切，
+    // 断行可随排版策略变化，逐字核验的依据不依赖子框架的朗读节点。
+    Future<List<String>> selfLabels(
+        List<dynamic> children, List<String> expected) async {
+      expect(
+          expected, ['loop', 'A road that bends back to the gate it left by.']);
+      final measurement = await openSession();
+      addTearDown(measurement.close);
+      final html = await source('iframe-content-self.html');
+      final labels = <String>[];
+      final boxes = children.where((e) => e['tag'] == 'iframe').toList();
+      expect(boxes, hasLength(2));
+      final words = RegExp('[a-zA-Z]+').allMatches(expected.last).toList();
+      for (final box in boxes) {
+        final rect = box['rect'];
+        // 自引用用例的两侧边框各占 2 CSS px。
+        final size = ui.Size((rect['width'] as num).toDouble() - 4,
+            (rect['height'] as num).toDouble() - 4);
+        final probe = await measurement.loadChapter(
+            html, view.copyWith(size: size),
+            chapter: 'self', units: 1 + words.length);
+        try {
+          final points = await measurement.chapterPoints(
+              probe.version, List.generate(words.length + 1, (i) => i));
+          final viewport = ui.Offset.zero & size;
+          expect(viewport.overlaps(points.first.rect), isTrue);
+          int end = expected.last.length;
+          for (int i = 0; i < words.length; i++) {
+            final point = points[i + 1];
+            expect(point.offset, words[i].start);
+            if (!viewport.overlaps(point.rect)) {
+              if (end == expected.last.length) end = words[i].start;
+            } else {
+              expect(words[i].start, lessThan(end));
+            }
+          }
+          expect(end, greaterThan(0));
+          expect(end < expected.last.length, box == boxes.last);
+          labels.addAll([expected.first, expected.last.substring(0, end)]);
+        } finally {
+          probe.image.dispose();
+        }
+      }
+      return labels;
+    }
+
     for (final name in [
       'iframe-post-message',
       'iframe-post-message-removed',
@@ -62,7 +148,7 @@ void main() {
             as Map<String, dynamic>;
         final body = (tree['root']['children'] as List).last;
         final children = body['children'] as List;
-        final expected = [
+        final expected = <String>[
           for (final p in children)
             if (p['tag'] == 'p')
               [
@@ -70,7 +156,39 @@ void main() {
                   for (final cluster in text['clusters']) cluster['text']
               ].join()
         ];
-        expect(frame.semantics.map((s) => s.label), expected,
+        // Chrome 的 fl-tree 只导出顶层文档。保留对全部主体段落的逐项比较，
+        // 再核对同源子窗口的脚本终态、朗读顺序与各级路径。不可访问的窗口没有条目。
+        final childLabels = switch (name) {
+          'iframe-frames-access' => ['quill, set by the entry', 'ember'],
+          'iframe-sandbox-tokens' => [
+              'shared, edited by the entry',
+              'quiet page',
+              'grand quiet',
+              'ran 31'
+            ],
+          'iframe-post-message' => [
+              '1:3,1,4:2001:sepia:true${step.isEmpty ? '' : ' 2:3,1,4:2001:sepia:true'}'
+            ],
+          'iframe-content-script' => [
+              'random 651 perf 0 / 30',
+              'child 0 at 0',
+              '40 / 0 then 10'
+            ],
+          'iframe-event-handler-attributes' => ['inner load'],
+          'iframe-content-self' => await selfLabels(children, expected),
+          'iframe-post-message-removed' => <String>[],
+          _ => fail('未登记的子文档 $name'),
+        };
+        expect(
+            frame.semantics.map((s) => s.label), [...expected, ...childLabels],
+            reason: '$name$step');
+        expect(
+            frame.semantics
+                .map((s) => '/::document/'.allMatches(s.path).length),
+            [
+              for (final _ in expected) 0,
+              for (final text in childLabels) text == 'grand quiet' ? 2 : 1
+            ],
             reason: '$name$step');
         final buttons = <ui.Offset>[];
         void collect(Map<String, dynamic> element) {
@@ -371,15 +489,27 @@ void main() {
           (page['semantics'] as List).map((n) => n['label']).toList();
       switch (name) {
         case 'iframe-frames-access.html':
-          expect(labels,
-              ['ink:true/ink', '3 true quill true p true SecurityError true']);
+          expect(labels, [
+            'ink:true/ink',
+            '3 true quill true p true SecurityError true',
+            'quill, set by the entry',
+            'ember'
+          ]);
         case 'iframe-sandbox-tokens.html':
-          expect(labels, ['true shared true ran 31']);
+          expect(labels, [
+            'true shared true ran 31',
+            'shared, edited by the entry',
+            'quiet page',
+            'ran 31'
+          ]);
         case 'iframe-post-message-removed.html':
           expect(labels, ['t1 kept-re:first t2:none t3']);
         case 'iframe-post-message.html':
-          expect(labels,
-              ['sent1 a1 b1 reply1', 'back 4 kept 3 from frame true true']);
+          expect(labels, [
+            'sent1 a1 b1 reply1',
+            'back 4 kept 3 from frame true true',
+            '1:3,1,4:2001:sepia:true'
+          ]);
       }
       expect(page['png'] == reference['png'], isTrue, reason: name);
       expect(page['semantics'], reference['semantics'], reason: name);

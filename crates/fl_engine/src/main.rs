@@ -4,10 +4,11 @@
 //! ```text
 //! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录> [--local-images]]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
 //! ```
 //!
+//! `--local-images` 对静态页面启用宿主的本地图片读取和解码，仅从显式 `--resource-root` 下读取。
 //! `--lang <bcp47>` 为未写 `<html lang="...">` 的词典词条、卡片片段设置文档级默认语种回退（如 `ja`、`zh-Hans`），
 //! 激活对应语种的 OpenType `locl`、约物挤压、断行与连字符词典；文档节点显式声明的 `lang` 属性仍优先。
 //! `--kihon-hanmen`、`--hanging-punctuation`、`--harmonize-fonts` 与 `--punctuation-style normal|kaiming|fullwidth`
@@ -42,12 +43,13 @@ use fl_engine::select_painter;
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录>]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录> [--local-images]]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
   已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
   默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
   此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。
+  --local-images 仅读取显式 --resource-root 下的本地图片，使用静态宿主与可移植绘制端。
   --resource-root 限定本地资源（子框架、样式表、@import、字体）必须位于的目录；命令行是开发者
   工具，缺省取用例文件所在卷的根（只做 UNC / 设备路径 / 普通文件 / 字节上限检查）。产品宿主经库 API
   调用，缺省资源根是文档基准目录（见 RenderOptions::resource_root）。";
@@ -132,6 +134,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut line_height = "normal".to_owned();
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
+    let mut local_images = false;
     let mut resource_root: Option<std::path::PathBuf> = None;
     let mut default_lang: Option<&str> = None;
     let mut kihon_hanmen = false;
@@ -239,6 +242,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                 })?;
             }
             "--hyphen-data" => hyphen_data_dir = Some(next(&mut i)?.into()),
+            "--local-images" => local_images = true,
             "--resource-root" => resource_root = Some(next(&mut i)?.into()),
             "--glyph-metrics" => {
                 let raw = next(&mut i)?;
@@ -267,6 +271,21 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     // 批量模式逐行重设，未给参数的行回到初始后端（环境变量或固定默认值）。
     fl_engine::glyph_metrics::set_backend(glyph_metrics);
     let path = Path::new(html_path.ok_or_else(|| USAGE.to_owned())?);
+    let image_root = if local_images {
+        if scripts || painter_name.is_some_and(|name| name != "tiny-skia") {
+            return Err("--local-images 仅用于可移植绘制端的静态页面".into());
+        }
+        let dir = resource_root
+            .as_deref()
+            .ok_or("--local-images 需要显式 --resource-root")?;
+        let (_, root) =
+            fl_engine::local_resource::ResourceRoot::directory(dir).ok_or("本地图片资源根无效")?;
+        root.check(path, u64::MAX)
+            .ok_or("文档必须在本地图片资源根内")?;
+        Some(root)
+    } else {
+        None
+    };
     let resolved_case_id = case_id.unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
     let opts = RenderOptions {
         case_id: resolved_case_id,
@@ -330,35 +349,47 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         if let Some(paths) = row_groups {
             host_rows::restore(&mut dom.dom, paths)?;
         }
-        Ok(if png_path.is_some() || frame_path.is_some() {
-            // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
-            let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
-            if let Some(path) = frame_path {
-                if let Some(dir) = Path::new(path)
-                    .parent()
-                    .filter(|d| !d.as_os_str().is_empty())
-                {
-                    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(
+            if image_root.is_some() || png_path.is_some() || frame_path.is_some() {
+                let (output, fonts, frame) = if let Some(root) = image_root {
+                    // 阅读器在每本书的资源根内渲染已经定格的静态快照。与宿主共用选图、限额和解码。
+                    let host = pipeline::render_host_tree_with_pointers(
+                        dom, base, &opts, &axes, root, None, pointers,
+                    )?;
+                    (host.layout, host.fonts, host.frame)
+                } else {
+                    // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
+                    build_frame(dom, path, &opts, &axes, frames)?
+                };
+                if let Some(path) = frame_path {
+                    if let Some(dir) = Path::new(path)
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                    {
+                        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
                 }
-                fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            }
-            if let Some(p) = png_path {
-                let image = draw(&frame, &fonts)?;
-                if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                if let Some(p) = png_path {
+                    let image = draw(&frame, &fonts)?;
+                    if let Some(parent) =
+                        Path::new(p).parent().filter(|d| !d.as_os_str().is_empty())
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
                 }
-                image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
-            }
-            output
-        } else {
-            match frames {
-                Some(frames) => {
-                    pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
+                output
+            } else {
+                match frames {
+                    Some(frames) => {
+                        pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
+                    }
+                    None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
                 }
-                None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
-            }
-        })
+            },
+        )
     };
     let render = || pointers.with_file_input(render);
     let mut output = if let Some(file) = unsupported_path {
@@ -645,6 +676,72 @@ mod batch_tests {
             select_painter("windows-skia").is_ok(),
             cfg!(all(windows, feature = "windows-skia"))
         );
+    }
+
+    #[test]
+    fn local_images_require_a_contained_document_and_are_scoped_to_one_batch_row() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("fl-book-images-{}", std::process::id()));
+        let book = dir.join("book");
+        let pages = book.join("pages");
+        fs::create_dir_all(&pages).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><rect width="48" height="32" fill="blue"/></svg>"#;
+        fs::write(book.join("blue glass.svg"), svg).unwrap();
+        fs::write(dir.join("outside.svg"), svg).unwrap();
+        let input = pages.join("page.html");
+        fs::write(&input, r#"<!doctype html><body><img src="../blue%20glass.svg"><img src="../../outside.svg"></body>"#).unwrap();
+        let input = input.to_str().unwrap();
+        let book = book.to_str().unwrap();
+        assert!(super::render_args(&[input, "--local-images"], false).is_err());
+        assert!(super::render_args(
+            &[
+                input,
+                "--local-images",
+                "--resource-root",
+                pages.join("missing").to_str().unwrap()
+            ],
+            false
+        )
+        .is_err());
+        fs::create_dir_all(dir.join("other")).unwrap();
+        assert!(super::render_args(
+            &[
+                input,
+                "--local-images",
+                "--resource-root",
+                dir.join("other").to_str().unwrap()
+            ],
+            false
+        )
+        .is_err());
+        let mut batch = String::new();
+        for i in 0..2 {
+            let output = dir.join(format!("{i}.json"));
+            let mut args = vec![
+                input,
+                "--resource-root",
+                book,
+                "--out",
+                output.to_str().unwrap(),
+            ];
+            if i == 0 {
+                args.push("--local-images");
+            }
+            batch.push_str(&serde_json::to_string(&args).unwrap());
+            batch.push('\n');
+        }
+        batch_render(batch.as_bytes(), Vec::new()).unwrap();
+        for (i, expected) in [[48., 32.], [0., 0.]].into_iter().enumerate() {
+            let tree: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join(format!("{i}.json"))).unwrap()).unwrap();
+            let images = tree["root"]["children"][1]["children"].as_array().unwrap();
+            assert_eq!(images.len(), 2);
+            for (image, [width, height]) in images.iter().zip([expected, [0., 0.]]) {
+                assert_eq!(image["rect"]["width"].as_f64(), Some(width));
+                assert_eq!(image["rect"]["height"].as_f64(), Some(height));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,14 +1,38 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
-use super::{frames::Page, Endpoint, Reply};
+use super::{
+    frames::{Page, ScriptBudget},
+    Endpoint, Reply, Retained,
+};
 use crate::{Error, Session, Version, View};
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
     local_resource::ScriptReads,
     style::unsupported,
 };
-use fl_script::{HostAction, ScriptConfig, ScriptSession};
+use fl_script::{HostAction, ScriptConfig};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy)]
+struct ScrollInput<'a> {
+    to: [f64; 2],
+    retained: Option<&'a Retained>,
+}
+
+#[derive(Default)]
+struct Update<'a> {
+    activated: bool,
+    advance: Option<u64>,
+    target: Option<View>,
+    scroll: Option<ScrollInput<'a>>,
+}
+
+pub(super) struct LoadOptions<'a> {
+    pub scripts: bool,
+    pub report_console: bool,
+    pub preloads: &'a [String],
+    pub frames: Option<String>,
+    pub entry: Option<String>,
+}
 
 pub(super) enum Scripts {
     Disabled,
@@ -40,9 +64,9 @@ pub(super) fn failed(_: String) -> Error {
     Error::Render("脚本会话失败".into())
 }
 
-/// 只有主文档启用同步布局。每次事件按当前已发布视图更新，不向脚本暴露目录。
+/// 每次事件按当前已发布视图更新整页的同步布局，不向脚本暴露目录。
 fn sync_layout(
-    js: &mut ScriptSession,
+    page: &mut Page,
     root: &crate::Resources,
     view: &View,
     document: u64,
@@ -55,13 +79,11 @@ fn sync_layout(
         &root.source,
     )
     .ok_or(Error::InvalidRoot)?;
-    js.sync_layout(
-        std::sync::Arc::new(
-            layout
-                .with_pointers(view.pointers)
-                .with_default_lang(view.normalized_default_lang().map(str::to_owned))
-                .with_host_matrix_css(view.host_matrix_css()),
-        ),
+    page.sync_layout(
+        layout
+            .with_pointers(view.pointers)
+            .with_default_lang(view.normalized_default_lang().map(str::to_owned))
+            .with_host_matrix_css(view.host_matrix_css()),
         view.dpr,
     )
     .map_err(failed)?;
@@ -109,12 +131,16 @@ impl Endpoint {
         &mut self,
         html: &str,
         view: View,
-        scripts: bool,
-        preloads: &[String],
-        frames: Option<String>,
-        entry: Option<String>,
+        options: LoadOptions<'_>,
     ) -> Result<Reply, Error> {
-        if !scripts && (frames.is_some() || !preloads.is_empty()) {
+        let LoadOptions {
+            scripts,
+            report_console,
+            preloads,
+            frames,
+            entry,
+        } = options;
+        if !scripts && (report_console || frames.is_some() || !preloads.is_empty()) {
             return Err(Error::InvalidRequest);
         }
         if entry.is_some() && frames.is_some() {
@@ -126,10 +152,14 @@ impl Endpoint {
         let mut root = self.package_root(entry.as_deref())?;
         root.source = root.source.with_image_validation();
         let mut fallback = false;
+        let mut console_errors = None;
         let (result, report) = unsupported::collect(|| {
             if scripts {
                 match self.prepare_interactive(html, &view, false, preloads, frames, &mut root) {
-                    Ok((parsed, running, reads)) => {
+                    Ok((parsed, mut running, reads)) => {
+                        if let (true, Scripts::Running(page, _)) = (report_console, &mut running) {
+                            console_errors = Some(page.take_console_errors()?);
+                        }
                         let reply = self.session.load_parsed(
                             parsed,
                             root,
@@ -160,6 +190,10 @@ impl Endpoint {
             "script_errors": scripts.then(|| report.script_errors.unwrap_or_default().max(usize::from(fallback))),
             "static_fallback": fallback,
         });
+        // 老版协议客户端严格校验八个字段，仅在显式请求且有活动脚本窗口时扩充诊断。
+        if let Some(count) = console_errors {
+            reply.metadata["diagnostics"]["console_errors"] = json!(count);
+        }
         Ok(reply)
     }
 
@@ -186,42 +220,8 @@ impl Endpoint {
         } else {
             None
         };
-        // 外链只可来自当前包。按原始 src 交给脚本运行时，缺失时不回退到磁盘。
-        let mut sources = BTreeMap::new();
-        let mut bytes_left = 4 * 1024 * 1024usize;
-        if preloads.len() > 32 {
-            return Err(Error::InvalidRequest);
-        }
-        let dom = DomTree::parse_document(html).dom;
-        let declared = dom
-            .nodes
-            .iter()
-            .filter(|n| dom.tag_name(n.id) == Some("script"))
-            .filter_map(|n| dom.attr(n.id, "src"));
-        // 动态创建的脚本没有初始节点。宿主只登记候选源码，执行时机仍由 DOM 决定。
-        let mut seen = BTreeSet::new();
-        let requested: Vec<_> = declared
-            .chain(preloads.iter().map(String::as_str))
-            .filter(|src| seen.insert(*src))
-            .take(33)
-            .collect();
-        if requested.len() > 32 {
-            return Err(Error::InvalidRequest);
-        }
-        for src in requested {
-            if let Some(bytes) = root
-                .source
-                .media(crate::ResourceKind::Script, &root.dir, src)
-            {
-                bytes_left = bytes_left
-                    .checked_sub(bytes.len())
-                    .ok_or(Error::InvalidRequest)?;
-                // 编码无效与缺失同样处理。只有实际执行相应脚本时才产生脚本错误。
-                if let Ok(code) = String::from_utf8(bytes) {
-                    sources.insert(src.to_owned(), code);
-                }
-            }
-        }
+        let mut budget = ScriptBudget::default();
+        let sources = budget.sources(&root.source, &root.dir, html, preloads)?;
         let config = ScriptConfig {
             script_sources: Some(sources),
             realtime,
@@ -231,18 +231,15 @@ impl Endpoint {
             device_pixel_ratio: view.dpr,
             ..ScriptConfig::default()
         };
-        let mut page = Page::new(html, config, root, key).map_err(failed)?;
-        let js = page.main();
-        let reads = sync_layout(js, root, view, 0)?;
-        js.sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
+        let mut page = Page::new(html, config, root, key, budget).map_err(failed)?;
+        let reads = sync_layout(&mut page, root, view, 0)?;
+        page.main()
+            .sync_viewport([view.width, view.height], [[0.; 2]; 2], [0.; 2])
             .map_err(failed)?;
         page.load().map_err(failed)?;
-        let js = page.main();
         let timeline = if realtime {
-            let next_ms = js.advance_frame(0).map_err(failed)?;
-            if !js.take_script_errors().map_err(failed)?.is_empty() {
-                return Err(Error::Render("首帧脚本失败".into()));
-            }
+            let next_ms = page.advance(0).map_err(failed)?;
+            page.finish().map_err(failed)?;
             Some(Timeline {
                 elapsed_ms: 0,
                 next_ms,
@@ -250,7 +247,7 @@ impl Endpoint {
         } else {
             None
         };
-        let parsed = page.snapshot(root)?;
+        let parsed = page.capture()?.snapshot(root)?;
         Ok((parsed, Scripts::Running(Box::new(page), timeline), reads))
     }
 
@@ -264,10 +261,17 @@ impl Endpoint {
             return Self::frame(current);
         }
         let resized = current.view.width != view.width || current.view.height != view.height;
-        self.event(version, false, None, Some(view), |js| {
-            js.fire_viewport(resized)?;
-            Ok(true)
-        })
+        self.event(
+            version,
+            Update {
+                target: Some(view),
+                ..Update::default()
+            },
+            |js| {
+                js.main().fire_viewport(resized)?;
+                Ok(true)
+            },
+        )
     }
 
     pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {
@@ -281,13 +285,21 @@ impl Endpoint {
         if elapsed_ms == t.elapsed_ms {
             return Self::frame(current);
         }
-        self.event(version, false, Some(elapsed_ms), None, |_| Ok(true))
+        self.event(
+            version,
+            Update {
+                advance: Some(elapsed_ms),
+                ..Update::default()
+            },
+            |_| Ok(true),
+        )
     }
 
     pub(super) fn scroll_interactive(
         &mut self,
         version: Version,
         mut offset: [f64; 2],
+        retained: Option<&Retained>,
     ) -> Result<Reply, Error> {
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
@@ -298,10 +310,46 @@ impl Endpoint {
             *value = value.clamp(min, max);
         }
         if offset == g.viewport_scroll {
-            return Self::frame(current);
+            return Self::scrolled(current, retained);
         }
-        self.event(version, false, None, None, |js| {
-            js.scroll_to(offset).map(|_| true)
+        let smooth = current
+            .scroll_plan
+            .as_ref()
+            .map(fl_engine::ScrollPlan::smooth);
+        let update = Update {
+            scroll: smooth.map(|_| ScrollInput {
+                to: offset,
+                retained,
+            }),
+            ..Update::default()
+        };
+        self.event(version, update, |page| {
+            match smooth {
+                Some(smooth) if page.can_project() => page.main().scroll_rendered(offset, smooth),
+                _ => page.main().scroll_to(offset),
+            }
+            .map(|_| true)
+        })
+    }
+
+    pub(super) fn interactive_field(
+        &self,
+        version: Version,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<&'static str>, Error> {
+        let Scripts::Running(page, _) = &self.scripts else {
+            return Ok(None);
+        };
+        let doc = self.session.current(version)?;
+        let map = &doc.snapshot.layout.hit_map;
+        Ok(match map.embedded_hit(x, y) {
+            Some(child) => page
+                .target(&child.route)
+                .and_then(|_| field_kind(child.dom, child.node)),
+            None => map
+                .hit_test(x, y)
+                .and_then(|id| field_kind(&doc.parsed.dom, id)),
         })
     }
 
@@ -319,7 +367,6 @@ impl Endpoint {
             .path
             .to_owned();
         // 只用宿主排版命中的元素下标。页面不能用 JSON 指定选择器或脚本。
-        let selector = selector(&path)?;
         let Scripts::Running(js, _) = &mut self.scripts else {
             return Err(Error::InvalidRequest);
         };
@@ -330,13 +377,24 @@ impl Endpoint {
             .hit_map
             .hit_test(x, y)
             .ok_or(Error::InvalidPoint)?;
-        let dom = &doc.parsed.dom;
+        let embedded = doc.snapshot.layout.hit_map.embedded_hit(x, y);
+        let (context, path, dom, hit) = if let Some(child) = &embedded {
+            (
+                js.target(&child.route).ok_or(Error::InvalidRequest)?,
+                child.path().ok_or(Error::InvalidPoint)?,
+                child.dom,
+                child.node,
+            )
+        } else {
+            (0, path, &doc.parsed.dom, hit)
+        };
+        let selector = selector(&path)?;
         if value.is_some() && field_kind(dom, hit).is_none() {
             return Err(Error::InvalidRequest);
         }
         // 脚本快照经 HTML5 重解析，树形可能变化。元素类型、标识和链接也必须与画面一致。
         let verified = js
-            .main()
+            .window(context)
             .with_dom(|live| {
                 let id = live
                     .query_selector(live.document, &selector)
@@ -355,20 +413,34 @@ impl Endpoint {
         if verified.as_deref() != Some(path.as_str()) {
             return Err(Error::InvalidPoint);
         }
-        self.event(version, value.is_none(), None, None, |js| match value {
-            Some(value) => js.set_value(&selector, &value),
-            None => js.click(&selector),
-        })
+        self.event(
+            version,
+            Update {
+                activated: value.is_none() && context == 0,
+                ..Update::default()
+            },
+            |page| {
+                let js = page.window(context);
+                match value {
+                    Some(value) => js.set_value(&selector, &value),
+                    None => js.click(&selector),
+                }
+            },
+        )
     }
 
     fn event(
         &mut self,
         version: Version,
-        activated: bool,
-        advance: Option<u64>,
-        target: Option<View>,
-        run: impl FnOnce(&mut ScriptSession) -> Result<bool, String>,
+        update: Update<'_>,
+        run: impl FnOnce(&mut Page) -> Result<bool, String>,
     ) -> Result<Reply, Error> {
+        let Update {
+            activated,
+            advance,
+            target,
+            scroll,
+        } = update;
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
         let view = target.as_ref().unwrap_or(&current.view);
@@ -383,28 +455,35 @@ impl Endpoint {
         else {
             unreachable!()
         };
-        let js = page.main();
         let reads = sync_layout(
-            js,
+            &mut page,
             &self.session.current(version)?.root,
             view,
             version.document,
         )?;
-        js.sync_viewport([view.width, view.height], g.viewport_scroll_range, offset)
+        page.main()
+            .sync_viewport([view.width, view.height], g.viewport_scroll_range, offset)
             .map_err(failed)?;
-        if !run(js).map_err(failed)? {
+        if !run(&mut page).map_err(failed)? {
             return Err(Error::InvalidRequest);
         }
         if let Some(t) = &mut timeline {
             t.elapsed_ms = advance.unwrap_or(t.elapsed_ms);
-            t.next_ms = js.advance_frame(t.elapsed_ms).map_err(failed)?;
+            t.next_ms = page.advance(t.elapsed_ms).map_err(failed)?;
         }
         page.finish().map_err(failed)?;
         let actions = page.main().take_host_actions().map_err(failed)?;
         if !activated && !actions.is_empty() {
             return Err(Error::InvalidRequest);
         }
-        let mut reply = publish(&mut self.session, version, &mut page, &reads, target)?;
+        let mut reply = publish(
+            &mut self.session,
+            version,
+            &mut page,
+            &reads,
+            target,
+            scroll,
+        )?;
         if let Some(action) = actions.first() {
             reply.metadata["action"] = match action {
                 HostAction::PlaySound(key) => json!({"kind":"sound","target":key}),
@@ -423,17 +502,25 @@ fn publish(
     page: &mut Page,
     reads: &ScriptReads,
     target: Option<View>,
+    scroll: Option<ScrollInput<'_>>,
 ) -> Result<Reply, Error> {
     let doc = session.current(version)?;
     let next = Version {
         revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
         ..version
     };
+    let page = page.capture()?;
+    if let Some(input) = scroll.filter(|input| page.matches_scroll(input.to)) {
+        return session.scroll_with(version, input.to, |snapshot| {
+            Endpoint::scrolled(snapshot, input.retained)
+        });
+    }
     // 旧子树保留到新帧提交。只复制资源句柄，避免再克隆一次所有子文档。
     let mut root = crate::Resources {
         dir: doc.root.dir.clone(),
         source: doc.root.source.clone(),
         frames: None,
+        frame_access: Default::default(),
     };
     let mut parsed = page.snapshot(&mut root)?;
     let snapshot = crate::render(

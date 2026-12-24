@@ -23,9 +23,8 @@ use super::selector_match::parse_rule_selectors;
 use super::sheet_items::{at_name, declaration_parts, items, Item};
 use super::{animation::keyframes, page_style};
 use super::{
-    find_matching_paren, font_shorthand, load_font_face_rule, resolve_local_path,
-    split_top_level_ws, strip_css_comments, strip_prefix_ci, supports, Declaration, Origin,
-    PageRule, StyleEngine,
+    font_shorthand, load_font_face_rule, resolve_local_path, split_top_level_ws,
+    strip_css_comments, strip_prefix_ci, supports, Declaration, Origin, PageRule, StyleEngine,
 };
 use crate::counter_style::CounterStyleRule;
 use crate::data_url::{is_data_url, is_remote_or_unsupported_scheme, parse_data_url};
@@ -197,20 +196,7 @@ pub(super) fn declarations(body: &str) -> Vec<Declaration> {
         .collect()
 }
 
-/// 取 `url(...)` 或字符串形式的地址。
-fn import_url(token: &str) -> Option<String> {
-    let t = token.trim();
-    if let Some(inner) = strip_prefix_ci(t, "url(") {
-        let close = find_matching_paren(inner)?;
-        return Some(super::unquote(&inner[..close]).to_owned());
-    }
-    if (t.starts_with('"') && t.ends_with('"') || t.starts_with('\'') && t.ends_with('\''))
-        && t.len() >= 2
-    {
-        return Some(t[1..t.len() - 1].to_owned());
-    }
-    None
-}
+use super::css_url::url_or_string as import_url;
 
 /// 解析 `@namespace <prefix>? [ <string> | <url> ]`；有合法前缀时返回前缀名（默认命名空间返回 `None`）。
 fn parse_namespace_prefix(prelude: &str) -> Option<String> {
@@ -596,6 +582,10 @@ impl StyleEngine {
         let (top, nested) = page_style::split_page_body(body);
         let order = self.next_order;
         self.next_order += 1;
+        if ctx.origin == Origin::Author && self.resource_root.host_images() {
+            self.image_dirs
+                .insert(order, std::sync::Arc::new(ctx.css_dir.to_path_buf()));
+        }
         self.page_rules.push(PageRule {
             conds: ctx.conds.clone(),
             selectors,

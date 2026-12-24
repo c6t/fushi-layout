@@ -7,9 +7,9 @@
 // <style id="fushi-reader-style">）做同一个改写：
 //   - 书自带的 @font-face 字体（src 指向书内文件）原样保留；
 //   - 其余族名（平台字体、通用族、Fushi 指向 fushi.local 的竖排标点子集、local() 别名）全部去掉；
-//   - 末尾补上按书语言选的锁定字体栈（conformance/fonts 的 Noto 系列）。
+//   - 末尾补上按章节和段内语种选的锁定字体栈（conformance/fonts 的 Noto 系列）。
 // 锁定字体的 @font-face 追加在 Fushi 注入的 <style id="fushi-reader-style"> 末尾，不新增元素，
-// 元素路径与真实阅读器逐一相同。这是唯一偏离真实阅读器的地方，报告里单列。
+// 不改变正文元素路径。参考与引擎使用同一份锁定后的输入。
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -37,20 +37,62 @@ const rules = Object.values(sheets).flatMap((css) =>
 /** 锁定字体在解包目录里的子目录名。 */
 export const LOCK_DIR = '__fl_fonts';
 
+// 前缀和优先级取公共样式表。未被主字体覆盖的码点也必须走登记字体，不能落到系统字体。
+const stacks = new Map([...sheets['fonts.css'].matchAll(/--fl-font-([a-z-]+)\s*:\s*([^;}]+)/g)]
+  .filter(([, key]) => key !== 'ahem')
+  .map(([, key, value]) => [key, splitFamilies(value).map(unquote)]));
+const otherFamilies = [...stacks.values()].flat();
+const scripts = new Map(Object.entries({
+  Arab: 'arabic', Armn: 'armenian', Beng: 'bengali', Deva: 'devanagari', Ethi: 'ethiopic',
+  Geor: 'georgian', Gujr: 'gujarati', Hans: 'han-simplified', Hant: 'han-traditional',
+  Hang: 'hangul', Hebr: 'hebrew', Jpan: 'japanese', Kana: 'japanese', Hira: 'japanese',
+  Khmr: 'khmer', Kore: 'hangul', Laoo: 'lao', Mong: 'mongolian', Mymr: 'myanmar',
+  Sinh: 'sinhala', Taml: 'tamil', Telu: 'telugu', Thai: 'thai', Tibt: 'tibetan',
+}));
+
 /**
- * 按书的 dc:language 选锁定字体栈（CJK 字体在前，拉丁后备在后；西文书反之）。
+ * 先采用显式文字子标签，再按地区推断；未标注或未知的书保留西文与日文回退。
  * @param {string | null | undefined} language
  * @returns {string[]}
  */
 export function lockStack(language) {
-  const tag = (language ?? '').toLowerCase();
-  if (tag.startsWith('ar')) return ['FL Noto Naskh Arabic', 'FL Noto Serif'];
-  if (tag.startsWith('th')) return ['FL Noto Sans Thai', 'FL Noto Serif'];
-  if (tag.startsWith('ja')) return ['FL Noto Sans JP', 'FL Noto Serif'];
-  if (tag.startsWith('ko')) return ['FL Noto Sans KR', 'FL Noto Sans JP', 'FL Noto Serif'];
-  if (/^zh(-(hant|tw|hk|mo))/.test(tag)) return ['FL Noto Sans HK', 'FL Noto Serif'];
-  if (tag.startsWith('zh')) return ['FL Noto Sans SC', 'FL Noto Serif'];
+  if (language) {
+    try {
+      const locale = new Intl.Locale(language);
+      const script = locale.maximize().script;
+      const key = script === 'Arab' && ['fa', 'ur'].includes(locale.language)
+        ? 'persian-urdu' : scripts.get(script ?? '');
+      const stack = key && stacks.get(key);
+      if (stack) return stack.slice();
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+    }
+  }
   return ['FL Noto Serif', 'FL Noto Sans JP'];
+}
+
+/** @param {string | null | undefined} language @returns {string[]} */
+export function completeLockStack(language) {
+  return [...new Set([...lockStack(language), ...supplementalFamilies, ...otherFamilies])];
+}
+
+/**
+ * 只从净化后真正带 lang 的元素收集语言。相同回退链共用规则，保留作者直接指定的书内字体。
+ * @param {readonly string[]} tags
+ * @returns {string}
+ */
+export function languageRules(tags) {
+  /** @type {Map<string, string[]>} */
+  const groups = new Map();
+  for (const tag of new Set(tags)) {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(tag)) continue;
+    const value = completeLockStack(tag).map(family => '"' + family + '"').join(', ');
+    const selectors = groups.get(value) ?? [];
+    selectors.push('[lang="' + tag + '"]');
+    groups.set(value, selectors);
+  }
+  return [...groups].map(([value, selectors]) =>
+    ':where(' + selectors.join(', ') + ') { font-family: ' + value + '; }').join('\n');
 }
 
 /**

@@ -291,30 +291,32 @@ pub struct Model {
     pub body: Text,
     pub ruby: Text,
     pub semantics: Vec<crate::semantics::Entry>,
+    /// 点击、无障碍与指针反馈共用这一轮导航的窗口授权，平移保留帧时保持不变。
+    pub(crate) frame_access: crate::semantics::FrameAccess,
     pub(crate) pieces: crate::semantics::Pieces,
     pub(crate) paths: HashMap<NodeId, String>,
     pub(crate) body_padding: [f64; 4],
+    pub(crate) fragment_states: crate::endpoint::chapter::cfi::States,
     pub(crate) chapter_geometry:
         std::sync::Arc<std::sync::OnceLock<crate::endpoint::chapter::Geometry>>,
 }
 
 impl Model {
-    pub(crate) fn translated(&self, dx: f64, dy: f64) -> Self {
-        let mut model = self.clone();
-        let shift = |r: &mut Rect| {
-            r.x += dx;
-            r.y += dy;
+    /// 同一排版只更新几何，保留源路径、学习单位和字素索引。
+    pub(crate) fn position_from(&mut self, base: &Self, dx: f64, dy: f64) {
+        let shift = |r: &mut Rect, origin: &Rect| {
+            r.x = origin.x + dx;
+            r.y = origin.y + dy;
         };
-        for text in [&mut model.body, &mut model.ruby] {
-            for span in &mut text.spans {
-                span.rects.iter_mut().for_each(shift);
+        for (text, source) in [(&mut self.body, &base.body), (&mut self.ruby, &base.ruby)] {
+            for (span, original) in text.spans.iter_mut().zip(&source.spans) {
+                for (r, b) in span.rects.iter_mut().zip(&original.rects) {
+                    shift(r, b);
+                }
             }
         }
-        model.pieces.translate(dx, dy);
-        for entry in &mut model.semantics {
-            shift(&mut entry.bounds);
-        }
-        model
+        self.pieces.clone_from(&base.pieces);
+        self.pieces.translate(dx, dy, &mut self.semantics);
     }
 
     pub(crate) fn build(
@@ -322,16 +324,21 @@ impl Model {
         root: &BoxNode,
         styles: &BTreeMap<NodeId, ComputedStyle>,
     ) -> Self {
-        let mut model = Self::default();
+        Self::with_context(dom, root, styles, crate::semantics::Context::default())
+    }
+
+    pub(crate) fn with_context<'a>(
+        dom: &DomTree,
+        root: &'a BoxNode,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        context: crate::semantics::Context<'a>,
+    ) -> Self {
+        let mut model = Self {
+            frame_access: context.frame_access(),
+            ..Self::default()
+        };
         if let Some(id) = dom.document_element() {
-            model.walk(
-                dom,
-                id,
-                root,
-                crate::semantics::Context::default(),
-                styles,
-                Selection::Text,
-            );
+            model.walk(dom, id, root, context, styles, Selection::Text);
         }
         model.pieces.finish(&mut model.semantics);
         model.body.finish_paragraph();
@@ -349,6 +356,9 @@ impl Model {
         inherited: Selection,
     ) {
         let style = styles.get(&id);
+        if let Some(s) = style {
+            self.fragment_states.record(id, s);
+        }
         let selection = match style.map(|s| s.user_select) {
             Some(UserSelect::None) => Selection::None,
             Some(UserSelect::All) => {
@@ -399,6 +409,9 @@ impl Model {
             self.body.finish_paragraph();
         }
         let ctx = parent.enter(dom, id, node, paragraph, visible, self);
+        if let Some(style) = style {
+            ctx.append_generated(self, style.spoken_prefix());
+        }
         let annotation = ctx.annotation;
         let axis = Axis { annotation, ..axis };
         if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
@@ -460,6 +473,9 @@ impl Model {
                 }
                 _ => {}
             }
+        }
+        if let Some(style) = style {
+            ctx.append_generated(self, style.spoken_suffix());
         }
         if paragraph {
             self.body.finish_paragraph();

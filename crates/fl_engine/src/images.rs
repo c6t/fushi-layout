@@ -984,7 +984,7 @@ impl Intrinsic {
     }
 
     /// 选图结果的密度换算：自然尺寸 = 像素尺寸 ÷ 密度（HTML §4.8.4.3.5 current pixel density）。
-    fn scaled(mut self, density: f64) -> Self {
+    pub(crate) fn scaled(mut self, density: f64) -> Self {
         if density.is_finite() && density > 0. {
             self.width = self.width.map(|w| w / density);
             self.height = self.height.map(|h| h / density);

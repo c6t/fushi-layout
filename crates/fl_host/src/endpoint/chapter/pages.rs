@@ -1,5 +1,8 @@
 //! 静态章节原生分页。页号只在当前排版内有效，重排后按学习单位重新找页。
-use super::{Anchor, Index};
+use super::{
+    cfi::{self, Fragments, Origin},
+    Anchor, Index,
+};
 use crate::{
     endpoint::{Endpoint, Reply},
     text::{Hit, Model},
@@ -8,12 +11,30 @@ use crate::{
 use fl_engine::{
     dom::DomTree,
     paged::{PageOptions, PageSide},
-    pipeline::{render_host_pages, HostPagePaint},
+    pipeline::{render_host_pages_with_frames, HostPagePaint},
     transform3d::HitMap,
 };
 use fl_tree::Rect;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+/// 客户端仍持有的原生页位图。静态页组在视图变化后失效，版本校验始终先于匹配。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetainedPages {
+    document: u64,
+    generation: u64,
+    pages: Vec<usize>,
+}
+
+impl RetainedPages {
+    fn contains(&self, version: Version, generation: u64, page: usize) -> bool {
+        self.document == version.document
+            && self.generation == generation
+            && self.pages.len() <= 8
+            && self.pages.contains(&page)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -54,13 +75,13 @@ pub(crate) struct Deck {
     hits: HitMap,
     locations: Vec<Option<Location>>,
     ranges: Vec<Range>,
-    fragments: std::collections::HashMap<String, usize>,
+    fragments: Fragments<usize>,
     unplaced: usize,
     ordered: bool,
     reverse: bool,
 }
 
-fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
+pub(super) fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
     pages.partition_point(|p| {
         let b = p.page_box;
         if reverse {
@@ -71,11 +92,33 @@ fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
     })
 }
 
+struct Landing {
+    page: usize,
+    fragment: Option<cfi::Hit<usize>>,
+}
+impl Landing {
+    fn page(page: usize) -> Self {
+        Self {
+            page,
+            fragment: None,
+        }
+    }
+}
+
+fn page_owner(pages: &[fl_engine::paged::Page], reverse: bool, rect: &Rect) -> Option<usize> {
+    if rect.width <= 0. || rect.height <= 0. {
+        return None;
+    }
+    let n = page_at(pages, reverse, rect.x + rect.width / 2.);
+    let page = pages.get(n)?;
+    crate::text::page_owns(page.page_box.into(), rect).then_some(n)
+}
+
 impl Deck {
     fn build(doc: &Document, index: &Index) -> Result<Self, Error> {
         let s = &doc.snapshot;
         let (opts, axes) = s.view.layout_options(s.version.document);
-        let book = render_host_pages(
+        let book = render_host_pages_with_frames(
             s.view.prepare_document(&doc.parsed),
             &doc.root.dir,
             &opts,
@@ -83,6 +126,7 @@ impl Deck {
             doc.root.source.clone(),
             s.view.pointers,
             &PageOptions::default(),
+            doc.root.frames.as_deref(),
         )
         .map_err(Error::Render)?;
         let pages = book.paint.pages();
@@ -105,56 +149,9 @@ impl Deck {
         let reverse = pages
             .get(1)
             .is_some_and(|p| p.page_box.x < pages[0].page_box.x);
-        // 位置取首个有面积的页内片段。元素路径由文本模型与布局转储共享。
-        // 同名时先取文档顺序中的第一个 id，再考虑旧式 <a name>。
-        let ids: std::collections::HashMap<_, _> = model
-            .paths
-            .iter()
-            .map(|(&id, path)| (path.as_str(), id))
-            .collect();
-        let mut fragments = std::collections::HashMap::new();
-        let mut named = Vec::new();
-        let mut stack = vec![&book.layout.layout_dump.root];
-        while let Some(node) = stack.pop() {
-            stack.extend(node.children.iter().rev());
-            let Some(&id) = ids.get(node.path.as_str()) else {
-                continue;
-            };
-            let dom = &doc.parsed.dom;
-            let key = dom.attr(id, "id").filter(|s| !s.is_empty());
-            let name = if node.tag == "a" {
-                dom.attr(id, "name").filter(|s| !s.is_empty())
-            } else {
-                None
-            };
-            if key.is_none() && name.is_none() {
-                continue;
-            }
-            let Some(rect) = node
-                .fragment_rects()
-                .iter()
-                .find(|r| r.width > 0. && r.height > 0.)
-            else {
-                continue;
-            };
-            let x = rect.x + rect.width / 2.;
-            let n = page_at(pages, reverse, x);
-            if !pages
-                .get(n)
-                .is_some_and(|p| crate::text::page_owns(p.page_box.into(), rect))
-            {
-                continue;
-            }
-            if let Some(target) = key {
-                fragments.entry(target.to_owned()).or_insert(n);
-            }
-            if let Some(target) = name {
-                named.push((target, n));
-            }
-        }
-        for (name, n) in named {
-            fragments.entry(name.to_owned()).or_insert(n);
-        }
+        let fragments = Fragments::build(&doc.parsed.dom, &model, &book.layout, |r| {
+            page_owner(pages, reverse, r)
+        });
         let mut ranges = vec![Range::default(); pages.len()];
         let mut locations = vec![None; index.units.len()];
         let mut unplaced = 0;
@@ -205,35 +202,71 @@ impl Deck {
         })
     }
 
+    // 目标可能位于本页中段。合页、缩放和历史返回不能把学习位置改成页首。
+    fn fragment_unit(&self, index: &Index, dom: &DomTree, hit: &cfi::Hit<usize>) -> Option<usize> {
+        let n = hit.mark.location;
+        let on_page = |i: usize| {
+            self.locations
+                .get(i)
+                .is_some_and(|l| l.is_some_and(|v| v.page == n))
+        };
+        match hit.mark.origin {
+            Origin::Body(i) => index
+                .unit_at(&self.text, &self.text.body.spans.get(i)?.source)
+                .filter(|&i| on_page(i)),
+            Origin::Ruby(_) => None,
+            Origin::Box(id) => {
+                let range = self.ranges.get(n)?;
+                (range.first?..=range.last?).find(|&i| {
+                    if !on_page(i) {
+                        return false;
+                    }
+                    let mut owner = Some(index.units[i].parent);
+                    while let Some(key) = owner {
+                        if key == id {
+                            return true;
+                        }
+                        owner = dom.node(key).parent;
+                    }
+                    false
+                })
+            }
+        }
+    }
+
     fn resolve(
         &self,
         index: &Index,
+        dom: &DomTree,
         target: Target,
-    ) -> Result<(usize, Option<usize>, &'static str), Error> {
+    ) -> Result<(Landing, Option<usize>, &'static str), Error> {
         let locate = |unit: usize, kind: &'static str| {
             self.locations
                 .get(unit)
                 .and_then(|v| *v)
-                .map(|v| (v.page, Some(unit), kind))
+                .map(|v| (Landing::page(v.page), Some(unit), kind))
                 .ok_or(Error::InvalidRange)
         };
         match target {
-            Target::Page { index: i } => Ok((i, None, "page")),
+            Target::Page { index: i } => Ok((Landing::page(i), None, "page")),
             Target::Fragment { chapter, fragment } => {
                 if chapter != index.key || fragment.is_empty() {
                     return Err(Error::InvalidRange);
                 }
-                let n = *self.fragments.get(&fragment).ok_or(Error::InvalidRange)?;
-                Ok((n, None, "fragment"))
+                let hit = self.fragments.locate(dom, &self.text, &fragment, |r| {
+                    page_owner(self.book.pages(), self.reverse, r)
+                })?;
+                let page = hit.mark.location;
+                Ok((
+                    Landing {
+                        page,
+                        fragment: Some(hit),
+                    },
+                    None,
+                    "fragment",
+                ))
             }
-            Target::Anchor { anchor: a } => {
-                if a.chapter != index.key
-                    || index.units.get(a.unit).map(|u| u.cp as u32) != Some(a.cp)
-                {
-                    return Err(Error::InvalidRange);
-                }
-                locate(a.unit, "exact")
-            }
+            Target::Anchor { anchor: a } => locate(index.check(&a)?, "exact"),
             Target::Bookmark {
                 chapter,
                 char_offset,
@@ -245,15 +278,15 @@ impl Deck {
                 if char_offset > 0 {
                     let unit = usize::try_from(char_offset).map_err(|_| Error::InvalidRange)?;
                     if unit >= index.units.len() {
-                        return Ok((0, None, "invalid_start"));
+                        return Ok((Landing::page(0), None, "invalid_start"));
                     }
                     return locate(unit, "exact");
                 }
                 if char_offset == 0 || norm <= 0 {
-                    return Ok((0, None, "start"));
+                    return Ok((Landing::page(0), None, "start"));
                 }
                 if norm >= 9900 {
-                    return Ok((self.ranges.len() - 1, None, "end"));
+                    return Ok((Landing::page(self.ranges.len() - 1), None, "end"));
                 }
                 let unit = index
                     .estimate(norm as u16, |i| self.locations[i].is_some())
@@ -408,7 +441,12 @@ impl Endpoint {
         })
     }
 
-    pub(crate) fn native_page(&mut self, version: Version, target: Target) -> Result<Reply, Error> {
+    pub(crate) fn native_page(
+        &mut self,
+        version: Version,
+        target: Target,
+        retained: Option<RetainedPages>,
+    ) -> Result<Reply, Error> {
         self.session.current(version)?;
         let doc = self.session.document.as_mut().ok_or(Error::Empty)?;
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
@@ -416,7 +454,8 @@ impl Endpoint {
             doc.pages = Some(Box::new(Deck::build(doc, index)?));
         }
         let deck = doc.pages.as_mut().ok_or(Error::Empty)?;
-        let (n, selected, landing) = deck.resolve(index, target)?;
+        let (destination, selected, landing) = deck.resolve(index, &doc.parsed.dom, target)?;
+        let n = destination.page;
         let range = deck.ranges.get(n).ok_or(Error::InvalidRange)?;
         let p = &deck.book.pages()[n];
         let side = match p.side {
@@ -449,12 +488,25 @@ impl Endpoint {
                 json!({"unit":i,"cp":u.cp as u32,"path":path,"node_index":u.node,"offset":u.start,"rect":loc.rect}),
             )
         };
-        let metadata = json!({"document":version.document,"revision":version.revision,"chapter":index.key,
-            "page":n,"pages":deck.ranges.len(),"side":side,"reverse":deck.reverse,"area":area,
+        let generation = doc.snapshot.layout_revision;
+        let mut metadata = json!({"document":version.document,"revision":version.revision,"chapter":index.key,
+            "page_generation":generation,"page":n,"pages":deck.ranges.len(),"side":side,"reverse":deck.reverse,"area":area,
             "viewport":[b.width,b.height],"dpr":dpr,"first":point(range.first)?,"last":point(range.last)?,
             "count":range.count,"total":index.units.len(),"unplaced":deck.unplaced,"ordered":deck.ordered,
             "semantics":crate::semantics::metadata(&deck.text.reading_entries(b.into(),true)),
             "landing":landing,"selected":point(selected)?});
+        if let Some(hit) = destination.fragment {
+            metadata["fragment_point"] = point(deck.fragment_unit(index, &doc.parsed.dom, &hit))?;
+            hit.write_media(&mut metadata);
+        }
+        // 书签和片段可能落在同一页的不同位置。仅复用像素，选择、落点及语义仍从本次请求取得。
+        if retained.is_some_and(|r| r.contains(version, generation, n)) {
+            metadata["reused_page"] = json!(n);
+            return Ok(Reply {
+                metadata,
+                png: Vec::new(),
+            });
+        }
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
         let png = doc
             .snapshot

@@ -181,3 +181,28 @@ export function compareStudy(study, live, root, limit = 64) {
     ? live.visits.filter(/** @param {boolean} v */ v => v === true).length : 0;
   return { valid, samples: size, js, engine, visits, pass: valid && size > 0 && visits === 4 && engine === size };
 }
+
+
+/**
+ * 纯插图没有可供回跳的学习单位。仅在阅读器实际解码了图片、参考与引擎的可见图片逐个匹配时记为插图通过。
+ * @param {{imageOnly?:boolean, study:{total:number, anchors:unknown[]}}} chapter
+ * @param {number} decoded
+ * @param {any} root
+ * @returns {boolean}
+ */
+export function validImageChapter(chapter, decoded, root) {
+  if (chapter.imageOnly !== true || chapter.study.total !== 0 || chapter.study.anchors.length ||
+      !Number.isSafeInteger(decoded) || decoded < 1) return false;
+  const paths = new Set();
+  /** @param {any} el @returns {boolean} */
+  function visit(el) {
+    if (el.tag === 'img') {
+      const r = el.rect;
+      if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0 ||
+          typeof el.path !== 'string' || paths.has(el.path)) return false;
+      paths.add(el.path);
+    }
+    return (el.children ?? []).every(visit);
+  }
+  return visit(root) && paths.size === decoded;
+}

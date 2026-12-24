@@ -1322,6 +1322,7 @@ impl LayoutContext<'_> {
             let a0 = col_start.get(c0).copied().unwrap_or(0.);
             let a1 = col_end.get(c1.saturating_sub(1)).copied().unwrap_or(a0);
             let area_w = (a1 - a0).max(0.);
+            self.resolve_item_insets(item, area_w);
             let area_left = if rtl { x + available - a1 } else { x + a0 };
             let map = self.grid_subgrid_map(style, item);
             if let (FlexItemKind::Element(c), true) = (&item.kind, map.any()) {
@@ -1778,7 +1779,7 @@ impl LayoutContext<'_> {
         let rtl = style.direction == Direction::Rtl;
         let wm = style.writing_mode;
         let children = self.dom.node(id).children.clone();
-        let mut items = self.flex_items(&children);
+        let mut items = self.flex_items(&children, None);
         let sub = self.grid_subgrid.get(&id).cloned();
         let (col_gap, row_gap) =
             self.grid_effective_gaps(style, Some(inline), explicit_block, sub.as_ref());
@@ -1836,6 +1837,7 @@ impl LayoutContext<'_> {
             let a0 = col_start.get(c0).copied().unwrap_or(0.);
             let a1 = col_end.get(c1.saturating_sub(1)).copied().unwrap_or(a0);
             let area_h = (a1 - a0).max(0.);
+            self.resolve_item_insets(item, area_h);
             let area_top = if rtl {
                 content_y + inline - a1
             } else {

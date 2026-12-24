@@ -220,7 +220,9 @@ impl LayoutContext<'_> {
             let contains = s.display != Display::Contents
                 && match escaping {
                     Position::Absolute => s.contains_absolute(),
-                    Position::Fixed => s.contains_fixed(),
+                    Position::Fixed => {
+                        s.contains_fixed_at(self.dom.document_element() == Some(ancestor))
+                    }
                     _ => true,
                 };
             if contains {

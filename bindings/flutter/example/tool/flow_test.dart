@@ -25,6 +25,148 @@ void main() {
     return (html: head + '<p>word</p>' * n, units: n, entry: null);
   }
 
+  for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+    test('连续流可跨重复、非线性章节恢复 CFI，地址失效不改变当前视口 $mode', () async {
+      var more = 0;
+      final book = FlSpine(const [
+        FlSpineItem('one', 'one.html', itemrefId: 'first'),
+        FlSpineItem('note', 'note.html', itemrefId: 'note', linear: false),
+        FlSpineItem('again', 'one.html', itemrefId: 'again'),
+      ], packageDocument: 'pub.opf');
+      final reader = FlFlowReader(
+          spine: book,
+          settings:
+              FlSettings(size: const Size(160, 160), fontSize: 16, mode: mode),
+          connect: open,
+          load: (item, v) async {
+            final tail = body(item.linear ? 12 : 1);
+            final before = item.linear ? 8 + more : 0;
+            return (
+              html: tail.html.replaceFirst('<body>',
+                  '<body>${"<p>prev</p>" * before}<a id="spot"></a><p id="dest">goal</p>'),
+              units: tail.units + before + 1,
+              entry: null
+            );
+          });
+      addTearDown(reader.close);
+      final start = await reader.open();
+      final next = await reader.follow(
+          start, 0, 'pub.opf#epubcfi(/6/2[again]!/4/20[dest]/1:2[go,al])');
+      expect(next.section, 2);
+      expect(next.sequence, start.sequence + 1);
+      expect(next.offset, greaterThan(160));
+      expect(next.active.clip.contains(next.target!.rect.center), isTrue);
+      final hit = await reader.tap(next, next.target!.rect.center);
+      expect(hit!.mark.anchor!.unit, 8);
+      await expectLater(reader.follow(start, 0, '#spot'), throwsStateError);
+      await expectLater(reader.follow(next, 2, '#absent'), throwsStateError);
+      await expectLater(reader.follow(next, 2, '#epubcfi(/6/4[note]!/4/44)'),
+          throwsStateError);
+      expect(reader.current, same(next));
+      more = 3;
+      final updated = await reader.refreshResources(next);
+      expect(updated.offset, closeTo(next.offset + 96, 0.01));
+      expect(updated.target!.rect, next.target!.rect);
+      expect(updated.sequence, next.sequence);
+      final note = await reader.follow(
+          updated, 2, '#epubcfi(/6/4[note]!/4/4[dest]/1:0)');
+      expect(note.section, 1);
+      expect(note.target!.rect.overlaps(note.active.clip), isTrue);
+      final before = await reader.follow(note, 1, 'one.html#spot');
+      expect(before.section, 0);
+      expect(before.target!.rect.overlaps(before.active.clip), isTrue);
+      final moved = await reader.scrollBy(40);
+      expect(moved.target, isNull);
+    });
+    test('重新排版同屏两章，失败保留原切片，恢复时按活动章的屏上位置补偿 $mode', () async {
+      var extra = 0;
+      var broken = false;
+      final reader = FlFlowReader(
+          spine: FlSpine(const [
+            FlSpineItem('one', 'one.html'),
+            FlSpineItem('two', 'two.html'),
+          ]),
+          settings:
+              FlSettings(size: const Size(160, 160), fontSize: 16, mode: mode),
+          connect: open,
+          load: (item, v) async {
+            if (broken && item.key == 'two') throw StateError('相邻章不可用');
+            final chapter = body(10);
+            final property = mode == 'horizontal-tb' ? 'height' : 'width';
+            return (
+              html: chapter.html.replaceFirst('<body>',
+                  '<body><div style="$property:${item.key == "one" ? extra : 0}px"></div>'),
+              units: chapter.units,
+              entry: null
+            );
+          });
+      addTearDown(reader.close);
+      await reader.open();
+      await reader.scrollBy(160);
+      final near = await reader.scrollBy(103);
+      final position = (await reader.bookmark(near))!;
+      expect(near.slices.length, 2);
+      broken = true;
+      extra = 56;
+      await expectLater(reader.refreshResources(near), throwsStateError);
+      expect(reader.current, same(near));
+      expect((await reader.bookmark(near))!.inset, position.inset);
+      broken = false;
+      final fresh = await reader.refreshResources(near);
+      final saved = (await reader.bookmark(fresh))!;
+      expect(fresh.sequence, near.sequence);
+      expect(fresh.section, near.section);
+      expect(fresh.slices.map((s) => s.section), [0, 1]);
+      expect(fresh.slices.last.start, near.slices.last.start);
+      expect(fresh.offset, near.offset + extra);
+      expect(saved.anchor.toJson(), position.anchor.toJson());
+      expect(saved.inset, position.inset);
+      await expectLater(reader.refreshResources(near), throwsStateError);
+      await expectLater(reader.reading(near), throwsStateError);
+      expect(reader.current, same(fresh));
+    });
+  }
+
+  test('资源刷新不等待旧预取，迟到的邻章不能进入新视口', () async {
+    final gate = Completer<void>();
+    var pendingCount = 0;
+    final reader = FlFlowReader(
+        spine: FlSpine(const [
+          FlSpineItem('one', 'one.html'),
+          FlSpineItem('two', 'two.html')
+        ]),
+        settings: const FlSettings(size: Size(160, 160), fontSize: 16),
+        connect: open,
+        load: (item, v) async {
+          if (item.key == 'two' && ++pendingCount == 1) {
+            await gate.future;
+            return body(1);
+          }
+          return body(10);
+        });
+    addTearDown(reader.close);
+    final old = await reader.open();
+    final pending = reader.prepareNeighbor(true);
+    try {
+      final fresh = await reader
+          .refreshResources(old)
+          .timeout(const Duration(seconds: 5));
+      expect(fresh.atStart, isTrue);
+      expect(fresh.active.raster.image.debugDisposed, isFalse);
+      await reader.prepareNeighbor(true);
+      expect(pendingCount, 2);
+    } finally {
+      gate.complete();
+    }
+    await pending;
+    await reader.scrollBy(160);
+    final moved = await reader.scrollBy(160);
+    expect(moved.section, 1);
+    expect(moved.atEnd, isFalse);
+    expect((await reader.reading(moved)).total, 10);
+    expect(pendingCount, 2);
+  });
+
   test('邻章预取挂起时本章仍可滚动，重复请求只加载一次', () async {
     final gate = Completer<void>();
     int requested = 0;

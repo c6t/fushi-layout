@@ -182,14 +182,19 @@ impl<'a> LayoutContext<'a> {
         }
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
-                && matches!(self.style(c).display, Display::Block | Display::Flex)
+                && !self.is_float_box(c)
+                && matches!(
+                    self.style(c).display,
+                    Display::Block | Display::ListItem | Display::Flex
+                )
         });
         if !has_block_child {
             return self.vertical_inline_intrinsic(id, &children);
         }
         let mut min_h: f64 = 0.0;
         let mut max_h: f64 = 0.0;
-        for entry in self.flow_entries(&children) {
+        let (entries, _) = self.flow_with_marker(id, &children);
+        for entry in entries {
             let (mn, mx) = match entry {
                 FlowEntry::Block(c) => self.vertical_outer_intrinsic_contribution(c),
                 FlowEntry::Anonymous(nodes) => self.vertical_inline_intrinsic(id, &nodes),
@@ -691,6 +696,7 @@ impl<'a> LayoutContext<'a> {
         let content_x = origin_x + bl + pl + scrollbar[3];
 
         // 本盒自身的竖排基线由行内排版或竖排弹性布局写入；块级子盒分支在查询时递归求取。
+        self.marker_edges.remove(&id);
         self.vertical_baselines.remove(&id);
         let is_vertical_flex =
             matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active;
@@ -912,20 +918,22 @@ impl<'a> LayoutContext<'a> {
 
         // 与横排 `layout_block_children` 及 `vertical_intrinsic_content_heights` 一致：
         // 将混合块级容器内的连续直接文本 / 行内子节点编组为匿名竖排行内流，绝不静默丢弃裸文本。
-        for entry in self.flow_entries(children) {
+        let (entries, mut marker) = self.flow_with_marker(parent, children);
+        for entry in entries {
             let child = match entry {
                 FlowEntry::Block(c) => c,
                 FlowEntry::Anonymous(nodes) => {
-                    let has_visible = nodes.iter().any(|&n| match &self.dom.node(n).kind {
-                        NodeKind::Text(t) => !t.trim().is_empty(),
-                        NodeKind::Element { .. } => {
-                            let s = self.style(n);
-                            s.display != Display::None
-                                && !s.position.out_of_flow()
-                                && !self.is_float_box(n)
-                        }
-                        _ => false,
-                    });
+                    let has_visible = marker.take().is_some()
+                        || nodes.iter().any(|&n| match &self.dom.node(n).kind {
+                            NodeKind::Text(t) => !t.trim().is_empty(),
+                            NodeKind::Element { .. } => {
+                                let s = self.style(n);
+                                s.display != Display::None
+                                    && !s.position.out_of_flow()
+                                    && !self.is_float_box(n)
+                            }
+                            _ => false,
+                        });
                     if !has_visible {
                         for &n in &nodes {
                             if matches!(self.dom.node(n).kind, NodeKind::Element { .. })
@@ -1121,17 +1129,17 @@ impl<'a> LayoutContext<'a> {
             self_end,
         );
         let resolved_w = explicit_w.unwrap_or(natural_w);
-        if rtl {
-            // 竖排 RTL 的行内起点在下方：子块贴住内容区底边。
-            for &(child, _, _) in &placed {
-                let rect = self.box_rects[&child];
-                let dy = content_y + content_height
-                    - rect.height
-                    - self.style(child).resolved_margin(2, content_height)
-                    - rect.y;
-                if dy.abs() > 1e-6 {
-                    self.shift_subtree_y(child, dy);
-                }
+        // 正常流子盒已完成尺寸计算。按父级的行内轴结算外边距，浮动和绝对定位另行定位。
+        for &(child, _, _) in &placed {
+            let style = self.style(child);
+            if !rtl && !style.margin_auto[0] && !style.margin_auto[2] {
+                continue;
+            }
+            let rect = self.box_rects[&child];
+            let offset = Self::flow_inline_offset(style, [0, 2], content_height, rect.height, rtl);
+            let dy = content_y + offset - rect.y;
+            if dy.abs() > 1e-6 {
+                self.shift_subtree_y(child, dy);
             }
         }
         self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);

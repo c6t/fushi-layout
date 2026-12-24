@@ -5,6 +5,10 @@
 //! 超越函数一律走 `libm`，保证各平台逐字节一致。
 use crate::fragments::Rect;
 
+#[path = "pointer_map.rs"]
+mod pointer_map;
+pub(crate) use pointer_map::Pointers;
+
 /// 4×4 齐次矩阵，`m[行][列]`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix4 {
@@ -195,8 +199,17 @@ impl Matrix4 {
         *self = other.mul(self);
     }
 
+    pub(crate) fn planar_translation(&self) -> Option<[f64; 2]> {
+        let (x, y) = (self.m[0][3], self.m[1][3]);
+        (x.is_finite() && y.is_finite() && *self == Self::translation(x, y, 0.)).then_some([x, y])
+    }
+
     /// 围绕 `origin` 施加 `inner`：`T(origin) · inner · T(-origin)`。
     pub fn about(inner: &Self, origin: [f64; 3]) -> Self {
+        // 平移不依赖变换原点。先加再减位于远处的原点会丢失小数位。
+        if inner.planar_translation().is_some() {
+            return *inner;
+        }
         let [x, y, z] = origin;
         Self::translation(x, y, z)
             .mul(inner)
@@ -313,6 +326,17 @@ impl Matrix4 {
         ]
     }
 
+    /// 纯平移时从文档坐标投到视口，盒尺寸不受浮点减法的精度损失影响。
+    pub(crate) fn map_client_rect(&self, mut r: Rect, [sx, sy]: [f64; 2]) -> Option<Rect> {
+        if let Some([dx, dy]) = self.planar_translation() {
+            r.x = ((r.x + sx) + dx) - sx;
+            r.y = ((r.y + sy) + dy) - sy;
+            Some(r)
+        } else {
+            self.map_rect_bounds(r)
+        }
+    }
+
     /// 矩形四角映射后的包围盒（getBoundingClientRect 语义）。
     pub fn map_rect_bounds(&self, r: Rect) -> Option<Rect> {
         projective_rect_bounds(&self.projective(), r)
@@ -395,6 +419,10 @@ pub fn projective_rect_bounds(m: &Projective, r: Rect) -> Option<Rect> {
             points.push([p[0] / p[2], p[1] / p[2]]);
         }
     }
+    point_bounds(&points)
+}
+
+fn point_bounds(points: &[[f64; 2]]) -> Option<Rect> {
     let first = points.first()?;
     let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0], first[1]);
     for p in &points[1..] {
@@ -423,11 +451,15 @@ fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
 }
 
+#[path = "text_geometry.rs"]
+mod text_geometry;
+
 /// 一个可命中的盒：局部（变换前）边框盒、局部到视口的逆矩阵，以及所有祖先裁剪。
 #[derive(Debug, Clone)]
 pub struct HitRegion {
     pub node: crate::dom::NodeId,
     pub rect: Rect,
+    child: Option<std::sync::Arc<(FramePlacement, crate::export::EmbeddedDocument)>>,
     inverse: Projective,
     clips: Vec<(Projective, Rect)>,
 }
@@ -436,10 +468,65 @@ pub struct HitRegion {
 /// 条目按绘制顺序排列，后绘制的在上层。
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
+    pub(crate) pointers: Pointers,
     regions: Vec<HitRegion>,
+    pub(crate) mirrors: std::collections::BTreeMap<crate::dom::NodeId, [bool; 2]>,
+    pub(crate) directions: std::collections::BTreeMap<(crate::dom::NodeId, u32), bool>,
+    text_planes: std::collections::BTreeMap<crate::dom::NodeId, TextPlane>,
+    masks: text_geometry::Masks,
+}
+
+#[derive(Debug, Clone)]
+struct TextPlane {
+    inverse: Option<Projective>,
+    fragments: std::collections::BTreeMap<u32, Vec<Rect>>,
+}
+
+/// 宿主从转储中定位的源字素片段。方向是没有独立视觉段时的级联值。
+#[derive(Clone, Copy, Debug)]
+pub struct CaretFragment {
+    pub node: crate::dom::NodeId,
+    pub offset: u32,
+    pub fragment: usize,
+    pub viewport: Rect,
+    pub vertical: bool,
+    pub reversed: bool,
 }
 
 impl HitMap {
+    pub(crate) fn retain_plane(
+        &mut self,
+        node: crate::dom::NodeId,
+        m: &Projective,
+        text: &crate::fragments::TextNodeClusters,
+    ) {
+        let fragments = text
+            .slices
+            .iter()
+            .zip(&text.rects)
+            .filter(|(_, rs)| !rs.is_empty())
+            .map(|(s, rs)| (s.utf16_offset, rs.clone()))
+            .collect();
+        self.text_planes.insert(
+            node,
+            TextPlane {
+                inverse: projective_inverse(m),
+                fragments,
+            },
+        );
+    }
+
+    /// 给定源文本节点、UTF-16 字素起点和片段序号，在局部平面判断点击的是哪一半。
+    /// 普通文本复用视口矩形。不可逆变换和只命中包围盒空角的点均无结果。
+    pub fn caret_after(&self, target: CaretFragment, point: [f64; 2]) -> Option<bool> {
+        if !contains(&target.viewport, point) || !self.masks.contains(target.node, point) {
+            return None;
+        }
+        let rect = self.text_rect(target)?;
+        let local = self.text_point(target.node, point)?;
+        contains(&rect, local).then(|| self.after(target, rect, local))
+    }
+
     /// `to_viewport` 把局部平面映射到视口；`clips` 是祖先 `overflow` 裁剪（各自的局部到视口矩阵与内边距盒）。
     pub(crate) fn push(
         &mut self,
@@ -459,20 +546,67 @@ impl HitMap {
         self.regions.push(HitRegion {
             node,
             rect,
+            child: None,
             inverse,
             clips,
         });
     }
 
+    pub(crate) fn attach_frame(
+        &mut self,
+        node: crate::dom::NodeId,
+        frame: &mut crate::subframe::Subframe,
+    ) {
+        let Some(region) = self.regions.last_mut().filter(|r| r.node == node) else {
+            return;
+        };
+        if let (Some(place), Some(child)) = (frame.placement.get(), frame.input.take()) {
+            region.child = Some(std::sync::Arc::new((place, child)));
+        }
+    }
+
+    /// 按实际绘制的嵌入变换进入子视口，返回树序路径和子文档命中。边框不属于子视口。
+    pub fn embedded_hit(&self, x: f64, y: f64) -> Option<FrameHit<'_>> {
+        let mut map = self;
+        let mut point = [x, y];
+        let mut route = Vec::new();
+        let mut dom = None;
+        loop {
+            let (region, local) = map.region_at(point)?;
+            let next = region
+                .child
+                .as_deref()
+                .and_then(|(placement, input)| Some((placement.local(local)?, input)));
+            let Some((p, input)) = next else {
+                return Some(FrameHit {
+                    route,
+                    dom: dom?,
+                    node: region.node,
+                });
+            };
+            route.push(input.ordinal);
+            point = p;
+            map = &input.layout.hit_map;
+            dom = Some(&input.dom);
+        }
+    }
+
     /// 先把新视口坐标映回保留帧，再沿用原来的局部矩阵与裁剪。
     pub(crate) fn translate_viewport(&mut self, dx: f64, dy: f64) {
         let back = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
+        self.masks.translate(dx, dy);
+        for plane in self.text_planes.values_mut() {
+            if let Some(inv) = &mut plane.inverse {
+                *inv = projective_mul(inv, &back);
+            }
+        }
         for hit in &mut self.regions {
             hit.inverse = projective_mul(&hit.inverse, &back);
             for (inverse, _) in &mut hit.clips {
                 *inverse = projective_mul(inverse, &back);
             }
         }
+        self.pointers.translate(&back);
     }
 
     pub fn regions(&self) -> &[HitRegion] {
@@ -481,16 +615,179 @@ impl HitMap {
 
     /// 视口点命中的最上层源元素。排版生成的内部盒指向所属源元素。
     pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
-        self.regions.iter().rev().find_map(|region| {
+        self.region_at([x, y]).map(|(region, _)| region.node)
+    }
+
+    fn region_at(&self, point: [f64; 2]) -> Option<(&HitRegion, [f64; 2])> {
+        self.regions_at(point).next()
+    }
+
+    /// 宿主点击和 CSSOM View 使用相同的绘制顺序、局部逆变换和祖先裁剪。
+    pub(crate) fn regions_at(
+        &self,
+        [x, y]: [f64; 2],
+    ) -> impl Iterator<Item = (&HitRegion, [f64; 2])> {
+        self.regions.iter().rev().filter_map(move |region| {
             let local = unproject(&region.inverse, x, y)?;
-            if !contains(&region.rect, local) {
+            if !contains(&region.rect, local) || !self.masks.contains(region.node, [x, y]) {
                 return None;
             }
             region
                 .clips
                 .iter()
                 .all(|(inv, clip)| unproject(inv, x, y).is_some_and(|p| contains(clip, p)))
-                .then_some(region.node)
+                .then_some((region, local))
+        })
+    }
+}
+
+/// 宿主可从已绘制的框架提取阅读语义。与命中图共用布局、裁剪和变换，
+/// 仅借用原始字素，不把子文档的文字接入主文档的 UTF-16 流。
+pub struct EmbeddedView<'a> {
+    pub document: &'a crate::export::EmbeddedDocument,
+    placement: &'a FramePlacement,
+    forward: Projective,
+    clips: &'a [(Projective, Rect)],
+}
+
+impl HitRegion {
+    pub fn embedded_view(&self) -> Option<EmbeddedView<'_>> {
+        let (placement, child) = self.child.as_deref()?;
+        let forward = projective_mul(
+            &projective_inverse(&self.inverse)?,
+            &projective_inverse(placement.inverse.as_ref()?)?,
+        );
+        Some(EmbeddedView {
+            document: child,
+            placement,
+            forward,
+            clips: &self.clips,
+        })
+    }
+}
+
+impl EmbeddedView<'_> {
+    /// 先在子视口裁去不可见字素，再在齐次坐标中应用每个祖先的裁剪平面。
+    /// 变换后的包围盒可能跨过裁剪边界，必须对真实四边形裁剪后再取外接矩形。
+    pub fn visible_bounds(&self, r: Rect) -> Option<Rect> {
+        let [w, h] = self.placement.viewport;
+        let (x, y) = (r.x.max(0.), r.y.max(0.));
+        let (right, bottom) = ((r.x + r.width).min(w), (r.y + r.height).min(h));
+        if right <= x || bottom <= y || !self.placement.intersects([x, y, right, bottom]) {
+            return None;
+        }
+        let mut polygon = [[x, y], [right, y], [right, bottom], [x, bottom]]
+            .into_iter()
+            .map(|[u, v]| apply(&self.forward, u, v))
+            .collect();
+        clip_plane(&mut polygon, |p| p[2] - W_EPSILON);
+        for (inverse, rect) in self.clips {
+            clip_local(&mut polygon, inverse, *rect);
+        }
+        let points: Vec<_> = polygon.iter().map(|[a, b, c]| [a / c, b / c]).collect();
+        let bounds = point_bounds(&points)?;
+        (bounds.width > 0. && bounds.height > 0.).then_some(bounds)
+    }
+}
+
+fn clip_local(poly: &mut Vec<[f64; 3]>, inv: &Projective, r: Rect) {
+    let row = |i: usize, p: [f64; 3]| inv[i] * p[0] + inv[i + 1] * p[1] + inv[i + 2] * p[2];
+    clip_plane(poly, |p| row(6, p) - W_EPSILON);
+    clip_plane(poly, |p| row(0, p) - r.x * row(6, p));
+    clip_plane(poly, |p| (r.x + r.width) * row(6, p) - row(0, p));
+    clip_plane(poly, |p| row(3, p) - r.y * row(6, p));
+    clip_plane(poly, |p| (r.y + r.height) * row(6, p) - row(3, p));
+}
+
+fn clip_plane(poly: &mut Vec<[f64; 3]>, distance: impl Fn([f64; 3]) -> f64) {
+    let Some(&last) = poly.last() else {
+        return;
+    };
+    let mut start = last;
+    let mut d = distance(start);
+    let mut kept = Vec::with_capacity(poly.len() + 1);
+    for &end in &*poly {
+        let e = distance(end);
+        if (d >= 0.) != (e >= 0.) {
+            let t = d / (d - e);
+            kept.push(std::array::from_fn(|i| start[i] + t * (end[i] - start[i])));
+        }
+        if e >= 0. {
+            kept.push(end);
+        }
+        start = end;
+        d = e;
+    }
+    *poly = kept;
+}
+
+/// 仅向持有文档的 Rust 宿主返回子文档引用，协议调用者不能指定节点或脚本。
+pub struct FrameHit<'a> {
+    pub route: Vec<usize>,
+    pub dom: &'a crate::dom::DomTree,
+    pub node: crate::dom::NodeId,
+}
+impl FrameHit<'_> {
+    pub fn path(&self) -> Option<String> {
+        crate::script_layout::element_paths(self.dom)
+            .into_iter()
+            .find_map(|(path, id)| (id == self.node).then_some(path))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FramePlacement {
+    inverse: Option<Projective>,
+    viewport: [f64; 2],
+    radii: crate::frame::Radii,
+}
+impl FramePlacement {
+    pub(crate) fn new(
+        [a, b, c, d, x, y]: [f64; 6],
+        viewport: [f64; 2],
+        mut radii: crate::frame::Radii,
+    ) -> Self {
+        let inverse = projective_inverse(&[a, c, x, b, d, y, 0., 0., 1.]);
+        let sx = libm::sqrt(a * a + b * b);
+        let sy = libm::sqrt(c * c + d * d);
+        if sx > 0. && sy > 0. {
+            for r in &mut radii {
+                r[0] /= sx;
+                r[1] /= sy;
+            }
+        }
+        Self {
+            inverse,
+            viewport,
+            radii,
+        }
+    }
+    fn local(&self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
+        let [u, v] = unproject(self.inverse.as_ref()?, x, y)?;
+        let [w, h] = self.viewport;
+        if !(0. ..w).contains(&u) || !(0. ..h).contains(&v) {
+            return None;
+        }
+        self.intersects([u, v, u, v]).then_some([u, v])
+    }
+
+    // 矩形与圆角相交当且仅当每个角最靠近椭圆中心的点均未被该角剔除。
+    fn intersects(&self, [left, top, right, bottom]: [f64; 4]) -> bool {
+        let [w, h] = self.viewport;
+        [
+            [right, bottom],
+            [w - left, bottom],
+            [w - left, h - top],
+            [right, h - top],
+        ]
+        .into_iter()
+        .zip(self.radii)
+        .all(|([dx, dy], [rx, ry])| {
+            if dx >= rx || dy >= ry {
+                return true;
+            }
+            let (a, b) = (1. - dx / rx, 1. - dy / ry);
+            a * a + b * b <= 1.
         })
     }
 }

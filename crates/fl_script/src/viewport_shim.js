@@ -27,7 +27,7 @@ class MediaQueryListEvent extends Event {
 }
 defineGlobal('MediaQueryListEvent', MediaQueryListEvent);
 
-function observeQuery(target, media) {
+function observeQuery(target, source, media) {
   let handler = null;
   const run = event => reflectApply(handler, target, [event]);
   defineAccessor(target, 'onchange', () => handler, value => {
@@ -37,7 +37,7 @@ function observeQuery(target, media) {
     handler = fn;
   });
   if (viewportQueries.length >= sweepAt) sweepQueries();
-  weakMapSet(viewportState, target, { __proto__: null, media, matches: native.matchMedia(media) });
+  weakMapSet(viewportState, target, { __proto__: null, media, source, matches: native.matchMedia(source) });
   listPush(viewportQueries, new viewportWeakRef(target));
 }
 
@@ -50,7 +50,7 @@ function fireViewport(resized) {
     if (!target) continue;
     listPush(live, viewportQueries[i]);
     const row = weakMapGet(viewportState, target);
-    const matches = native.matchMedia(row.media);
+    const matches = native.matchMedia(row.source);
     if (row.matches === matches) continue;
     row.matches = matches;
     listPush(changed, { __proto__: null, target, media: row.media, matches });

@@ -10,10 +10,11 @@ import 'package:fushi_layout/session.dart';
 class RecordingTransport implements FlTransport {
   RecordingTransport(this.transport);
   final FlTransport transport;
-  int complete = 0, partial = 0, reused = 0;
+  int complete = 0, partial = 0, reused = 0, prepared = 0;
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
     final Map<String, dynamic> data = await transport.send(request);
+    if (request['request']['op'] == 'preview_scroll') prepared++;
     if (request['request']['op'] == 'scroll') {
       if (data['reuse'] == null) {
         complete++;
@@ -86,6 +87,19 @@ void main() {
         b = await full.scrollTo(b.version, p);
         await check();
       }
+      final start = record.reused;
+      for (int i = 1; i <= 6; i++) {
+        final step = mode == 'horizontal-tb'
+            ? const ui.Offset(0, 18)
+            : ui.Offset(mode == 'vertical-rl' ? -18 : 18, 0);
+        final p = step * i.toDouble();
+        a = await fast.scrollTo(a.version, p);
+        b = await full.scrollTo(b.version, p);
+        expect(await fast.prepareScroll(a, p - step), isTrue);
+        expect(await full.prepareScroll(b, p - step), isFalse);
+        await check();
+      }
+      expect(record.reused - start, greaterThanOrEqualTo(5));
       final FlSettings changed = FlSettings(
           size: size, dpr: 2, fontSize: 20, theme: 'dark', mode: mode);
       a = await fast.reflow(a.version, changed);
@@ -95,6 +109,7 @@ void main() {
       b = await full.scrollTo(b.version, ui.Offset.zero);
       await check();
     }
+    expect(record.prepared, greaterThanOrEqualTo(18));
     expect(record.partial, greaterThanOrEqualTo(9));
     expect(record.reused, greaterThanOrEqualTo(3));
     expect(record.complete, greaterThanOrEqualTo(3));

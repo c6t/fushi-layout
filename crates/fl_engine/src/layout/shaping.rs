@@ -615,7 +615,7 @@ impl<'a> LayoutContext<'a> {
                 indices.push(i);
             }
         }
-        let subruns = self.split_indexed_style_font_runs(items, &indices, vertical);
+        let subruns = self.ruby_font_runs(items, &indices, vertical, &mut out);
         self.shape_ruby_subruns(items, subruns, vertical, false, out)
     }
 
@@ -640,19 +640,19 @@ impl<'a> LayoutContext<'a> {
                 indices.push(i);
             }
         }
-        let subruns = self.split_indexed_style_font_runs(items, &indices, vertical);
+        let subruns = self.ruby_font_runs(items, &indices, vertical, &mut out);
         self.shape_ruby_subruns(items, subruns, vertical, trim_start, out)
     }
 
     fn shape_ruby_subruns(
         &self,
         items: &[InlineItem],
-        subruns: Vec<StyledFontSubrun>,
+        subruns: Vec<(StyledFontSubrun, bool)>,
         vertical: bool,
         trim_start: bool,
         mut out: RubyRun,
     ) -> RubyRun {
-        for sub in subruns {
+        for (sub, rtl) in subruns {
             let style = self.style(sub.owner_elem);
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
@@ -669,23 +669,14 @@ impl<'a> LayoutContext<'a> {
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
-            let has_rtl_script = !shape_vert
-                && (style.direction == Direction::Rtl
-                    || sub.text.chars().any(|ch| {
-                        matches!(
-                            ch,
-                            '\u{0590}'..='\u{08FF}'
-                                | '\u{FB1D}'..='\u{FDFF}'
-                                | '\u{FE70}'..='\u{FEFF}'
-                        )
-                    }));
+            let shape_rtl = rtl && !shape_vert;
             let mut shaped = crate::text::shape_run_with_pool(
                 &sub.text,
                 font,
                 ShapeOptions {
                     font_size: effective_font_size,
                     font_weight: style.font_weight,
-                    rtl: has_rtl_script,
+                    rtl: shape_rtl,
                     vertical: shape_vert,
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
@@ -707,12 +698,12 @@ impl<'a> LayoutContext<'a> {
                 shape_vert,
                 &mut shaped,
             );
-            self.apply_text_autospace(&mut shaped, &sub, items, last_li + 1, shape_vert, false);
+            self.apply_text_autospace(&mut shaped, &sub, items, last_li + 1, shape_vert, shape_rtl);
             let advs = distribute_glyph_advances(
                 |pos| items[sub.item_indices[pos]].paint_owner(),
                 &shaped.glyphs,
                 &sub.local_ranges,
-                has_rtl_script,
+                shape_rtl,
                 shape_vert,
             );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
@@ -1143,25 +1134,23 @@ impl<'a> LayoutContext<'a> {
 
         let mut runs: Vec<LineVisualRun> = Vec::with_capacity(bidi_runs.len());
         for (run_idx, bidi_run) in bidi_runs.into_iter().enumerate() {
-            let mut items: Vec<usize> = Vec::new();
-            for (idx, &(bs, be)) in item_byte_ranges.iter().enumerate() {
-                let in_range = if trailing_break == Some(idx) {
-                    Some(run_idx) == break_run
-                } else if Some(run_idx) == break_run {
-                    false
-                } else if bs < be {
-                    // 项按首字节归段：跨段的项（例如层级不同的字符合成的 ruby 柱）不会被丢掉。
-                    bs >= bidi_run.byte_start && bs < bidi_run.byte_end
+            // 项的首字节按逻辑顺序单调排列。二分找出本段范围，
+            // 避免数字与 RTL 交错时为每个视觉段扫描整行。
+            let items: Vec<usize> = if Some(run_idx) == break_run {
+                trailing_break.into_iter().collect()
+            } else {
+                let start =
+                    item_byte_ranges.partition_point(|&(offset, _)| offset < bidi_run.byte_start);
+                // 行末空项与行末处段同属一段。强制换行已按 L1 独立归段。
+                let end = if bidi_run.byte_end == line_str_len {
+                    item_byte_ranges.len()
                 } else {
-                    // 零长度项（`<br>` 等）归入其逻辑位置所在的段；位于行尾时归入以行尾结束的段。
-                    bs >= bidi_run.byte_start
-                        && (bs < bidi_run.byte_end
-                            || (bs == line_str_len && bidi_run.byte_end == line_str_len))
+                    item_byte_ranges.partition_point(|&(offset, _)| offset < bidi_run.byte_end)
                 };
-                if in_range {
-                    items.push(idx);
-                }
-            }
+                (start..end)
+                    .filter(|&i| Some(i) != trailing_break)
+                    .collect()
+            };
             if !items.is_empty() {
                 runs.push(LineVisualRun {
                     rtl: bidi_run.rtl,
@@ -1169,7 +1158,11 @@ impl<'a> LayoutContext<'a> {
                 });
             }
         }
-        LineVisualOrder { runs, has_rtl }
+        let order = LineVisualOrder { runs, has_rtl };
+        if self.placing_horizontal_line {
+            self.record_caret_runs(line_items, &order);
+        }
+        order
     }
 
     /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：

@@ -4,11 +4,38 @@ import 'fushi_layout.dart';
 import 'session.dart';
 import 'spread.dart';
 
+part 'package_cfi.dart';
+
 /// key 按书籍、内容版本与书脊中的出现位置区分。resource 是已解码的包内路径。
 final class FlSpineItem {
-  const FlSpineItem(this.key, this.resource, {this.linear = true});
+  const FlSpineItem(this.key, this.resource,
+      {this.linear = true, this.itemrefId, this.freezeScripts = false});
   final String key, resource;
   final bool linear;
+
+  /// 包文档中 itemref 自身的 id。重复引用同一 manifest 条目时 idref 不能区分它们。
+  final String? itemrefId;
+
+  /// 只由可信宿主显式指定，并且要求连接本身支持包内脚本。书内标记不能开启此选项。
+  final bool freezeScripts;
+
+  /// 同一章节的连续流与分页使用相同的加载策略。当前会话中的翻页不再执行脚本。
+  Future<FlRaster> loadInto(
+      FlSession session, FlChapterSource source, FlSettings view) async {
+    if (!freezeScripts) {
+      return session.loadChapter(source.html, view,
+          chapter: key, units: source.units, entry: source.entry);
+    }
+    final live = await session.loadInteractive(source.html, view,
+        frameDocument: source.entry);
+    try {
+      return (await session.freezeChapter(live,
+              chapter: key, units: source.units))
+          .page;
+    } finally {
+      live.image.dispose();
+    }
+  }
 }
 
 /// 宿主提供净化后的章节与可信字数。entry 仅供包内资源回调定位相对路径。
@@ -17,7 +44,16 @@ typedef FlChapterTarget = ({int section, String? fragment});
 
 /// 只解析到登记的书脊条目，不访问文件系统或网络。
 final class FlSpine {
-  FlSpine(Iterable<FlSpineItem> source) : items = List.unmodifiable(source) {
+  FlSpine(Iterable<FlSpineItem> source,
+      {this.packageDocument, this.spineId, this.spineStep = 6})
+      : items = List.unmodifiable(source) {
+    if (spineStep <= 0 ||
+        spineStep.isOdd ||
+        spineId == '' ||
+        (packageDocument != null &&
+            packageDocument!.split('/').any((part) => !_component(part)))) {
+      throw ArgumentError('包文档路径或书脊元数据无效');
+    }
     for (final (i, item) in items.indexed) {
       if (item.key.trim().isEmpty ||
           utf8.encode(item.key).length > 256 ||
@@ -25,12 +61,28 @@ final class FlSpine {
           item.resource.split('/').any((part) => !_component(part))) {
         throw ArgumentError('书脊引用键重复、无效或资源路径不规范');
       }
+      final ref = item.itemrefId;
+      if (ref != null) {
+        if (ref.isEmpty || ref == spineId || _references.containsKey(ref)) {
+          throw ArgumentError('书脊 itemref 标识为空或重复');
+        }
+        _references[ref] = i;
+      }
+      if (item.resource == packageDocument) {
+        throw ArgumentError('包文档不能作为书脊内容');
+      }
       _keys[item.key] = i;
       _paths.putIfAbsent(item.resource, () => i);
     }
     if (!items.any((item) => item.linear)) throw ArgumentError('书脊缺少线性章节');
   }
   final List<FlSpineItem> items;
+
+  /// 已解码的包内 OPF 路径、spine 元素的 id 及其在 package 下的偶数步号。
+  /// 宿主解包时提供；没有登记包路径时仍允许仅带片段的本书 CFI。
+  final String? packageDocument, spineId;
+  final int spineStep;
+  final Map<String, int> _references = {};
   final Map<String, int> _keys = {}, _paths = {};
   static bool _component(String part) =>
       part.isNotEmpty &&
@@ -70,7 +122,22 @@ final class FlSpine {
     final fragment = hash < 0 || hash == href.length - 1
         ? null
         : _decode(href.substring(hash + 1));
-    if (path.isEmpty) return (section: current, fragment: fragment);
+    if (path.isEmpty) {
+      if (fragment != null &&
+          fragment.startsWith('epubcfi(') &&
+          fragment.endsWith(')') &&
+          fragment.contains('!')) {
+        final inner = fragment.substring(8, fragment.length - 1);
+        if (inner.startsWith('/$spineStep/') ||
+            inner.startsWith('/$spineStep[') ||
+            spineId != null &&
+                RegExp(r'^/[1-9][0-9]*\[').hasMatch(inner) &&
+                _PackageCfi(inner)._element().id == spineId) {
+          return _PackageCfi(inner).resolve(this);
+        }
+      }
+      return (section: current, fragment: fragment);
+    }
     final parts = items[current].resource.split('/')..removeLast();
     for (final raw in path.split('/')) {
       if (raw == '.') continue;
@@ -83,7 +150,15 @@ final class FlSpine {
         parts.add(part);
       }
     }
-    final index = _paths[parts.join('/')];
+    final resource = parts.join('/');
+    if (resource == packageDocument) {
+      if (fragment == null ||
+          !fragment.startsWith('epubcfi(') ||
+          !fragment.endsWith(')')) throw error;
+      return _PackageCfi(fragment.substring(8, fragment.length - 1))
+          .resolve(this);
+    }
+    final index = _paths[resource];
     if (index == null) throw error;
     return (section: index, fragment: fragment);
   }
@@ -91,19 +166,29 @@ final class FlSpine {
 
 final class FlSpineScreen {
   const FlSpineScreen._(
-      this.section, this.session, this.spread, this.settings, this.focus);
+      this.section, this.session, this.spread, this.settings, this.focus,
+      {this.fragment, this.media});
   final int section;
   final FlSession session;
   final FlSpread spread;
   final FlSettings settings;
   final FlChapterAnchor? focus;
+
+  /// 历史回退和异步资源刷新时重新解析目标，不能用原页的首字替代指定的落点。
+  final String? fragment;
+  final FlMediaPosition? media;
   FlChapterAnchor? get anchor =>
       focus ?? spread.first.first?.anchor ?? spread.second?.first?.anchor;
   FlVersion get version => spread.first.version;
 }
 
 typedef _Warm = ({int section, bool end, Future<FlSpineScreen> result});
-typedef _Place = ({int section, int page, FlChapterAnchor? anchor});
+typedef _Place = ({
+  int section,
+  int page,
+  FlChapterAnchor? anchor,
+  String? fragment
+});
 
 /// 同一份资源配置同时决定章节内容和宿主连接，不能混用旧字体的预取页。
 typedef FlSpineSource = ({
@@ -177,8 +262,7 @@ final class FlSpineReader {
         if (_closed) throw StateError('阅读会话已关闭');
         session = FlSession(await provider.connect(item));
         if (_closed) throw StateError('阅读会话已关闭');
-        final raster = await session.loadChapter(source.html, settings,
-            chapter: item.key, units: source.units, entry: source.entry);
+        final raster = await item.loadInto(session, source, settings);
         version = raster.version;
         raster.image.dispose();
       }
@@ -199,9 +283,11 @@ final class FlSpineReader {
       if (_closed) throw StateError('阅读会话已关闭');
       final spread = await FlSpread.open(session, version, page,
           paired: paired,
+          prefetchForward: share ? page >= old.spread.first.index : !end,
           reverse: reverse ?? (settings.mode == 'vertical-rl' ? true : null));
-      return FlSpineScreen._(
-          section, session, spread, settings, anchor ?? target?.first?.anchor);
+      return FlSpineScreen._(section, session, spread, settings,
+          anchor ?? target?.fragmentPoint?.anchor ?? target?.first?.anchor,
+          fragment: fragment, media: target?.media);
     } catch (_) {
       if (!share) await session?.close();
       rethrow;
@@ -278,8 +364,17 @@ final class FlSpineReader {
       throw ArgumentError('锚点不属于当前章');
     return _go(c.section,
         page: c.spread.first.index,
-        anchor: anchor ?? c.anchor,
+        anchor: anchor ?? (c.fragment == null ? c.anchor : null),
+        fragment: anchor == null ? c.fragment : null,
         replacement: source);
+  }
+
+  /// 重新读取包内图片和字体，保持当前书脊引用、锚点、对开设置及返回历史。
+  Future<void> refreshResources(FlSpineScreen screen) {
+    if (_closed || !identical(screen, _current)) {
+      return Future.error(StateError('章节资源通知已过期'));
+    }
+    return replaceSource(_source);
   }
 
   Future<void> turn(bool forward) async {
@@ -301,7 +396,8 @@ final class FlSpineReader {
   Future<void> back() async {
     if (_history.isEmpty) return;
     final pos = _history.last;
-    await _go(pos.section, page: pos.page, anchor: pos.anchor, back: true);
+    await _go(pos.section,
+        page: pos.page, anchor: pos.anchor, fragment: pos.fragment, back: true);
   }
 
   Future<void> _go(int section,
@@ -360,7 +456,8 @@ final class FlSpineReader {
         _history.add((
           section: old.section,
           page: old.spread.first.index,
-          anchor: old.anchor
+          anchor: old.fragment == null ? old.anchor : null,
+          fragment: old.fragment
         ));
       if (back) _history.removeLast();
       if (replacement != null) _source = replacement;

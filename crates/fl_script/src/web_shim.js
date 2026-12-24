@@ -238,6 +238,22 @@ function installWebApis(api) {
     contains: native.contains,
   };
 
+  // 样式表的 disabled 标记与同名内容属性独立。外链和表单仍沿用属性反射。
+  const reflectedDisabled = objectGetOwnPropertyDescriptor(elementProto, 'disabled');
+  defineAccessor(elementProto, 'disabled', function () {
+    const disabled = native.inlineStyleDisabled(thisId(this));
+    return disabled === null ? reflectApply(reflectedDisabled.get, this, []) : disabled;
+  }, function (value) {
+    const id = thisId(this);
+    const disabled = !!value;
+    const before = native.inlineStyleDisabled(id, disabled);
+    if (before === null) reflectApply(reflectedDisabled.set, this, [disabled]);
+    else if (before !== disabled) touch(id);
+  });
+
+  /* HOST_TRAVERSAL */
+  /* HOST_CONSOLE */
+
   // ---- MutationObserver 状态 ----
   // 观察者按创建顺序登记；每个观察者的注册与待投递记录存在私有表里。
   const observers = list();
@@ -472,7 +488,9 @@ function installWebApis(api) {
     if (registrationCount > 0 && anyInterest(target, 'childList')) {
       removed = wrapHandles(childHandles(target));
     }
+    const commit = prepareTraversalRemoval(target, -1, -1);
     const r = reflectApply(rawFn, native, [id, value]);
+    if (commit && !failed(r)) commit();
     if (removed !== null && !failed(r)) {
       const added = wrapHandles(childHandles(target));
       if (added.length > 0 || removed.length > 0) {
@@ -528,7 +546,9 @@ function installWebApis(api) {
     }
     let r;
     try {
+      const commit = prepareTraversalRemoval(-1, childId, -1);
       r = reflectApply(rawFn, native, args);
+      if (commit && !failed(r)) commit();
     } catch (err) {
       retract(concatMade(prep.removals, made));
       throw err;
@@ -551,7 +571,9 @@ function installWebApis(api) {
     touch(parentId);
     pastNamesDetaching(childId);
     const made = registrationCount > 0 ? queueRemoval(parentId, childId) : list();
+    const commit = prepareTraversalRemoval(-1, -1, childId);
     const r = reflectApply(raw.removeChild, native, [parentId, childId]);
+    if (commit && !failed(r)) commit();
     if (failed(r)) retract(made);
     pastNamesRecheck();
     return r;
@@ -579,7 +601,9 @@ function installWebApis(api) {
         made = queueRecord('childList', parentId, null, null, prep.added, [wrapNode(oldId)], prev, next);
       }
     }
+    const commit = prepareTraversalRemoval(-1, newId, oldId);
     const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId]);
+    if (commit && !failed(r)) commit();
     if (failed(r)) retract(concatMade(prep.removals, made));
     pastNamesRecheck();
     return r;
@@ -721,6 +745,28 @@ function installWebApis(api) {
     });
     return out;
   }
+
+  // CSSOM View §5。独立解析的文档没有视口。只接收当前文档源元素的句柄，
+  // 即使命中的是嵌入内容，也不在这里跨进子窗口。
+  function elementsAt(doc, x, y, firstOnly) {
+    if (jsonParse(native.getNodeInfoJson(thisId(doc))).nodeType !== 9) {
+      throw new NativeTypeError('Illegal invocation');
+    }
+    x = +x;
+    if (!numberIsFinite(x)) throw new NativeTypeError('Non-finite x');
+    y = +y;
+    if (!numberIsFinite(y)) throw new NativeTypeError('Non-finite y');
+    if (doc !== documentNode || x < 0 || y < 0) return [];
+    const epoch = currentEpoch();
+    return wrapIdList(native.elementsAtJson(x, y, firstOnly, epoch, animationState(epoch)));
+  }
+  defineMethod(documentProto, 'elementFromPoint', function elementFromPoint(x, y) {
+    const matches = elementsAt(this, x, y, true);
+    return matches.length ? matches[0] : null;
+  });
+  defineMethod(documentProto, 'elementsFromPoint', function elementsFromPoint(x, y) {
+    return elementsAt(this, x, y, false);
+  });
 
   function geometryOf(el) {
     const epoch = currentEpoch();
@@ -938,6 +984,7 @@ function installWebApis(api) {
   // 虚拟时钟里「下一帧」是最早到期的 rAF 回调（dom_shim.js 的 invokeTimer 在触发 rAF 回调前调用
   // runScrollSteps）；没有待触发的 rAF 时，由 16 ms 后的一次帧任务派发（与 rAF 的帧间隔一致）。
   // 派发前先取出整张列表：监听器里再滚动，事件留到再下一帧。
+  /* HOST_STATIC_SCROLL */
   const pendingScrollTargets = list();
   let scrollFrameTimer = 0;
   const shimSetTimeout = global.setTimeout;
@@ -994,6 +1041,7 @@ function installWebApis(api) {
     queueScrollEvent(documentNode);
   }
 
+  /* HOST_END_STATIC_SCROLL */
   // Blink Document::scrollingElement：标准模式为根元素；怪异模式为 body（body 自身可滚动时为 null）。
   function scrollingElementOf(doc) {
     if (doc !== documentNode) return doc.documentElement;
@@ -1036,6 +1084,7 @@ function installWebApis(api) {
     const n = +v;
     return numberIsFinite(n) ? n : 0;
   }
+  /* HOST_STATIC_SCROLL */
   function scrollArgs(x, y, nargs) {
     // 一个参数时按 ScrollToOptions 字典转换（undefined / null 是空字典），两个参数时是坐标对。
     if (nargs === 0 || (nargs === 1 && (x === undefined || x === null))) {
@@ -1069,6 +1118,7 @@ function installWebApis(api) {
     thisId(this);
   });
 
+  /* HOST_END_STATIC_SCROLL */
   // 视口：尺寸取布局提供者的视口，滚动位置取引擎夹取后的视口滚动（window.scrollX / scrollY）。
   defineAccessor(global, 'innerWidth', () => viewport()[0], undefined);
   defineAccessor(global, 'innerHeight', () => viewport()[1], undefined);
@@ -1086,6 +1136,7 @@ function installWebApis(api) {
   // 设备像素比取宿主给出的渲染设备像素比（Chromium：deviceScaleFactor × 页面缩放，参考端不缩放）。
   defineGlobal('devicePixelRatio', devicePixelRatio);
   /* HOST_VIEWPORT */
+  /* HOST_STATIC_SCROLL */
   function windowScrollTo(x, y) {
     const a = scrollArgs(x, y, arguments.length);
     if (a.left === undefined && a.top === undefined) return;
@@ -1103,6 +1154,7 @@ function installWebApis(api) {
       a.top === undefined ? undefined : vs.scroll[1] + a.top,
     );
   });
+  /* HOST_END_STATIC_SCROLL */
   defineGlobal('screen', {
     get width() { return viewport()[0]; },
     get height() { return viewport()[1]; },
@@ -1115,18 +1167,19 @@ function installWebApis(api) {
   // matchMedia：媒体查询求值交给排版引擎（style::media，全仓唯一的一份实现；环境与样式级联同一个
   // MediaEnv），经原生桥 matchMedia 调布局提供者（layout_bridge.rs 的 LayoutProvider::match_media）。
   class MediaQueryList extends EventTarget {
+    /* HOST_QUERY_FIELDS */
     constructor(token, media) {
       super();
       if (token !== recordToken) throw new NativeTypeError('Illegal constructor');
-      defineMethod(this, '_media', media);
+      /* HOST_QUERY_INIT */
       this.onchange = null;
       /* HOST_QUERY */
     }
     get media() {
-      return this._media;
+      return this._media /* HOST_QUERY_TEXT */;
     }
     get matches() {
-      return native.matchMedia(this._media);
+      return native.matchMedia(this._media /* HOST_QUERY_SOURCE */);
     }
     addListener(fn) {
       this.addEventListener('change', fn);
@@ -1136,6 +1189,7 @@ function installWebApis(api) {
     }
   }
   defineGlobal('matchMedia', function matchMedia(query) {
+    /* HOST_QUERY_ARGUMENT */
     return new MediaQueryList(recordToken, str(query));
   });
 

@@ -49,7 +49,8 @@ impl<'a> LayoutContext<'a> {
         justify_space: &[(f64, f64)],
         visual: &LineVisualOrder,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
-    ) -> f64 {
+    ) -> (f64, Option<(f64, f64)>) {
+        let mut marker_slot = None;
         let text_x = snap_layout_unit(col_x + half_leading);
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
         let box_w = snap_layout_unit(font_box_width);
@@ -210,7 +211,12 @@ impl<'a> LayoutContext<'a> {
                     cursor_y += a.margin_height + after;
                     k += 1;
                 }
-                InlinePayload::ListMarker { .. } => k += 1,
+                InlinePayload::ListMarker { width } => {
+                    let (before, after) = justify_at(i);
+                    marker_slot = Some((cursor_y + before, *width));
+                    cursor_y += before + width + after;
+                    k += 1;
+                }
             }
             if let Some(si) = single {
                 cursor_y = self.vertical_inline_edges(
@@ -224,7 +230,7 @@ impl<'a> LayoutContext<'a> {
         }
         self.vertical_alphabetic_baseline = saved_baseline;
         // 列内容在行内轴（y）上的结束位置，供 text-overflow 判断溢出。
-        cursor_y
+        (cursor_y, marker_slot)
     }
 
     /// `sideways-lr`：行内轴自下而上。整个行内格式化上下文按自上而下排完后，把本次产生的
@@ -239,6 +245,8 @@ impl<'a> LayoutContext<'a> {
     ) {
         self.display_items.mirror_y_from(paint_start, sum);
         for (node, lens) in before {
+            // 按实际镜像记录行进方向。后续 CSS 变换若再次翻转 y 轴，两次翻转相消。
+            self.caret_mirrors.entry(*node).or_default()[1] = true;
             if let Some(tc) = self.text_clusters.get_mut(node) {
                 for (rects, &keep) in tc.rects.iter_mut().zip(lens.iter()) {
                     for r in rects.iter_mut().skip(keep) {
@@ -870,19 +878,7 @@ impl<'a> LayoutContext<'a> {
             let adv = g.inline_advance(shape_vert);
             // 合成小型大写的字形按缩小后的字号计算竖排原点。
             let glyph_size = g.synthetic_size.unwrap_or(size);
-            let vertical_origin = vertical_face
-                .as_ref()
-                .and_then(|face| {
-                    let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id);
-                    let design = face.tables().glyf?.bbox(id)?;
-                    let instance = face.glyph_bounding_box(id)?;
-                    let scale = glyph_size / f64::from(face.units_per_em());
-                    // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
-                    // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
-                    let offset = (-g.y_offset / scale).round() - f64::from(design.y_max);
-                    Some((f64::from(instance.y_max) * scale).ceil() + offset * scale)
-                })
-                .unwrap_or(-g.y_offset);
+            let vertical_origin = g.vertical_origin(vertical_face.as_ref(), glyph_size);
             abs_glyphs.push(PositionedGlyph {
                 glyph_id: g.glyph_id,
                 // 直立字形的横向偏移为半个水平 advance，可能紧邻设备像素相位边界。

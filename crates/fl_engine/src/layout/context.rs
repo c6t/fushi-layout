@@ -126,6 +126,7 @@ impl<'a> LayoutContext<'a> {
             last_line_hung_inline: 0.0,
             box_rects: BTreeMap::new(),
             resolved_insets: BTreeMap::new(),
+            item_styles: BTreeMap::new(),
             paint_boxes: BTreeMap::new(),
             marker_edges: BTreeMap::new(),
             vector_images: BTreeMap::new(),
@@ -138,9 +139,12 @@ impl<'a> LayoutContext<'a> {
                     viewport,
                 },
                 env.resources.map(|r| (r.root, r.dir)),
+                env.generated_images,
             ),
             rotated: BTreeMap::new(),
+            pointer_styles: Default::default(),
             general: BTreeMap::new(),
+            transform_scroll: [0.; 2],
             split_inlines: BTreeSet::new(),
             atomic_boxes: BTreeMap::new(),
             width_override: BTreeMap::new(),
@@ -153,6 +157,10 @@ impl<'a> LayoutContext<'a> {
             collapse_log: None,
             oof_static: BTreeMap::new(),
             ruby_base_depth: 0,
+            caret_mirrors: Default::default(),
+            ruby_fragments: Default::default(),
+            caret_runs: Default::default(),
+            placing_horizontal_line: false,
             cluster_caret_end: BTreeMap::new(),
             vertical_caret_start: BTreeMap::new(),
             horizontal_annotation_space: Default::default(),
@@ -195,7 +203,28 @@ impl<'a> LayoutContext<'a> {
         self.lines
             .overlay
             .get(&id)
+            .or_else(|| self.item_styles.get(&id).map(Box::as_ref))
             .unwrap_or_else(|| &self.styles[&id])
+    }
+
+    /// CSS Box 3 §4、§5：四边的百分比都以包含块行内尺寸为基准。在项目求解前一次性
+    /// 解析，避免块流把分配的外尺寸再次当成基准。试排后重排总从原始百分比开始。
+    pub(super) fn resolve_item_box(&mut self, id: NodeId, inline: f64) {
+        let style = &self.styles[&id];
+        if style
+            .padding_pct
+            .iter()
+            .chain(&style.margin_pct)
+            .all(Option::is_none)
+        {
+            return;
+        }
+        let mut used = Box::new(style.clone());
+        used.resolve_box_percentages(inline);
+        used.padding_pct = Default::default();
+        used.margin_pct = Default::default();
+        self.record_resolved_insets(id, &used);
+        self.item_styles.insert(id, used);
     }
 
     /// 记录盒在流式排版中已按包含块行内尺寸解析出的物理内边距与外边距（供分页与滚动阶段读取）。
@@ -319,6 +348,7 @@ impl<'a> LayoutContext<'a> {
         embed: &mut dyn FnMut(
             crate::subframe::FrameRequest<'_>,
         ) -> Result<Option<crate::subframe::Subframe>, String>,
+        sizes: Option<&super::FrameSizes<'_>>,
     ) -> Result<BTreeMap<NodeId, crate::subframe::Subframe>, String> {
         let mut out = BTreeMap::new();
         let mut ordinal = 0;
@@ -330,23 +360,28 @@ impl<'a> LayoutContext<'a> {
             }
             let index = ordinal;
             ordinal += 1;
-            let (Some(style), Some(&rect)) = (self.styles.get(&id), self.box_rects.get(&id)) else {
+            let viewport =
+                self.styles
+                    .get(&id)
+                    .zip(self.box_rects.get(&id))
+                    .and_then(|(style, &rect)| {
+                        crate::subframe::viewport(rect, style, self.resolved_padding(id))
+                    });
+            // 多遍排版每次都更新，包括从有盒变为无盒的情形。
+            if let Some(size) = sizes.and_then(|sizes| sizes.get(&id)) {
+                size.set(viewport.unwrap_or_default());
+                continue;
+            }
+            let Some(viewport) = viewport else {
                 continue;
             };
-            if style.display == Display::None {
-                continue;
-            }
-            let content = crate::frame::snapped(crate::inline_svg::content_box(rect, style), 1.);
-            if !(content.width > 0. && content.height > 0.) {
-                continue;
-            }
             let request = crate::subframe::FrameRequest {
                 ordinal: index,
                 srcdoc: self.dom.attr(id, "srcdoc"),
                 src: self.dom.attr(id, "src"),
                 sandbox: self.dom.attr(id, "sandbox"),
                 loading: self.dom.attr(id, "loading"),
-                viewport: [content.width, content.height],
+                viewport,
             };
             if let Some(frame) = embed(request)? {
                 out.insert(id, frame);
@@ -814,28 +849,70 @@ impl<'a> LayoutContext<'a> {
         h.max(0.0)
     }
 
-    /// 按 CSS 2.1 §10.3.3 与 §10.4 求块盒内容区宽度，并返回解析后的左右外边距（处理 `margin: auto`）。
-    pub(super) fn resolve_block_width_and_margins(
+    /// CSS 2.2 §10.3.3–4：按最终边框盒分配行内轴外边距，不能把替换元素的 auto 当作拉伸。
+    /// 两侧均为定值或剩余空间不足时，按包含块方向贴行内起始边。
+    pub(super) fn flow_inline_offset(
+        style: &ComputedStyle,
+        [first, last]: [usize; 2],
+        containing: f64,
+        border: f64,
+        rtl: bool,
+    ) -> f64 {
+        let before = style.resolved_margin(first, containing);
+        let after = style.resolved_margin(last, containing);
+        let free = containing - border - before - after;
+        if free > 0. {
+            match (style.margin_auto[first], style.margin_auto[last]) {
+                (true, true) => return free / 2.,
+                (true, false) => return free,
+                (false, true) => return before,
+                _ => {}
+            }
+        }
+        if rtl {
+            containing - border - after
+        } else {
+            before
+        }
+    }
+
+    pub(super) fn horizontal_flow_offset(
         &self,
         id: NodeId,
         style: &ComputedStyle,
         containing: f64,
-    ) -> (f64, f64, f64) {
+        border: f64,
+    ) -> f64 {
+        let parent = self
+            .dom
+            .node(id)
+            .parent
+            .and_then(|p| self.styles.get(&p))
+            .unwrap_or(style);
+        Self::flow_inline_offset(
+            style,
+            [3, 1],
+            containing,
+            border,
+            parent.direction == Direction::Rtl,
+        )
+    }
+
+    /// 按 CSS 2.1 §10.3.3 与 §10.4 求块盒内容区宽度，并按包含块方向定位。
+    pub(super) fn block_width_and_offset(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        containing: f64,
+        is_bfc_root: bool,
+    ) -> (f64, f64) {
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         if let Some(&w) = self.width_override.get(&id) {
-            return (w, style.margin[3], style.margin[1]);
+            return (w, style.margin[3]);
         }
-        let ml = if style.margin_auto[3] {
-            0.0
-        } else {
-            style.margin[3]
-        };
-        let mr = if style.margin_auto[1] {
-            0.0
-        } else {
-            style.margin[1]
-        };
+        let ml = style.resolved_margin(3, containing);
+        let mr = style.resolved_margin(1, containing);
         let intrinsic = self.size_intrinsic.get(&id).copied();
         let raw_w = match self.resolve_length_raw(style.width, Some(containing)) {
             Some(v) => Self::to_content_size(v, hp, style.box_sizing),
@@ -852,19 +929,12 @@ impl<'a> LayoutContext<'a> {
         let content_w = self.clamp_content_width_with(raw_w, style, containing, hp, intrinsic);
         let border_w = content_w + hp;
 
-        // CSS 2.1 §10.3.3：宽度确定（或被 max-width 收缩）后，左右 `margin: auto` 平分剩余空间。
-        let (eff_ml, eff_mr) = if style.margin_auto[3] || style.margin_auto[1] {
-            let rem = (containing - border_w - ml - mr).max(0.0);
-            match (style.margin_auto[3], style.margin_auto[1]) {
-                (true, true) => (rem / 2.0, rem / 2.0),
-                (true, false) => (rem, mr),
-                (false, true) => (ml, rem),
-                (false, false) => (ml, mr),
-            }
+        let offset = if is_bfc_root {
+            Self::flow_inline_offset(style, [3, 1], containing, border_w, false)
         } else {
-            (ml, mr)
+            self.horizontal_flow_offset(id, style, containing, border_w)
         };
-        (content_w, eff_ml, eff_mr)
+        (content_w, offset)
     }
 
     /// CSS Transforms 1 §2：可变换元素是块级盒与原子行内级盒。非原子行内盒（非替换元素的
@@ -906,7 +976,8 @@ impl<'a> LayoutContext<'a> {
         {
             return;
         }
-        let style = style.clone();
+        let mut style = style.clone();
+        style.padding = self.resolved_padding(id);
         let Some(border_rect) = self.box_rects.get(&id).copied() else {
             return;
         };
@@ -971,6 +1042,24 @@ impl<'a> LayoutContext<'a> {
         self.transform_subtree(id, sx, sy, page_tx, page_ty, [dx, (1. - sy) * dy]);
     }
 
+    fn transform_text(&mut self, c: NodeId, [sx, sy, tx, ty]: [f64; 4], paint_delta: [f64; 2]) {
+        self.display_items
+            .transform(c, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
+        if let Some(tc) = self.text_clusters.get_mut(&c) {
+            // 只累计实际摊平到字素矩形的变换。一般变换已在逆投影中处理。
+            if sx < 0. || sy < 0. {
+                let flip = self.caret_mirrors.entry(c).or_default();
+                flip[0] ^= sx < 0.;
+                flip[1] ^= sy < 0.;
+            }
+            for rect_list in &mut tc.rects {
+                for r in rect_list {
+                    apply_affine_to_rect(r, sx, sy, tx, ty);
+                }
+            }
+        }
+    }
+
     /// 对整棵可见子树的 `box_rects` 与 `text_clusters` 应用轴对齐仿射变换 `(x' = sx*x + tx, y' = sy*y + ty)`。
     pub(super) fn transform_subtree(
         &mut self,
@@ -1021,22 +1110,7 @@ impl<'a> LayoutContext<'a> {
         for c in children {
             match self.dom.node(c).kind {
                 NodeKind::Element { .. } => self.transform_subtree(c, sx, sy, tx, ty, paint_delta),
-                NodeKind::Text(_) => {
-                    self.display_items.transform(
-                        c,
-                        sx,
-                        sy,
-                        tx + paint_delta[0],
-                        ty + paint_delta[1],
-                    );
-                    if let Some(tc) = self.text_clusters.get_mut(&c) {
-                        for rect_list in &mut tc.rects {
-                            for r in rect_list {
-                                apply_affine_to_rect(r, sx, sy, tx, ty);
-                            }
-                        }
-                    }
-                }
+                NodeKind::Text(_) => self.transform_text(c, [sx, sy, tx, ty], paint_delta),
                 _ => {}
             }
         }

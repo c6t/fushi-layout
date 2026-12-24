@@ -227,11 +227,29 @@ pub fn lazy_load_deferred(loading: Option<&str>, source: &FrameSource) -> bool {
 #[derive(Clone)]
 pub(crate) struct Subframe {
     pub frame: Frame,
+    pub input: Option<crate::export::EmbeddedDocument>,
+    pub placement: std::cell::Cell<Option<crate::transform3d::FramePlacement>>,
     pub fonts: Vec<LoadedFont>,
     /// 子文档的旧显示列表（`--display-list-out` 条目，子文档视口坐标），嵌入时并入父文档。
     pub legacy: Vec<crate::display_list::DisplayItem>,
     /// 旧显示列表里字形段引用的字体（子文档注册表里的族键, 字体）。
     pub legacy_fonts: Vec<(String, LoadedFont)>,
+}
+
+/// 子窗口视口取视觉变换前的内容盒。脚本同步查询与最终绘制共用像素对齐和空盒判定。
+pub(crate) fn viewport(
+    rect: crate::fragments::Rect,
+    style: &crate::style::ComputedStyle,
+    padding: [f64; 4],
+) -> Option<[f64; 2]> {
+    if style.display == crate::style::Display::None {
+        return None;
+    }
+    let content = crate::frame::snapped(
+        crate::inline_svg::content_box_with_padding(rect, style, padding),
+        1.,
+    );
+    (content.width > 0. && content.height > 0.).then_some([content.width, content.height])
 }
 
 /// 排版到 iframe 时向流水线请求子文档。

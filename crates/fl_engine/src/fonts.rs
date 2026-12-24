@@ -159,6 +159,54 @@ type FileKey = (PathBuf, u64, Option<SystemTime>);
 /// 一个字体文件解码后的数据与其派生缓存。
 type SharedFile = (Arc<Vec<u8>>, Arc<FaceCaches>);
 
+/// 包资源必须每次重新向提供方取字节。只在同一资源根内、解码结果逐字节相等且上个
+/// 使用方仍持有字体时共享派生数据。弱引用不能延长旧文档字体或整形缓存的生命周期。
+#[derive(Default)]
+pub(crate) struct PackageFonts {
+    entries: Mutex<HashMap<PathBuf, PackageFace>>,
+}
+
+struct PackageFace {
+    data: std::sync::Weak<Vec<u8>>,
+    caches: std::sync::Weak<FaceCaches>,
+}
+
+impl PackageFonts {
+    fn acquire(&self, path: &Path, bytes: Vec<u8>) -> Result<SharedFile, String> {
+        // 字体校验、解压和宿主读取均在锁外完成。文件路径只用来找到待比较的对象。
+        let bytes = decode_checked(bytes)?;
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = entries.get(path) {
+            if let (Some(data), Some(caches)) = (previous.data.upgrade(), previous.caches.upgrade())
+            {
+                if *data == bytes {
+                    return Ok((data, caches));
+                }
+            }
+        }
+        let data = Arc::new(bytes);
+        let caches = Arc::default();
+        if path.as_os_str().len() <= 4096 {
+            if entries.len() >= 64 {
+                entries.retain(|_, v| v.data.strong_count() > 0 && v.caches.strong_count() > 0);
+            }
+            if entries.len() < 64 || entries.contains_key(path) {
+                entries.insert(
+                    path.to_owned(),
+                    PackageFace {
+                        data: Arc::downgrade(&data),
+                        caches: Arc::downgrade(&caches),
+                    },
+                );
+            }
+        }
+        Ok((data, caches))
+    }
+}
+
 fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
     // 键用规范化后的绝对路径：`@font-face` 的相对 URL 按各文档所在目录拼接，
@@ -360,6 +408,22 @@ pub struct FontMetrics {
     pub typo_ascent: f64,
     /// OS/2 `-sTypoDescender` 归一化后降部的末像素下标（空时为 -1）。
     pub typo_descent: f64,
+}
+
+impl FontMetrics {
+    /// 没有可用字面时的初始度量。CSS Values 4 §6.1.1 的媒体单位使用同一套回退。
+    pub(crate) fn fallback(font_size: f64) -> Self {
+        let asc = (font_size * 0.8).round();
+        let desc = (font_size * 0.2).round();
+        Self {
+            ascent: asc,
+            descent: desc,
+            line_gap: 0.0,
+            line_height_normal: (font_size * 1.2).round(),
+            typo_ascent: asc,
+            typo_descent: desc,
+        }
+    }
 }
 
 /// 字素簇用变体选择符显式要求的呈现方式（UTS #51 §4：VS15 文本呈现、VS16 emoji 呈现）。
@@ -608,6 +672,20 @@ impl FontRegistry {
     ) -> Result<(), String> {
         let bytes = decode_checked(bytes)?;
         self.push_face(family, Arc::new(bytes), Arc::default(), ranges, caps);
+        Ok(())
+    }
+
+    pub(crate) fn load_package_face(
+        &mut self,
+        package: &PackageFonts,
+        path: &Path,
+        family: &str,
+        bytes: Vec<u8>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
+        let (data, caches) = package.acquire(path, bytes)?;
+        self.push_face(family, data, caches, ranges, caps);
         Ok(())
     }
 
@@ -964,16 +1042,7 @@ impl LoadedFont {
                 typo_d,
             })
         }) else {
-            let asc = (font_size * 0.8).round();
-            let desc = (font_size * 0.2).round();
-            return FontMetrics {
-                ascent: asc,
-                descent: desc,
-                line_gap: 0.0,
-                line_height_normal: (font_size * 1.2).round(),
-                typo_ascent: asc,
-                typo_descent: desc,
-            };
+            return FontMetrics::fallback(font_size);
         };
 
         let size = cached_font_size(font_size);
@@ -1641,6 +1710,28 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.caches, &b.caches));
         assert!(LoadedFont::device_face(bytes, 2).is_err());
         assert!(LoadedFont::device_face(Arc::new(b"ttcf".to_vec()), 0).is_err());
+    }
+
+    #[test]
+    fn live_package_faces_require_equal_bytes_and_do_not_keep_the_font_alive() {
+        let package = PackageFonts::default();
+        let name = Path::new("a.ttf");
+        let font =
+            decode_checked(include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec()).unwrap();
+        let (data, caches) = package.acquire(name, font.clone()).unwrap();
+        let (same, other) = package.acquire(name, font.clone()).unwrap();
+        assert!(Arc::ptr_eq(&same, &data) && Arc::ptr_eq(&other, &caches));
+        assert!(package.acquire(name, vec![0; font.len()]).is_err());
+        let isolated = PackageFonts::default().acquire(name, font.clone()).unwrap();
+        assert!(!Arc::ptr_eq(&data, &isolated.0));
+        let mut modified = font;
+        // 使用等长且同样可读的字体，不能把文件名和长度当成内容身份。
+        modified[8] ^= 1;
+        let (changed, fresh) = package.acquire(name, modified).unwrap();
+        assert!(!Arc::ptr_eq(&changed, &data) && !Arc::ptr_eq(&fresh, &caches));
+        let weak = (Arc::downgrade(&changed), Arc::downgrade(&fresh));
+        drop((changed, fresh));
+        assert!(weak.0.upgrade().is_none() && weak.1.upgrade().is_none());
     }
 
     #[test]

@@ -136,6 +136,7 @@ pub struct ResourceRoot {
     images: bool,
     validate_images: bool,
     tree_cache: bool,
+    pub(crate) package_fonts: Option<std::sync::Arc<crate::fonts::PackageFonts>>,
 }
 
 impl std::fmt::Debug for ResourceRoot {
@@ -157,6 +158,7 @@ impl ResourceRoot {
             canonical,
             provider: None,
             images: false,
+            package_fonts: None,
             validate_images: false,
             tree_cache: false,
         }
@@ -173,6 +175,7 @@ impl ResourceRoot {
         Self {
             canonical: None,
             provider: Some(provider),
+            package_fonts: Some(std::sync::Arc::default()),
             images: true,
             validate_images: false,
             tree_cache: false,

@@ -261,3 +261,43 @@ fn snapshot_marker_without_head_follows_the_root_start_tag() {
         "{html}"
     );
 }
+
+#[test]
+fn realtime_frames_share_one_budget_and_reject_foreign_clocks() {
+    let clock = SharedClock::new(17);
+    let config = ScriptConfig {
+        clock: Some(clock.clone()),
+        host_driven: true,
+        realtime: true,
+        settle_max_steps: 3,
+        ..ScriptConfig::default()
+    };
+    let mut frames = Frames(vec![]);
+    for _ in 0..2 {
+        let mut s = ScriptSession::new(
+            "<script>let n=0;for(const ms of [5,10,15])setTimeout(()=>n++,ms)</script>",
+            config.clone(),
+        )
+        .unwrap();
+        s.run_document_scripts().unwrap();
+        s.fire_load().unwrap();
+        assert!(s.advance_frame(5).is_err());
+        frames.0.push(s);
+    }
+    assert!(fl_script::advance_frames(&mut frames, &SharedClock::new(17), &config, 6).is_err());
+    assert_eq!(
+        fl_script::advance_frames(&mut frames, &clock, &config, 6),
+        Ok(Some(10))
+    );
+    for s in &mut frames.0 {
+        assert_eq!(s.eval_script("n+':'+performance.now()").unwrap(), "1:6");
+    }
+    assert!(fl_script::advance_frames(&mut frames, &clock, &config, 5).is_err());
+    assert!(fl_script::advance_frames(&mut frames, &clock, &config, 16).is_err());
+    let fired: usize = frames
+        .0
+        .iter_mut()
+        .map(|s| s.eval_script("n").unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(fired, 2 + config.settle_max_steps);
+}

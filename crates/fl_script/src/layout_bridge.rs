@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -89,11 +90,34 @@ pub struct LayoutSnapshot {
     pub viewport_scroll_range: [[f64; 2]; 2],
 }
 
+/// 视口点落在的可交互盒，按绘制顺序从前到后给出源元素路径。
+/// 在当前文档的嵌入元素处停下，不能返回另一个文档中的路径。
+pub trait PaintHitTest: Send + Sync + Debug {
+    /// 坐标为视口 CSS 像素。单目标查询可在首次命中时停止。
+    fn paths_at(&self, point: [f64; 2], first_only: bool) -> Vec<&str>;
+}
+
+/// 同一代布局的三个视图。保持已有 LayoutSnapshot 结构字面量和 LayoutProvider 实现可用。
+#[derive(Clone, Debug, Default)]
+pub struct ViewLayout {
+    pub snapshot: LayoutSnapshot,
+    pub scroll: Option<crate::scroll_view::Context>,
+    pub hits: Option<Arc<dyn PaintHitTest>>,
+}
+
 /// 由宿主（排版引擎）实现的脚本↔布局接口：同步布局与媒体查询求值。
 ///
 /// 在会话的工作线程里同步调用，期间不经过 QuickJS 轮询点：实现应当只做有界的排版工作。
 /// 结果必须只由参数与构造时给定的环境决定（全平台逐字节一致），不得读真实时间或宿主环境。
 pub trait LayoutProvider: Send + Sync + Debug {
+    /// 解析滚动内边距中的长度百分比。提供者可在滚动口确定后求值含百分比的数学式。
+    fn scroll_length(&self, value: &str, basis: f64, _em: f64, _root_fs: f64) -> Option<f64> {
+        if let Some(percent) = value.strip_suffix('%') {
+            return Some(percent.parse::<f64>().ok()? * basis / 100.);
+        }
+        value.strip_suffix("px")?.parse().ok()
+    }
+
     /// 排版一份完整文档。`html` 与渲染快照同一形式（`anim::document_with_marker`）：
     /// 序列化的文档，脚本侧有仍有效果的动画时 `<head>` 末尾带 `<meta name="fushi-layout-animations">`
     /// 标记（当前虚拟时间与各动画的当前时间）。实现须在样式重算时把这些动画效果算进计算样式
@@ -101,10 +125,53 @@ pub trait LayoutProvider: Send + Sync + Debug {
     /// `getComputedStyle` 与几何读取因此反映当前时刻的动画值。
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String>;
 
+    /// 同步取得嵌入元素的内容盒尺寸，键沿用布局快照的元素路径。旧提供者无需支持子文档。
+    fn layout_with_frames(
+        &self,
+        html: &str,
+        _frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<LayoutSnapshot, String> {
+        self.layout(html)
+    }
+
+    /// 与子窗口尺寸、元素几何一起交付同一代滚动上下文。仅有几何的外部实现可以保留默认方法。
+    fn layout_with_scroll(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<(LayoutSnapshot, Option<crate::scroll_view::Context>), String> {
+        self.layout_with_frames(html, frames).map(|s| (s, None))
+    }
+
+    /// 同步取得命中图与几何，避免读位置后再重排一次。旧提供者未给出可命中的盒时，
+    /// CSSOM View 的视口内查询仍按规范落到文档根元素。
+    fn layout_for_view(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<ViewLayout, String> {
+        let (snapshot, scroll) = self.layout_with_scroll(html, frames)?;
+        Ok(ViewLayout {
+            snapshot,
+            scroll,
+            hits: None,
+        })
+    }
+
+    /// 保持同一资源权限和环境，按嵌入视口重建样式及媒体查询提供者。
+    fn resized(&self, _viewport: [f64; 2]) -> Option<std::sync::Arc<dyn LayoutProvider>> {
+        None
+    }
+
     /// 媒体查询列表求值（`window.matchMedia(query).matches`，Blink `MediaQueryMatcher::Evaluate`）。
     /// 求值环境（视口、设备像素比、`prefers-color-scheme`、`forced-colors` 等）必须与 [`Self::layout`]
     /// 样式级联用的是同一份。
     fn match_media(&self, query: &str) -> bool;
+
+    /// CSSOM 的媒体查询列表文本。旧的自定义布局提供者没有 CSS 解析器时保持原值。
+    fn media_text(&self, query: &str) -> String {
+        query.to_owned()
+    }
 }
 
 /// 节点在主文档里的元素路径（`fl-tree/2` 口径）；不是元素或未连入主文档时为 `None`。
@@ -166,7 +233,8 @@ pub(crate) struct LayoutCache {
     animations: String,
     /// 最近一次交给提供者的排版快照（序列化文档）。
     html: Option<String>,
-    snapshot: Option<LayoutSnapshot>,
+    view: Option<ViewLayout>,
+    pub(crate) frames: HashMap<String, [f64; 2]>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
     /// 当前任务的标识（工作线程每处理一个宿主请求加一的单调序号）与本任务里已排版的次数。
@@ -176,6 +244,11 @@ pub(crate) struct LayoutCache {
 }
 
 impl LayoutCache {
+    pub(crate) fn current_at(&self, epoch: u64, animations: &str) -> Option<&LayoutSnapshot> {
+        self.current()
+            .filter(|_| self.epoch == Some(epoch) && self.animations == animations)
+    }
+
     /// 确保缓存是 `epoch` 代、动画状态为 `animations` 的布局：两者都没变直接复用；变了先序列化
     /// （带动画标记，与渲染快照同一形式），快照与上次相同也复用，否则同步调用提供者重排
     /// （受每任务 `max_layouts` 次的上限约束）。
@@ -202,7 +275,8 @@ impl LayoutCache {
             animations.clone_into(&mut self.animations);
             return Refresh::Reused;
         }
-        if self.layouts_in_task >= max_layouts && self.html.is_some() {
+        if self.layouts_in_task >= max_layouts && (self.html.is_some() || self.layouts_in_task != 0)
+        {
             // 不更新代：下一个任务里第一次读取仍会按最新文档重排。
             let first = !self.capped_in_task;
             self.capped_in_task = true;
@@ -211,13 +285,14 @@ impl LayoutCache {
         self.layouts_in_task += 1;
         self.epoch = Some(epoch);
         animations.clone_into(&mut self.animations);
-        match provider.layout(&html) {
-            Ok(snapshot) => {
-                self.snapshot = Some(snapshot);
+        self.frames.clear();
+        match provider.layout_for_view(&html, &mut self.frames) {
+            Ok(view) => {
+                self.view = Some(view);
                 self.last_error = None;
             }
             Err(e) => {
-                self.snapshot = None;
+                self.view = None;
                 self.last_error = Some(e);
             }
         }
@@ -225,10 +300,95 @@ impl LayoutCache {
         Refresh::Laid
     }
 
+    /// 跨窗口不能沿用当前窗口的布局代，仍可按同一份序列化快照去重。
+    pub(crate) fn refresh_owner(&mut self) -> String {
+        self.epoch = None;
+        self.animations.clone()
+    }
+
+    pub(crate) fn set_owner_animations(&mut self, animations: String) {
+        if self.animations != animations {
+            self.epoch = None;
+            self.animations = animations;
+        }
+    }
+
+    /// 视口改变只让几何失效，不能借此重置当前任务的排版次数配额。
+    pub(crate) fn invalidate_viewport(&mut self) {
+        self.epoch = None;
+        self.html = None;
+    }
+
     /// 当前缓存的布局（最近一次布局失败时为 `None`）。
     pub(crate) fn current(&self) -> Option<&LayoutSnapshot> {
-        self.snapshot.as_ref()
+        self.view.as_ref().map(|v| &v.snapshot)
     }
+
+    pub(crate) fn scroll(&self) -> Option<&crate::scroll_view::Context> {
+        self.view.as_ref()?.scroll.as_ref()
+    }
+
+    /// 文档序列化相同也可能是替换成了一批新节点。命中图只记路径，每次用当前树映射，
+    /// 每个父节点的子元素序列至多扫描一次。布局配额用尽后禁止把旧路径指向另一棵树。
+    pub(crate) fn elements_at(
+        &self,
+        dom: &ScriptDom,
+        epoch: u64,
+        animations: &str,
+        [x, y]: [f64; 2],
+        first_only: bool,
+    ) -> Vec<crate::dom::NodeHandle> {
+        let Some(snapshot) = self.current_at(epoch, animations) else {
+            return Vec::new();
+        };
+        let [w, h] = snapshot.viewport;
+        if w <= 0. || h <= 0. || !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+            return Vec::new();
+        }
+        let Some(root) = dom.document_element() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(hits) = self.view.as_ref().and_then(|view| view.hits.as_ref()) {
+            let mut siblings = HashMap::new();
+            for path in hits.paths_at([x, y], first_only) {
+                if let Some(id) = element_at_path(dom, root, path, &mut siblings) {
+                    out.push(dom.handle_of(id));
+                    if first_only {
+                        return out;
+                    }
+                }
+            }
+        }
+        let root = dom.handle_of(root);
+        if out.last() != Some(&root) {
+            out.push(root);
+        }
+        out
+    }
+}
+
+/// 与 element_path 互逆，忽略注入层序标记与非元素节点。
+fn element_at_path(
+    dom: &ScriptDom,
+    mut node: NodeId,
+    path: &str,
+    siblings: &mut HashMap<NodeId, Vec<NodeId>>,
+) -> Option<NodeId> {
+    if path.is_empty() {
+        return Some(node);
+    }
+    for segment in path.split('/') {
+        let index = segment.parse::<usize>().ok()?;
+        let elements = siblings.entry(node).or_insert_with(|| {
+            dom.element_children(node)
+                .into_iter()
+                .filter(|&id| dom.attr(id, MATRIX_LAYER_MARKER).is_none())
+                .collect()
+        });
+        node = *elements.get(index)?;
+    }
+    Some(node)
 }
 
 /// 交给垫片的单个元素几何（JSON）。坐标都相对视口。
@@ -258,6 +418,8 @@ pub(crate) struct GeometryReply {
     pub scroll_offset: [f64; 2],
     /// 滚动位置的取值区间（见 [`ElementLayout::scroll_range`]）。
     pub scroll_range: [[f64; 2]; 2],
+    /// 当前滚动口的 scroll-behavior 计算值是否为 smooth。
+    pub smooth: bool,
     /// 是否由引擎排版得出（`false` 为无提供者时的近似）。
     pub exact: bool,
 }
@@ -295,6 +457,7 @@ pub(crate) fn approximate_geometry(dom: &ScriptDom, id: NodeId) -> GeometryReply
         scroll_offset: dom.scroll_offset(id),
         // 近似几何的内容恰好填满盒子，没有可滚动的溢出。
         scroll_range: [[0.0; 2]; 2],
+        smooth: style.get("scroll-behavior").is_some_and(|v| v == "smooth"),
         exact: false,
     }
 }
@@ -338,6 +501,10 @@ pub(crate) fn geometry_from_snapshot(
             overflow,
             scroll_offset: e.scroll_offset,
             scroll_range: e.scroll_range,
+            smooth: e
+                .style
+                .get("scroll-behavior")
+                .is_some_and(|v| v == "smooth"),
             exact: true,
         },
         _ => GeometryReply {
@@ -354,6 +521,8 @@ pub(crate) fn geometry_from_snapshot(
 /// 交给垫片的视口滚动状态（JSON）：`window.scrollX` / `scrollY` 与 `window.scrollTo` 的夹取区间。
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct ViewportScrollReply {
+    /// 视口取根元素的 scroll-behavior。body 的该属性不传播。
+    pub smooth: bool,
     /// 当前滚动位置：有引擎时取引擎夹取后的值，否则取记录值。
     pub scroll: [f64; 2],
     /// 取值区间（无提供者时使用宿主最近同步的范围，默认全为 0）。
@@ -368,10 +537,16 @@ pub(crate) fn viewport_scroll_reply(
 ) -> ViewportScrollReply {
     match snapshot {
         Some(s) => ViewportScrollReply {
+            smooth: s
+                .elements
+                .get("")
+                .and_then(|e| e.style.get("scroll-behavior"))
+                .is_some_and(|v| v == "smooth"),
             scroll: s.viewport_scroll,
             range: s.viewport_scroll_range,
         },
         None => ViewportScrollReply {
+            smooth: false,
             scroll: dom.viewport_scroll(),
             range: fallback_range,
         },

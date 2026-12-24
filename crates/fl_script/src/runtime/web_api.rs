@@ -35,6 +35,8 @@ pub(super) fn extend_bridge<'js>(
 ) -> JsResult<()> {
     let functions: &[(&str, WebFn)] = &[
         ("layoutGeometryJson", native_layout_geometry_json),
+        ("elementsAtJson", native_elements_at_json),
+        ("inlineStyleDisabled", native_inline_style_disabled),
         ("getComputedStyleJson", native_computed_style_json),
         ("getRectJson", native_rect_json),
         ("viewportJson", native_viewport_json),
@@ -49,19 +51,86 @@ pub(super) fn extend_bridge<'js>(
         ("setViewportScroll", native_set_viewport_scroll),
         ("specifiedValue", native_specified_value),
         ("matchMedia", native_match_media),
+        ("serializeMedia", native_serialize_media),
     ];
     for &(name, f) in functions {
+        if name == "serializeMedia" && !shared.state.borrow().config.media_environment() {
+            continue;
+        }
         if name == "pixelRatio" && !shared.state.borrow().config.live_viewport {
             continue;
         }
         let sh = Rc::clone(shared);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            if matches!(
+                name,
+                "layoutGeometryJson"
+                    | "elementsAtJson"
+                    | "getComputedStyleJson"
+                    | "getRectJson"
+                    | "viewportJson"
+                    | "viewportScrollJson"
+                    | "matchMedia"
+            ) {
+                sync_embedded(&sh);
+            }
             f(&ctx, &sh, &sh.layout_cache, &args.0)
         })?
         .with_name(name)?;
         bridge.set(name, func)?;
     }
     Ok(())
+}
+
+/// 父文档可在同一脚本任务中改动框架样式后立即读子窗口。沿拥有者链由外向内
+/// 更新视口，使用父文档自己的布局缓存与配额，不借用子文档的布局代。
+pub(super) fn sync_embedded(sh: &Shared) {
+    if sh.realm == 0 || !sh.state.borrow().config.live_viewport {
+        return;
+    }
+    let Some(size) = owner_size(sh) else {
+        return;
+    };
+    let mut inner = sh.state.borrow_mut();
+    if inner.viewport_valid && inner.viewport_size == size {
+        return;
+    }
+    if let Some(provider) = inner
+        .config
+        .layout_provider
+        .as_ref()
+        .and_then(|p| p.resized(size))
+    {
+        inner.viewport_size = size;
+        inner.viewport_valid = true;
+        inner.config.layout_provider = Some(provider);
+        sh.layout_cache.borrow_mut().invalidate_viewport();
+    }
+}
+
+fn owner_size(sh: &Shared) -> Option<[f64; 2]> {
+    let (parent, (owner, revision)) = {
+        let realms = sh.agent.realms.borrow();
+        let link = realms.get(sh.realm)?;
+        (sh.agent.shared(link.parent?)?, link.owner?)
+    };
+    sync_embedded(&parent);
+    let mut inner = parent.state.try_borrow_mut().ok()?;
+    if inner.dom.frame_revisions.get(&owner) != Some(&revision) || !inner.dom.is_connected(owner) {
+        return None;
+    }
+    let path = crate::layout_bridge::element_path(&inner.dom, owner)?;
+    let animations = parent.layout_cache.borrow_mut().refresh_owner();
+    with_layout(
+        &mut inner,
+        &parent.guard,
+        &parent.layout_cache,
+        (u64::MAX, &animations),
+        |_, _| (),
+    );
+    let cache = parent.layout_cache.borrow();
+    cache.current_at(u64::MAX, &animations)?;
+    Some(cache.frames.get(&path).copied().unwrap_or_default())
 }
 
 /// 读布局代参数（垫片传入的非负整数；缺省或非法时按 0，即「从未变过」）。
@@ -130,6 +199,127 @@ fn with_layout<R>(
     f(cache.current(), &inner.dom)
 }
 
+#[derive(serde::Serialize)]
+struct ScrollStep {
+    handle: Option<crate::dom::NodeHandle>,
+    from: [f64; 2],
+    to: [f64; 2],
+    smooth: bool,
+}
+
+#[path = "scroll_fallback.rs"]
+mod scroll_fallback;
+
+fn scroll_steps(
+    s: &LayoutSnapshot,
+    scroll: Option<&crate::scroll_view::Context>,
+    dom: &ScriptDom,
+    id: NodeId,
+    provider: &dyn crate::LayoutProvider,
+    options: crate::scroll_view::Options,
+) -> Option<Vec<ScrollStep>> {
+    let path = crate::layout_bridge::element_path(dom, id)?;
+    let target = s.elements.get(&path).filter(|t| t.has_box)?;
+    let plan = if let Some(context) = scroll {
+        context.script_plan(&path, target, options)
+    } else {
+        let body = dom
+            .body()
+            .and_then(|b| crate::layout_bridge::element_path(dom, b));
+        scroll_fallback::for_script(s, provider, &path, body.as_deref(), options)?
+    };
+    let smooth = |key: &str| {
+        s.elements
+            .get(key)?
+            .style
+            .get("scroll-behavior")
+            .map(|v| v == "smooth")
+    };
+    let mut steps = Vec::new();
+    let mut node = id;
+    let mut ancestor = path.as_str();
+    for (key, to) in plan.elements {
+        // 只从原始目标沿真实祖先链解析。页面不能传入一组任意句柄作为操作对象。
+        while ancestor != key {
+            if ancestor.is_empty() {
+                return None;
+            }
+            ancestor = ancestor.rsplit_once('/').map_or("", |p| p.0);
+            node = dom.node(node)?.parent?;
+        }
+        steps.push(ScrollStep {
+            handle: Some(dom.handle_of(node)),
+            from: s.elements.get(&key)?.scroll_offset,
+            to,
+            smooth: smooth(&key).unwrap_or(false),
+        });
+    }
+    if let Some(to) = plan.viewport {
+        steps.push(ScrollStep {
+            handle: None,
+            from: s.viewport_scroll,
+            to,
+            smooth: smooth("").unwrap_or(false),
+        });
+    }
+    Some(steps)
+}
+
+fn scroll_options<'js>(
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+) -> JsResult<crate::scroll_view::Options> {
+    use crate::scroll_view::{Align, Options};
+    let align = |s: &str| match s {
+        "start" => Align::Start,
+        "end" => Align::End,
+        "center" => Align::Center,
+        _ => Align::Nearest,
+    };
+    Ok(Options {
+        block: align(&arg_str(ctx, args, 3)?),
+        inline: align(&arg_str(ctx, args, 4)?),
+        nearest_only: arg_str(ctx, args, 5)? == "nearest",
+    })
+}
+
+fn native_inline_style_disabled<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let set = args.get(1).and_then(Value::as_bool);
+    let state = with_node(ctx, sh, h, |inner, id| {
+        inner.dom.inline_style_disabled(id, set)
+    })?;
+    Ok(match state {
+        Some(disabled) => Value::new_bool(ctx.clone(), disabled),
+        None => Value::new_null(ctx.clone()),
+    })
+}
+
+/// CSSOM View §5。同步布局、命中与脚本视口滚动共用同一代，不进入子文档。
+fn native_elements_at_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let point = [arg_num(ctx, args, 0)?, arg_num(ctx, args, 1)?];
+    let first_only = super::arg_bool(ctx, args, 2)?;
+    let epoch = arg_epoch(ctx, args, 3)?;
+    let animations = arg_animations(args, 4);
+    let handles = with_inner(ctx, sh, |inner| {
+        with_layout(inner, &sh.guard, cache, (epoch, &animations), |_, _| ());
+        cache
+            .borrow()
+            .elements_at(&inner.dom, epoch, &animations, point, first_only)
+    })?;
+    json_value(ctx, &handles, "[]")
+}
+
 /// `layoutGeometryJson(handle, epoch, animations)`：元素的完整几何（border box、片段、边框、滚动尺寸、
 /// 视口、`position` / `display`），供 `getBoundingClientRect` / `offset*` / `client*` / `scroll*`。
 fn native_layout_geometry_json<'js>(
@@ -141,6 +331,25 @@ fn native_layout_geometry_json<'js>(
     let h = arg_node(ctx, args, 0)?;
     let epoch = arg_epoch(ctx, args, 1)?;
     let animations = arg_animations(args, 2);
+    // 带 CSSOM 对齐参数时，在同一份同步几何和同一任务预算内计算整条滚动链。
+    // 若预算用尽留下的是上一代布局，拒绝把旧节点位置写入新树。
+    if args.len() == 6 {
+        let options = scroll_options(ctx, args)?;
+        let steps = with_node(ctx, sh, h, |inner, id| {
+            with_layout(inner, &sh.guard, cache, (epoch, &animations), |_, _| ());
+            let cached = cache.borrow();
+            let snapshot = cached.current_at(epoch, &animations)?;
+            scroll_steps(
+                snapshot,
+                cached.scroll(),
+                &inner.dom,
+                id,
+                inner.config.layout_provider.as_deref()?,
+                options,
+            )
+        })?;
+        return json_value(ctx, &steps.unwrap_or_default(), "[]");
+    }
     let reply = with_node(ctx, sh, h, |inner, id| {
         with_layout(
             inner,
@@ -153,6 +362,10 @@ fn native_layout_geometry_json<'js>(
             },
         )
     })?;
+    // 只读几何允许沿用最近一次结果，但写位置前需要本代布局。
+    if args.len() == 4 && cache.borrow().current_at(epoch, &animations).is_none() {
+        return js_string(ctx, "null");
+    }
     json_value(ctx, &reply, "{}")
 }
 
@@ -315,12 +528,23 @@ fn native_set_scroll_offset<'js>(
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
+    // 私有桥的两参数形式只标记动画的起止，不写位置。四参数形式由动画逐帧调用。
+    // DOM 摘除会连同偏移一起清除标记，阻止旧动画写回重建的滚动口。
+    if let [_, flag] = args {
+        let running = flag.as_bool() == Some(true);
+        with_node(ctx, sh, h, |inner, id| inner.dom.track_scroll(id, running))?;
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
     let x = arg_num(ctx, args, 1)?;
     let y = arg_num(ctx, args, 2)?;
-    with_node(ctx, sh, h, |inner, id| {
-        inner.dom.set_scroll_offset(id, [x, y])
+    let ok = with_node(ctx, sh, h, |inner, id| {
+        if args.len() == 4 {
+            return inner.dom.step_scroll(id, [x, y]);
+        }
+        inner.dom.set_scroll_offset(id, [x, y]);
+        true
     })?;
-    Ok(Value::new_undefined(ctx.clone()))
+    Ok(Value::new_bool(ctx.clone(), ok))
 }
 
 /// `viewportScrollJson(epoch, animations)`：视口滚动状态 `{scroll: [x, y], range: [[x_min, x_max], [y_min, y_max]]}`
@@ -343,6 +567,12 @@ fn native_viewport_scroll_json<'js>(
             |snapshot, dom| viewport_scroll_reply(snapshot, dom, range),
         )
     })?;
+    if args.len() == 3
+        && cache.borrow().current_at(epoch, &animations).is_none()
+        && sh.state.borrow().config.layout_provider.is_some()
+    {
+        return js_string(ctx, "null");
+    }
     json_value(ctx, &reply, "{\"scroll\":[0,0],\"range\":[[0,0],[0,0]]}")
 }
 
@@ -359,6 +589,19 @@ fn native_set_viewport_scroll<'js>(
     let y = arg_num(ctx, args, 1)?;
     with_inner(ctx, sh, |inner| inner.dom.set_viewport_scroll([x, y]))?;
     Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 序列化不读取视口，也不触发子文档同步。匹配时仍使用未经舍入的原始查询。
+fn native_serialize_media<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let query = arg_str(ctx, args, 0)?;
+    let provider = with_inner(ctx, sh, |inner| inner.config.layout_provider.clone())?;
+    let text = provider.map(|p| p.media_text(&query)).unwrap_or(query);
+    js_string(ctx, &text)
 }
 
 /// `matchMedia(query)`：媒体查询列表是否命中（`MediaQueryList.matches`）。求值交给布局提供者

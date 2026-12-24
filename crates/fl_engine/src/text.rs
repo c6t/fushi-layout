@@ -2761,6 +2761,25 @@ pub struct ShapedGlyph {
 }
 
 impl ShapedGlyph {
+    /// 竖排无 VORG 的 TrueType 字体用实例化墨迹上界修正原点。正文与列表标记共用。
+    pub(crate) fn vertical_origin(
+        &self,
+        face: Option<&rustybuzz::ttf_parser::Face<'_>>,
+        glyph_size: f64,
+    ) -> f64 {
+        face.and_then(|face| {
+            let id = rustybuzz::ttf_parser::GlyphId(self.glyph_id);
+            let design = face.tables().glyf?.bbox(id)?;
+            let instance = face.glyph_bounding_box(id)?;
+            let scale = glyph_size / f64::from(face.units_per_em());
+            // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
+            // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
+            let offset = (-self.y_offset / scale).round() - f64::from(design.y_max);
+            Some((f64::from(instance.y_max) * scale).ceil() + offset * scale)
+        })
+        .unwrap_or(-self.y_offset)
+    }
+
     /// 取当前排版行进轴上的正向前进距离（水平取 `x_advance`，竖排取 `-y_advance`）。
     #[inline]
     pub fn inline_advance(&self, vertical: bool) -> f64 {

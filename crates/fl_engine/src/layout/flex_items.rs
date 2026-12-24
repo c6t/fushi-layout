@@ -4,14 +4,33 @@ use super::*;
 impl<'a> LayoutContext<'a> {
     /// 收集弹性项目：先展平 `display: contents`，每个流内子元素一项（块化），
     /// 连续的非空白文本合成匿名项目，最后按 CSS Flexbox §5.4 `order` 稳定排序。
-    pub(super) fn flex_items(&mut self, children: &[NodeId]) -> Vec<FlexItem> {
+    pub(super) fn flex_items(
+        &mut self,
+        children: &[NodeId],
+        flex_inline: Option<f64>,
+    ) -> Vec<FlexItem> {
         let flat = self.flatten_display_contents(children);
         for &c in &flat {
+            // 网格的内在轨道贡献须在给定新区域宽度之前试算，不能读取上次试排的边距。
+            self.item_styles.remove(&c);
             if self.dom.tag_name(c).is_some() && self.style(c).display == Display::None {
                 self.box_rects.insert(c, zero_rect());
             }
         }
-        self.flex_items_from_flat(&flat)
+        let items = self.flex_items_from_flat(&flat);
+        if let Some(inline) = flex_inline {
+            for item in &items {
+                self.resolve_item_insets(item, inline);
+            }
+        }
+        items
+    }
+
+    /// Flexbox 1 §4.2 取容器内容盒，Grid 1 §6.4 取项目实际跨越的网格区域。
+    pub(super) fn resolve_item_insets(&mut self, item: &FlexItem, inline: f64) {
+        if let FlexItemKind::Element(id) = item.kind {
+            self.resolve_item_box(id, inline);
+        }
     }
 
     /// 未被块化时是行内级的流内元素（行内、行内块、行内弹性、ruby）。
@@ -84,20 +103,21 @@ impl<'a> LayoutContext<'a> {
         is_bfc_root: bool,
     ) -> BlockResult {
         let mut style = self.style(id).clone();
+        style.resolve_box_percentages(containing_width);
         self.aspect_resolve_block_width(id, &mut style, containing_width);
         let [mt, _, mb, _] = style.margin;
         let [pt, pr, pb, pl] = style.padding;
         let [bt, br, bb, bl] = style.border_width;
         let vp = pt + pb + bt + bb;
-        let (content_width, eff_ml, _) =
-            self.resolve_block_width_and_margins(id, &style, containing_width);
+        let (content_width, offset) =
+            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
         // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
         // 弹性 / 网格容器同块容器一样从内容盒中扣除（物理上、右、下、左）。
         let scrollbar = self.scrollbar_strut(id, &style);
         let scrollbar_inline = scrollbar[1] + scrollbar[3];
         let scrollbar_block = scrollbar[0] + scrollbar[2];
         let content_width = (content_width - scrollbar_inline).max(0.);
-        let box_x = avail_x + eff_ml;
+        let box_x = avail_x + offset;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_x = box_x + bl + pl + scrollbar[3];
         let content_y = box_y + bt + pt + scrollbar[0];
@@ -126,7 +146,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         let children = self.dom.node(id).children.clone();
-        let mut items = self.flex_items(&children);
+        let mut items = self.flex_items(&children, (!style.grid.active).then_some(content_width));
 
         let is_row = matches!(
             style.flex_direction,

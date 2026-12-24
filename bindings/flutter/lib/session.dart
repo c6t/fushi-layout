@@ -4,12 +4,15 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'fushi_layout.dart';
 
+part 'src/decoded_images.dart';
+
 /// 动作始终只是请求。应用须核对目标是否属于当前包，不能将它交给系统直接打开。
 enum FlActionKind { sound, entry, pycmd }
 
 typedef FlAction = ({FlActionKind kind, String target});
 
 /// 同一会话按到达顺序发送命令，生产端与离线试验共用消息格式。
+/// 含位图的回复可携带 Uint8List 类型的 png。标准流仍可用 Base64 字符串。
 abstract interface class FlTransport {
   Future<Map<String, dynamic>> send(Map<String, dynamic> message);
   Future<void> close();
@@ -25,6 +28,7 @@ final class FlDiagnostics {
       this.resourceErrors,
       this.permissionDenied,
       this.scriptErrors,
+      this.consoleErrors,
       this.staticFallback);
   final int unknownProperties,
       unsupportedValues,
@@ -33,11 +37,15 @@ final class FlDiagnostics {
       resourceErrors,
       permissionDenied;
   final int? scriptErrors;
+
+  /// 仅显式请求且成功运行脚本时采集。零表示没有错误，未采集为 null。
+  final int? consoleErrors;
   final bool staticFallback;
 
-  factory FlDiagnostics.fromJson(Object? value, {required bool scripts}) {
+  factory FlDiagnostics.fromJson(Object? value,
+      {required bool scripts, bool reportConsole = false}) {
     if (value is! Map<String, dynamic> ||
-        value.length != 8 ||
+        (reportConsole && !scripts) ||
         !value.containsKey('script_errors')) {
       throw const FormatException('无效的加载诊断');
     }
@@ -49,7 +57,10 @@ final class FlDiagnostics {
 
     final fallback = value['static_fallback'];
     final errors = scripts ? count('script_errors') : null;
+    final recorded = reportConsole && fallback == false;
     if (fallback is! bool ||
+        value.length != (recorded ? 9 : 8) ||
+        value.containsKey('console_errors') != recorded ||
         fallback != ((errors ?? 0) > 0) ||
         (!scripts && value['script_errors'] != null)) {
       throw const FormatException('脚本诊断与加载模式不符');
@@ -62,6 +73,7 @@ final class FlDiagnostics {
         count('resource_errors'),
         count('permission_denied'),
         errors,
+        recorded ? count('console_errors') : null,
         fallback);
   }
 }
@@ -77,9 +89,13 @@ final class FlSession {
   final Object _owner = Object();
   Future<void> _tail = Future<void>.value();
   bool _closed = false;
+  int _pending = 0;
   Future<T> _serial<T>(Future<T> Function() run) {
     if (_closed) return Future<T>.error(StateError('会话已关闭'));
-    final Future<T> operation = _tail.then((_) => run());
+    _pending++;
+    final Future<T> operation = _tail.then((_) => run()).whenComplete(() {
+      _pending--;
+    });
     _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return operation;
   }
@@ -102,7 +118,13 @@ final class FlSession {
 
   // 只保留同一份排版的位图。调用者有独立图像句柄，释放显示帧不会提前销毁缓存。
   final int retainedBytes;
-  final Map<ui.Offset, ui.Image> _frames = {};
+  final _decoded = _DecodedImages();
+  // Offset 表示连续视口，int 表示原生页。两者共享上限和最近使用顺序。
+  final Map<Object, ui.Image> _frames = {};
+  // 预取未被阅读的页优先淘汰。记住最近放弃的页号，避免短距离往返持续解码。
+  final Set<Object> _prepared = {};
+  final Set<int> _unused = {};
+  FlVersion? _scrollable;
   int? _document;
   ({int document, String key, int units, String mode})? _chapter;
   int? _generation;
@@ -113,21 +135,70 @@ final class FlSession {
       image.dispose();
     }
     _frames.clear();
+    _prepared.clear();
+    _unused.clear();
+    _scrollable = null;
     _bytes = 0;
     _generation = null;
     _document = null;
   }
 
-  void _remember(FlRaster page, int? generation) {
+  // 同轴连续滚动时，最早一帧往往保留了唯一的起始区域。若某帧的全部像素
+  // 已被前后两帧覆盖，先淘汰其中最旧的一帧，给回滚保留更大的文档范围。
+  // 只作淘汰决策，位图能否用于当前版本仍由宿主核对。
+  ui.Offset? _coveredOffset(
+      Object incoming, ui.Image image, double? dpr, Set<Object> visible) {
+    if (incoming is! ui.Offset || dpr == null || _frames.length < 2) {
+      return null;
+    }
+    final points = <ui.Offset>[incoming];
+    for (final entry in _frames.entries) {
+      final point = entry.key;
+      if (point is! ui.Offset ||
+          entry.value.width != image.width ||
+          entry.value.height != image.height) return null;
+      points.add(point);
+    }
+    for (final point in points.skip(1)) {
+      if (visible.contains(point)) continue;
+      if (_coveredAlong(points, point, dpr, image.height, true) ||
+          _coveredAlong(points, point, dpr, image.width, false)) return point;
+    }
+    return null;
+  }
+
+  static bool _coveredAlong(List<ui.Offset> points, ui.Offset center,
+      double dpr, int pixels, bool vertical) {
+    double before = double.infinity;
+    double after = double.infinity;
+    for (final point in points) {
+      if (vertical ? point.dx != center.dx : point.dy != center.dy) continue;
+      final distance = vertical ? point.dy - center.dy : point.dx - center.dx;
+      final shift = distance * dpr;
+      // 与补片的坐标相位约束相同。两侧最近的起点相距至多一屏时没有缺口。
+      if (!shift.isFinite ||
+          shift == 0 ||
+          shift != shift.roundToDouble() ||
+          distance != distance.roundToDouble()) continue;
+      if (shift < 0 && -shift < before) before = -shift;
+      if (shift > 0 && shift < after) after = shift;
+    }
+    return before + after <= pixels;
+  }
+
+  void _remember(Object key, ui.Image image, int document, int? generation,
+      {Set<Object> visible = const {}, double? dpr, Uint8List? full}) {
     if (generation == null ||
         generation != _generation ||
-        page.version.document != _document) _clear();
-    final ui.Image image = page.image;
+        document != _document) _clear();
     final int cost = image.width * image.height * 4;
-    if (generation == null || cost > retainedBytes) return;
+    if (generation == null || cost > retainedBytes) {
+      _decoded.keep(full, image, document, retainedBytes);
+      return;
+    }
     _generation = generation;
-    _document = page.version.document;
-    void drop(ui.Offset key) {
+    _document = document;
+    void drop(Object key) {
       final ui.Image? old = _frames.remove(key);
       if (old != null) {
         _bytes -= old.width * old.height * 4;
@@ -135,17 +206,34 @@ final class FlSession {
       }
     }
 
-    drop(page.offset);
+    _prepared.remove(key);
+    _unused.remove(key);
+    drop(key);
     while (_frames.isNotEmpty &&
         (_bytes + cost > retainedBytes || _frames.length >= 8)) {
-      drop(_frames.keys.first);
+      final Object oldest = _prepared.firstWhere((k) => !visible.contains(k),
+          orElse: () =>
+              _coveredOffset(key, image, dpr, visible) ??
+              _frames.keys.firstWhere((k) => !visible.contains(k)));
+      if (_prepared.remove(oldest) && oldest is int) {
+        _unused.add(oldest);
+        if (_unused.length > 8) _unused.remove(_unused.first);
+      }
+      drop(oldest);
     }
-    _frames[page.offset] = image.clone();
+    if (visible.isNotEmpty) _prepared.add(key);
+    _frames[key] = image.clone();
     _bytes += cost;
+    _decoded.keep(_frames.length == 1 ? full : null, image, document,
+        retainedBytes - _bytes);
   }
 
-  static Future<ui.Image> _decode(String encoded) async {
-    final Uint8List bytes = base64Decode(encoded);
+  static Future<ui.Image> _decode(Object? encoded) async {
+    final bytes = switch (encoded) {
+      Uint8List value => value,
+      String value => base64Decode(value),
+      _ => throw const FormatException('缺少 PNG 位图'),
+    };
     final ui.Codec codec = await ui.instantiateImageCodec(bytes);
     try {
       return (await codec.getNextFrame()).image;
@@ -157,7 +245,7 @@ final class FlSession {
   Future<ui.Image> _compose(
       Map<String, dynamic> data, List<ui.Offset> sources) async {
     final Object? patch = data['reuse'];
-    if (patch == null) return _decode(data['png'] as String);
+    if (patch == null) return _decode(data['png']);
     if (patch
         case {
           'index': int index,
@@ -191,7 +279,7 @@ final class FlSession {
           h != (dy == 0 ? height : dy.abs())) {
         throw const FormatException('视口补片越界');
       }
-      final ui.Image stripe = await _decode(data['png'] as String);
+      final ui.Image stripe = await _decode(data['png']);
       try {
         if (stripe.width != w || stripe.height != h)
           throw const FormatException('补片尺寸不符');
@@ -223,7 +311,7 @@ final class FlSession {
         if (request['op'] == 'scroll' &&
             request['version']['document'] == _document &&
             _generation != null) {
-          sources.addAll(_frames.keys.toList().reversed);
+          sources.addAll(_frames.keys.whereType<ui.Offset>().toList().reversed);
           request['retained'] = {
             'generation': _generation,
             'offsets': [
@@ -232,12 +320,20 @@ final class FlSession {
           };
         }
         final Map<String, dynamic> data = await _send(request);
-        final ui.Image image = await _compose(data, sources);
+        final full = request['op'] != 'scroll' && data['reuse'] == null
+            ? _DecodedImages.copy(data['png'], retainedBytes)
+            : null;
+        final ui.Image image = full == null
+            ? await _compose(data, sources)
+            : _decoded.find(full) ?? await _decode(full);
         try {
           final FlRaster page =
               FlRaster.fromFrame(_readVersion(data), image, data);
           validate?.call(page, data);
-          _remember(page, data['generation'] as int?);
+          _remember(page.offset, image, page.version.document,
+              data['generation'] as int?,
+              dpr: page.dpr, full: full);
+          _scrollable = data['preview_scroll'] == true ? page.version : null;
           if (_chapter?.document != page.version.document) _chapter = null;
           if (request['op'] == 'load_chapter') {
             _chapter = (
@@ -245,6 +341,13 @@ final class FlSession {
               key: request['chapter'] as String,
               units: request['units'] as int,
               mode: request['view']['writing_mode'] as String
+            );
+          } else if (request['op'] == 'freeze_chapter') {
+            _chapter = (
+              document: page.version.document,
+              key: data['chapter'] as String,
+              units: data['units'] as int,
+              mode: data['writing_mode'] as String
             );
           } else if (request['op'] == 'reflow' && _chapter != null) {
             final c = _chapter!;
@@ -270,6 +373,37 @@ final class FlSession {
         'view': view.toJson(),
         if (entry != null) 'entry': entry,
       });
+
+  /// 显式把成功显示的交互文档转为新的静态章节。先前的事件、页面版本和定时器随之失效。
+  /// 动态内容的单位数由宿主进程计算；传入 units 时同时核验原有记录。
+  Future<({FlRaster page, int units})> freezeChapter(FlRaster current,
+      {required String chapter, int? units}) async {
+    late final int total;
+    final page = await _render({
+      'op': 'freeze_chapter',
+      'version': _version(current.version),
+      'chapter': chapter,
+      if (units != null) 'units': units,
+    }, validate: (page, data) {
+      final count = data['units'];
+      if (page.version.document == current.version.document ||
+          page.version.revision != 0 ||
+          count is! int ||
+          count < 0 ||
+          (units != null && units != count) ||
+          data['chapter'] != chapter ||
+          !const ['horizontal-tb', 'vertical-lr', 'vertical-rl']
+              .contains(data['writing_mode']) ||
+          page.timeline != null ||
+          data.containsKey('action') ||
+          page.dpr != current.dpr ||
+          page.size != current.size) {
+        throw const FormatException('交互文档未生成有效的静态章节');
+      }
+      total = count;
+    });
+    return (page: page, units: total);
+  }
 
   /// 仅加载静态正文。单位总数与净化后的章节不符时拒绝替换当前帧。
   Future<FlRaster> loadChapter(String html, FlSettings view,
@@ -369,23 +503,112 @@ final class FlSession {
         'norm': normCharOffset.clamp(0, 10000)
       });
 
+  /// 只在队列空闲时提前解码同章相邻页。仍由正常翻页请求确认版本和语义。
+  /// 预取失败时返回 false，本次显示不变，下次真正访问仍会重试并上报错误。
+  Future<bool> preparePage(FlNativePage visible, int index,
+      {FlNativePage? companion}) async {
+    if (_closed ||
+        _pending != 0 ||
+        visible._owner != _owner ||
+        visible.version.document != _document ||
+        _generation == null ||
+        index < 0 ||
+        index >= visible.pages) return false;
+    final pages = [visible, if (companion != null) companion];
+    int reserve = 0;
+    for (final page in pages) {
+      final held = _frames[page.index];
+      if (page.version != visible.version ||
+          page._owner != _owner ||
+          held == null ||
+          !held.isCloneOf(page.image)) return false;
+      reserve += held.width * held.height * 4;
+    }
+    if (_frames.containsKey(index)) return true;
+    if (_unused.contains(index)) return false;
+    if (reserve + visible.image.width * visible.image.height * 4 >
+        retainedBytes) return false;
+    try {
+      final next = await _nativePage(
+          visible.version, {'kind': 'page', 'index': index},
+          reserve: reserve, visible: {for (final p in pages) p.index});
+      next.image.dispose();
+      return _frames.containsKey(index);
+    } on Exception {
+      return false;
+    } on StateError {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
   Future<FlNativePage> _nativePage(
-          FlVersion version, Map<String, dynamic> target) =>
+          FlVersion version, Map<String, dynamic> target,
+          {int reserve = 0, Set<int> visible = const {}}) =>
       _serial(() async {
         final c = _chapter;
         if (c == null || c.document != version.document)
           throw StateError('分页需要当前静态章节');
+        // 只有新端点返回过 page_generation，才会保留页并发出复用提示。
+        final held = _frames.keys.whereType<int>().toList();
         final data = await _send({
           'op': 'native_page',
           'version': _version(version),
-          'target': target
+          'target': target,
+          if (held.isNotEmpty && _document == version.document)
+            'retained': {
+              'document': _document,
+              'generation': _generation,
+              'pages': held
+            },
         });
+        final generation = data['page_generation'];
+        if (generation != null && (generation is! int || generation < 0)) {
+          throw const FormatException('分页缓存代号无效');
+        }
+        final reused = data['reused_page'];
+        FlNativePage publish(ui.Image image) {
+          final page = FlNativePage._read(_owner, version, image, data, target);
+          // 命名页可以比当前页大。预取不能挤掉当前对开或替换别代缓存。
+          if (generation is int &&
+              (reserve == 0 ||
+                  (generation == _generation &&
+                      reserve + image.width * image.height * 4 <=
+                          retainedBytes))) {
+            _remember(page.index, image, version.document, generation,
+                visible: visible);
+          }
+          return page;
+        }
+
+        if (reused != null) {
+          if (reused is! int ||
+              _readVersion(data) != version ||
+              data['chapter'] != c.key ||
+              data['total'] != c.units ||
+              reused != data['page'] ||
+              data['png'] != null ||
+              !held.contains(reused) ||
+              version.document != _document ||
+              generation == null ||
+              generation != _generation) {
+            throw const FormatException('分页复用来源无效');
+          }
+          final image = _frames[reused]!.clone();
+          try {
+            return publish(image);
+          } catch (_) {
+            image.dispose();
+            rethrow;
+          }
+        }
         if (_readVersion(data) != version ||
             data['chapter'] != c.key ||
             data['total'] != c.units) throw StateError('分页版本或章节不一致');
-        final image = await _decode(data['png'] as String);
+        final image = await _decode(data['png']);
         try {
-          return FlNativePage._read(_owner, version, image, data, target);
+          return publish(image);
         } catch (_) {
           image.dispose();
           rethrow;
@@ -584,6 +807,98 @@ final class FlSession {
     });
   }
 
+  /// 静态章节资源到达或撤权时调用。显式锚点必须属于旧帧的可见正文。
+  /// 更新成功后原生页、滚动预览和旧帧的位置查询都使用新版本。
+  Future<({FlRaster page, FlChapterPoint? point})> refreshChapter(
+      FlVersion version,
+      {FlChapterAnchor? anchor}) async {
+    FlChapterPoint? point;
+    final page = await _render({
+      'op': 'refresh_chapter',
+      'version': _version(version),
+      if (anchor != null) 'anchor': anchor.toJson(),
+    }, validate: (page, data) {
+      final current = _chapter;
+      if (current == null ||
+          current.document != version.document ||
+          page.version.document != version.document ||
+          page.version.revision != version.revision + 1 ||
+          data['chapter'] != current.key ||
+          data['units'] != current.units ||
+          !data.containsKey('point') ||
+          page.timeline != null ||
+          data.containsKey('action')) {
+        throw const FormatException('刷新结果不是当前章节的新布局');
+      }
+      final raw = data['point'];
+      if (raw == null && anchor == null) return;
+      if (raw case {'unit': int unit} when unit >= 0 && unit < current.units) {
+        final actual = FlChapterPoint._read(current.key, unit, raw);
+        if (actual.rect.overlaps(ui.Offset.zero & page.size) &&
+            (anchor == null ||
+                anchor.chapter == current.key &&
+                    anchor.unit == unit &&
+                    anchor.codePoint == actual.anchor.codePoint)) {
+          point = actual;
+          return;
+        }
+      }
+      throw const FormatException('刷新后的学习单位与原锚点不符');
+    });
+    return (page: page, point: point);
+  }
+
+  /// 在连续章节内解析已经解码的 ID、命名锚点或内容 CFI，同时揭示所有可滚动祖先。
+  Future<({FlRaster page, FlFragmentPoint point})> restoreFragment(
+      FlVersion version,
+      {required String chapter,
+      required String fragment}) async {
+    if (fragment.isEmpty) throw ArgumentError('章节片段不能为空');
+    late final FlFragmentPoint point;
+    final page = await _render({
+      'op': 'restore_fragment',
+      'version': _version(version),
+      'chapter': chapter,
+      'fragment': fragment
+    }, validate: (page, data) {
+      final current = _chapter;
+      const error = FormatException('片段回复不属于当前章节或无法显示');
+      if (current == null ||
+          current.key != chapter ||
+          current.document != version.document ||
+          page.version.document != version.document ||
+          (page.version.revision != version.revision &&
+              page.version.revision != version.revision + 1) ||
+          data['chapter'] != chapter ||
+          data.containsKey('action') ||
+          page.timeline != null) throw error;
+      if (data
+          case {
+            'fragment_path': String path,
+            'fragment_rect': {
+              'x': num x,
+              'y': num y,
+              'width': num w,
+              'height': num h
+            }
+          }
+          when path.isNotEmpty &&
+              w > 0 &&
+              h > 0 &&
+              [x, y, w, h, x + w, y + h].every((n) => n.isFinite)) {
+        final rect = ui.Rect.fromLTWH(
+            x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble());
+        final media = FlMediaPosition._read(data, fragment: true);
+        if (!rect.overlaps(ui.Offset.zero & page.size) ||
+            media != null && media.path != path) throw error;
+        point = (path: path, rect: rect, media: media);
+        return;
+      }
+      throw error;
+    });
+    return (page: page, point: point);
+  }
+
   Future<({FlRaster page, FlChapterPoint point})> restoreAnchor(
       FlVersion version, FlChapterAnchor anchor) async {
     late final FlChapterPoint point;
@@ -694,15 +1009,20 @@ final class FlSession {
   Future<({FlRaster page, FlDiagnostics diagnostics})> loadResilient(
       String html, FlSettings view,
       {bool scripts = false,
+      bool reportConsole = false,
       String? frameDocument,
       String? entry,
       List<String> scriptPreloads = const []}) async {
+    if (reportConsole && !scripts) {
+      throw ArgumentError('只有运行脚本时才能采集控制台诊断');
+    }
     late final FlDiagnostics diagnostics;
     final page = await _render({
       'op': 'load_resilient',
       'html': html,
       'view': view.toJson(),
       'scripts': scripts,
+      if (reportConsole) 'report_console': true,
       if (frameDocument != null) 'frame_document': frameDocument,
       if (entry != null) 'entry': entry,
       if (scriptPreloads.isNotEmpty)
@@ -713,8 +1033,8 @@ final class FlSession {
           data.containsKey('action')) {
         throw const FormatException('无效的容错首帧');
       }
-      diagnostics =
-          FlDiagnostics.fromJson(data['diagnostics'], scripts: scripts);
+      diagnostics = FlDiagnostics.fromJson(data['diagnostics'],
+          scripts: scripts, reportConsole: reportConsole);
     });
     return (page: page, diagnostics: diagnostics);
   }
@@ -733,9 +1053,10 @@ final class FlSession {
 
   /// 加载后在 0 毫秒绘制首帧，后续由宿主的单调时钟驱动。
   Future<FlRaster> loadRealtime(String html, FlSettings view,
-          {List<String> scriptPreloads = const []}) =>
+          {List<String> scriptPreloads = const [], String? frameDocument}) =>
       _render({
         'op': 'load_realtime',
+        if (frameDocument != null) 'frame_document': frameDocument,
         'html': html,
         'view': view.toJson(),
         if (scriptPreloads.isNotEmpty)
@@ -829,6 +1150,67 @@ final class FlSession {
         }
       });
 
+  /// 按最近一次位移外推一帧，只为可平移的静态内容准备补片。
+  /// 版本、命中和语义仍由正式 scrollTo 更新。大幅跳转、跨轴滚动和越界不预取。
+  Future<bool> prepareScroll(FlRaster current, ui.Offset prior) async {
+    final from = current.offset;
+    final delta = from - prior;
+    final to = from + delta;
+    final limits = current.limits;
+    final held = _frames[from];
+    if (_closed ||
+        _pending != 0 ||
+        _scrollable != current.version ||
+        held == null ||
+        !held.isCloneOf(current.image) ||
+        held.width * held.height * 8 > retainedBytes ||
+        delta.dx.abs() > current.size.width / 2 ||
+        delta.dy.abs() > current.size.height / 2 ||
+        (delta.dx == 0) == (delta.dy == 0) ||
+        ![delta.dx, delta.dy, delta.dx * current.dpr, delta.dy * current.dpr]
+            .every((n) => n.isFinite && n == n.round()) ||
+        to.dx < limits.left ||
+        to.dx > limits.right ||
+        to.dy < limits.top ||
+        to.dy > limits.bottom) return false;
+    if (_frames.containsKey(to)) return true;
+    try {
+      return await _serial(() async {
+        final data = await _send({
+          'op': 'preview_scroll',
+          'version': _version(current.version),
+          'x': to.dx,
+          'y': to.dy
+        });
+        if (data['preview'] != true ||
+            _readVersion(data) != current.version ||
+            data['dpr'] != current.dpr ||
+            data['reuse'] == null ||
+            data['png'] == null ||
+            data['scroll'] is! List ||
+            data['scroll'].length != 2 ||
+            data['scroll'][0] != to.dx ||
+            data['scroll'][1] != to.dy) {
+          return false;
+        }
+        final image = await _compose(data, [from]);
+        try {
+          _remember(to, image, current.version.document, _generation,
+              visible: {from}, dpr: current.dpr);
+          return true;
+        } finally {
+          image.dispose();
+        }
+      });
+    } on Exception {
+      return false;
+    } on StateError {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
   Future<FlRaster> scrollTo(FlVersion v, ui.Offset offset) => _render(
       {'op': 'scroll', 'version': _version(v), 'x': offset.dx, 'y': offset.dy});
 
@@ -871,6 +1253,7 @@ final class FlSession {
       await _send({'op': 'close'});
     } finally {
       _clear();
+      _decoded.clear();
       await _transport.close();
     }
   }
@@ -1075,6 +1458,43 @@ List<FlReadingNode> _readingNodes(Map<String, dynamic> data, ui.Size size) {
   return result;
 }
 
+/// 同次导航的文档路径和可见交集。坐标属于所返回的视口。
+typedef FlFragmentPoint = ({String path, ui.Rect rect, FlMediaPosition? media});
+
+/// EPUB CFI 的时间与空间终点。坐标以原媒体宽高的百分数表示，原点在左上角。
+/// 路径只标识同一文档中的元素。控件读取资源和开始播放仍由宿主授权。
+final class FlMediaPosition {
+  const FlMediaPosition._(this.path, this.seconds, this.percent);
+  final String path;
+  final double? seconds;
+  final ui.Offset? percent;
+
+  static FlMediaPosition? _read(Map<String, dynamic> data,
+      {required bool fragment}) {
+    const error = FormatException('CFI 媒体终点无效');
+    final path = data['media_path'];
+    final time = data['media_seconds'];
+    final at = data['media_percent'];
+    if (path == null && time == null && at == null) return null;
+    if (!fragment ||
+        path is! String ||
+        path.isEmpty ||
+        (time == null && at == null)) throw error;
+    if (time != null && (time is! num || !time.isFinite || time < 0))
+      throw error;
+    ui.Offset? xy;
+    if (at != null) {
+      if (at case [num x, num y]
+          when x >= 0 && x <= 100 && y >= 0 && y <= 100) {
+        xy = ui.Offset(x.toDouble(), y.toDouble());
+      } else {
+        throw error;
+      }
+    }
+    return FlMediaPosition._(path, (time as num?)?.toDouble(), xy);
+  }
+}
+
 /// 原生单页。image 由调用方释放。无正文的页面仍占用页号。
 final class FlNativePage {
   const FlNativePage._(
@@ -1094,7 +1514,9 @@ final class FlNativePage {
       this.first,
       this.last,
       this.selected,
+      this.fragmentPoint,
       this.landing,
+      this.media,
       this.semantics);
   final List<FlReadingNode> semantics;
   final Object _owner;
@@ -1105,8 +1527,9 @@ final class FlNativePage {
   final ui.Rect area;
   final int index, pages, count, unplaced;
   final bool left, reverse, ordered;
-  final FlPagePoint? first, last, selected;
+  final FlPagePoint? first, last, selected, fragmentPoint;
   final FlBookmarkLanding? landing;
+  final FlMediaPosition? media;
 
   static FlNativePage _read(Object owner, FlVersion version, ui.Image image,
       Map<String, dynamic> data, Map<String, dynamic> target) {
@@ -1171,7 +1594,15 @@ final class FlNativePage {
 
     final first = point('first'),
         last = point('last'),
-        selected = point('selected');
+        selected = point('selected'),
+        fragmentPoint =
+            data.containsKey('fragment_point') ? point('fragment_point') : null;
+    if (fragmentPoint != null &&
+        (target['kind'] != 'fragment' ||
+            first == null ||
+            last == null ||
+            fragmentPoint.anchor.unit < first.anchor.unit ||
+            fragmentPoint.anchor.unit > last.anchor.unit)) throw error;
     final landing = switch (data['landing']) {
       'page' || 'fragment' => null,
       'exact' => FlBookmarkLanding.exact,
@@ -1244,7 +1675,9 @@ final class FlNativePage {
         first,
         last,
         selected,
+        fragmentPoint,
         landing,
+        FlMediaPosition._read(data, fragment: target['kind'] == 'fragment'),
         _readingNodes(data, size));
   }
 }

@@ -391,3 +391,208 @@ fn interactive_publish_refreshes_scroll_base_for_subsequent_projection() {
         "滚动投影帧像素必须与变更后 DOM 的静态滚动帧一致"
     );
 }
+
+#[test]
+fn media_text_and_change_use_the_same_private_query_without_rounding_the_threshold() {
+    let html = r#"<!doctype html><style>
+        @font-face{font-family:A;src:url(a.woff)}
+        body{font:8px/12px A;margin:0}
+        </style><body><div id=log></div><script>
+        const log=document.getElementById('log');
+        // 300.015626 正好落在闭区间容差以外；开区间用 299.99999 测舍入反解析。
+        const query=matchMedia('  ALL and (MIN-WIDTH:00300.015626pX)  ');
+        if(!matchMedia('(width > 299.99999px)').matches) throw new Error('precision');
+        Object.defineProperty(query, '_media', {value: 'screen'});
+        log.textContent = query.media + '/' + Number(query.matches);
+        let failed = 0;
+        const get=Object.getOwnPropertyDescriptor(MediaQueryList.prototype,'media').get;
+        for(const f of [()=>get.call({}),()=>matchMedia(),()=>matchMedia(Symbol())]){
+          try{ f(); }catch(e){ if(e instanceof TypeError)failed++; }
+        }
+        log.textContent+='/' + failed;
+        Object.defineProperty(query, 'media', {value: 'print'});
+        query.onchange=e=>{log.textContent+='|'+e.media+'/'+Number(e.matches)+'/'+Number(query.matches);};
+        </script>"#;
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let first = load(&mut host, "load_interactive", html);
+    let text = "(min-width: 300.016px)";
+    assert_eq!(label(&first), format!("{text}/0/3"));
+    let wide = resize(&mut host, &first, [301, 200, 1]).unwrap();
+    assert_eq!(label(&wide), format!("{text}/0/3|{text}/1/1"));
+    let back = resize(&mut host, &wide, [300, 200, 1]).unwrap();
+    assert_eq!(label(&back), format!("{text}/0/3|{text}/1/1|{text}/0/0"));
+}
+
+#[test]
+#[ignore = "需提供 FL_CHROME 和 Node"]
+fn chrome_media_query_text_and_matches() {
+    let queries: Vec<String> = serde_json::from_str(include_str!("media_queries.json")).unwrap();
+    assert!(queries.len() >= 176);
+    let output = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media_text.mjs"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reference: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = reference["results"].as_array().unwrap();
+    assert_eq!(queries.len(), expected.len());
+    let mut view = settings([800, 600, 1]);
+    view["pointers"] = reference["pointers"].clone();
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    for (items, rows) in queries.chunks(6).zip(expected.chunks(6)) {
+        let queries = serde_json::to_string(items).unwrap().replace("</", "<\\/");
+        // 语义节点会折叠可断空白。编码后逐个查询比对，连未识别条件内的空白也不能丢。
+        let html = format!(
+            r#"<!doctype html><meta charset=utf-8><style>
+            @font-face{{font-family:A;src:url(a.woff)}}
+            body{{font:6px/9px A;margin:0;overflow-wrap:anywhere}}
+            </style><body><div id=log></div><script>
+            document.getElementById('log').textContent={queries}.map(q=>{{
+                const list=matchMedia(q);
+                return encodeURIComponent(JSON.stringify([list.media,list.matches]));
+            }}).join('|')</script>"#
+        );
+        let page = call(
+            &mut host,
+            json!({"op":"load_interactive","html":html,"view":view}),
+        )
+        .unwrap();
+        let values: Vec<_> = label(&page).split('|').collect();
+        assert_eq!(values.len(), rows.len());
+        for ((value, row), query) in values.into_iter().zip(rows).zip(items) {
+            assert_eq!(value, row.as_str().unwrap(), "{query:?}");
+        }
+    }
+}
+
+// 有脚本的页面滚动后也能复用，但只有在本次任务结束后核对完所有排版输入时才行。
+fn rolling_page(host: &mut Endpoint, js: &str) -> Reply {
+    let html = format!(
+        r#"<!doctype html>
+        <style>@font-face{{font-family:A;src:url(a.woff)}}
+        body{{margin:0;font:16px/20px A;background:white}}
+        p{{margin:0;height:80px;background:#888}}
+        div{{height:800px;background:#ccc}}</style>
+        <p id=msg>start</p><div>tail</div>
+        <script>const msg = document.getElementById('msg');{js}</script>"#
+    );
+    load(host, "load_interactive", &html)
+}
+
+fn move_view(host: &mut Endpoint, old: &Reply, top: f64) -> Reply {
+    let offset = &old.metadata["scroll"];
+    let generation = old.metadata["generation"].as_u64().unwrap();
+    call(
+        host,
+        json!({
+            "op":"scroll", "x":0, "y":top, "version":version(old),
+            "retained":{"generation":generation, "offsets":[offset]},
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn scroll_reuses_exact_published_input_without_losing_script_state_or_events() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+    impl ResourceProvider for Counting {
+        fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Assets.read(kind, key, limit)
+        }
+    }
+    let assets = Arc::new(Counting::default());
+    let mut host = Endpoint::interactive(assets.clone());
+    let page = rolling_page(
+        &mut host,
+        r#"
+        let n=0;
+        addEventListener('scroll', ()=>{ if (++n===3) msg.textContent='n='+n; });
+        window.scrollTo=()=>{throw Error('override')};"#,
+    );
+    let reads = assets.0.load(Ordering::Relaxed);
+    assert!(reads > 0);
+    let first = move_view(&mut host, &page, 24.);
+    assert_eq!(first.metadata["generation"], page.metadata["generation"]);
+    assert_eq!(first.metadata["revision"], 1);
+    assert_eq!(
+        first.metadata["reuse"]["strip"],
+        json!([0., 176., 300., 24.])
+    );
+    let returned = move_view(&mut host, &first, 0.);
+    assert_eq!(returned.metadata["generation"], page.metadata["generation"]);
+    assert_eq!(returned.metadata["reuse"]["delta"], json!([0., 24.]));
+    assert_eq!(
+        assets.0.load(Ordering::Relaxed),
+        reads,
+        "只读监听器不触发额外排版或字体授权"
+    );
+    let full = call(
+        &mut host,
+        json!({"op":"frame","version":version(&returned)}),
+    )
+    .unwrap();
+    assert_eq!(full.png, page.png);
+    assert_eq!(full.metadata["semantics"], page.metadata["semantics"]);
+    let changed = move_view(&mut host, &returned, 12.);
+    assert_ne!(changed.metadata["generation"], page.metadata["generation"]);
+    assert!(changed.metadata.get("reuse").is_none());
+    assert_eq!(label(&changed), "n=3");
+    assert!(assets.0.load(Ordering::Relaxed) > reads);
+    let back = move_view(&mut host, &changed, 0.);
+    assert_eq!(label(&back), "n=3");
+    assert_eq!(back.metadata["generation"], changed.metadata["generation"]);
+    assert!(back.metadata["reuse"].is_object());
+    assert!(call(
+        &mut host,
+        json!({"op":"frame","version":version(&returned)})
+    )
+    .is_err());
+}
+
+#[test]
+fn scroll_into_modified_styles_and_script_redirects_never_reuses_stale_pixels() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page = rolling_page(
+        &mut host,
+        "addEventListener('scrollend',()=>{msg.style.background='#f00'});",
+    );
+    let after = move_view(&mut host, &page, 16.);
+    assert_eq!(label(&after), "start");
+    assert!(after.metadata.get("reuse").is_none());
+    assert_ne!(after.metadata["generation"], page.metadata["generation"]);
+    let mut other = Endpoint::interactive(Arc::new(Assets));
+    let direct = rolling_page(&mut other, "msg.style.background='#f00'; scrollTo(0,16);");
+    assert_eq!(after.png, direct.png);
+    let redirected = rolling_page(
+        &mut host,
+        "let seen=false;addEventListener('scroll',()=>{if(!seen){seen=true;scrollTo(0,45)}});",
+    );
+    let next = move_view(&mut host, &redirected, 12.);
+    assert_eq!(next.metadata["scroll"], json!([0., 45.]));
+    assert!(next.metadata.get("reuse").is_none());
+    assert_eq!(next.metadata["revision"], 1);
+}
+
+#[test]
+fn scroll_projection_applies_cssom_rounding_and_clamping_even_after_scripted_initial_scroll() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let mut page = rolling_page(&mut host, "scrollTo(0,30)");
+    assert_eq!(page.metadata["scroll"], json!([0., 30.]));
+    for amount in [40.75, 0., 32.25, 9999.] {
+        let next = move_view(&mut host, &page, amount);
+        let expected = amount.round().min(680.);
+        assert_eq!(next.metadata["scroll"], json!([0., expected]));
+        let mut other = Endpoint::interactive(Arc::new(Assets));
+        let direct = rolling_page(&mut other, &format!("scrollTo(0,{amount})"));
+        let frame = call(&mut host, json!({"op":"frame","version":version(&next)})).unwrap();
+        assert_eq!(direct.png, frame.png);
+        page = next;
+    }
+}

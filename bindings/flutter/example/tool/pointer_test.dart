@@ -1,0 +1,88 @@
+import 'dart:io';
+import 'package:fl_view_example/preview_transport.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi_layout/session.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  Future<FlSession> open() async {
+    final root = Directory.current.parent.parent.parent.path;
+    final suffix = Platform.isWindows ? ".exe" : "";
+    final session = FlSession(await PreviewTransport.start(
+        executable: Platform.environment['FL_TEST_EXE'] ??
+            '$root/target/release/examples/fl_view_host$suffix',
+        interactive: true,
+        read: (kind, key, limit) async => null));
+    addTearDown(session.close);
+    return session;
+  }
+
+  test('原生宿主输出的局部轴、裁剪和可点击区域直接由 Flutter 消费', () async {
+    final session = await open();
+    final result = await session.loadResilient('''<!doctype html>
+    <style>
+    body{margin:0}
+    section{height:80px;width:80px;transform:rotate(90deg);touch-action:pan-x pinch-zoom;
+      overflow:hidden;pointer-events:none}
+    div{height:80px;width:120px;cursor:pointer;pointer-events:auto;
+      -webkit-touch-callout:none;-webkit-user-drag:none;user-drag:none;
+      -webkit-tap-highlight-color:transparent}
+    </style><section><div draggable=true></div></section>''',
+        const FlSettings());
+    final page = result.page;
+    addTearDown(page.image.dispose);
+    expect(result.diagnostics.unknownProperties, 0);
+    expect(result.diagnostics.unsupportedValues, 0);
+    const origin = Offset(30, 30);
+    final hit = page.pointerAt(origin);
+    expect(hit.cursor, SystemMouseCursors.click);
+    expect(hit.highlight, const Color(0));
+    expect(hit.draggable, isFalse);
+    expect(hit.allowCallout, isFalse);
+    expect(hit.allowZoom, isTrue);
+    expect(hit.beginPan(origin, const Offset(0, 10)).allowed, isTrue);
+    expect(hit.beginPan(origin, const Offset(10, 0)).allowed, isFalse);
+    expect(page.pointerAt(const Offset(30, 95)).cursor, MouseCursor.defer);
+  });
+
+  test('不支持的图片光标与无效触摸值保留诊断，不能掩盖上一条有效值', () async {
+    final session = await open();
+    final result =
+        await session.loadResilient('''<!doctype html><body style="margin:0">
+      <div style="cursor:help; cursor:url(private.png),move;touch-action:none;
+        touch-action:pan-left pan-right; height:60px;-webkit-user-drag:bad"></div>
+    </body>''', const FlSettings());
+    addTearDown(result.page.image.dispose);
+    expect(result.diagnostics.unknownProperties, 0);
+    expect(result.diagnostics.unsupportedValues, 3);
+    final hit = result.page.pointerAt(const Offset(30, 30));
+    expect(hit.cursor, SystemMouseCursors.help);
+    expect(hit.allowZoom, isFalse);
+  });
+
+  test('圆角、裁剪路径、负向比例组合直接限制光标和手势', () async {
+    final session = await open();
+    final result = await session.loadResilient('''<!doctype html>
+    <style>
+    body{margin:0;cursor:help}
+    section{width:100px;height:100px;overflow:hidden;border-radius:50%;pointer-events:none}
+    article{height:100px;clip-path:polygon(0 0,100% 0,0 100%)}
+    div{height:100px;cursor:copy;transform:scale(-1,1);touch-action:pan-left;pointer-events:auto}
+    </style><section><article><div></div></article></section>''',
+        const FlSettings());
+    final page = result.page;
+    addTearDown(page.image.dispose);
+    expect(result.diagnostics.unknownProperties, 0);
+    expect(result.diagnostics.unsupportedValues, 0);
+    for (final point in [const Offset(3, 3), const Offset(70, 70)]) {
+      expect(page.pointerAt(point).cursor, SystemMouseCursors.help);
+    }
+    const origin = Offset(40, 30);
+    final hit = page.pointerAt(origin);
+    expect(hit.cursor, SystemMouseCursors.copy);
+    expect(hit.beginPan(origin, const Offset(-15, 1)).allowed, isTrue);
+    expect(hit.beginPan(origin, const Offset(15, 1)).allowed, isFalse);
+  });
+}

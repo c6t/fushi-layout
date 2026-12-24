@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fushi_layout/session.dart';
+import 'package:fushi_layout/realtime.dart';
 
 Future<(FlRaster, FlOverlay)> fixture(String name) async {
   final String base = 'example/assets/$name';
@@ -65,6 +66,49 @@ void main() {
                 'script_errors': errors,
                 'static_fallback': true,
               }, scripts: true),
+          throwsFormatException);
+    }
+  });
+
+  test('控制台计数只在请求后返回，缺失、伪造和未知项仍被拒绝', () {
+    const running = <String, dynamic>{
+      'unknown_properties': 0,
+      'unsupported_values': 0,
+      'unknown_at_rules': 0,
+      'rejected_selectors': 0,
+      'resource_errors': 0,
+      'permission_denied': 0,
+      'script_errors': 0,
+      'static_fallback': false,
+    };
+    const active = {...running, 'console_errors': 2};
+    final fallback = {...running, 'static_fallback': true, 'script_errors': 1};
+    expect(
+        FlDiagnostics.fromJson(running, scripts: true).consoleErrors, isNull);
+    expect(
+        FlDiagnostics.fromJson(active, scripts: true, reportConsole: true)
+            .consoleErrors,
+        2);
+    expect(
+        FlDiagnostics.fromJson(fallback, scripts: true, reportConsole: true)
+            .consoleErrors,
+        isNull);
+    expect(() => FlDiagnostics.fromJson(active, scripts: true),
+        throwsFormatException);
+    expect(
+        () => FlDiagnostics.fromJson({...running, 'script_errors': null},
+            scripts: false, reportConsole: true),
+        throwsFormatException);
+    for (final bad in [
+      running,
+      {...running, 'message': 'secret'},
+      {...active, 'other': 0},
+      {...fallback, 'console_errors': 0},
+      for (final n in <Object?>[null, -1, '0', 1.5, false])
+        {...active, 'console_errors': n},
+    ]) {
+      expect(
+          () => FlDiagnostics.fromJson(bad, scripts: true, reportConsole: true),
           throwsFormatException);
     }
   });
@@ -385,9 +429,9 @@ void main() {
     }
   });
 
-  test('FlSession.load 与 loadResilient 按可选参数转发 entry 字段', () async {
-    final Map<String, dynamic> meta = jsonDecode(
-        File('example/assets/horizontal.json').readAsStringSync());
+  test('加载时只转发显式指定的主文档位置和脚本预载', () async {
+    final Map<String, dynamic> meta =
+        jsonDecode(File('example/assets/horizontal.json').readAsStringSync());
     final String pngBase64 =
         base64Encode(File('example/assets/horizontal.png').readAsBytesSync());
     final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
@@ -401,6 +445,9 @@ void main() {
         'revision': 0,
         'png': pngBase64,
       };
+      if (request['op'] == 'load_realtime') {
+        reply['timeline'] = {'elapsed_ms': 0, 'next_ms': null};
+      }
       if (request['op'] == 'load_resilient') {
         reply['diagnostics'] = <String, dynamic>{
           'unknown_properties': 0,
@@ -430,7 +477,17 @@ void main() {
         scripts: true, entry: 'OEBPS/ch2.xhtml');
     addTearDown(res2.page.image.dispose);
 
-    expect(sent.length, 4);
+    final FlRaster r3 = await session.loadRealtime('<p>e</p>', view);
+    addTearDown(r3.image.dispose);
+    final FlRaster r4 = await session.loadRealtime('<p>f</p>', view,
+        frameDocument: 'Pages/home.html', scriptPreloads: ['main.js']);
+    addTearDown(r4.image.dispose);
+
+    expect(sent.length, 6);
+    expect(sent[4]['op'], 'load_realtime');
+    expect(sent[4].containsKey('frame_document'), isFalse);
+    expect(sent[5]['frame_document'], 'Pages/home.html');
+    expect(sent[5]['script_preloads'], ['main.js']);
     expect(sent[0]['op'], 'load');
     expect(sent[0].containsKey('entry'), isFalse);
     expect(sent[1]['op'], 'load');
@@ -440,6 +497,19 @@ void main() {
     expect(sent[3]['op'], 'load_resilient');
     expect(sent[3]['entry'], 'OEBPS/ch2.xhtml');
     expect(res2.diagnostics.scriptErrors, 0);
+    expect(sent[2].containsKey('report_console'), isFalse);
+    expect(sent[3].containsKey('report_console'), isFalse);
+
+    final FlPlayback playback =
+        FlPlayback(FlSession(transport), const TestVSync());
+    addTearDown(playback.dispose);
+    await playback.load('<iframe></iframe>', view,
+        frameDocument: 'demo/live.html', scriptPreloads: ['move.js']);
+    expect(playback.failed, isFalse);
+    expect(playback.finished, isTrue);
+    expect(playback.playing, isFalse);
+    expect(sent.last['frame_document'], 'demo/live.html');
+    expect(sent.last['script_preloads'], ['move.js']);
   });
 }
 

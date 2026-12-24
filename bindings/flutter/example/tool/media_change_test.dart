@@ -25,10 +25,12 @@ void main() {
       final run = await Process.run('node', [
         '$root/crates/fl_host/tests/viewport.mjs',
         jsonEncode(axes),
-        touch ? '--media-touch' : '--media'
+        touch ? '--media-touch' : '--media',
+        '--with-pointers'
       ]);
       expect(run.exitCode, 0, reason: run.stderr.toString());
-      final states = jsonDecode(run.stdout as String) as List;
+      final snapshot = jsonDecode(run.stdout as String) as Map;
+      final states = snapshot['states'] as List;
       expect(states.length, axes.length);
       final queries = [for (final item in states.first) item[0] as String];
       expect(queries.length, greaterThanOrEqualTo(57));
@@ -52,12 +54,14 @@ void main() {
       lists.forEach((q,i)=>{q.onchange=e=>{values[i]=Number(e.matches);hits[i]++;publish()}});
       publish();
       </script>''';
-      // 与本机 Chrome 对照前固定输入配置，不从查询结果反推。
-      final pointers = touch
-          ? const [FlPointer.coarse]
-          : Platform.isWindows
-              ? const [FlPointer.fineHover]
-              : const <FlPointer>[];
+      // 使用空白页独立记录的主、次指针能力。操作系统名称不能说明无头进程有没有鼠标。
+      final devices = snapshot['pointers'] as String;
+      final pointers = [
+        if (devices != 'none')
+          for (final value in devices.split(','))
+            FlPointer.values.singleWhere((p) => p.wire == value)
+      ];
+      if (touch) expect(pointers, [FlPointer.coarse]);
       final expected = List<int>.filled(queries.length, 0);
       final differences = <String>{};
       FlRaster? prior;

@@ -502,6 +502,15 @@ impl Scene {
         if !m.iter().chain(outer.iter()).all(|v| v.is_finite()) {
             return;
         }
+        if child.input.is_some() {
+            child
+                .placement
+                .set(Some(crate::transform3d::FramePlacement::new(
+                    m,
+                    child.frame.viewport,
+                    radii,
+                )));
+        }
         let fonts: Vec<usize> = child
             .fonts
             .iter()

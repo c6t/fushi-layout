@@ -1,105 +1,285 @@
-//! 外部样式表的图片相对声明处解析。规则只存短索引，级联和分辨率选择后才读取字节。
+//! CSS Variables 1 §2、CSS Values 4 §4.5。先把自定义属性代入使用处的声明，
+//! 再记录最终图片值所属的样式表。级联结束后只读取选中的密度，作者文本不承载内部标识。
 use super::{
-    extract_top_level_func_arg, gradient::layers::LayerImage, image_style::ImageValue, is_data_url,
-    split_top_level, unquote, ComputedStyle, Declaration, StyleEngine,
+    generated::Pseudo, gradient::layers::LayerImage, image_style::ImageValue, is_data_url,
+    shape_style::ShapeOutside, ComputedStyle, Display, FloatSide, StyleEngine,
 };
 use crate::dom::NodeId;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    #[default]
+    Pending,
+    Document,
+    Sheet(Arc<PathBuf>),
+}
+
+pub(super) fn uses_images(key: &str) -> bool {
+    matches!(
+        key,
+        "background"
+            | "background-image"
+            | "border-image"
+            | "border-image-source"
+            | "content"
+            | "list-style"
+            | "list-style-image"
+            | "shape-outside"
+    )
+}
+
+fn visit_images(style: &mut ComputedStyle, mut visit: impl FnMut(&mut ImageValue)) {
+    if let Some(bg) = style.backgrounds.as_mut() {
+        for layer in bg.images.iter_mut().flatten() {
+            if let LayerImage::Url(image) = layer {
+                visit(image);
+            }
+        }
+    }
+    if let Some(border) = &mut style.image.border_image.source {
+        visit(border);
+    }
+}
+
+/// 继承列表图片的节点很多，只有实际显示默认标记的列表项需要解引用。
+fn resolve_style(style: &mut ComputedStyle, pass: Pass, resolve: &mut impl FnMut(&mut ImageValue)) {
+    if pass == Pass::Paint {
+        visit_images(style, &mut *resolve);
+    }
+    if style.display == Display::ListItem
+        && !style
+            .generated
+            .iter()
+            .any(|(kind, _, marker)| *kind == Pseudo::Marker && marker.marker_override)
+    {
+        if let Some(image) = style.list_style_image.as_mut() {
+            resolve(Arc::make_mut(image));
+        }
+    }
+    if style.float != FloatSide::None {
+        if let Some(ShapeOutside::Image(image)) = style.shape.outside.as_deref_mut() {
+            resolve(image);
+        }
+    }
+}
 
 impl StyleEngine {
-    pub(super) fn record_image_urls(&mut self, declarations: &mut [Declaration], dir: &Path) {
-        for decl in declarations {
-            if !matches!(
-                decl.key.as_str(),
-                "background" | "background-image" | "border-image" | "border-image-source"
-            ) {
-                continue;
+    pub(super) fn image_source(&self, order: usize) -> Source {
+        self.image_dirs
+            .get(&order)
+            .map_or(Source::Document, |dir| Source::Sheet(dir.clone()))
+    }
+
+    /// 新解析的图片尚未绑定目录。继承的值和无效声明留下的旧值已有来源，不能被重新绑定。
+    pub(super) fn bind_image_source(&self, style: &mut ComputedStyle, order: usize) {
+        let mut bind = |v: &mut ImageValue| {
+            if v.source == Source::Pending {
+                v.source = self.image_source(order);
             }
-            let mut changes = Vec::new();
-            for layer in split_top_level(&decl.value, b',') {
-                let candidates = extract_top_level_func_arg(layer, b"image-set(")
-                    .or_else(|| extract_top_level_func_arg(layer, b"-webkit-image-set("));
-                for option in split_top_level(candidates.unwrap_or(layer), b',') {
-                    let raw = extract_top_level_func_arg(option, b"url(").or_else(|| {
-                        let first = *super::split_top_level_ws(option).first()?;
-                        (candidates.is_some()
-                            && first.starts_with(['"', '\''])
-                            && first.ends_with(first.chars().next()?))
-                        .then_some(first)
-                    });
-                    let Some(raw) = raw else { continue };
-                    let href = unquote(raw);
-                    if href.is_empty()
-                        || is_data_url(href)
-                        || href.starts_with('#')
-                        || super::is_remote_or_unsupported_scheme(href)
-                    {
-                        continue;
-                    }
-                    // raw 总是当前值的子切片。按位置替换，避免改动别的字符串或同名颜色。
-                    let start = raw.as_ptr() as usize - decl.value.as_ptr() as usize;
-                    changes.push((
-                        start..start + raw.len(),
-                        format!("\"fl-image:{}\"", self.image_urls.len()),
-                    ));
-                    self.image_urls.push((dir.to_owned(), href.to_owned()));
-                }
-            }
-            for (range, value) in changes.into_iter().rev() {
-                decl.value.replace_range(range, &value);
+        };
+        visit_images(style, &mut bind);
+        if let Some(image) = style
+            .list_style_image
+            .as_mut()
+            .filter(|v| v.source == Source::Pending)
+        {
+            bind(Arc::make_mut(image));
+        }
+        if let Some(ShapeOutside::Image(image)) = style.shape.outside.as_deref_mut() {
+            bind(image);
+        }
+    }
+
+    pub(crate) fn image_loader<'a>(&'a self, base: &'a Path) -> Loader<'a> {
+        Loader::new(
+            &self.resource_root,
+            base,
+            self.device_pixel_ratio,
+            MAX_BYTES,
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Measure,
+    Paint,
+}
+
+// 测量和终排共用一次读取。每个地址按单轮最多同时出现的次数计费，不能因重算同一批
+// 元素而耗尽额度，也不能把同一地址反复放进文档来绕过额度。失败结果同样只试一次。
+struct Sample {
+    data: Option<Arc<str>>,
+    bytes: u64,
+    reserved: usize,
+    used: usize,
+}
+
+impl Sample {
+    fn reuse(&mut self, remaining: &mut u64) -> Option<Arc<str>> {
+        let data = self.data.as_ref()?;
+        if self.used == self.reserved {
+            let Some(left) = remaining.checked_sub(self.bytes) else {
+                super::unsupported::resource_error();
+                return None;
+            };
+            *remaining = left;
+            self.reserved += 1;
+        }
+        self.used += 1;
+        Some(data.clone())
+    }
+}
+
+pub(super) const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 正文和实际生成的页边距盒共用额度。页名、首页和左右页会预先组合，
+/// 组合为零页的样式不应读取文件，重复出现的图片仍按次计费。
+pub(crate) struct Loader<'a> {
+    root: &'a crate::local_resource::ResourceRoot,
+    base: &'a Path,
+    dpr: f64,
+    remaining: u64,
+    measured: BTreeMap<(PathBuf, String), Sample>,
+}
+
+impl<'a> Loader<'a> {
+    pub(crate) fn new(
+        root: &'a crate::local_resource::ResourceRoot,
+        base: &'a Path,
+        dpr: f64,
+        remaining: u64,
+    ) -> Self {
+        Self {
+            root,
+            base,
+            dpr,
+            remaining,
+            measured: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn measure(&mut self, styles: &mut BTreeMap<NodeId, ComputedStyle>) {
+        self.tree(styles, Pass::Measure);
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        styles: &mut BTreeMap<NodeId, ComputedStyle>,
+        pages: Option<&mut crate::paged::PageModel>,
+    ) {
+        self.tree(styles, Pass::Paint);
+        if let Some(pages) = pages {
+            pages.image_bytes_left = Some(self.remaining);
+        }
+    }
+
+    fn tree(&mut self, styles: &mut BTreeMap<NodeId, ComputedStyle>, pass: Pass) {
+        if !self.root.host_images() {
+            return;
+        }
+        for sample in self.measured.values_mut() {
+            sample.used = 0;
+        }
+        let mut resolve = |image: &mut ImageValue| self.resolve(image, pass);
+        let mut pending = Vec::new();
+        for style in styles.values_mut() {
+            resolve_style(style, pass, &mut resolve);
+            // 行伪元素可派生后代伪元素。生成内容本身和伪元素样式都有独立的图片来源。
+            pending.extend(&mut style.generated);
+            while let Some((_, text, pseudo)) = pending.pop() {
+                text.images_mut().for_each(&mut resolve);
+                resolve_style(pseudo, pass, &mut resolve);
+                pending.extend(&mut pseudo.generated);
             }
         }
     }
 
-    pub(crate) fn resolve_host_images(
-        &self,
-        styles: &mut BTreeMap<NodeId, ComputedStyle>,
-        base: &Path,
-    ) {
-        if !self.resource_root.host_images() {
+    pub(crate) fn margin(&mut self, style: &mut ComputedStyle, text: &mut super::generated::Text) {
+        if self.root.host_images() {
+            resolve_style(style, Pass::Paint, &mut |image| {
+                self.resolve(image, Pass::Paint)
+            });
+            text.images_mut()
+                .for_each(|image| self.resolve(image, Pass::Paint));
+        }
+    }
+
+    fn resolve(&mut self, value: &mut ImageValue, pass: Pass) {
+        let Some((url, density)) = value.pick(self.dpr) else {
+            return;
+        };
+        if is_data_url(url) {
+            if !self.root.valid_image(url) {
+                value.loaded(None, density);
+            }
             return;
         }
-        let mut remaining = 32 * 1024 * 1024;
-        let mut resolve = |value: &mut ImageValue| {
-            let Some((url, density)) = value.pick(self.device_pixel_ratio) else {
-                return;
-            };
-            if is_data_url(url) {
-                if !self.resource_root.valid_image(url) {
-                    value.options.clear();
-                }
-                return;
-            }
-            if url.starts_with('#') || url.is_empty() {
-                return;
-            }
-            let (dir, href) = match url
-                .strip_prefix("fl-image:")
-                .and_then(|i| i.parse::<usize>().ok())
-                .and_then(|i| self.image_urls.get(i))
-            {
-                Some((dir, href)) => (dir.as_path(), href.as_str()),
-                None => (base, url),
-            };
-            if let Some(data) = self.resource_root.image(dir, href, &mut remaining) {
-                if self.resource_root.valid_image(&data) {
-                    value.options = vec![(data, density)];
-                } else {
-                    value.options.clear();
-                }
-            }
-        };
-        for style in styles.values_mut() {
-            if let Some(bg) = style.backgrounds.as_mut() {
-                for layer in bg.images.iter_mut().flatten() {
-                    if let LayerImage::Url(image) = layer {
-                        resolve(image)
-                    }
-                }
-            }
-            if let Some(border) = &mut style.image.border_image.source {
-                resolve(border)
-            }
+        if url.starts_with('#') || url.is_empty() {
+            return;
         }
+        let dir = match &value.source {
+            Source::Sheet(dir) => dir.as_path(),
+            Source::Document | Source::Pending => self.base,
+        };
+        let key = (pass == Pass::Measure || !self.measured.is_empty())
+            .then(|| (dir.to_owned(), url.to_owned()));
+        if let Some(sample) = key.as_ref().and_then(|k| self.measured.get_mut(k)) {
+            value.loaded(sample.reuse(&mut self.remaining), density);
+            return;
+        }
+        let before = self.remaining;
+        let loaded = self
+            .root
+            .image(dir, url, &mut self.remaining)
+            .filter(|data| self.root.valid_image(data))
+            .map(Arc::from);
+        if let (Pass::Measure, Some(key)) = (pass, key) {
+            self.measured.insert(
+                key,
+                Sample {
+                    data: loaded.clone(),
+                    bytes: before - self.remaining,
+                    reserved: 1,
+                    used: 1,
+                },
+            );
+        }
+        value.loaded(loaded, density);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settling_charges_for_each_reference_without_double_billing_measurements() {
+        let mut remaining = 7;
+        let mut entry = Sample {
+            data: Some(Arc::from("url")),
+            bytes: 4,
+            used: 1,
+            reserved: 1,
+        };
+        assert!(entry.reuse(&mut remaining).is_some());
+        assert_eq!(remaining, 3);
+        for _ in 0..3 {
+            entry.used = 0;
+            assert!(entry.reuse(&mut remaining).is_some());
+            assert!(entry.reuse(&mut remaining).is_some());
+            assert!(entry.reuse(&mut remaining).is_none());
+            assert_eq!(remaining, 3);
+        }
+        let mut failed = Sample {
+            data: None,
+            ..entry
+        };
+        assert!(failed.reuse(&mut remaining).is_none());
+        assert_eq!(remaining, 3);
     }
 }
