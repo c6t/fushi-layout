@@ -27,8 +27,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "aspect_ratio.rs"]
 mod aspect_ratio;
 use aspect_ratio::InlineSpace;
+#[path = "chapter_flow.rs"]
+mod chapter_flow;
 #[path = "cjk_spacing_layout.rs"]
 mod cjk_spacing_layout;
+pub use chapter_flow::ChapterFlow;
 #[path = "column_layout.rs"]
 mod column_layout;
 #[path = "inline_clone.rs"]
@@ -1058,11 +1061,14 @@ fn layout_run(
     )>,
 ) -> Result<Option<RunOutput>, String> {
     let (dom, styles, root_id) = (env.dom, env.styles, env.root);
-    // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
+    let flow = chapter_flow::candidate(env);
+    let full_page = matches!(paged, Some((_, None)))
+        && !reflow.as_ref().is_some_and(|(_, window)| window.is_some());
+    // 分栏、原生分页及为分页保留的连续排版都要记录行盒，供碎片化按行断开。
     let mut ctx = LayoutContext::new(
         env,
         viewport,
-        paged.is_some() || styles.values().any(|s| s.columns.active()),
+        paged.is_some() || flow.is_some() || styles.values().any(|s| s.columns.active()),
     );
     // 接续排版在上一段排版断开的行首处强制断行（Blink 从 InlineBreakToken 的文本偏移续排）。
     if let Some((_, Some(resume))) = paged {
@@ -1078,24 +1084,16 @@ fn layout_run(
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }
 
-    // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
-    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
-    ctx.init_text_clusters(root_id, false);
-
-    let (doc_width, doc_height) = if root_wm.is_vertical() {
-        let res =
-            ctx.layout_vertical_block(root_id, 0.0, 0.0, viewport[1], true, true, None, root_wm);
-        if root_wm == WritingMode::VerticalRl {
-            let dx = viewport[0] - res.border_width;
-            if dx.abs() > 1e-6 {
-                ctx.shift_subtree_x(root_id, dx);
-            }
+    let restored = flow
+        .filter(|_| full_page)
+        .and_then(|slot| slot.restore(env, &mut ctx));
+    let (doc_width, doc_height) = restored.unwrap_or_else(|| {
+        let size = layout_flow(&mut ctx, viewport, root_id, root_wm);
+        if let Some(slot) = flow.filter(|_| paged.is_none()) {
+            slot.save(env, &ctx, size);
         }
-        (res.border_width.max(viewport[0]), viewport[1])
-    } else {
-        let root_res = ctx.layout_block(root_id, 0.0, 0.0, viewport[0], true);
-        (viewport[0], root_res.border_height.max(viewport[1]))
-    };
+        size
+    });
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.seal_reflow();
@@ -1292,6 +1290,33 @@ fn vertical_fragment_end(top: f64, bottom: f64) -> f64 {
 }
 
 /// 竖排字形片段：同一绘制归属的字形、各字形的首字符与装饰覆盖的行内范围。
+/// 建立连续流。至此没有应用分页、列碎片化、相对位移或视觉变换。
+fn layout_flow(
+    ctx: &mut LayoutContext<'_>,
+    viewport: [f64; 2],
+    root_id: NodeId,
+    root_wm: WritingMode,
+) -> (f64, f64) {
+    // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
+    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
+    ctx.init_text_clusters(root_id, false);
+
+    if root_wm.is_vertical() {
+        let res =
+            ctx.layout_vertical_block(root_id, 0.0, 0.0, viewport[1], true, true, None, root_wm);
+        if root_wm == WritingMode::VerticalRl {
+            let dx = viewport[0] - res.border_width;
+            if dx.abs() > 1e-6 {
+                ctx.shift_subtree_x(root_id, dx);
+            }
+        }
+        (res.border_width.max(viewport[0]), viewport[1])
+    } else {
+        let root_res = ctx.layout_block(root_id, 0.0, 0.0, viewport[0], true);
+        (viewport[0], root_res.border_height.max(viewport[1]))
+    }
+}
+
 /// 竖排字形片段的归属：样式取 `owner_elem`，绘制命令挂在 `paint_owner`；
 /// `decorated` 为假时（生成的省略号）不画装饰线。
 #[derive(Clone, Copy)]
@@ -1326,7 +1351,7 @@ struct LineVisualOrder {
     has_rtl: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CaretRuns {
     directions: BTreeMap<(NodeId, u32), bool>,
     starts: BTreeSet<(NodeId, usize)>,

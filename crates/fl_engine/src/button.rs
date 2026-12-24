@@ -38,7 +38,7 @@ fn gray(v: u8) -> [u8; 4] {
     [v, v, v, 255]
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Button {
     dark: bool,
     disabled: bool,

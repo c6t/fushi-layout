@@ -985,7 +985,7 @@ impl FontQueryKey {
 ///
 /// 容器查询的 settle 循环每轮都重新绑定样式：缓存若随每次调用新建，同样的实例每轮再登记
 /// 一次，注册表逐轮膨胀，实例族键（含登记序号）也随轮次变化。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct FontBindings {
     /// `(规范化族名, 匹配输入)` → 实例族键；`None` 表示与旧行为等价、沿用原族名。
     /// 命中时连分组与实例求值都省掉。

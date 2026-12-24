@@ -850,7 +850,7 @@ pub(crate) enum FloatSide {
 }
 
 /// 单个元素的计算样式（ComputedStyle）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     pub display: Display,
     /// Blink `ComputedStyle::IsOriginalDisplayInlineType`：块化（绝对 / 固定定位）之前的

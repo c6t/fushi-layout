@@ -517,6 +517,7 @@ fn publish(
     }
     // 旧子树保留到新帧提交。只复制资源句柄，避免再克隆一次所有子文档。
     let mut root = crate::Resources {
+        chapter: false,
         dir: doc.root.dir.clone(),
         source: doc.root.source.clone(),
         frames: None,

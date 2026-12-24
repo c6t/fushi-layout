@@ -200,7 +200,7 @@ enum MeterBand {
 
 /// 计算后的控件状态。勾选、禁用与取值都来自 DOM 属性：脚本交互（fl_script）把当前状态
 /// 写回属性，静态快照与浏览器里的实时状态因此画法一致。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Control {
     pub(crate) kind: Kind,
     /// 有效外观不为 none（作者未写 `appearance: none`）。

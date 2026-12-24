@@ -42,7 +42,7 @@ const EPSILON: f64 = 1e-6;
 mod column_pages;
 use column_pages::Rows;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Tracks {
     pub enabled: bool,
     /// 记录实际使用连字符的行，碎片化时才知道下一行是否换栏、翻页或跨对页。
@@ -72,7 +72,7 @@ pub(super) struct Tracks {
 }
 
 /// `column_blocks` / `float_children` 的结果缓存。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct ChildCache {
     blocks: BTreeMap<NodeId, Option<Vec<NodeId>>>,
     floats: BTreeMap<NodeId, Vec<NodeId>>,

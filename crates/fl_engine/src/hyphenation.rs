@@ -373,6 +373,17 @@ const BUILTIN_LGPL: &[(&str, &[u8])] =
 const BUILTIN_LGPL: &[(&str, &[u8])] = &[];
 
 impl HyphenationRegistry {
+    /// 章节快照只保留编入程序的不可变字典。外部文件仍走完整排版。
+    pub(crate) fn static_sources(&self) -> Option<Vec<(&str, &'static [u8])>> {
+        self.dicts
+            .iter()
+            .map(|(lang, dict)| match &dict.data {
+                Cow::Borrowed(data) => Some((lang.as_str(), *data)),
+                Cow::Owned(_) => None,
+            })
+            .collect()
+    }
+
     /// 不含任何词典（不做自动断字）。
     pub fn empty() -> Self {
         Self::default()

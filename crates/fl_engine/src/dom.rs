@@ -17,7 +17,7 @@ use html5ever::{parse_document, Attribute, ParseOpts, QualName};
 pub type NodeId = usize;
 
 /// DOM 节点类型。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
     Document,
     Element {
@@ -38,7 +38,7 @@ pub enum StyleSource {
 }
 
 /// Arena 中的单个 DOM 节点。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DomNode {
     pub id: NodeId,
     pub parent: Option<NodeId>,
@@ -47,7 +47,7 @@ pub struct DomNode {
 }
 
 /// 完整的 HTML5 DOM 树。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DomTree {
     pub nodes: Vec<DomNode>,
     pub document: NodeId,

@@ -6,7 +6,7 @@ use super::{
     split_top_level_ws, ComputedStyle, LengthContext, LengthPercentage,
 };
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Insets {
     pub margin: [f64; 4],
     pub padding: [Option<LengthPercentage>; 4],

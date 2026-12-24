@@ -69,10 +69,11 @@ impl Part {
 
 /// 记录一个可见片段及其在兼容列表中的起点。到试排与行框定位完成后，
 /// 以首个矩形的实际位移还原矢量路径，二者共享同一份布局结果。
+#[derive(Clone)]
 pub(crate) struct Vector {
     gaps: Vec<[f64; 2]>,
     #[cfg(all(windows, feature = "windows-skia"))]
-    wave: Option<std::rc::Rc<windows_wave::Tile>>,
+    wave: Option<std::sync::Arc<windows_wave::Tile>>,
     line: Stroke,
     left: f64,
     right: f64,

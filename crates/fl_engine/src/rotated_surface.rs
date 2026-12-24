@@ -29,9 +29,9 @@ pub(crate) fn angle(value: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| *v == 0.)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Sequence(Vec<Step>);
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Step {
     Rotate(f64),
     Matrix([f64; 6]),

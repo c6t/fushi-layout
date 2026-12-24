@@ -366,6 +366,7 @@ impl Endpoint {
             return Err(Error::Closed);
         }
         let mut root = self.root.clone();
+        root.chapter = true;
         if let Some(key) = entry {
             if !root.dir.as_os_str().is_empty() {
                 return Err(Error::InvalidRequest);

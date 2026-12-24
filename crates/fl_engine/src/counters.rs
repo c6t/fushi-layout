@@ -4,7 +4,7 @@ use super::{generated, ComputedStyle, Display, DomTree, NodeId, Pseudo};
 use crate::counter_style::CounterStyleMap;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Counters {
     reset: Vec<(String, i32)>,
     increment: Vec<(String, i32)>,

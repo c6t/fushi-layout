@@ -95,7 +95,7 @@ pub(crate) const CONTAIN_PAINT: u8 = 8;
 pub(crate) const CONTAIN_STYLE: u8 = 16;
 
 /// 本模块负责的全部计算值（均不继承）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Extras {
     pub(crate) text_overflow: TextOverflow,
     /// 指定值为 `-webkit-box` / `-webkit-inline-box`。

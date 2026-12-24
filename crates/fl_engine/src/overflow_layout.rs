@@ -154,6 +154,21 @@ pub(super) struct OverflowState {
 }
 
 impl OverflowState {
+    /// 仅保留成行所需的溢出信息。绘制滚动条等页内状态由新布局重新生成。
+    pub(super) fn copy_flow(&self) -> Self {
+        Self {
+            clamp: self.clamp,
+            truncated: self.truncated.clone(),
+            skipped: self.skipped.clone(),
+            cv_observed: self.cv_observed.clone(),
+            lock_depth: self.lock_depth,
+            auto_scrollbar: self.auto_scrollbar.clone(),
+            glyph_units: self.glyph_units.clone(),
+            truncated_copy_starts: self.truncated_copy_starts.clone(),
+            ..Self::new(self.theme, self.cv_unlocked.clone())
+        }
+    }
+
     /// 单遍排版的初始状态：滚动条主题与此前各遍累积解锁的 `content-visibility: auto` 元素。
     pub(super) fn new(theme: ScrollbarTheme, cv_unlocked: BTreeSet<NodeId>) -> Self {
         Self {

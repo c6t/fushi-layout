@@ -502,6 +502,15 @@ struct RegisteredFace {
 }
 
 impl RegisteredFace {
+    fn same_layout(&self, other: &Self) -> bool {
+        self.ranges == other.ranges
+            && self.caps == other.caps
+            && self.font.family == other.font.family
+            && self.font.face_index == other.font.face_index
+            && self.font.instance == other.font.instance
+            && (Arc::ptr_eq(&self.font.data, &other.font.data) || self.font.data == other.font.data)
+    }
+
     fn supports(&self, ch: char) -> bool {
         if self.font.has_glyph(ch) {
             return true;
@@ -533,6 +542,18 @@ impl RegisteredFace {
 }
 
 impl FontRegistry {
+    /// 重新授权并完成样式绑定后，按实际匹配顺序比较字面、范围及实例。
+    /// 共享的是不可变字节。只用族名或 URI 无法识别包内被替换的字体。
+    pub(crate) fn same_layout_faces(&self, other: &Self) -> bool {
+        self.fallback == other.fallback
+            && self.feature_values == other.feature_values
+            && self.bindings == other.bindings
+            && self.faces.len() == other.faces.len()
+            && self.faces.iter().zip(&other.faces).all(|((k, a), (l, b))| {
+                k == l && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_layout(b))
+            })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

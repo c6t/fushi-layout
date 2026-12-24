@@ -15,14 +15,14 @@ pub(crate) struct Geometry<'a> {
     pub text_clusters: &'a BTreeMap<NodeId, TextNodeClusters>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Labels {
     marker: Option<(String, Rect)>,
     before: Vec<Part>,
     after: Vec<Part>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Part {
     text: String,
     rects: Vec<Rect>,

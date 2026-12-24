@@ -11,19 +11,19 @@ use std::{cell::RefCell, collections::BTreeMap};
 #[derive(Default)]
 pub(in crate::layout) struct Ink {
     // 每个排版上下文只对应一个 FontRegistry，已区分同名字体的 unicode-range。
-    waves: RefCell<BTreeMap<u32, std::rc::Rc<super::windows_wave::Tile>>>,
+    waves: RefCell<BTreeMap<u32, std::sync::Arc<super::windows_wave::Tile>>>,
     faces: RefCell<BTreeMap<(String, u16), Typeface>>,
 }
 
 impl Ink {
     /// 蒙版不含颜色，页面内同一笔宽可共用，跨文档不共享状态。
-    pub(super) fn wave(&self, thickness: f32) -> Option<std::rc::Rc<super::windows_wave::Tile>> {
+    pub(super) fn wave(&self, thickness: f32) -> Option<std::sync::Arc<super::windows_wave::Tile>> {
         let key = thickness.to_bits();
         let mut cache = self.waves.borrow_mut();
         if let Some(tile) = cache.get(&key) {
             return Some(tile.clone());
         }
-        let tile = std::rc::Rc::new(super::windows_wave::Tile::record(thickness)?);
+        let tile = std::sync::Arc::new(super::windows_wave::Tile::record(thickness)?);
         cache.insert(key, tile.clone());
         Some(tile)
     }

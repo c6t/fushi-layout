@@ -123,7 +123,7 @@ impl Deck {
             &doc.root.dir,
             &opts,
             &axes,
-            doc.root.source.clone(),
+            crate::chapter_source(&doc.root.source, &s.chapter_flow),
             s.view.pointers,
             &PageOptions::default(),
             doc.root.frames.as_deref(),
@@ -296,6 +296,10 @@ impl Deck {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "flow_tests.rs"]
+mod flow_tests;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

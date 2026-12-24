@@ -57,7 +57,7 @@ impl Pseudo {
 /// counter() 会生成独立的计数器文字盒。相邻字符串仍合并，但不能把标点与
 /// 计数器并成同一个排版片段，否则前进量只量化一次，后续普通文本会偏移。
 /// 引号（Blink `LayoutQuote`）同样单独成段；图片（`url()`）在 `images` 里按字节位置插入。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Text {
     value: String,
     /// CSS Content 3 §1.2。显式空字符串禁止朗读，和没有替代文字不同。

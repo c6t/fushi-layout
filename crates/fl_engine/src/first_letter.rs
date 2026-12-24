@@ -486,7 +486,7 @@ impl Tree for Cascade<'_> {
 }
 
 /// 一次首字母拆分：`source` 保留剩余文字，`letter` 是新建的首字母文本节点。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Split {
     pub(crate) source: NodeId,
     pub(crate) letter: NodeId,

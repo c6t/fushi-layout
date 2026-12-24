@@ -1,0 +1,166 @@
+use super::{Endpoint, Error, Point, Version};
+use crate::endpoint::PROTOCOL;
+use crate::{ResourceKind, ResourceProvider, View};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+#[derive(Default)]
+struct Package {
+    changed: AtomicBool,
+    deny_font: AtomicBool,
+    fonts: AtomicUsize,
+}
+
+impl ResourceProvider for Package {
+    fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+        match (kind, key) {
+            (ResourceKind::Stylesheet, "sheet.css") => {
+                let style = if self.changed.load(Ordering::Relaxed) {
+                    "p{color:green;font-size:20px;line-height:32px}"
+                } else {
+                    "p{color:blue}"
+                };
+                Some(style.as_bytes().to_vec())
+            }
+            (ResourceKind::Font, "a.woff") => {
+                self.fonts.fetch_add(1, Ordering::Relaxed);
+                (!self.deny_font.load(Ordering::Relaxed)).then(|| {
+                    include_bytes!("../../../../fl_engine/tests/corpus/assets/ahem.woff").to_vec()
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn chapter(package: Arc<Package>, mode: &str, theme: &str, css: &str) -> (Endpoint, Version) {
+    let mut host = Endpoint::package(package);
+    let view = View {
+        width: 160.,
+        height: 110.,
+        writing_mode: mode.into(),
+        theme: theme.into(),
+        dpr: 1.5,
+        ..View::default()
+    };
+    let body = "<p>a <ruby>bc<rt>z</rt></ruby> def gh i</p>".repeat(10);
+    let html=format!("<!doctype html><html data-fl-flow='neutral'><link rel='stylesheet' href='sheet.css'><style>@font-face{{font-family:A;src:url(a.woff)}}body{{margin:0;font:14px/22px A}}p{{margin:0}}{css}</style><body>{body}");
+    host.load_chapter(&html, view, "book".into(), 50, None)
+        .unwrap();
+    let doc = host.session.document.as_ref().unwrap();
+    assert!(doc.snapshot.chapter_flow.is_some());
+    let version = doc.snapshot.version;
+    (host, version)
+}
+
+#[derive(PartialEq)]
+struct Page {
+    image: Vec<u8>,
+    info: Value,
+    hits: Vec<Value>,
+    selections: Vec<Result<Value, Error>>,
+}
+
+fn read(host: &mut Endpoint, version: Version) -> Vec<Page> {
+    let mut result = Vec::new();
+    loop {
+        let page = result.len();
+        let request = json!({"op":"native_page","version":{"document":version.document,"revision":version.revision},"target":{"kind":"page","index":page}});
+        let reply = host
+            .dispatch(PROTOCOL, &serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        assert!(!reply.png.is_empty());
+        let count = reply.metadata["pages"].as_u64().unwrap() as usize;
+        assert!(count > 1 && page < count);
+        let mut hits = Vec::new();
+        let mut selections = Vec::new();
+        for x in [6., 52., 94., 144.] {
+            for y in [7., 39., 83.] {
+                let p = Point { page, x, y };
+                let focus = Point {
+                    page,
+                    x: x + 6.,
+                    y: y + 4.,
+                };
+                hits.push(
+                    host.page_pick(version, page, Point { page, x, y }, None)
+                        .unwrap()
+                        .metadata,
+                );
+                // 空白、同一插入点或跨越注音边界时选区无效。完整比较每个拒绝与成功结果。
+                let selection = host
+                    .page_pick(version, page, p, Some(focus))
+                    .map(|reply| reply.metadata);
+                assert!(matches!(selection, Ok(_) | Err(Error::InvalidRange)));
+                selections.push(selection);
+            }
+        }
+        result.push(Page {
+            image: reply.png,
+            info: reply.metadata,
+            hits,
+            selections,
+        });
+        if result.len() == count {
+            return result;
+        }
+    }
+}
+
+fn compare(host: &mut Endpoint, version: Version) -> Vec<Page> {
+    let warm = read(host, version);
+    let doc = host.session.document.as_mut().unwrap();
+    doc.pages = None;
+    doc.snapshot.chapter_flow = None;
+    doc.snapshot.rasters = Default::default();
+    let fresh = read(host, version);
+    assert_eq!(warm.len(), fresh.len());
+    for (i, (a, b)) in warm.iter().zip(&fresh).enumerate() {
+        assert_eq!(a.info, b.info, "页 {i} 定位或语义");
+        assert_eq!(a.hits, b.hits, "页 {i} 命中");
+        assert_eq!(a.selections, b.selections, "页 {i} 选择");
+        assert!(a.image == b.image, "页 {i} 像素");
+    }
+    warm
+}
+
+#[test]
+fn page_positions_selections_and_pixels_match_fresh_layout() {
+    for (mode,theme,css) in [
+        ("horizontal-tb","light","p:first-child::first-letter{float:left;font-size:20px}p:nth-child(4){transform:rotate(5deg)}"),
+        ("vertical-rl","dark","p::before{content:'xy'}p:nth-child(6){break-before:page}"),
+        ("vertical-lr","sepia","p{border-inline-start:1px solid red;text-decoration:underline wavy}"),
+        ("horizontal-tb","dark","body{columns:2;column-gap:4px}p{overflow-wrap:anywhere}"),
+        ("horizontal-tb","sepia","@page:right{margin:4px 12px}@page:left{margin:8px 4px}"),
+    ] {
+        let (mut host,version)=chapter(Arc::default(),mode,theme,css);
+        let pages=compare(&mut host,version);
+        let mut located=0;
+        for page in &pages {
+            assert_eq!(page.info["unplaced"],0,"{mode} {css}");
+            located+=page.info["count"].as_u64().unwrap();
+        }
+        assert_eq!(located,50,"{mode} {css}");
+        assert!(pages.iter().flat_map(|p|&p.hits).any(|hit|hit.get("position").is_some()));
+        assert!(pages.iter().flat_map(|p|&p.selections).any(Result::is_ok),"{mode} {css}");
+    }
+}
+
+#[test]
+fn page_reads_new_styles_and_honours_revoked_font_access() {
+    let package = Arc::new(Package::default());
+    let (mut host, version) = chapter(package.clone(), "horizontal-tb", "light", "");
+    let baseline = read(&mut host, version);
+    for change_css in [true, false] {
+        let package = Arc::new(Package::default());
+        let (mut host, version) = chapter(package.clone(), "horizontal-tb", "light", "");
+        let reads = package.fonts.load(Ordering::Relaxed);
+        assert!(reads > 0);
+        package.changed.store(change_css, Ordering::Relaxed);
+        package.deny_font.store(!change_css, Ordering::Relaxed);
+        let changed = compare(&mut host, version);
+        assert!(package.fonts.load(Ordering::Relaxed) > reads);
+        assert!(baseline[0].image != changed[0].image);
+    }
+}
