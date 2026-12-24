@@ -1,7 +1,8 @@
 //! 分栏试排的输入由外层实际提供的空间决定。重复平衡外栏时，同一内栏往往递归地
 //! 遇到相同输入。只在当前 PageChain 内共用干排的段末与续排记号，真正安放仍走原过程。
-use super::*;
-use std::cell::Cell;
+use super::{BreakAt, Group, NodeId, Row, Rows};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 按实际查询记录各排的可用空间。只有跨页禁断等需要页边界时才记录页侧。
 #[derive(Default)]

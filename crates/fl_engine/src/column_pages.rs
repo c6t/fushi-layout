@@ -1,7 +1,13 @@
 //! CSS Fragmentation 3 §2.2：多栏在外层分页时，每个外层碎片有自己的一排栏。
 //! 排版坐标仍以单栏长条为准。分片只负责选择断点、传递续排记号和安放几何。
 //! 因而段落不会因换栏被重新断行，换到另一行宽的页仍由 page_reflow 续排。
-use super::*;
+use super::{
+    ceil_layout_unit, union_rect, BoxDecorationBreak, BreakAt, BreakBetween, Columns,
+    ComputedStyle, Display, Flow, FragmentationKind, LayoutContext, NodeId, Offset, PageChain,
+    Pass, Rect, ResumeAt, Root, Stride, WritingMode, EPSILON,
+};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "column_trials.rs"]
 mod column_trials;
