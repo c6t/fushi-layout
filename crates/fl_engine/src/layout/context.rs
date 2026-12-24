@@ -42,6 +42,7 @@ impl<'a> LayoutContext<'a> {
                 env.resources.map(|r| (r.root, r.dir)),
             ),
             rotated: BTreeMap::new(),
+            pointer_styles: Default::default(),
             general: BTreeMap::new(),
             split_inlines: BTreeSet::new(),
             atomic_boxes: BTreeMap::new(),

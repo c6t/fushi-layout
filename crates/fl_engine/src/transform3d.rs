@@ -5,6 +5,10 @@
 //! 超越函数一律走 `libm`，保证各平台逐字节一致。
 use crate::fragments::Rect;
 
+#[path = "pointer_map.rs"]
+mod pointer_map;
+pub(crate) use pointer_map::Pointers;
+
 /// 4×4 齐次矩阵，`m[行][列]`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix4 {
@@ -444,6 +448,7 @@ pub struct HitRegion {
 /// 条目按绘制顺序排列，后绘制的在上层。
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
+    pub(crate) pointers: Pointers,
     regions: Vec<HitRegion>,
     pub(crate) mirrors: std::collections::BTreeMap<crate::dom::NodeId, [bool; 2]>,
     pub(crate) directions: std::collections::BTreeMap<(crate::dom::NodeId, u32), bool>,
@@ -581,6 +586,7 @@ impl HitMap {
                 *inverse = projective_mul(inverse, &back);
             }
         }
+        self.pointers.translate(&back);
     }
 
     pub fn regions(&self) -> &[HitRegion] {

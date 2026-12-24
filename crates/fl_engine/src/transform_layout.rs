@@ -313,6 +313,7 @@ impl LayoutContext<'_> {
                 }
             }
         }
+        map.pointers = std::mem::take(&mut self.pointer_styles);
         map
     }
 
@@ -343,6 +344,11 @@ impl LayoutContext<'_> {
             None => inherited,
         };
         let screen = acc.projective();
+        // 旋转表面和普通布局只求一次局部平面。命中目标的祖先即使不接受指针也会限制手势。
+        let rotated = self.rotated.get(&id).map(|surface| surface.hit_shape());
+        let plane = rotated
+            .as_ref()
+            .map_or(screen, |(_, m)| projective_mul(&screen, m));
         let identity = acc.is_identity();
         let (parent_scale, parent_mask, depth) = (clips.scale, clips.mask, clips.boxes.len());
         let ops = if self.transformable(id) {
@@ -352,6 +358,8 @@ impl LayoutContext<'_> {
         };
         let scale = BoxScale::descend(parent_scale, ops);
         clips.scale = Some(scale);
+        self.pointer_styles
+            .record(dom, id, style, &plane, scale.factors());
         if scale.invertible() && style.has_clip_path() {
             if let Some(command) = self.clip_command(id, style, scale) {
                 clips.mask = Some(map.add_mask(clips.mask, screen, command));
@@ -361,11 +369,8 @@ impl LayoutContext<'_> {
         map.assign_mask(id, clips.mask);
         if let Some(local) = self.box_rects.get(&id).copied() {
             // 旋转矢量表面的 L1 已是包围盒，命中改用表面自己的局部矩形与仿射。
-            let region = match self.rotated.get(&id) {
-                Some(surface) => {
-                    let (rect, m) = surface.hit_shape();
-                    (HitShape::Single(rect), projective_mul(&screen, &m))
-                }
+            let region = match rotated {
+                Some((rect, _)) => (HitShape::Single(rect), plane),
                 None => {
                     let shape = match self.tracks.fragments.get(&id) {
                         Some(parts) if parts.len() > 1 => HitShape::Fragments(parts.clone()),

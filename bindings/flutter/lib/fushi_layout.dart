@@ -8,6 +8,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/semantics.dart';
 
 part 'highlight.dart';
+part 'pointer.dart';
 
 typedef FlVersion = ({int document, int revision});
 typedef FlTap = void Function(FlVersion version, Offset cssPoint);
@@ -113,6 +114,9 @@ final class FlRaster {
         } else {
           throw const FormatException('缺少实时帧时间');
         }
+        _pointers = frame.containsKey('pointer')
+            ? FlPointerLayer.parse(frame['pointer'])
+            : null;
         final Object? nodes = frame['semantics'] ?? const [];
         if (nodes is! List) throw const FormatException('阅读节点应为数组');
         semantics =
@@ -124,6 +128,12 @@ final class FlRaster {
   }
   final FlVersion version;
   final ui.Image image;
+  late final FlPointerLayer? _pointers;
+  bool get hasPointerStyles => _pointers != null;
+  FlPointerHit pointerAt(Offset cssPoint) => size.contains(cssPoint)
+      ? _pointers?.hit(cssPoint) ?? FlPointerHit.empty
+      : FlPointerHit.empty;
+
   late final List<FlReadingNode> semantics;
   late final FlTimeline? timeline;
   late final Offset offset;
@@ -139,13 +149,19 @@ class FlView extends StatefulWidget {
       this.overlay,
       this.onTap,
       this.onLongPress,
+      this.onDrag,
       this.onScroll,
       this.onActivateLink,
       this.controller});
   final FlRaster raster;
   final FlOverlay? overlay;
   final FlTap? onTap;
+
+  /// 长按唤起宿主默认菜单，受触摸呼出策略控制。普通点击和无障碍激活不受影响。
   final FlTap? onLongPress;
+
+  /// 鼠标拖动事件的坐标使用 CSS 像素。只有允许拖动的目标会触发。
+  final FlDrag? onDrag;
 
   /// 设置时滚轮交由宿主处理文档滚动，缩放仍可用双指手势。
   final void Function(FlVersion version, Offset cssDelta)? onScroll;
@@ -155,73 +171,348 @@ class FlView extends StatefulWidget {
   State<FlView> createState() => _FlViewState();
 }
 
+final class _PressedPainter extends CustomPainter {
+  const _PressedPainter(this.hit);
+  final FlPointerHit hit;
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.clipRect(Offset.zero & size);
+    hit.paintHighlight(canvas);
+  }
+
+  @override
+  bool shouldRepaint(_PressedPainter oldDelegate) => hit != oldDelegate.hit;
+}
+
+/// 只通知宿主被允许的鼠标拖放。载荷、目标检查和平台拖放由宿主负责。
+enum FlDragPhase { start, update, end, cancel }
+
+typedef FlDrag = void Function(
+    FlVersion version, FlDragPhase phase, Offset cssPoint);
+
+final class _Contact {
+  _Contact(this.event, this.origin, this.hit);
+  final PointerDownEvent event;
+  final Offset origin;
+  final FlPointerHit hit;
+  bool dragging = false;
+  late Offset last = origin;
+  bool get direct => switch (event.kind) {
+        ui.PointerDeviceKind.touch ||
+        ui.PointerDeviceKind.stylus ||
+        ui.PointerDeviceKind.invertedStylus =>
+          true,
+        _ => false
+      };
+}
+
+// 只在 InteractiveViewer 写入时过滤。外部设置书签、辅助放大等操作不走触摸限制。
+// 手指抬起后惯性动画仍使用上一次判定，直到新手势、指针滚轮或外部控制器接管。
+final class _ViewTransform extends TransformationController {
+  _ViewTransform(this.source) : super(source.value) {
+    source.addListener(_sync);
+  }
+  final TransformationController source;
+  _Contact? contact;
+  FlPan? _pan;
+  bool _scaling = false;
+  bool _publishing = false;
+  bool zoom = true;
+  bool drag = false;
+
+  void start(_Contact? target) {
+    contact = target;
+    _pan = null;
+    _scaling = false;
+    zoom = target == null || !target.direct || target.hit.allowZoom;
+    drag = false;
+  }
+
+  void _sync() {
+    if (_publishing) return;
+    start(null);
+    super.value = source.value;
+  }
+
+  @override
+  void dispose() {
+    source.removeListener(_sync);
+    super.dispose();
+  }
+
+  void choosePan(Offset local) {
+    final c = contact;
+    if (c == null || !c.direct || _pan != null) return;
+    final delta = toScene(local) - toScene(c.event.localPosition);
+    if (delta != Offset.zero) {
+      _pan = c.hit.beginPan(c.origin, delta);
+    }
+  }
+
+  Matrix4 _filter(Matrix4 next) {
+    if (drag) return value;
+    final c = contact;
+    if (c == null || !c.direct) return next;
+    final scale = value.getMaxScaleOnAxis();
+    if (next.getMaxScaleOnAxis() != scale) {
+      _scaling = true;
+    }
+    if (_scaling) return zoom ? next : value;
+    if (!c.hit.restrictsPan) return next;
+    final dx = next.entry(0, 3) - value.entry(0, 3);
+    final dy = next.entry(1, 3) - value.entry(1, 3);
+    if (dx == 0 && dy == 0) return next;
+    final raw = Offset(dx, dy);
+    final lock = _pan ??= c.hit.beginPan(c.origin, raw / scale);
+    if (!lock.allowed) return value;
+    final projected = lock.constrain(raw);
+    // 交互控件已将位移限制在可见范围。斜轴投影若越过边界，按相同比例缩短两分量。
+    final constrained = _bound(projected, next);
+    return Matrix4.copy(next)
+      ..setEntry(0, 3, value.entry(0, 3) + constrained.dx)
+      ..setEntry(1, 3, value.entry(1, 3) + constrained.dy);
+  }
+
+  Size? viewport;
+  Size? page;
+  Offset _bound(Offset d, Matrix4 next) {
+    if (viewport == null || page == null) return d;
+    final scale = next.getMaxScaleOnAxis();
+    double allowed(double delta, double origin, double view, double content) {
+      if (delta == 0) return 1;
+      final limit = delta > 0
+          ? 0.0
+          : (view - content * scale).clamp(double.negativeInfinity, 0.0);
+      return ((limit - origin) / delta).clamp(0.0, 1.0);
+    }
+
+    final x = allowed(d.dx, value.entry(0, 3), viewport!.width, page!.width);
+    final y = allowed(d.dy, value.entry(1, 3), viewport!.height, page!.height);
+    return d * (x < y ? x : y);
+  }
+
+  @override
+  set value(Matrix4 next) {
+    final filtered = _filter(next);
+    if (filtered == value) return;
+    super.value = filtered;
+    _publishing = true;
+    try {
+      source.value = filtered;
+    } finally {
+      _publishing = false;
+    }
+    if (source.value != filtered) _sync();
+  }
+}
+
 class _FlViewState extends State<FlView> {
   final TransformationController _local = TransformationController();
   TransformationController get _controller => widget.controller ?? _local;
+  late _ViewTransform _transform;
+  final Map<int, _Contact> _contacts = {};
+  FlVersion? _owner;
+  FlPointerHit? _pressed;
+  final _mouse = ValueNotifier<Offset?>(null);
+
+  @override
+  void initState() {
+    super.initState();
+    _transform = _ViewTransform(_controller);
+  }
+
   @override
   void didUpdateWidget(FlView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.raster.version.document != widget.raster.version.document &&
-        widget.controller == null) {
+    if (oldWidget.controller != widget.controller) {
+      _transform.dispose();
+      _transform = _ViewTransform(_controller);
+    }
+    final old = oldWidget.raster.version;
+    final now = widget.raster.version;
+    final reset = old.document != now.document ||
+        oldWidget.controller != widget.controller;
+    if (reset || old != now || widget.onDrag == null) {
+      _cancelDrag(oldWidget);
+    }
+    // Pointer Events §8.2。换帧会使点击和脚本载荷失效，但同一文档已起步的
+    // 平移或缩放继续用起点策略，不能因样式更新而改变手势。
+    if (reset || old != now) _pressed = null;
+    if (reset) {
+      _contacts.clear();
+      _owner = null;
+      _transform.start(null);
+    }
+    _transform.page = widget.raster.size;
+    if (old.document != now.document && widget.controller == null) {
       _local.value = Matrix4.identity();
+    }
+  }
+
+  void _cancelDrag(FlView view) {
+    final callback = view.onDrag;
+    if (callback == null) return;
+    for (final c in _contacts.values) {
+      if (!c.dragging) continue;
+      c.dragging = false;
+      final version = view.raster.version;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        callback(version, FlDragPhase.cancel, c.last);
+      });
     }
   }
 
   @override
   void dispose() {
+    _cancelDrag(widget);
+    _transform.dispose();
+    _mouse.dispose();
     _local.dispose();
     super.dispose();
   }
 
   void _point(Offset local, FlTap? callback) {
+    if (_owner != widget.raster.version) return;
     final Offset css = _controller.toScene(local);
     if (widget.raster.size.contains(css))
       callback?.call(widget.raster.version, css);
   }
 
+  void _down(PointerDownEvent event) {
+    final point = _controller.toScene(event.localPosition);
+    final hit = widget.raster.pointerAt(point);
+    final contact = _Contact(event, point, hit);
+    if (_contacts.isEmpty) {
+      _owner = widget.raster.version;
+      _transform.start(contact);
+      if (contact.direct && hit.highlight != null) {
+        setState(() => _pressed = hit);
+      }
+    } else {
+      _release();
+      if (contact.direct && !hit.allowZoom) _transform.zoom = false;
+    }
+    _contacts[event.pointer] = contact;
+    _transform.viewport = context.size;
+    _transform.page = widget.raster.size;
+  }
+
+  void _release() {
+    if (_pressed != null) setState(() => _pressed = null);
+  }
+
+  void _move(PointerMoveEvent event) {
+    final c = _contacts[event.pointer];
+    if (c == null || _contacts.length != 1) return;
+    final delta = event.localPosition - c.event.localPosition;
+    if (!c.dragging &&
+        delta.distance <= (c.direct ? kTouchSlop : kPrecisePointerHitSlop))
+      return;
+    _release();
+    _transform.choosePan(event.localPosition);
+    final callback = widget.onDrag;
+    if (callback == null ||
+        _owner != widget.raster.version ||
+        !c.hit.draggable ||
+        event.kind != ui.PointerDeviceKind.mouse ||
+        c.event.buttons & kPrimaryMouseButton == 0) return;
+    if (!c.dragging) {
+      c.dragging = true;
+      _transform.drag = true;
+      callback(widget.raster.version, FlDragPhase.start, c.origin);
+    }
+    c.last = _controller.toScene(event.localPosition);
+    callback(widget.raster.version, FlDragPhase.update, c.last);
+  }
+
+  void _end(PointerEvent event) {
+    final c = _contacts.remove(event.pointer);
+    _release();
+    if (c == null || !c.dragging) return;
+    final phase =
+        event is PointerCancelEvent ? FlDragPhase.cancel : FlDragPhase.end;
+    widget.onDrag?.call(
+        widget.raster.version, phase, _controller.toScene(event.localPosition));
+  }
+
+  void _longPress(LongPressStartDetails details) {
+    final c = _transform.contact;
+    if (c != null && c.direct && !c.hit.allowCallout) return;
+    _point(details.localPosition, widget.onLongPress);
+  }
+
+  void _signal(PointerSignalEvent event) {
+    final callback = widget.onScroll;
+    if (callback == null || event is! PointerScrollEvent) return;
+    final version = widget.raster.version;
+    GestureBinding.instance.pointerSignalResolver.register(event,
+        (PointerSignalEvent _) {
+      final Offset delta = _controller.toScene(PointerEvent.transformPosition(
+              event.transform, event.position + event.scrollDelta)) -
+          _controller.toScene(event.localPosition);
+      callback(version, delta);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    final FlRaster page = widget.raster;
-    final FlOverlay? overlay = widget.overlay;
-    if (overlay != null && overlay.version != page.version)
+    final page = widget.raster;
+    final overlay = widget.overlay;
+    if (overlay != null && overlay.version != page.version) {
       throw StateError('高亮与帧的版本不同');
+    }
+    Widget surface = FlRasterSurface(
+        raster: page, overlay: overlay, onActivateLink: widget.onActivateLink);
+    if (page.hasPointerStyles) {
+      surface = CustomPaint(
+          foregroundPainter:
+              _pressed == null ? null : _PressedPainter(_pressed!),
+          child: surface);
+    }
+    final viewer = InteractiveViewer(
+        // 滚轮信号先到达子控件，外层 Listener 收到时第一次缩放已经结束。
+        // 无在按触点的交互开始时，在写入变换矩阵之前解除上次触摸留下的惯性限制。
+        onInteractionStart: (d) {
+          if (d.pointerCount == 0 && _contacts.isEmpty) _transform.start(null);
+        },
+        scaleFactor: widget.onScroll == null
+            ? kDefaultMouseScrollToScaleFactor
+            : double.infinity,
+        trackpadScrollCausesScale: widget.onScroll != null,
+        constrained: false,
+        alignment: Alignment.topLeft,
+        transformationController: _transform,
+        minScale: 1,
+        maxScale: 5,
+        child: surface);
+    final listener = Listener(
+      onPointerSignal: _signal,
+      onPointerDown: _down,
+      onPointerMove: _move,
+      onPointerUp: _end,
+      onPointerCancel: _end,
+      onPointerPanZoomStart: (_) => _transform.start(null),
+      child: viewer,
+    );
+    final input = ListenableBuilder(
+        listenable: Listenable.merge([_controller, _mouse]),
+        child: listener,
+        builder: (context, child) => MouseRegion(
+            cursor: _mouse.value == null
+                ? MouseCursor.defer
+                : page.pointerAt(_controller.toScene(_mouse.value!)).cursor,
+            onEnter: (e) => _mouse.value = e.localPosition,
+            onHover: (e) => _mouse.value = e.localPosition,
+            onExit: (_) => _mouse.value = null,
+            child: child));
     return GestureDetector(
-      key: ValueKey<FlVersion>(page.version),
+      key: ValueKey((page.version.document, _controller)),
       excludeFromSemantics: true,
       onTapUp: widget.onTap == null
           ? null
-          : (TapUpDetails d) => _point(d.localPosition, widget.onTap),
-      onLongPressStart: widget.onLongPress == null
-          ? null
-          : (LongPressStartDetails d) =>
-              _point(d.localPosition, widget.onLongPress),
-      child: Listener(
-          onPointerSignal: (PointerSignalEvent event) {
-            final callback = widget.onScroll;
-            if (callback == null || event is! PointerScrollEvent) return;
-            GestureBinding.instance.pointerSignalResolver.register(event,
-                (PointerSignalEvent _) {
-              final Offset delta =
-                  _controller.toScene(event.localPosition + event.scrollDelta) -
-                      _controller.toScene(event.localPosition);
-              callback(page.version, delta);
-            });
-          },
-          child: InteractiveViewer(
-            scaleFactor: widget.onScroll == null
-                ? kDefaultMouseScrollToScaleFactor
-                : double.infinity,
-            trackpadScrollCausesScale: widget.onScroll != null,
-            constrained: false,
-            alignment: Alignment.topLeft,
-            transformationController: _controller,
-            minScale: 1,
-            maxScale: 5,
-            child: FlRasterSurface(
-                raster: page,
-                overlay: overlay,
-                onActivateLink: widget.onActivateLink),
-          )),
+          : (d) => _point(d.localPosition, widget.onTap),
+      onLongPressStart: widget.onLongPress == null ? null : _longPress,
+      child: input,
     );
   }
 }

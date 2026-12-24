@@ -214,6 +214,18 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 
 主文档的 CSS、脚本同步布局、matchMedia、容器查询复算、子文档 CSS 和 picture / sizes 选图共用相同设置。设备能力不包含当前位置，不能据此判断元素是否正被悬停。每个获准执行脚本的同源子文档使用本窗口的布局提供者，沿用设备能力，按自己的内容盒求视口。宿主的语种回退和矩阵样式只注入主文档。
 
+### 指针命中、平移和触摸反馈
+
+`Snapshot::metadata` 的可选 `pointer` 字段和位图属于同一文档及布局版本。无指针样式、链接或其他可反馈目标时可省略。旧帧和没有该字段的帧沿用平台默认行为。坐标使用 CSS 视口像素，不能把设备像素或未扣除视图缩放的点直接传给 `FlRaster.pointerAt`。
+
+- `areas` 按绘制顺序记录局部矩形、逆投影及裁剪。后画的普通盒可以挡住下层的链接。多片段行内盒不合并成大矩形。可选 `masks` 复用选区的圆角、路径与投影命令。命中和按压着色使用同一条裁剪链。
+- `axes` 记录元素局部坐标中的 `touch-action` 及其父级索引。平移取从目标到最近滚动容器的交集，缩放另查到文档根。只有可访问子文档附带子层。进入子视口后在子文档内重新判断，边框与圆角外仍属于父窗口。元数据不携带链接目标、资源地址或内部节点号。
+- 自绘宿主调用 `FlPointerHit.beginPan(起点, 初始位移)`，保留返回的 `FlPan`，后续位移及惯性用 `constrain` 投影。旋转、非等比缩放和镜像都会影响起始方向。`pan-left` 允许手指向局部右方起步，同一次手势可以反向。换帧后新手势重新命中，旧帧的点击、长按和拖放不能转交新帧。
+- `FlView` 将标准 `cursor` 关键字映射到系统光标。图像光标仍报不支持。`-webkit-tap-highlight-color` 控制按压颜色，透明色保留命中。`-webkit-touch-callout:none` 只抑制触摸触发的默认长按菜单。`-webkit-user-drag` 和兼容别名 `user-drag` 与 HTML 的 `draggable` 一起决定是否通知 `onDrag`。拖放载荷、目标授权与跨程序传输由宿主处理。
+- 双指缩放检查两个起点，触摸限制不改变文本选择、普通点击、无障碍激活和外部控制器设置。传入 `onScroll` 时，滚轮位移先换到局部视图，再换成 CSS 位移。
+
+依据见 [Pointer Events 3 第 8 节](https://www.w3.org/TR/pointerevents3/#determining-supported-direct-manipulation-behavior)、[CSS UI 4 光标](https://www.w3.org/TR/css-ui-4/#cursor)、[Apple CSS 扩展](https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/SafariCSSRef/Articles/StandardCSSProperties.html) 和 [MDN 触摸高亮](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/-webkit-tap-highlight-color)。回归覆盖 `fl_host/tests/pointer.rs`、脚本侧 `script/pointer.rs` 和 Flutter 的 `test/pointer_test.dart`、`example/tool/pointer_test.dart`。
+
 ### 文档级默认语种（`default_lang`）
 
 Rust 端 `View.default_lang: Option<String>` 与协议 1 JSON `view.default_lang` 提供可选的 BCP 47 默认语种标签（如 `"ja"`、`"zh-Hans"`、`"zh-Hant"`、`"ar"`），为未显式声明 `<html lang="...">` 的词典词条、SRS 卡片与章节片段提供 OpenType `locl` 字形、约物挤压、`text-autospace`、断行与自动连字符词典上下文。

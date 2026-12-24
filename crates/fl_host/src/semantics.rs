@@ -31,6 +31,12 @@ pub(crate) struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    pub(crate) fn frame_access(self) -> FrameAccess {
+        self.frames
+            .map(|(_, access)| access.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn for_frames(
         map: &'a fl_engine::transform3d::HitMap,
         access: &'a FrameAccess,
