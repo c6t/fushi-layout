@@ -79,6 +79,17 @@ def hyphens(runs: Runs, calibration: Page) -> None:
     ensure(hits == {"manual", "auto"}, f"未区分禁止、手动与自动断字，已观察到 {sorted(hits)}")
 
 
+def check_japanese_row(row: list[dict], width: int, mode: str) -> str:
+    for cluster in row:
+        rect = cluster["rects"][0]
+        ensure(0 <= rect["x"] <= rect["x"] + rect["width"] <= width, "字素越过视口")
+    # CSS Text 3 §5.3 规定这两种禁则在 loose 下才可放宽。
+    start = row[0]["text"]
+    if mode in {"strict", "normal"}:
+        ensure(start not in {"々", "ぁ"}, f"{mode} 行首禁则失效")
+    return start
+
+
 def line_break(runs: Runs) -> None:
     for i, mode in zip([4, 6, 8, 10], ["auto", "loose", "normal", "strict"]):
         wraps, starts = set(), set()
@@ -87,14 +98,7 @@ def line_break(runs: Runs) -> None:
             rows = lines(block)[1:]  # 跳过 br 前的英文标签
             ensure(len(rows) >= 2, "缺少两行日文样本")
             wraps.add(tuple(len(line) for line in rows))
-            for row in rows:
-                starts.add(row[0]["text"])
-                for cluster in row:
-                    rect = cluster["rects"][0]
-                    ensure(0 <= rect["x"] <= rect["x"] + rect["width"] <= width, "字素越过视口")
-                # CSS Text 3 §5.3 规定这两种禁则在 loose 下才可放宽。
-                if mode in {"strict", "normal"}:
-                    ensure(row[0]["text"] not in {"々", "ぁ"}, f"{mode} 行首禁则失效")
+            starts.update(check_japanese_row(row, width, mode) for row in rows)
         if mode == "loose":
             ensure({"々", "ぁ"}.issubset(starts), "未观察到 loose 放宽行首禁则")
         ensure(len(wraps) > 1, f"{mode} 未随可用宽度重排")
@@ -107,22 +111,33 @@ def word_break(runs: Runs) -> None:
         ensure(bool(inside_words(split)), "break-all 没有在词内换行")
 
 
+def check_alignment(box: dict, i: int) -> None:
+    last = [c["rects"][0] for c in lines(box)[-1]]
+    left = min(r["x"] for r in last) - box["rect"]["x"]
+    right = box["rect"]["x"] + box["rect"]["width"] - max(r["x"] + r["width"] for r in last)
+    # auto、start、RTL 的 end、left 均靠左。其余依次为 right、center 和 justify。
+    if i <= 10:
+        ensure(left == 0 and right > 0, "末行未靠左")
+    if i == 12:
+        ensure(right == 0 and left > 0, "末行未靠右")
+    if i == 14:
+        ensure(left == right and left > 0, "末行未居中")
+    if i == 16:
+        ensure(left == right == 0, "末行未撑满")
+
+
 def last_line(runs: Runs) -> None:
     for [page] in runs.values():
         for i in range(4, 17, 2):
-            box = page.body[i]
-            last = [c["rects"][0] for c in lines(box)[-1]]
-            left = min(r["x"] for r in last) - box["rect"]["x"]
-            right = box["rect"]["x"] + box["rect"]["width"] - max(r["x"] + r["width"] for r in last)
-            # auto、start、RTL 的 end、left 均靠左。其余依次为 right、center 和 justify。
-            if i <= 10:
-                ensure(left == 0 and right > 0, "末行未靠左")
-            if i == 12:
-                ensure(right == 0 and left > 0, "末行未靠右")
-            if i == 14:
-                ensure(left == right and left > 0, "末行未居中")
-            if i == 16:
-                ensure(left == right == 0, "末行未撑满")
+            check_alignment(page.body[i], i)
+
+
+def check_digits(span: dict, paired: bool) -> None:
+    digits = [c["rects"][0] for c in clusters(span)]
+    axis, fixed = ("x", "y") if paired else ("y", "x")
+    ensure(len(digits) == (2 if paired else 6) and all(
+        a[axis] < b[axis] and a[fixed] == b[fixed] for a, b in zip(digits, digits[1:])),
+        "组合内或独立数字的排布方向错误")
 
 
 def combine(runs: Runs) -> None:
@@ -132,11 +147,7 @@ def combine(runs: Runs) -> None:
             paired = i in (5, 9)
             ensure(len(spans) == (3 if paired else 1), "数字组合数量错误")
             for span in spans:
-                digits = [c["rects"][0] for c in clusters(span)]
-                axis, fixed = ("x", "y") if paired else ("y", "x")
-                ensure(len(digits) == (2 if paired else 6) and all(
-                    a[axis] < b[axis] and a[fixed] == b[fixed] for a, b in zip(digits, digits[1:])),
-                    "组合内或独立数字的排布方向错误")
+                check_digits(span, paired)
 
 
 def orientation(runs: Runs) -> None:

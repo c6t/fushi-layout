@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
+from check_layout import styles
 from locked_epub import PACKAGE, read_book, spine
 
 MIME = "mimetype"
@@ -17,6 +18,24 @@ FILES = {
              b'<spine><itemref idref="x"/><itemref idref="x"/></spine></package>',
 }
 DIGESTS = {key: hashlib.sha256(value).hexdigest() for key, value in FILES.items()}
+
+
+class PrefixedStyles(unittest.TestCase):
+    def test_only_declarations_and_equivalent_fallbacks_change(self):
+        selector = "<style>a:hover, p:first-child"
+        source = selector + "{ -epub-line-break:strict; line-break:strict;line-break:loose }" \
+                 "b{line-break:strict}</style>"
+        self.assertEqual(styles(source, False),
+                         selector + "{ -epub-line-break:strict; ;line-break:loose }b{line-break:strict}</style>")
+        self.assertEqual(styles(source, True),
+                         selector + "{ line-break: strict; ;line-break: loose}b{line-break: strict}</style>")
+
+    def test_inline_aliases_keep_code_and_invalid_values(self):
+        src = '<p style="-epub-text-underline-position:under left;bad:123;hyphens:none">'
+        code = '<code>-epub-hyphens: none;</code></p>'
+        self.assertEqual(styles(src + code, True),
+                         '<p style="text-underline-position: under left;bad:123;hyphens: none">' + code)
+        self.assertEqual(styles(src + code, False), src + code)
 
 
 class LockedBook(unittest.TestCase):

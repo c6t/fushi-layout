@@ -13,7 +13,9 @@ from layout_assertions import ASSERTIONS, Page
 
 # 只改锁定 XHTML 的样式区域，正文有代码示例，不能做全文替换。
 STYLE = re.compile(r'(<style\b[^>]*>)(.*?)(</style>)|(\bstyle=")(.*?)(")', re.S)
-DECL = re.compile(r'(?P<key>[-a-z]+)\s*:\s*(?P<val>[-a-z]+(?:\s+(?:left|right))?)\s*(?=[;}]|$)')
+# 先按声明切分，再对单个键和值做完整匹配。不能从长串中间重试匹配后缀。
+KEYWORD = re.compile(r"[-a-z]+")
+HEAD_END = "</head>"
 FACES = ("NotoSerif.ttf", "NotoSansJP.ttf")
 PREFIX = "-epub-"
 
@@ -31,30 +33,43 @@ def canonical(key: str, value: str) -> tuple[str, str]:
     return key.removeprefix(PREFIX), value
 
 
-def styles(text: str, standard: bool) -> str:
-    """移除同一声明块内功能重复的无前缀后备，确保即使前缀属性失效也不会被遮住。"""
-    def block(match: re.Match) -> str:
-        contents = match[0]
-        aliases = {}
-        for decl in DECL.finditer(contents):
-            key, value = decl["key"], decl["val"]
-            if key.startswith(PREFIX):
-                name, mapped = canonical(key, value)
-                aliases.setdefault(name, set()).add(mapped)
+def declaration(part: str) -> tuple[str, str] | None:
+    """锁定页的前缀声明只使用单关键字，或带 left、right 的双关键字。"""
+    key, _, value = part.partition(":")
+    key = key.strip()
+    words = value.split()
+    if not KEYWORD.fullmatch(key) or not words or not KEYWORD.fullmatch(words[0]):
+        return None
+    if len(words) == 1 or (len(words) == 2 and words[1] in {"left", "right"}):
+        return key, " ".join(words)
+    return None
 
-        def replace(decl: re.Match) -> str:
-            key, value = decl["key"], decl["val"]
-            if key in aliases and value in aliases[key]:
-                return ""
-            if not standard:
-                return decl[0]
-            return ": ".join(canonical(key, value))
-        return DECL.sub(replace, contents)
+
+def map_declarations(text: str, standard: bool) -> str:
+    """在同一声明块内去掉功能重复的后备。未识别的声明保持原样。"""
+    parts = text.split(";")
+    entries = [(i, pair) for i, part in enumerate(parts) if (pair := declaration(part))]
+    aliases = {canonical(k, v) for _, (k, v) in entries if k.startswith(PREFIX)}
+    for i, pair in entries:
+        part = parts[i]
+        indent = part[:len(part) - len(part.lstrip())]
+        if pair in aliases:
+            parts[i] = indent
+        elif standard:
+            parts[i] = indent + ": ".join(canonical(*pair))
+    return ";".join(parts)
+
+
+def styles(text: str, standard: bool) -> str:
+    """只处理本组静态样式的规则体和行内声明，不改选择器或正文。"""
+    def rule(match: re.Match) -> str:
+        return "{" + map_declarations(match[1], standard) + "}"
 
     def region(match: re.Match) -> str:
-        before, text, after = match.groups()[:3] if match[1] else match.groups()[3:]
-        # 这批静态样式无嵌套区块。行内声明与每条规则独立处理。
-        return before + re.sub(r"[^{}]+", block, text) + after
+        if match[1]:
+            return match[1] + re.sub(r"\{([^{}]*)\}", rule, match[2]) + match[3]
+        return match[4] + map_declarations(match[5], standard) + match[6]
+
     return STYLE.sub(region, text)
 
 
@@ -77,9 +92,9 @@ class Renderer:
     font_css: str
 
     def render(self, book: str, text: str, width: int, height: int = 840) -> Page:
-        ensure(text.count("</head>") == 1, "内容页缺少唯一 head")
+        ensure(text.count(HEAD_END) == 1, "内容页缺少唯一 head")
         path = self.work / "page.html"
-        path.write_text(text.replace("</head>", self.font_css + "</head>"), encoding="utf-8")
+        path.write_text(text.replace(HEAD_END, self.font_css + HEAD_END), encoding="utf-8")
         tree, frame = self.work / "tree.json", self.work / "frame.json"
         for output in [tree, frame]:
             output.unlink(missing_ok=True)
