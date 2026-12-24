@@ -1,6 +1,10 @@
 //! CSS Fonts 4。font-variant 的七个分量分别参与层叠。解析简写和 CSSOM
 //! 共用分量的序列化，避免回滚时保留已经被简写覆盖的旧值。
-use super::*;
+use super::{
+    parse_font_variant, Alternates, Caps, EastAsian, EastAsianForm, EastAsianWidth,
+    FontVariantStyle, Kerning, LigState, Ligatures, Numeric, NumericFigure, NumericFraction,
+    NumericSpacing, VariantPosition,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum EmojiPreference {
