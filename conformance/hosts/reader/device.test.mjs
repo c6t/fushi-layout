@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { exerciseHistory } from '../device/history_checks.mjs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -200,4 +201,8 @@ test('元数据拒绝附加字段、伪造的摘要和超大样本', t => {
     item[key] = [item[key]];
     assert.throws(() => checkRun(rows,job), /输入或视口|正文帧/);
   }
+});
+
+test('整图复用必须逐帧证明同文档、旧版交付、本轮申报和真实像素', () => {
+  exerciseHistory(sample(), rows => checkRun(rows, job));
 });
