@@ -164,3 +164,31 @@ fn page_reads_new_styles_and_honours_revoked_font_access() {
         assert!(baseline[0].image != changed[0].image);
     }
 }
+
+#[test]
+fn fractional_scroll_preserves_pagination_and_rechecks_chapter_resources() {
+    for change_css in [true, false] {
+        let package = Arc::new(Package::default());
+        let (mut host, mut version) = chapter(package.clone(), "horizontal-tb", "light", "");
+        for y in [20.4, 33.125] {
+            version = host.session.scroll_to(version, [0., y]).unwrap();
+            let page = host.session.snapshot(version).unwrap();
+            assert_eq!(page.layout.script_geometry.viewport_scroll, [0., y]);
+            assert!(page.chapter_flow.is_some());
+        }
+        let before = host.session.snapshot(version).unwrap().png().unwrap();
+        let reads = package.fonts.load(Ordering::Relaxed);
+        package.changed.store(change_css, Ordering::Relaxed);
+        package.deny_font.store(!change_css, Ordering::Relaxed);
+        version = host.session.scroll_to(version, [0., 33.126]).unwrap();
+        assert!(package.fonts.load(Ordering::Relaxed) > reads);
+        let changed = host.session.snapshot(version).unwrap();
+        assert!(changed.chapter_flow.is_some());
+        let image = changed.png().unwrap();
+        assert!(before != image);
+        let (mut fresh, version2) = chapter(package, "horizontal-tb", "light", "");
+        let version2 = fresh.session.scroll_to(version2, [0., 33.126]).unwrap();
+        assert!(image == fresh.session.snapshot(version2).unwrap().png().unwrap());
+        compare(&mut host, version);
+    }
+}

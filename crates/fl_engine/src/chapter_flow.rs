@@ -1,5 +1,6 @@
 //! CSS Fragmentation 3 §4。连续阅读刚完成的块流可以直接进入分页。
-//! 保留一份分片前的可变几何，首次整章分页取走它。分页结果和视口帧永不混用。
+//! 保留一份分片前的块流。滚动恢复后仍可继续使用，首次整章分页取走它。
+//! 滚动、行框绘制原点对齐、命中映射和分片都按当前请求重做。
 use super::{
     client_rects, column_layout, grid, overflow_layout, AtomicBox, CaretRuns, ComputedStyle,
     DomTree, FontRegistry, HyphenationRegistry, LayoutContext, NodeId, NodeKind, OofStatic,
@@ -68,6 +69,20 @@ struct Inputs {
     fonts: FontRegistry,
 }
 
+/// 宿主通过保留属性传入视口位置，块流排完才应用该值。只排除根元素上的这个
+/// 内部输入。其余节点、滚动容器、作者属性和本轮完整的计算样式仍逐一比较。
+fn flow_document<'a>(env: &'a RunEnv<'_>) -> std::borrow::Cow<'a, DomTree> {
+    use std::borrow::Cow;
+    let mut dom = Cow::Borrowed(env.dom);
+    let name = fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR);
+    if env.dom.attr(env.root, name).is_some() {
+        if let NodeKind::Element { attrs, .. } = &mut dom.to_mut().nodes[env.root].kind {
+            attrs.remove(name);
+        }
+    }
+    dom
+}
+
 impl Inputs {
     fn capture(env: &RunEnv<'_>, ctx: &LayoutContext<'_>) -> Option<Self> {
         let dictionaries = env
@@ -88,7 +103,7 @@ impl Inputs {
             source_len: env.source_len,
             splits: env.letter_splits.to_vec(),
             dictionaries,
-            dom: env.dom.clone(),
+            dom: flow_document(env).into_owned(),
             styles: env.styles.clone(),
             fonts: env.fonts.clone(),
         })
@@ -105,7 +120,7 @@ impl Inputs {
             && self.root == env.root
             && self.source_len == env.source_len
             && self.splits == env.letter_splits
-            && &self.dom == env.dom
+            && &self.dom == flow_document(env).as_ref()
             && &self.styles == env.styles
             && self.fonts.same_layout_faces(env.fonts)
             && self.same_dictionaries(env.hyphenation)

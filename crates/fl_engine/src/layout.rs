@@ -1084,16 +1084,16 @@ fn layout_run(
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }
 
+    // 滚动改变的是后续的平移和绘制相位。只取回分片前的连续流，
+    // 在放置定位后代、视口裁切和文字基线吸附之前重新保存它。
     let restored = flow
-        .filter(|_| full_page)
+        .filter(|_| full_page || paged.is_none())
         .and_then(|slot| slot.restore(env, &mut ctx));
-    let (doc_width, doc_height) = restored.unwrap_or_else(|| {
-        let size = layout_flow(&mut ctx, viewport, root_id, root_wm);
-        if let Some(slot) = flow.filter(|_| paged.is_none()) {
-            slot.save(env, &ctx, size);
-        }
-        size
-    });
+    let (doc_width, doc_height) =
+        restored.unwrap_or_else(|| layout_flow(&mut ctx, viewport, root_id, root_wm));
+    if let Some(slot) = flow.filter(|_| paged.is_none()) {
+        slot.save(env, &ctx, (doc_width, doc_height));
+    }
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.seal_reflow();
