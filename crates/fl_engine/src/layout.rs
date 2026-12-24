@@ -408,6 +408,13 @@ struct LayoutContext<'a> {
     /// 正在收集横排 ruby 基文（`<rb>` 等）的嵌套层数。基文里的流内块（block-in-inline）按 Blink
     /// 的行为像原子行内盒一样参与基文行（下外边距边落在基线上、按宽度参与列宽与对齐）。
     ruby_base_depth: usize,
+    /// 记录实际视觉段方向及直接改写矩形时丢失的两轴镜像符号。
+    caret_mirrors: BTreeMap<NodeId, [bool; 2]>,
+    /// 当前注音轨中被其他元素分隔的行内盒。提交行片段时取走。
+    ruby_fragments: BTreeMap<NodeId, Vec<Rect>>,
+    caret_runs: std::cell::RefCell<CaretRuns>,
+    /// 仅最后的横排行排布可以发布视觉方向，候选断点试排不得写入。
+    placing_horizontal_line: bool,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
     /// 竖排字素簇的逻辑起始光标位置（排版时的 y）：RTL 段的字素簇起始在行右（下边），
@@ -1191,6 +1198,7 @@ mod inline_items;
 mod intrinsic;
 mod orthogonal_flow;
 mod paint;
+mod ruby_bidi;
 mod ruby_line;
 mod shaping;
 mod vertical_flow;
@@ -1281,6 +1289,51 @@ struct LineVisualOrder {
     has_rtl: bool,
 }
 
+#[derive(Default)]
+struct CaretRuns {
+    directions: BTreeMap<(NodeId, u32), bool>,
+    starts: BTreeSet<(NodeId, usize)>,
+}
+
+impl LayoutContext<'_> {
+    /// 保留最终视觉段的奇偶性。数字、孤立段与覆盖方向不能从字素自身推断。
+    fn record_caret_runs(&self, items: &[InlineItem], order: &LineVisualOrder) {
+        let mut record = self.caret_runs.borrow_mut();
+        for run in &order.runs {
+            for &i in &run.items {
+                let item = &items[i];
+                let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = item.payload
+                else {
+                    continue;
+                };
+                let Some(slice) = self
+                    .text_clusters
+                    .get(&text_node_id)
+                    .and_then(|v| v.slices.get(cluster_idx))
+                else {
+                    continue;
+                };
+                let start = (text_node_id, cluster_idx);
+                if order.runs.len() > 1 && run.items.first() == Some(&i) {
+                    record.starts.insert(start);
+                } else if !record.starts.is_empty() {
+                    record.starts.remove(&start);
+                }
+                let key = (text_node_id, slice.utf16_offset);
+                if run.rtl != (self.style(item.owner_elem).direction == Direction::Rtl) {
+                    record.directions.insert(key, run.rtl);
+                } else if !record.directions.is_empty() {
+                    record.directions.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 impl LineVisualOrder {
     /// 按视觉顺序（行左到行右）列出 `(项下标, 视觉段下标)`：RTL 段内逻辑倒序。
     fn visual_items(&self) -> Vec<(usize, usize)> {
@@ -1334,6 +1387,7 @@ fn parse_vertical_bopomofo(
 
 #[derive(Default)]
 struct RubyRun {
+    visual: Option<ruby_bidi::VisualTrack>,
     advances: Vec<f64>,
     inset: f64,
     shaped: Vec<(StyledFontSubrun, crate::text::ShapedRun)>,
@@ -1341,12 +1395,13 @@ struct RubyRun {
 
 impl RubyRun {
     /// `inset_cap`：注音（`JustificationTarget::kRubyText`）首尾合计内缩的上限，基文为 `None`。
-    fn justify(
+    fn justify_in_visual_order(
         &mut self,
         items: &[InlineItem],
         size: f64,
         align: crate::style::RubyAlign,
         inset_cap: Option<f64>,
+        slots: &[usize],
     ) {
         use crate::style::RubyAlign;
         if items.is_empty() {
@@ -1363,12 +1418,9 @@ impl RubyRun {
             self.advances[last] += extra;
             return;
         }
-        let gaps: Vec<_> = items
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, pair)| {
-                ruby_expansion_gap(&pair[0].shaped_text, &pair[1].shaped_text).then_some(i)
-            })
+        let at = |i| &items[slots.get(i).copied().unwrap_or(i)];
+        let gaps: Vec<_> = (0..items.len() - 1)
+            .filter(|&i| ruby_expansion_gap(&at(i).shaped_text, &at(i + 1).shaped_text))
             .collect();
         // Blink 的 ApplyJustificationInternal 先按 LayoutUnit 整除得到首尾的合计
         // 内缩，再分给两侧。奇数余量不能转移给末字，否则会把后续整行向后推。
