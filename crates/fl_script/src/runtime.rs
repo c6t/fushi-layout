@@ -3776,17 +3776,14 @@ fn media_query_shim(source: &str, enabled: bool) -> String {
         source
             .replace("/* HOST_QUERY_FIELDS */", "#source; #media;")
             .replace("/* HOST_QUERY_INIT */", "this.#source = media; this.#media = native.serializeMedia(media);")
-            .replace("/* HOST_QUERY_TEXT */", "this.#media")
-            .replace("/* HOST_QUERY_SOURCE */", "this.#source")
+            .replace("this._media /* HOST_QUERY_TEXT */", "this.#media")
+            .replace("this._media /* HOST_QUERY_SOURCE */", "this.#source")
             .replace("/* HOST_QUERY_ARGUMENT */", "if (!arguments.length || typeof query === 'symbol') throw new NativeTypeError('Invalid media query');")
     } else {
-        source
-            .replace(
-                "/* HOST_QUERY_INIT */",
-                "defineMethod(this, '_media', media);",
-            )
-            .replace("/* HOST_QUERY_TEXT */", "this._media")
-            .replace("/* HOST_QUERY_SOURCE */", "this._media")
+        source.replace(
+            "/* HOST_QUERY_INIT */",
+            "defineMethod(this, '_media', media);",
+        )
     }
 }
 

@@ -14,7 +14,7 @@ async function measure(markup, rows) {
     document.body.appendChild(frame);
     await new Promise(resolve => {
       frame.onload = resolve;
-      frame.srcdoc = markup.replace('MODE', mode).replace('DIR', direction)
+      frame.srcdoc = markup.replace('horizontal-tb', mode).replace('ltr', direction)
         .replace('OPTIONS', JSON.stringify(options));
     });
     out.push(frame.contentDocument.getElementById('log').textContent);

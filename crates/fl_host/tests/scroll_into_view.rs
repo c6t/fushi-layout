@@ -35,7 +35,8 @@ fn label(page: &Reply) -> &str {
 }
 
 fn axes(mode: &str, direction: &str) -> String {
-    HTML.replace("MODE", mode).replace("DIR", direction)
+    HTML.replace("horizontal-tb", mode)
+        .replace("ltr", direction)
 }
 fn coordinates(host: &mut Endpoint, mode: &str, dir: &str, options: &Value, dpr: u32) -> String {
     let html = axes(mode, dir).replace("OPTIONS", &options.to_string());
@@ -59,6 +60,25 @@ fn script(body: &str) -> String {
 fn eval(body: &str) -> String {
     let mut host = Endpoint::interactive(Arc::new(Assets));
     label(&open(&mut host, "load_interactive", &script(body), 1)).to_owned()
+}
+
+#[test]
+fn scrolling_uses_private_queues_and_ignores_page_array_hooks() {
+    let body = r#"
+      box.addEventListener('scroll',()=>log('scroll'));
+      box.addEventListener('scrollend',()=>log('done'));
+      run(mark,{container:'nearest',block:'center',inline:'start'});"#;
+    let expected = eval(body);
+    assert!(expected.contains("false;"));
+    assert!(expected.ends_with("|scroll|done"), "{expected}");
+    let altered = format!(
+        r#"
+        function trap(){{throw Error('page hook')}}
+        Array.prototype[Symbol.iterator]=trap;
+        Array.prototype.includes=trap;
+        {body}"#
+    );
+    assert_eq!(eval(&altered), expected);
 }
 
 #[test]

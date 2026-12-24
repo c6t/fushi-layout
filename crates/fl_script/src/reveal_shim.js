@@ -1,6 +1,7 @@
 // CSSOM View §6。按每个滚动口的实际范围移动，连续操作在本会话虚拟时钟上执行。
 // 从私有入口写入，不调用页面可能覆盖的 scrollTo、父节点访问器和计时函数。
 const activeReveals = new NativeWeakMap();
+const allowedRevealValue = uncurry(NativeArray.prototype.includes);
 function stopReveal(target) {
   const stop = weakMapGet(activeReveals, target);
   if (stop) stop();
@@ -14,7 +15,7 @@ function revealOptions(input) {
       if (value === undefined) return fallback;
       if (typeof value !== 'symbol') {
         const word = str(value);
-        for (let i = 0; i < valid.length; ++i) if (word === valid[i]) return word;
+        if (allowedRevealValue(valid, word)) return word;
       }
       throw new NativeTypeError('Invalid scrollIntoView option');
     };
@@ -72,8 +73,10 @@ function revealElement(element, input) {
       if (--remaining === 0) finish();
     };
     if (!remaining) finish();
-    for (let i = 0; i < plan.length; i++) {
-      const row = plan[i];
+    // JSON 数组属于当前脚本上下文。按下标读取，不执行页面覆写的迭代器。
+    let next = 0;
+    while (next < plan.length) {
+      const row = plan[next++];
       const target = row.handle === null ? documentNode : wrapNode(row.handle);
       performScroll(target, row, options.behavior, done);
     }

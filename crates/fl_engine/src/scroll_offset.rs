@@ -642,6 +642,26 @@ impl LayoutContext<'_> {
             .collect()
     }
 
+    /// 盒片段及绘制矩形以同一布局单位移位。旋转面保留自己的变换坐标。
+    fn shift_scrolled_box(&mut self, n: NodeId, dx: f64, dy: f64) {
+        let shift = |r: &mut Rect| {
+            r.x = snap_layout_unit(r.x + dx);
+            r.y = snap_layout_unit(r.y + dy);
+        };
+        if let Some(parts) = self.tracks.fragments.get_mut(&n) {
+            parts.iter_mut().for_each(shift);
+        }
+        if let Some(r) = self.box_rects.get_mut(&n) {
+            shift(r);
+        }
+        if let Some(r) = self.paint_boxes.get_mut(&n) {
+            shift(r);
+        }
+        if let Some(surface) = self.rotated.get_mut(&n) {
+            surface.transform(1., 1., dx, dy);
+        }
+    }
+
     /// 把起点节点及其随之滚动的后代平移 `(dx, dy)`。元素滚动容器以子节点为起点（容器自身的
     /// 盒、背景与边框不动）；视口以根元素为起点（根元素的盒一起移动）。
     fn shift_scrolled_nodes(&mut self, seeds: Vec<(NodeId, Scope<()>)>, dx: f64, dy: f64) {
@@ -668,22 +688,7 @@ impl LayoutContext<'_> {
                     }
                     self.display_items.transform(n, 1., 1., dx, dy);
                     if s.display != Display::Contents {
-                        let shift = |r: &mut Rect| {
-                            r.x = snap_layout_unit(r.x + dx);
-                            r.y = snap_layout_unit(r.y + dy);
-                        };
-                        if let Some(parts) = self.tracks.fragments.get_mut(&n) {
-                            parts.iter_mut().for_each(shift);
-                        }
-                        if let Some(r) = self.box_rects.get_mut(&n) {
-                            shift(r);
-                        }
-                        if let Some(r) = self.paint_boxes.get_mut(&n) {
-                            shift(r);
-                        }
-                        if let Some(surface) = self.rotated.get_mut(&n) {
-                            surface.transform(1., 1., dx, dy);
-                        }
+                        self.shift_scrolled_box(n, dx, dy);
                     }
                     let p = positioned.descend(
                         s,

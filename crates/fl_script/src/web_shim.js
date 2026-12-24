@@ -1176,10 +1176,10 @@ function installWebApis(api) {
       /* HOST_QUERY */
     }
     get media() {
-      return /* HOST_QUERY_TEXT */;
+      return this._media /* HOST_QUERY_TEXT */;
     }
     get matches() {
-      return native.matchMedia(/* HOST_QUERY_SOURCE */);
+      return native.matchMedia(this._media /* HOST_QUERY_SOURCE */);
     }
     addListener(fn) {
       this.addEventListener('change', fn);

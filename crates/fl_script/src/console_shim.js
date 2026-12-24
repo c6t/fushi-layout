@@ -1,8 +1,8 @@
   // WHATWG Console。沙箱 Printer 只向宿主交付各级消息次数、组深度和耗时，不转交正文、标签、
   // 对象或调用栈。计数表与计时表属于当前窗口，受同一个 QuickJS 堆配额约束。
   (function installConsole() {
-    const parseInteger = global.parseInt;
-    const parseDecimal = global.parseFloat;
+    const parseInteger = NativeNumber.parseInt;
+    const parseDecimal = NativeNumber.parseFloat;
     const counters = new NativeMap();
     const timers = new NativeMap();
     let depth = 0;
@@ -26,13 +26,19 @@
         if (++i === formatString.length) break;
         const spec = formatString[i];
         const value = data[at];
-        if (spec === 's') str(value);
-        else if (spec === 'd' || spec === 'i') {
-          if (typeof value !== 'symbol') parseInteger(value, 10);
-        } else if (spec === 'f') {
-          if (typeof value !== 'symbol') parseDecimal(value);
-        } else if (spec !== 'o' && spec !== 'O' && spec !== 'c') {
-          continue;
+        switch (spec) {
+          case 's': str(value); break;
+          case 'd':
+          case 'i':
+            if (typeof value !== 'symbol') parseInteger(value, 10);
+            break;
+          case 'f':
+            if (typeof value !== 'symbol') parseDecimal(value);
+            break;
+          case 'o':
+          case 'O':
+          case 'c': break;
+          default: continue;
         }
         at++;
       }

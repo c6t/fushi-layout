@@ -1,12 +1,13 @@
 // CSSOM View §4、§6、§13。完整几何会话使用同一套调用和事件队列。
 // 按 (目标, 类型) 分别去重。取走本帧快照后产生的事件归到下一帧。
-const pendingScrollTargets = list();
+let pendingScrollTargets = list();
 let scrollFrameTimer = 0;
 const shimSetTimeout = global.setTimeout;
 const shimClearTimeout = global.clearTimeout;
 function queueScrollEvent(target, type, done) {
-  for (let i = 0; i < pendingScrollTargets.length; i++) {
-    const row = pendingScrollTargets[i];
+  let next = 0;
+  while (next < pendingScrollTargets.length) {
+    const row = pendingScrollTargets[next++];
     if (row.target === target && row.type === type) {
       if (done) listPush(row.waiters, done);
       return;
@@ -28,17 +29,20 @@ function runScrollSteps() {
     scrollFrameTimer = 0;
   }
   if (pendingScrollTargets.length === 0) return;
-  const targets = toArray(pendingScrollTargets);
-  pendingScrollTargets.length = 0;
-  for (let i = 0; i < targets.length; i++) {
-    const { target, type, waiters } = targets[i];
+  // 队列是无原型数组。交换整批记录，禁止重入事件和页面自定义迭代器修改当前快照。
+  const targets = pendingScrollTargets;
+  pendingScrollTargets = list();
+  let next = 0;
+  while (next < targets.length) {
+    const { target, type, waiters } = targets[next++];
     const ev = new Event(type, { bubbles: target === documentNode });
     try {
       reflectApply(originalDispatch, target, [ev]);
     } catch (err) {
       reportError(err);
     }
-    for (let j = 0; j < waiters.length; ++j) waiters[j](false);
+    let pending = 0;
+    while (pending < waiters.length) waiters[pending++](false);
   }
 }
 
@@ -72,16 +76,19 @@ function scrollPoint(el, left, top, by, behavior, done) {
   const info = jsonParse(view ? native.viewportScrollJson(epoch, animations, true) :
     native.layoutGeometryJson(thisId(el), epoch, animations, true));
   if (info === null) return done(true);
-  scrollFromInfo(el, view, info, left, top, by, behavior, done);
+  scrollFromInfo(el, view, info, { __proto__: null, left, top, by, behavior }, done);
 }
 
 // 只在宿主入口使用上一帧已发布的范围。滚动处理器中的 CSSOM 读取仍按新纪元求值。
-function hostScrollTo(left, top, x, y, minX, maxX, minY, maxY, smooth) {
-  scrollFromInfo(documentNode, true, {
-    __proto__: null, scroll: [x, y], range: [[minX, maxX], [minY, maxY]], smooth: !!smooth,
-  }, left, top, false, 'auto', () => {});
+function hostScrollTo(left, top, x, y, ...bounds) {
+  const info = {
+    __proto__: null, scroll: [x, y], range: [[bounds[0], bounds[1]], [bounds[2], bounds[3]]],
+    smooth: !!bounds[4],
+  };
+  scrollFromInfo(documentNode, true, info,
+    { __proto__: null, left, top, by: false, behavior: 'auto' }, () => {});
 }
-function scrollFromInfo(el, view, info, left, top, by, behavior, done) {
+function scrollFromInfo(el, view, info, {left, top, by, behavior}, done) {
   const from = view ? info.scroll : info.scroll_offset;
   const position = (axis, v) => {
     if (v === undefined) return from[axis];

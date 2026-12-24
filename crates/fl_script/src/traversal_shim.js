@@ -126,24 +126,24 @@
     }
     function walkBack(st) {
       let node = st.current;
-      while (node !== st.root) {
-        let prev = sibling(node, -1);
-        while (prev) {
-          node = prev;
-          let result = accept(st, node);
-          while (result !== REJECT) {
-            const last = child(node, -1);
-            if (!last) break;
-            node = last;
-            result = accept(st, node);
-          }
-          if (result === ACCEPT) return move(st, node);
-          prev = sibling(node, -1);
+      while (node && node !== st.root) {
+        // 先找上一棵兄弟子树最深的可见末节点。若被跳过，从它继续向前；
+        // 到达父节点时才对父节点调用过滤器，不能重复访问已拒绝的子树。
+        const prev = sibling(node, -1);
+        if (!prev) {
+          node = parent(node);
+          if (node && accept(st, node) === ACCEPT) return move(st, node);
+          continue;
         }
-        if (node === st.root) return null;
-        node = parent(node);
-        if (!node) return null;
-        if (accept(st, node) === ACCEPT) return move(st, node);
+        node = prev;
+        let result = accept(st, node);
+        while (result !== REJECT) {
+          const last = child(node, -1);
+          if (!last) break;
+          node = last;
+          result = accept(st, node);
+        }
+        if (result === ACCEPT) return move(st, node);
       }
       return null;
     }
