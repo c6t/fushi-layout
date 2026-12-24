@@ -37,6 +37,15 @@ test('cargo 认 CARGO 与 CARGO_HOME，根目录变量拒绝相对路径', () =>
   assert.throws(() => resolveExecutable('cargo', { CARGO_HOME: './bin' }, 'linux'), /CARGO_HOME 必须是绝对路径/);
 });
 
+test('rustc 与 Cargo 共用安装根并核验显式编译器', () => {
+  const home = join(root, 'rust-home');
+  const rustc = touch(join(home, 'bin'), 'rustc');
+  const other = touch(join(root, 'rust-other'), 'rustc');
+  assert.equal(resolveExecutable('rustc', { CARGO_HOME: home }, 'linux'), rustc);
+  assert.equal(resolveExecutable('rustc', { RUSTC: other, CARGO_HOME: home }, 'linux'), other);
+  assert.throws(() => resolveExecutable('rustc', { RUSTC: './rustc' }, 'linux'), /RUSTC 必须是绝对路径/);
+});
+
 test('PATH 只取绝对目录，相对项与空项不会落到当前目录', () => {
   // 用本机平台与分隔符：相对项要能真正指到一个存在的目录，才说明它是被规则跳过的。
   // Windows 的系统临时目录和工作树可能不在同一盘，跨盘 relative 会返回绝对路径。

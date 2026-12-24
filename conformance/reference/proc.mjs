@@ -3,9 +3,9 @@
 // POSIX 会把 PATH 里的空项和相对项当作当前目录，工作区里的同名程序可能被意外执行。
 //
 // 解析顺序（找到即停）：
-// 1. 覆盖变量：`FL_<名字大写>`（如 FL_GIT、FL_FLUTTER），cargo 另认 Cargo 自己约定的 CARGO。
+// 1. 覆盖变量：`FL_<名字大写>`（如 FL_GIT、FL_FLUTTER），cargo、rustc 另认 Cargo 约定的 CARGO、RUSTC。
 //    设置了就必须是存在的绝对路径，否则直接报错，不再往下猜。
-// 2. 工具自身约定的安装根：cargo 取 CARGO_HOME（缺省 ~/.cargo）/bin；flutter 取 FLUTTER_ROOT/bin；
+// 2. 工具自身约定的安装根：cargo 和 rustc 取 CARGO_HOME（缺省 ~/.cargo）/bin；flutter 取 FLUTTER_ROOT/bin；
 //    dart 取 DART_SDK/bin 与 FLUTTER_ROOT/bin。根目录变量必须是绝对路径。
 // 3. PATH 中的绝对目录。保留这一步是因为 git、flutter、dart 在各平台的安装位置不固定，
 //    PATH 是用户声明工具链的唯一通用途径；只接受绝对目录，空项与相对项一律跳过，
@@ -16,13 +16,25 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 /**
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string[]}
+ */
+function cargoBins(env) {
+  return [join(rootVar(env, 'CARGO_HOME') ?? join(homedir(), '.cargo'), 'bin')];
+}
+
+/**
  * 各工具在覆盖变量之外认可的安装根（返回 bin 目录列表）。
  * @type {Record<string, { env?: string[], dirs?: (env: NodeJS.ProcessEnv) => Array<string | undefined> }>}
  */
 const TOOLS = {
+  rustc: {
+    env: ['RUSTC'],
+    dirs: cargoBins,
+  },
   cargo: {
     env: ['CARGO'],
-    dirs: (env) => [join(rootVar(env, 'CARGO_HOME') ?? join(homedir(), '.cargo'), 'bin')],
+    dirs: cargoBins,
   },
   flutter: { dirs: (env) => [binOf(rootVar(env, 'FLUTTER_ROOT'))] },
   dart: { dirs: (env) => [binOf(rootVar(env, 'DART_SDK')), binOf(rootVar(env, 'FLUTTER_ROOT'))] },

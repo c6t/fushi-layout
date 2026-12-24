@@ -3,8 +3,10 @@
 // 用法与静态链接设置见 README.md。
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveExecutable } from '../../../conformance/reference/proc.mjs';
+import { buildEnvironment } from './toolchain.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const workspace = resolve(here, '../../..');
@@ -12,7 +14,10 @@ const targetRoot = resolve(process.env.CARGO_TARGET_DIR ?? join(workspace, 'targ
 const include = join(workspace, 'crates/fl_ffi/include');
 const source = join(here, 'binding.c');
 const android = JSON.parse(readFileSync(join(here, '../android_preview/abis.json'), 'utf8'));
-const host = execFileSync('rustc', ['-vV'], { encoding: 'utf8', cwd: workspace })
+const env = buildEnvironment(workspace, process.env);
+env.CARGO_TARGET_DIR = targetRoot;
+env.RUSTC = resolveExecutable('rustc', env);
+const host = execFileSync(env.RUSTC, ['-vV'], { encoding: 'utf8', cwd: workspace, env })
   .match(/^host: (\S+)$/m)?.[1];
 const args = process.argv.slice(2);
 const target = args[0] ?? host;
@@ -24,11 +29,10 @@ const output = join(targetRoot, 'fl-dart', target);
 const archive = join(release, 'libfl_ffi.a');
 const cflags = ['-std=c99', '-Wall', '-Wextra', '-Werror', '-pedantic',
   '-fvisibility=hidden', '-fPIC', '-O2', '-I', include];
-const env = { ...process.env, CARGO_TARGET_DIR: targetRoot };
 
 /** @param {string} command @param {string[]} argv @returns {void} */
 function run(command, argv) {
-  execFileSync(command, argv, { cwd: workspace, env, stdio: 'inherit' });
+  execFileSync(resolveExecutable(command, env), argv, { cwd: workspace, env, stdio: 'inherit' });
 }
 
 /** @param {'staticlib'|'cdylib'} type @returns {void} */
@@ -42,7 +46,9 @@ function compile(type) {
 function buildAndroid(abi) {
   const ndk = env.ANDROID_NDK_HOME;
   const platform = { darwin: 'darwin-x86_64', linux: 'linux-x86_64', win32: 'windows-x86_64' }[process.platform];
-  if (!platform || !ndk) throw new Error('需设置 ANDROID_NDK_HOME 并使用 NDK 支持的主机');
+  if (!platform || !ndk || !isAbsolute(ndk)) {
+    throw new Error('请将 ANDROID_NDK_HOME 设为绝对路径，并使用 NDK 支持的主机');
+  }
   const bin = resolve(ndk, 'toolchains/llvm/prebuilt', platform, 'bin');
   const exe = process.platform === 'win32' ? '.exe' : '';
   const cc = join(bin, 'clang' + exe);
@@ -95,7 +101,7 @@ function buildHost() {
   if (target === host && process.platform === 'linux') {
     compile('staticlib');
     const library = join(output, 'libfl_dart.so');
-    run('cc', [...cflags, '-shared', source, archive, '-Wl,--exclude-libs,ALL',
+    run('cc', [...cflags, '-shared', source, archive, '-Wl,-soname,libfl_dart.so', '-Wl,--exclude-libs,ALL',
       '-Wl,-z,defs', '-ldl', '-lpthread', '-lrt', '-lm', '-o', library]);
     return library;
   }
@@ -103,7 +109,7 @@ function buildHost() {
     // 这里用 MSVC 的导入库。运行时两个 DLL 均放在应用程序目录中。
     compile('cdylib');
     const library = join(output, 'fl_dart.dll');
-    run('cl.exe', ['/nologo', '/std:c11', '/utf-8', '/W4', '/O2', '/MD', '/LD',
+    run('cl', ['/nologo', '/std:c11', '/utf-8', '/W4', '/O2', '/MD', '/LD',
       '/I' + include, '/Fo' + join(output, 'binding.obj'), source,
       join(release, 'fl_ffi.dll.lib'), '/link', '/OUT:' + library]);
     return library;
@@ -111,7 +117,13 @@ function buildHost() {
   throw new Error('不支持此宿主和目标的组合');
 }
 
-const abi = android.find((entry) => entry.rust === target);
-const apple = appleTargets.get(target);
-const library = abi ? buildAndroid(abi) : apple ? buildApple(apple) : buildHost();
-console.log(library);
+/** @returns {string} */
+function build() {
+  const abi = android.find((entry) => entry.rust === target);
+  if (abi) return buildAndroid(abi);
+  const apple = appleTargets.get(target);
+  if (apple) return buildApple(apple);
+  return buildHost();
+}
+
+console.log(build());

@@ -34,6 +34,8 @@ Future<int> inspect(String html, List<FlNativeAsset> package) async {
 
 在仓库根目录用锁定的 Rust 版本、Node 24、对应平台编译器及已安装的 Rust 目标执行。脚本使用 `cargo rustc --locked` 构建选定的库类型。末行打印打包路径。设置 `CARGO_TARGET_DIR` 时下文的 `target` 随之替换。库和 Flutter 进程须具有相同架构。
 
+构建脚本使用[共用工具解析](../../../conformance/reference/proc.mjs)，先核验编译器和辅助工具的绝对路径。可用 `CARGO_HOME` 指定安装根，或用 `CARGO`、`RUSTC`、`FL_CC`、`FL_CL`、`FL_XCRUN` 指定相应可执行文件的绝对路径。只在可信的工具链环境中构建，搜索目录排除空项、相对路径、仓库及其别名、POSIX 下任何用户都能写入的目录。Android 的 `ANDROID_NDK_HOME` 也需为绝对路径。
+
 ```sh
 node bindings/flutter/native/build.mjs
 # macOS Apple Silicon 本地测试，其他平台按实际输出替换绝对路径
