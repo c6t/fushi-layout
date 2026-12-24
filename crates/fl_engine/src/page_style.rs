@@ -186,6 +186,7 @@ pub(super) fn margin_rules(nested: Vec<(String, String)>) -> Vec<(MarginSlot, Ve
 
 /// 层叠排序键：(来源与重要性分带, 层序, 特指度, 出现顺序, 声明序号)。
 type PageDeclKey = (u8, u32, u32, usize, usize);
+type PageDecl<'a> = (PageDeclKey, &'a Declaration);
 
 impl StyleEngine {
     /// 页面上下文 `key` 的声明（`slot` 为 `None`）或某个页边距盒的声明，按层叠优先级从低到高排列，
@@ -196,8 +197,8 @@ impl StyleEngine {
         slot: Option<MarginSlot>,
         viewport_w: f64,
         viewport_h: f64,
-    ) -> Vec<(String, String)> {
-        let mut stream: Vec<(PageDeclKey, &Declaration)> = Vec::new();
+    ) -> Vec<PageDecl<'_>> {
+        let mut stream: Vec<PageDecl<'_>> = Vec::new();
         let media_ok = self.media_results(&self.media_env(viewport_w, viewport_h));
         let ranks = self.layers.ranks();
         for rule in &self.page_rules {
@@ -230,19 +231,23 @@ impl StyleEngine {
         }
         stream.sort_by_key(|(key, _)| *key);
         stream
-            .into_iter()
-            .map(|(_, d)| (d.key.clone(), d.value.clone()))
-            .collect()
     }
 
-    /// 页面上下文的声明（无页边距盒）。
-    pub(crate) fn page_declarations(
-        &self,
-        key: &PageKey,
-        viewport_w: f64,
-        viewport_h: f64,
-    ) -> Vec<(String, String)> {
-        self.page_cascade(key, None, viewport_w, viewport_h)
+    /// 页上下文继承根的自定义属性，页边距盒再继承页上下文。保留来源带与层序以处理回滚。
+    fn page_base(&self, parent: &ComputedStyle, decls: &[PageDecl<'_>]) -> ComputedStyle {
+        let mut style = ComputedStyle::anonymous_block(parent);
+        let custom: Vec<_> = decls
+            .iter()
+            .filter(|(_, d)| d.key.starts_with("--"))
+            .map(|((band, layer, ..), d)| (*band, *layer, d.key.as_str(), d.value.as_str()))
+            .collect();
+        super::custom_props::cascade(
+            &custom,
+            &parent.custom_props,
+            &self.registry,
+            &mut style.custom_props,
+        );
+        style
     }
 
     /// 为文档里可能出现的全部页面上下文层叠出页盒与页边距盒（Blink 每页调用 `StyleForPage` 与
@@ -268,26 +273,50 @@ impl StyleEngine {
                     first: bits & 1 != 0,
                     left: bits & 2 != 0,
                 };
-                let decls = self.page_declarations(&key, viewport_w, viewport_h);
-                let setup = PageSetup::resolve(&decls, default_size, font_size, options);
-                let page_style = page_context_style(root, &decls, setup.size);
+                let decls = self.page_cascade(&key, None, viewport_w, viewport_h);
+                let mut page_style = self.page_base(root, &decls);
+                let properties: Vec<_> = decls
+                    .iter()
+                    .map(|(_, d)| {
+                        (
+                            d.key.clone(),
+                            resolve_vars(&d.value, &page_style.custom_props).into_owned(),
+                        )
+                    })
+                    .collect();
+                let setup = PageSetup::resolve(&properties, default_size, font_size, options);
+                apply_all(
+                    self,
+                    &mut page_style,
+                    root,
+                    &decls,
+                    setup.size,
+                    &[
+                        "size",
+                        "margin",
+                        "margin-top",
+                        "margin-right",
+                        "margin-bottom",
+                        "margin-left",
+                    ],
+                );
                 let margins = MarginSlot::ALL
                     .into_iter()
                     .filter_map(|slot| {
                         let decls = self.page_cascade(&key, Some(slot), viewport_w, viewport_h);
-                        margin_box(slot, &page_style, &decls, setup.size)
+                        margin_box(self, slot, &page_style, &decls, setup.size)
                     })
                     .collect();
                 entries.insert(key, PageEntry { setup, margins });
             }
         }
-        let fallback = PageSetup::resolve(
-            &self.page_declarations(&PageKey::default(), viewport_w, viewport_h),
-            default_size,
-            font_size,
-            options,
-        );
-        PageModel { entries, fallback }
+        // 无名、非首页、右页总会随 entries 的第一组生成。
+        let fallback = entries[&PageKey::default()].setup;
+        PageModel {
+            entries,
+            fallback,
+            image_bytes_left: None,
+        }
     }
 }
 
@@ -303,9 +332,10 @@ impl ComputedStyle {
 /// 按书写顺序应用一组声明：先求字号与字体（`em` 依赖它们），再应用其余属性。
 /// `skip` 中的属性由调用方另行处理。
 fn apply_all(
+    engine: &StyleEngine,
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
-    decls: &[(String, String)],
+    decls: &[PageDecl<'_>],
     page_size: [f64; 2],
     skip: &[&str],
 ) {
@@ -316,7 +346,8 @@ fn apply_all(
         viewport_h: page_size[1],
         percent_base: None,
     };
-    for (key, raw) in decls {
+    for (_, d) in decls {
+        let (key, raw) = (&d.key, &d.value);
         let value = resolve_vars(raw, &style.custom_props);
         match key.as_str() {
             "font-size" => {
@@ -339,7 +370,8 @@ fn apply_all(
         viewport_h: page_size[1],
         percent_base: None,
     };
-    for (key, raw) in decls {
+    for ((_, _, _, order, _), d) in decls {
+        let (key, raw) = (&d.key, &d.value);
         if matches!(
             key.as_str(),
             "font-size" | "font-family" | "font-weight" | "color"
@@ -350,73 +382,53 @@ fn apply_all(
         }
         let value = resolve_vars(raw, &style.custom_props);
         apply_declaration(style, parent, key, &value, ctx);
+        if super::host_images::uses_images(key) && engine.resource_root.host_images() {
+            engine.bind_image_source(style, *order);
+        }
     }
-}
-
-/// 页面上下文的样式：继承根元素（Blink `StyleForPage` 以根元素样式为父样式），页盒是块盒。
-/// 只用于向页边距盒继承；`size`、`margin` 等页盒属性由 `PageSetup` 求值。
-fn page_context_style(
-    root: &ComputedStyle,
-    decls: &[(String, String)],
-    page_size: [f64; 2],
-) -> ComputedStyle {
-    let mut style = ComputedStyle::inherit_from(root);
-    style.display = Display::Block;
-    apply_all(
-        &mut style,
-        root,
-        decls,
-        page_size,
-        &[
-            "size",
-            "margin",
-            "margin-top",
-            "margin-right",
-            "margin-bottom",
-            "margin-left",
-        ],
-    );
-    style
 }
 
 /// 一个页边距盒的样式与内容。`content` 计算为 `none` / `normal` 时不生成盒（Blink
 /// `CreateBlockNodeIfNeeded`）。`vertical-align` 不作为行内对齐，而是盒内内容的块轴对齐。
 fn margin_box(
+    engine: &StyleEngine,
     slot: MarginSlot,
     page_style: &ComputedStyle,
-    decls: &[(String, String)],
+    decls: &[PageDecl<'_>],
     page_size: [f64; 2],
 ) -> Option<MarginBoxSpec> {
-    let content = decls
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "content")
-        .map(|(_, v)| resolve_vars(v, &page_style.custom_props))?;
-    let trimmed = content.trim();
+    let ((_, _, _, order, _), d) = decls.iter().rev().find(|(_, d)| d.key == "content")?;
+    let mut style = engine.page_base(page_style, decls);
+    let value = resolve_vars(&d.value, &style.custom_props);
+    let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("normal") {
         return None;
     }
+    let content = super::generated::PageContent::new(trimmed, engine.image_source(*order))?;
     let (ua_text_align, ua_vertical_align) = slot.ua_alignment();
-    let mut all = vec![("text-align".to_owned(), ua_text_align.to_owned())];
-    all.extend(decls.iter().cloned());
+    if let Some(align) = super::parse_text_align(ua_text_align) {
+        style.text_align = align;
+    }
     let vertical_align = decls
         .iter()
         .rev()
-        .find(|(k, _)| k == "vertical-align")
-        .map_or(ua_vertical_align.to_owned(), |(_, v)| v.clone());
-    let mut style = ComputedStyle::inherit_from(page_style);
-    style.display = Display::Block;
+        .find(|(_, d)| d.key == "vertical-align")
+        .map_or_else(
+            || ua_vertical_align.to_owned(),
+            |(_, d)| resolve_vars(&d.value, &style.custom_props).into_owned(),
+        );
     apply_all(
+        engine,
         &mut style,
         page_style,
-        &all,
+        decls,
         page_size,
         &["content", "vertical-align", "display", "position", "float"],
     );
     Some(MarginBoxSpec {
         slot,
         style,
-        content: content.trim().to_owned(),
+        content,
         align: content_alignment(&vertical_align),
     })
 }

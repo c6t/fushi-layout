@@ -38,6 +38,10 @@ pub(super) fn paint_margin_boxes(
     pages: &[Page],
     scene: &mut Scene,
 ) {
+    // 页边距盒不影响正文的查询容器。试排尚未分配图片额度，不生成任何页眉页脚。
+    let Some(remaining) = model.image_bytes_left else {
+        return;
+    };
     let root_style = &env.styles[&env.root];
     if !model.has_margin_boxes() || pages.is_empty() {
         return;
@@ -67,11 +71,15 @@ pub(super) fn paint_margin_boxes(
     let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
     styles.insert(1, ComputedStyle::anonymous_block(root_style));
     let mut placed: Vec<Placed<'_>> = Vec::new();
+    let mut images = BTreeMap::new();
+    let mut loader = env
+        .resources
+        .map(|r| crate::style::CssImageLoader::new(r.root, r.dir, env.dpr, remaining));
     for page in pages {
         let number = page.index as i32 + 1;
         for spec in model.margins(&page_key(page)) {
             // counter(page) 是页序号（从 1 起）；counter(pages) 是总页数。
-            let Some(text) = crate::style::generated::evaluate(&spec.content, |name| match name {
+            let Some(mut text) = spec.content.evaluate(|name| match name {
                 "page" => number,
                 "pages" => total,
                 _ => 0,
@@ -89,17 +97,12 @@ pub(super) fn paint_margin_boxes(
                     attrs: BTreeMap::new(),
                 },
             });
-            if !text.is_empty() {
-                let child = dom.nodes.len();
-                dom.nodes[node].children.push(child);
-                dom.nodes.push(DomNode {
-                    id: child,
-                    parent: Some(node),
-                    children: Vec::new(),
-                    kind: NodeKind::Text(text),
-                });
+            let mut style = spec.style.clone();
+            if let Some(loader) = &mut loader {
+                loader.margin(&mut style, &mut text);
             }
-            styles.insert(node, spec.style.clone());
+            text.append(node, &mut dom, &mut styles, &mut images, &style, env.dpr);
+            styles.insert(node, style);
             placed.push(Placed {
                 page: page.index,
                 spec,
@@ -119,6 +122,7 @@ pub(super) fn paint_margin_boxes(
         source_len: dom.nodes.len(),
         // 页边距盒的小文档没有 ::first-letter 拆分。
         letter_splits: &[],
+        generated_images: Some(&images),
         ..*env
     };
     let mut ctx = LayoutContext::new(&margin_env, [first.width, first.height], false);

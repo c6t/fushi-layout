@@ -15,6 +15,7 @@ use super::{
 };
 use crate::css_math::eval_length_px;
 use crate::frame::Interpolation;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ObjectFit {
@@ -46,23 +47,52 @@ impl Default for AspectRatio {
     }
 }
 
-/// 一个图片值：`url()` 只有一个密度 1 的候选；`image-set()` 有多个候选。
 #[derive(Clone, Debug, PartialEq)]
+enum Candidate {
+    Url(Arc<str>),
+    Gradient(Box<super::gradient::Gradient>),
+}
+
+/// CSS Images 4 §2.2。候选只在计算声明时排序，保留每种密度首个受支持的选项。
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImageValue {
-    pub options: Vec<(String, f64)>,
+    options: Vec<(Candidate, f64)>,
+    pub(super) source: super::host_images::Source,
 }
 
 impl ImageValue {
-    /// Blink `CSSImageSetValue::GetBestOption`：按分辨率稳定排序，取第一个不低于 DPR 的，
-    /// 都低于时取最高的一个。返回 URL 与分辨率（自然尺寸要除以它）。
+    fn selected(&self, dpr: f64) -> Option<&(Candidate, f64)> {
+        let next = self.options.partition_point(|(_, scale)| *scale < dpr);
+        // 零分辨率是合法的描述符，但图片不能显示或参与自然尺寸除法。
+        self.options
+            .get(next)
+            .or_else(|| self.options.last())
+            .filter(|(_, scale)| *scale > 0.)
+    }
+
     pub(crate) fn pick(&self, dpr: f64) -> Option<(&str, f64)> {
-        let mut options: Vec<&(String, f64)> = self.options.iter().collect();
-        options.sort_by(|a, b| a.1.total_cmp(&b.1));
-        options
-            .iter()
-            .find(|o| o.1 >= dpr)
-            .or_else(|| options.last())
-            .map(|&o| (o.0.as_str(), o.1))
+        match self.selected(dpr)? {
+            (Candidate::Url(url), scale) => Some((url, *scale)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn gradient(&self, dpr: f64) -> Option<&super::gradient::Gradient> {
+        match self.selected(dpr)? {
+            (Candidate::Gradient(gradient), _) => Some(gradient),
+            _ => None,
+        }
+    }
+
+    pub(super) fn loaded(&mut self, data: Option<Arc<str>>, density: f64) {
+        self.options.clear();
+        if let Some(url) = data {
+            self.options.push((Candidate::Url(url), density));
+        }
+    }
+
+    pub(crate) fn has_candidates(&self) -> bool {
+        !self.options.is_empty()
     }
 
     /// 按 DPR 选出候选并读出固有尺寸。只接受内嵌 data URL 图片，无法解析时返回 None
@@ -173,39 +203,47 @@ fn lower(s: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
-/// `url(...)`，可带引号。只返回去掉空白与引号后的地址。
-fn parse_url(token: &str) -> Option<String> {
-    let t = token.trim();
-    let inner = t
-        .get(..4)
-        .filter(|p| p.eq_ignore_ascii_case("url("))
-        .and(t.strip_suffix(')'))
-        .map(|s| &s[4..])?;
-    let inner = inner.trim();
-    let unquoted = inner
-        .strip_prefix('"')
-        .and_then(|x| x.strip_suffix('"'))
-        .or_else(|| inner.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-        .unwrap_or(inner);
-    Some(unquoted.trim().to_owned())
-}
+use super::css_url;
 
 fn is_gradient(token: &str) -> bool {
     let t = lower(token);
     t.contains("gradient(") && !t.starts_with("url(")
 }
 
-/// `<image>`：`url()`、`image-set()` / `-webkit-image-set()`。渐变返回 None（由 gradient.rs 处理）。
+/// CSS Images 4 §2.2：分辨率与类型各至多出现一次，可交换顺序。
+fn descriptors(rest: &[&str]) -> Option<(f64, bool)> {
+    let mut density = None;
+    let mut supported = None;
+    for part in rest {
+        let p = lower(part);
+        if let Some(ty) = p.strip_prefix("type(").and_then(|x| x.strip_suffix(')')) {
+            if supported.is_some() {
+                return None;
+            }
+            supported = Some(crate::images::supported_type(&css_url::string(ty.trim())?));
+        } else if density.replace(resolution::parse(&p)?).is_some() {
+            return None;
+        }
+    }
+    Some((density.unwrap_or(1.), supported.unwrap_or(true)))
+}
+
 pub(crate) fn parse_image(token: &str) -> Option<ImageValue> {
-    if let Some(url) = parse_url(token) {
+    parse_with_context(token, None)
+}
+
+/// 背景和形状提供长度上下文，以便为渐变候选计算相对长度。相同密度按声明顺序取首项。
+pub(crate) fn parse_with_context(token: &str, ctx: Option<LengthContext>) -> Option<ImageValue> {
+    if let Some(url) = css_url::parse_url(token) {
         return Some(ImageValue {
-            options: vec![(url, 1.)],
+            options: vec![(Candidate::Url(url.into()), 1.)],
+            source: Default::default(),
         });
     }
     let t = token.trim();
     let open = t.find('(')?;
-    let name = t[..open].trim().to_ascii_lowercase();
-    if name != "image-set" && name != "-webkit-image-set" {
+    let name = t[..open].to_ascii_lowercase();
+    if !matches!(name.as_str(), "image-set" | "-webkit-image-set") {
         return None;
     }
     let args = t[open + 1..].strip_suffix(')')?;
@@ -213,43 +251,28 @@ pub(crate) fn parse_image(token: &str) -> Option<ImageValue> {
     for option in split_top_level(args, b',') {
         let parts = split_top_level_ws(option);
         let (first, rest) = parts.split_first()?;
-        let url = parse_url(first).or_else(|| {
-            let q = first.trim();
-            q.strip_prefix('"')
-                .and_then(|x| x.strip_suffix('"'))
-                .or_else(|| q.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-                .map(str::to_owned)
-        })?;
-        let mut density = 1.;
-        let mut supported = true;
-        for part in rest {
-            let p = lower(part);
-            if let Some(ty) = p.strip_prefix("type(").and_then(|x| x.strip_suffix(')')) {
-                let ty = ty.trim().trim_matches(|c| c == '"' || c == '\'');
-                supported = crate::images::supported_type(ty);
-            } else {
-                density = parse_resolution(&p)?;
-            }
-        }
+        let (density, supported) = descriptors(rest)?;
+        let item = if let Some(url) = css_url::url_or_string(first) {
+            Candidate::Url(url.into())
+        } else {
+            Candidate::Gradient(Box::new(super::gradient::Gradient::parse_image(
+                first, ctx?,
+            )?))
+        };
         if supported {
-            options.push((url, density));
+            options.push((item, density));
         }
     }
-    (!options.is_empty()).then_some(ImageValue { options })
+    options.sort_by(|a, b| a.1.total_cmp(&b.1));
+    options.dedup_by(|a, b| a.1 == b.1);
+    Some(ImageValue {
+        options,
+        source: Default::default(),
+    })
 }
 
-fn parse_resolution(p: &str) -> Option<f64> {
-    let v = if let Some(n) = p.strip_suffix("dppx") {
-        n.parse::<f64>().ok()?
-    } else if let Some(n) = p.strip_suffix("dpcm") {
-        n.parse::<f64>().ok()? * 2.54 / 96.
-    } else if let Some(n) = p.strip_suffix("dpi") {
-        n.parse::<f64>().ok()? / 96.
-    } else {
-        p.strip_suffix('x')?.parse::<f64>().ok()?
-    };
-    (v.is_finite() && v > 0.).then_some(v)
-}
+#[path = "image_resolution.rs"]
+mod resolution;
 
 /// 把顶层的 `/` 拆成独立记号（`center/cover` → `center`、`/`、`cover`）。
 fn tokens(value: &str) -> Vec<String> {
@@ -695,6 +718,25 @@ mod tests {
         assert_eq!(i.pick(1.5), Some(("b", 2.)));
         assert_eq!(i.pick(3.), Some(("b", 2.)));
         assert_eq!(i.pick(1.), Some(("a", 1.)));
+    }
+
+    #[test]
+    fn image_selection_rejects_invalid_options_and_preserves_first_density() {
+        for input in [
+            "image-set('a' 1x 2x)",
+            "image-set(url(a) type(b))",
+            "image-set('a' type('image/png') type('image/webp'))",
+            "image-set('a' -1x)",
+            "image-set(image-set(url(a) 1x) 2x)",
+        ] {
+            assert!(parse_image(input).is_none(), "{input}");
+        }
+        let mixed = parse_image("image-set('a' 96dpi, 'b' calc(2 * 1x), 'c' 2dppx)").unwrap();
+        assert_eq!(mixed.pick(3.), Some(("b", 2.)));
+        for s in ["0x", "calc(0dppx * -1)"] {
+            let image = parse_image(&format!("image-set('not-loaded.png' {s})")).unwrap();
+            assert!(image.pick(1.).is_none());
+        }
     }
 
     #[test]

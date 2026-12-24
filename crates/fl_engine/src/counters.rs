@@ -197,7 +197,7 @@ pub(super) fn resolve(
                         quotes: &child_style.quotes,
                         lang: lang.as_deref(),
                     };
-                    *output = generated::text(&raw, w.dom, id, &mut env).unwrap_or_default();
+                    output.resolve(generated::text(&raw, w.dom, id, &mut env).unwrap_or_default());
                 }
             }
         }

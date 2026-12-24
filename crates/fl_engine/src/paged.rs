@@ -94,12 +94,12 @@ pub(crate) struct PageKey {
     pub left: bool,
 }
 
-/// 一个页边距盒：位置、层叠后的样式与 `content` 原文（排版时按页码求值）。
+/// 一个页边距盒：位置、层叠后的样式与生成内容（排版时按页码求值）。
 #[derive(Debug, Clone)]
 pub(crate) struct MarginBoxSpec {
     pub slot: MarginSlot,
     pub style: ComputedStyle,
-    pub content: String,
+    pub content: crate::style::generated::PageContent,
     /// `vertical-align`（top / middle / bottom）给出的内容块轴对齐比例：0、0.5、1。
     pub align: f64,
 }
@@ -116,6 +116,7 @@ pub(crate) struct PageEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct PageModel {
     pub(crate) entries: BTreeMap<PageKey, PageEntry>,
+    pub(crate) image_bytes_left: Option<u64>,
     /// 查不到时使用的页盒（无名、非首页、右页）。
     pub(crate) fallback: PageSetup,
 }

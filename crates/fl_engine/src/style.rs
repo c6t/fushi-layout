@@ -48,6 +48,7 @@ mod font_size;
 pub(crate) mod grid_style;
 #[path = "host_images.rs"]
 mod host_images;
+pub(crate) use host_images::Loader as CssImageLoader;
 #[path = "image_style.rs"]
 pub(crate) mod image_style;
 #[path = "list_ordinal.rs"]
@@ -870,7 +871,7 @@ pub struct ComputedStyle {
     pub(crate) marker_ordinal: i32,
     marker_override: bool,
     /// `list-style-image` 的图片地址（继承属性）。
-    pub(crate) list_style_image: Option<std::sync::Arc<str>>,
+    pub(crate) list_style_image: Option<std::sync::Arc<image_style::ImageValue>>,
     /// 计数器标记文字 (prefix + 表示, suffix)，级联后按列表项序号生成；不继承。
     pub(crate) marker_counter: Option<(String, String)>,
     /// `quotes`（继承属性）。
@@ -1714,7 +1715,7 @@ fn ua_rules_template() -> &'static (Vec<StyleRule>, RuleIndex) {
     UA.get_or_init(|| {
         let mut engine = StyleEngine {
             resource_root: crate::local_resource::ResourceRoot::new(Path::new("")),
-            image_urls: Vec::new(),
+            image_dirs: BTreeMap::new(),
             imports_left: 0,
             sheet_cache: HashMap::new(),
             verified_dirs: std::collections::HashSet::new(),
@@ -1778,7 +1779,8 @@ pub struct StyleEngine {
     pub(crate) pointers: Pointers,
     /// 本地资源根：`<link>`、`@import` 与 `@font-face` 本地文件都经它解析（[`crate::local_resource`]）。
     pub(crate) resource_root: crate::local_resource::ResourceRoot,
-    image_urls: Vec<(PathBuf, String)>,
+    /// 规则的来源目录与作者值分开。仅登记可以指定图片的样式规则。
+    image_dirs: BTreeMap<usize, std::sync::Arc<PathBuf>>,
     /// 本文档还能处理的 `@import` 规则数（全部样式表、全部嵌套层合计，见 [`stylesheet::MAX_IMPORTS`]）。
     pub(crate) imports_left: usize,
     /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
@@ -1817,7 +1819,7 @@ pub fn load_document_styles_in(
     let (ua_rules, ua_index) = ua_rules_template();
     let mut engine = StyleEngine {
         resource_root: root.clone(),
-        image_urls: Vec::new(),
+        image_dirs: BTreeMap::new(),
         imports_left: stylesheet::MAX_IMPORTS,
         sheet_cache: HashMap::new(),
         verified_dirs: std::collections::HashSet::new(),
@@ -1903,15 +1905,16 @@ impl StyleEngine {
     fn push_style_rule(
         &mut self,
         list: Vec<Complex>,
-        mut decls: Vec<Declaration>,
+        decls: Vec<Declaration>,
         ctx: &stylesheet::SheetCtx<'_>,
     ) {
         if decls.is_empty() {
             return;
         }
-        if ctx.origin == Origin::Author && self.resource_root.host_images() {
-            self.record_image_urls(&mut decls, ctx.css_dir);
-        }
+        let image_dir = (ctx.origin == Origin::Author
+            && self.resource_root.host_images()
+            && decls.iter().any(|d| host_images::uses_images(&d.key)))
+        .then(|| std::sync::Arc::new(ctx.css_dir.to_path_buf()));
         for sel in list {
             let pseudo = match &sel.pseudo_element {
                 None => None,
@@ -1923,6 +1926,9 @@ impl StyleEngine {
             };
             let order = self.next_order;
             self.next_order += 1;
+            if let Some(dir) = &image_dir {
+                self.image_dirs.insert(order, dir.clone());
+            }
             let rule_idx = self.rules.len();
             self.rule_index.add(pseudo, rule_idx, &sel);
             self.rules.push(StyleRule {
@@ -2803,7 +2809,7 @@ impl StyleEngine {
 
         // 第三遍：先用字体度量换算 ch/ex，再求值边距、宽度和数学表达式。
         let mut units = None;
-        for &((band, ..), k, raw_v) in &decl_stream {
+        for &((band, _, _, _, order, _), k, raw_v) in &decl_stream {
             if !matches!(
                 k,
                 "font-size"
@@ -2828,6 +2834,9 @@ impl StyleEngine {
                     .containers
                     .resolve_units(&resolved, !style.writing_mode.is_vertical());
                 apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
+                if host_images::uses_images(k) && self.resource_root.host_images() {
+                    self.bind_image_source(&mut style, order);
+                }
                 if band == BAND_UA && k == "border" {
                     if let Some(button) = style.button {
                         button.border(&mut style);
@@ -2896,12 +2905,11 @@ impl StyleEngine {
             // 影子按钮没有生成内容，文字由 forms 影子展开写入。
             return Some((generated::Text::default(), style));
         }
-        let value = decl_stream
-            .iter()
-            .rev()
-            .find(|(_, k, _)| *k == "content")
-            .map(|(_, _, v)| *v);
-        let raw = resolve_vars(value.unwrap_or("normal"), &style.custom_props);
+        let content = decl_stream.iter().rev().find(|(_, k, _)| *k == "content");
+        let raw = resolve_vars(
+            content.map_or("normal", |(_, _, v)| *v),
+            &style.custom_props,
+        );
         if pseudo == Some(Pseudo::FirstLetter) {
             if let Some(value) = decl_stream
                 .iter()
@@ -2914,7 +2922,7 @@ impl StyleEngine {
                 style.initial_letter = value;
             }
         }
-        let text = if !matches!(
+        let mut text = if !matches!(
             pseudo,
             Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)
         ) {
@@ -2936,6 +2944,11 @@ impl StyleEngine {
         } else {
             generated::text(&raw, dom, id, &mut generated::Pending)?
         };
+        if let Some(((_, _, _, _, order, _), _, _)) = content {
+            for image in text.images_mut() {
+                image.source = self.image_source(*order);
+            }
+        }
         if generated::needs_resolution(&raw) {
             style.counter_content = Some(raw.into_owned());
         }
@@ -4495,20 +4508,10 @@ fn apply_color_declaration(
                 style.text_fill = color;
             }
         }
-        "background" | "background-color" => {
+        "background-color" => {
             let color = match val.to_ascii_lowercase().as_str() {
                 "inherit" => Some(parent.background_paint),
                 "initial" | "unset" => Some(CascadedColor::Absolute([0; 4])),
-                "none" if key == "background" => Some(CascadedColor::Absolute([0; 4])),
-                _ if key == "background" => {
-                    // 颜色只能出现在末层，不能把 url 或渐变参数里的颜色当成底色。
-                    let layers = split_top_level(val, b',');
-                    layers.last().and_then(|layer| {
-                        split_top_level_ws(layer)
-                            .into_iter()
-                            .find_map(CascadedColor::parse)
-                    })
-                }
                 _ => CascadedColor::parse(val),
             };
             if let Some(c) = color {
@@ -5525,15 +5528,13 @@ fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
     }
 }
 
-/// `list-style-image`：`none` 或 `url()`。返回 `Some(None)` 表示 none。
-fn parse_list_style_image(val: &str) -> Option<Option<std::sync::Arc<str>>> {
+/// `list-style-image`：`none`、`url()` 或 `image-set()`。返回 `Some(None)` 表示 none。
+fn parse_list_style_image(val: &str) -> Option<Option<std::sync::Arc<image_style::ImageValue>>> {
     let val = val.trim();
     if val.eq_ignore_ascii_case("none") {
         return Some(None);
     }
-    let inner = strip_prefix_ci(val, "url(")?.strip_suffix(')')?.trim();
-    let url = unquote(inner);
-    (!url.is_empty()).then(|| Some(std::sync::Arc::from(url)))
+    image_style::parse_image(val).map(|image| Some(std::sync::Arc::new(image)))
 }
 
 fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {
@@ -5845,6 +5846,9 @@ pub(crate) fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
     base_dir.join(decoded)
 }
 
+#[path = "css_url.rs"]
+mod css_url;
+
 #[path = "css_comments.rs"]
 mod css_comments;
 use css_comments::strip_css_comments;
@@ -5860,11 +5864,11 @@ fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
             if b == q {
                 quote = None;
             }
@@ -5908,11 +5912,11 @@ fn split_top_level_ws(s: &str) -> Vec<&str> {
         let mut quote: Option<u8> = None;
         while i < bytes.len() {
             let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
             if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
                 if b == q {
                     quote = None;
                 }
@@ -5982,9 +5986,8 @@ fn extract_src_urls(v: &str) -> Vec<String> {
             }
         }
         if let Some(raw_u) = extract_top_level_func_arg(trimmed, b"url(") {
-            let unq = unquote(raw_u);
-            if !unq.is_empty() {
-                urls.push(unq.to_owned());
+            if let Some(url) = css_url::argument(raw_u).filter(|url| !url.is_empty()) {
+                urls.push(url);
             }
         }
     }
@@ -6014,11 +6017,11 @@ fn extract_top_level_func_arg<'a>(s: &'a str, func_prefix: &[u8]) -> Option<&'a 
     let mut paren: usize = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
             if b == q {
                 quote = None;
             }

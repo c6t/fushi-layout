@@ -1,6 +1,8 @@
 //! 生成内容在选择器匹配后才生成排版子节点；导出一直使用原始文档的节点编号。
+use super::image_style::{self, ImageValue};
 use super::{ComputedStyle, Display, DomTree, NodeId, NodeKind};
 use crate::dom::DomNode;
+use crate::images::srcset::Selected;
 use crate::style::quotes::QuoteKind;
 use std::collections::BTreeMap;
 
@@ -53,16 +55,16 @@ impl Pseudo {
 /// 计数器并成同一个排版片段，否则前进量只量化一次，后续普通文本会偏移。
 /// 引号（Blink `LayoutQuote`）同样单独成段；图片（`url()`）在 `images` 里按字节位置插入。
 #[derive(Clone, Debug, Default)]
-pub(super) struct Text {
+pub(crate) struct Text {
     value: String,
     boundaries: Vec<usize>,
-    images: Vec<(usize, String)>,
+    images: Vec<(usize, ImageValue)>,
 }
 
 /// 生成内容的一个排版片段。
 pub(super) enum Piece<'a> {
     Text(&'a str),
-    Image(&'a str),
+    Image(&'a ImageValue),
 }
 
 impl Text {
@@ -95,21 +97,33 @@ impl Text {
         let mut next = 0;
         for part in self.fragments() {
             while next < self.images.len() && self.images[next].0 <= offset {
-                out.push(Piece::Image(self.images[next].1.as_str()));
+                out.push(Piece::Image(&self.images[next].1));
                 next += 1;
             }
             offset += part.len();
             out.push(Piece::Text(part));
         }
         for (_, url) in &self.images[next..] {
-            out.push(Piece::Image(url.as_str()));
+            out.push(Piece::Image(url));
         }
         out
     }
 
     /// 是否含有图片（列表标记据此改用图片绘制）。
-    pub(crate) fn first_image(&self) -> Option<&str> {
-        self.images.first().map(|(_, u)| u.as_str())
+    fn first_image(&self, dpr: f64) -> Option<(&str, f64)> {
+        self.images.first()?.1.pick(dpr)
+    }
+
+    pub(super) fn images_mut(&mut self) -> impl Iterator<Item = &mut ImageValue> {
+        self.images.iter_mut().map(|(_, image)| image)
+    }
+
+    /// 计数器和引号改变文字与图片的插入位置，图片仍来自同一条已级联的声明。
+    pub(super) fn resolve(&mut self, mut computed: Self) {
+        for (old, new) in self.images_mut().zip(computed.images_mut()) {
+            std::mem::swap(old, new);
+        }
+        *self = computed;
     }
 }
 
@@ -156,9 +170,81 @@ pub(super) fn text(
     parse_text(value, Some((dom, id)), resolver)
 }
 
-/// 页边距盒的 `content`：字符串与 `counter()`（`page`、`pages` 等由 `read` 给值）。非法时为 `None`。
-pub(crate) fn evaluate(value: &str, read: impl Fn(&str) -> i32) -> Option<String> {
-    parse_text(value, None, &mut PageCounters(read)).map(|t| t.value)
+/// 页边距盒的声明只选择一次图片，逐页恢复 counter(page) / counter(pages)。
+#[derive(Clone, Debug)]
+pub(crate) struct PageContent {
+    raw: String,
+    template: Text,
+}
+
+impl PageContent {
+    pub(super) fn new(value: &str, source: super::host_images::Source) -> Option<Self> {
+        let mut template = parse_text(value, None, &mut PageCounters(|_| 0))?;
+        for image in template.images_mut() {
+            image.source = source.clone();
+        }
+        Some(Self {
+            raw: value.to_owned(),
+            template,
+        })
+    }
+
+    pub(crate) fn evaluate(&self, read: impl Fn(&str) -> i32) -> Option<Text> {
+        let mut text = self.template.clone();
+        if needs_resolution(&self.raw) {
+            text.resolve(parse_text(&self.raw, None, &mut PageCounters(read))?);
+        }
+        Some(text)
+    }
+}
+
+impl Text {
+    /// 普通伪元素与页边距盒使用同一条匿名替换元素路径。
+    pub(crate) fn append(
+        &self,
+        elem: NodeId,
+        tree: &mut DomTree,
+        computed: &mut Styles,
+        images: &mut BTreeMap<NodeId, Selected>,
+        child_style: &ComputedStyle,
+        dpr: f64,
+    ) {
+        for piece in self.pieces() {
+            let child = tree.nodes.len();
+            tree.nodes[elem].children.push(child);
+            let kind = match piece {
+                Piece::Text(fragment) => NodeKind::Text(fragment.to_owned()),
+                // `content: url()`：生成内容里的图片按匿名替换元素排版（CSS Generated Content 3 §2）。
+                Piece::Image(image) => {
+                    // 已按 CSS 选图。直接交给替换元素，不能再按 HTML srcset 从文档目录重选。
+                    if let Some((url, density)) =
+                        image.pick(dpr).filter(|(url, _)| super::is_data_url(url))
+                    {
+                        images.insert(
+                            child,
+                            Selected {
+                                url: url.to_owned(),
+                                density,
+                            },
+                        );
+                    }
+                    let mut image_style = ComputedStyle::inherit_from(child_style);
+                    image_style.display = Display::Inline;
+                    computed.insert(child, image_style);
+                    NodeKind::Element {
+                        tag: "img".into(),
+                        attrs: BTreeMap::new(),
+                    }
+                }
+            };
+            tree.nodes.push(DomNode {
+                id: child,
+                parent: Some(elem),
+                children: Vec::new(),
+                kind,
+            });
+        }
+    }
 }
 
 /// 页边距盒的计数器只有 `counter(name, style)`（值由 `read` 给出，按样式格式化）；
@@ -189,46 +275,7 @@ pub(super) fn literal(value: &str) -> Option<String> {
     parse_text(value, None, &mut Pending).map(|s| s.value)
 }
 
-/// 读开头的一个 CSS 字符串，返回 (内容, 余下部分)。
-pub(super) fn leading_string(value: &str) -> Option<(String, &str)> {
-    let mut chars = value.chars();
-    let quote = chars.next()?;
-    if !matches!(quote, '\'' | '"') {
-        return None;
-    }
-    let mut out = String::new();
-    loop {
-        match chars.next()? {
-            c if c == quote => break,
-            '\\' => match chars.next()? {
-                '\n' => {}
-                digit if digit.is_ascii_hexdigit() => {
-                    let mut code = digit.to_digit(16)?;
-                    for _ in 1..6 {
-                        let Some(d) = chars.as_str().chars().next().and_then(|v| v.to_digit(16))
-                        else {
-                            break;
-                        };
-                        chars.next();
-                        code = code * 16 + d;
-                    }
-                    if chars.as_str().starts_with([' ', '\n', '\t', '\r', '\x0c']) {
-                        chars.next();
-                    }
-                    out.push(
-                        char::from_u32(code)
-                            .filter(|c| *c != '\0')
-                            .unwrap_or('\u{fffd}'),
-                    );
-                }
-                c => out.push(c),
-            },
-            '\n' => return None,
-            c => out.push(c),
-        }
-    }
-    Some((out, chars.as_str()))
-}
+pub(super) use super::css_url::leading_string;
 
 /// 找与开头 `(` 之后配对的 `)`（跳过字符串与嵌套括号），返回 (括号内, 余下部分)。
 fn function_args(rest: &str) -> Option<(&str, &str)> {
@@ -312,16 +359,6 @@ fn counter_style_arg(arg: Option<&str>) -> Option<String> {
     is_ident(arg).then(|| crate::counter_style::normalize_name(arg).into_owned())
 }
 
-/// `url( <string> | 未加引号的地址 )`。
-fn url_arg(args: &str) -> Option<String> {
-    let args = args.trim();
-    if args.starts_with(['"', '\'']) {
-        let (s, rest) = leading_string(args)?;
-        return rest.trim().is_empty().then_some(s);
-    }
-    (!args.is_empty() && !args.contains(['"', '\'', '(', ' '])).then(|| args.to_owned())
-}
-
 fn parse_text(
     value: &str,
     source: Option<(&DomTree, NodeId)>,
@@ -394,17 +431,20 @@ fn parse_text(
                         }
                     }
                 }
-                "url" => images.push((out.len(), url_arg(args)?)),
-                // 渐变等其他 <image> 交给替换元素路径；不能解码时按零尺寸处理。
+                "url" | "image-set" | "-webkit-image-set" => {
+                    images.push((
+                        out.len(),
+                        image_style::parse_image(&format!("{name}({args})"))?,
+                    ));
+                }
+                // 渐变没有外部来源，保留匿名替换元素，不能将函数文本作为文件名。
                 "linear-gradient"
                 | "radial-gradient"
                 | "conic-gradient"
                 | "repeating-linear-gradient"
                 | "repeating-radial-gradient"
-                | "repeating-conic-gradient"
-                | "image-set"
-                | "-webkit-image-set" => {
-                    images.push((out.len(), format!("{name}({args})")));
+                | "repeating-conic-gradient" => {
+                    images.push((out.len(), ImageValue::default()));
                 }
                 _ => return None,
             }
@@ -441,10 +481,15 @@ pub(crate) fn is_generated(dom: &DomTree, id: NodeId) -> bool {
 type Styles = BTreeMap<NodeId, ComputedStyle>;
 
 /// 排版树：生成内容与首字母拆分后的 DOM、样式，以及需要并回源文本节点的拆分记录。
-pub(crate) type Expanded = (DomTree, Styles, Vec<super::first_letter::Split>);
+pub(crate) struct Expanded {
+    pub dom: DomTree,
+    pub styles: Styles,
+    pub splits: Vec<super::first_letter::Split>,
+    pub images: BTreeMap<NodeId, Selected>,
+}
 
 /// 只在命中生成内容时分配副本，避免改变源 DOM、:empty 和子节点索引。
-pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<Expanded> {
+pub(crate) fn expand(dom: &DomTree, styles: &Styles, dpr: f64) -> Option<Expanded> {
     let pseudos = styles.values().any(|s| {
         s.generated
             .iter()
@@ -455,6 +500,7 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<Expanded> {
     }
     let mut tree = dom.clone();
     let mut computed = styles.clone();
+    let mut images = BTreeMap::new();
     for (&id, style) in styles {
         for (pseudo, text, child_style) in &style.generated {
             // ::marker 在排版时解析；::file-selector-button 与 ::placeholder 由表单影子展开
@@ -497,29 +543,14 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<Expanded> {
                 ));
             }
             computed.insert(elem, elem_style);
-            for piece in text.pieces() {
-                let child = tree.nodes.len();
-                tree.nodes[elem].children.push(child);
-                let kind = match piece {
-                    Piece::Text(fragment) => NodeKind::Text(fragment.to_owned()),
-                    // `content: url()`：生成内容里的图片按匿名替换元素排版（CSS Generated Content 3 §2）。
-                    Piece::Image(url) => {
-                        let mut image_style = ComputedStyle::inherit_from(child_style);
-                        image_style.display = Display::Inline;
-                        computed.insert(child, image_style);
-                        NodeKind::Element {
-                            tag: "img".into(),
-                            attrs: BTreeMap::from([("src".to_owned(), url.to_owned())]),
-                        }
-                    }
-                };
-                tree.nodes.push(DomNode {
-                    id: child,
-                    parent: Some(elem),
-                    children: Vec::new(),
-                    kind,
-                });
-            }
+            text.append(
+                elem,
+                &mut tree,
+                &mut computed,
+                &mut images,
+                child_style,
+                dpr,
+            );
         }
     }
     // 表单控件的 UA 影子内容（内部编辑区、隐藏的真实子节点）。
@@ -533,7 +564,12 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<Expanded> {
             }
         }
     }
-    Some((tree, computed, splits))
+    Some(Expanded {
+        dom: tree,
+        styles: computed,
+        splits,
+        images,
+    })
 }
 
 impl ComputedStyle {
@@ -554,17 +590,17 @@ impl ComputedStyle {
 
     /// 图片标记：`::marker { content: url() }` 优先；`content` 为 normal 时取 `list-style-image`
     /// （CSS Lists 3 §3.1，图片无效时退回 `list-style-type`，由调用方判断能否解码）。
-    pub(crate) fn marker_image(&self) -> Option<&str> {
+    pub(crate) fn marker_image(&self, dpr: f64) -> Option<(&str, f64)> {
         if let Some((_, text, marker)) = self
             .generated
             .iter()
             .find(|(kind, _, _)| *kind == Pseudo::Marker)
         {
             if marker.marker_override {
-                return text.first_image();
+                return text.first_image(dpr);
             }
         }
-        self.list_style_image.as_deref()
+        self.list_style_image.as_deref()?.pick(dpr)
     }
 }
 
@@ -619,7 +655,7 @@ mod content_tests {
             .into_iter()
             .map(|p| match p {
                 Piece::Text(t) => t.to_owned(),
-                Piece::Image(u) => format!("<{u}>"),
+                Piece::Image(u) => format!("<{}>", u.pick(1.).unwrap().0),
             })
             .collect();
         assert_eq!(pieces, ["「", "1.2", "<data:image/png;base64,AA==>", "」"]);

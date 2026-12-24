@@ -893,10 +893,11 @@ fn layout_scene_pass(
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
 
     // 生成内容使用独立的排版树；FragmentTree 继续引用未扩充的源 DOM。
-    let generated = crate::style::generated::expand(source_dom, source_styles);
+    let generated =
+        crate::style::generated::expand(source_dom, source_styles, cfg.device_pixel_ratio);
     let (dom, styles) = generated
         .as_ref()
-        .map_or((source_dom, source_styles), |(d, s, _)| (d, s));
+        .map_or((source_dom, source_styles), |g| (&g.dom, &g.styles));
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
@@ -914,9 +915,8 @@ fn layout_scene_pass(
         mode,
         root: root_id,
         source_len: source_dom.nodes.len(),
-        letter_splits: generated
-            .as_ref()
-            .map_or(&[], |(_, _, splits)| splits.as_slice()),
+        letter_splits: generated.as_ref().map_or(&[], |g| g.splits.as_slice()),
+        generated_images: generated.as_ref().map(|g| &g.images),
     };
     if let Some(model) = page {
         // 各页行内尺寸不同时逐段重排后拼接（Blink 每页按自己的页面区域排版）。
@@ -977,6 +977,7 @@ pub(super) struct RunEnv<'e> {
     source_len: usize,
     /// `::first-letter` 从源文本节点拆出的片段（排版后并回源节点的字素簇）。
     letter_splits: &'e [crate::style::first_letter::Split],
+    generated_images: Option<&'e BTreeMap<NodeId, crate::images::srcset::Selected>>,
 }
 
 /// 一次排版（分页时可能是从某一页起的接续排版）的产物。

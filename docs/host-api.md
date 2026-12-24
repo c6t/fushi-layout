@@ -147,9 +147,19 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 
 `Session::load_package(html, provider, view)` 保存本次文档的提供方。重排复用该对象，加载新文档成功后才换源。使用命令层时用 `Endpoint::package`，每个包单独建端点，消息无法切换资源根。目录模式继续使用 `Session::load` 和 `Endpoint::new`。命令行的资源边界保持原样。
 
-`ResourceProvider::read` 接收用途、相对包根且以斜杠分隔的键和字节上限。主 HTML 以包根为基准，外链样式、导入和子文档分别使用自己的目录。地址先去查询和片段，再解码百分号。禁止越出根、盘符和远程访问。只允许从预先授权的条目表取值，缺失返回 None，不拼接到本机文件路径，也不向网络请求。宿主应限制解压大小并保证同一版内容稳定。字体单项最多 256 MiB，图片 8 MiB，其他用途 16 MiB。CSS 背景和边框每份样式树共用 32 MiB 原始图片额度，img 与视频封面每次选图另有 32 MiB。重复引用重复计费。这些限制不覆盖全进程内存。
+`ResourceProvider::read` 接收用途、相对包根且以斜杠分隔的键和字节上限。主 HTML 以包根为基准，外链样式、导入和子文档分别使用自己的目录。地址先去查询和片段，再解码百分号。禁止越出根、盘符和远程访问。只允许从预先授权的条目表取值，缺失返回 None，不拼接到本机文件路径，也不向网络请求。宿主应限制解压大小并保证同一版内容稳定。字体单项最多 256 MiB，图片 8 MiB，其他用途 16 MiB。CSS 背景、边框、生成内容、列表标记、浮动轮廓和实际生成的页边距盒每份样式树共用 32 MiB 原始图片额度，img 与视频封面每次选图另有 32 MiB。重复引用重复计费。这些限制不覆盖全进程内存。
 
-静态渲染自动读取样式表、字体、图片（含 `<img>` 与内联 `<svg><image>` 位图封面/插图，严禁嵌套 SVG 或绕过资源根直读文件系统）和框架。外链 CSS 的直接 url 和 image-set 候选保留规则目录，复杂自定义属性替换和伪元素尚未全覆盖。`Session::media` 按当前版本读取脚本或音频字节。宿主负责执行和播放决策。静态文档不能直接发起这两类调用。端到端多格式包集成回归见 [`crates/fl_host/tests/epub_and_dict_integration.rs`](../crates/fl_host/tests/epub_and_dict_integration.rs)。
+静态渲染自动读取样式表、字体、图片（含 `<img>` 与内联 `<svg><image>` 位图封面/插图，严禁嵌套 SVG 或绕过资源根直读文件系统）和框架。`Session::media` 按当前版本读取脚本或音频字节。宿主负责执行和播放决策。静态文档不能直接发起这两类调用。端到端多格式包集成回归见 [`crates/fl_host/tests/epub_and_dict_integration.rs`](../crates/fl_host/tests/epub_and_dict_integration.rs)。
+
+### 外部样式表与 CSS 图片
+
+- 按 [CSS Variables 1 §2](https://www.w3.org/TR/css-variables-1/#defining-variables) 和 [CSS Values 4 §4.5](https://www.w3.org/TR/css-values-4/#relative-urls)，在使用变量的声明所属目录解析相对地址。例中若 `theme/tokens.css` 定义 `--art:url(red.png)`，`book/main.css` 以 `background:var(--art)` 使用它，则读取 `book/red.png`。直接继承已经算好的图片值时保留原声明目录。行内声明使用文档目录。缺图、越界或不支持的协议都不会改从另一个目录重试。
+- [CSS Syntax 3 §4.3.5–§4.3.8](https://www.w3.org/TR/css-syntax-3/#consume-url-token) 的字符串和 URL 转义在百分号解码之前处理。`@import`、字体和图片复用同一解析器。作者文本不能指向引擎内部的图片编号。
+- [CSS Images 4 §2.2](https://www.w3.org/TR/css-images-4/#image-set-notation) 的 `image-set()` 先排除不支持的 MIME 类型，同一分辨率保留第一个候选。选择不低于设备像素比的最低分辨率，全部较低时取最高值。仅对入选的外部地址请求图片。零分辨率不绘制。背景与浮动轮廓还可在渐变与 URL 之间选择。
+- `::before`、`::after`、`::marker` 和 [页边距盒](https://www.w3.org/TR/css-page-3/#margin-boxes) 分开保留生成内容与盒样式。计数器和引号改变文字位置时，已选图片仍按原来源与密度排版。页眉页脚按最终页码求值，未生成的左右页模板不消耗文件额度。图片不写回源 DOM。
+- 容器查询在测量时加载会改变布局的生成图片、列表标记和浮动轮廓，使用所选密度下的固有尺寸。各轮对同一目录、同一地址只读取一次，按单轮最多引用数扣减总额度，缺图也不反复重试。背景、边框和页边距盒只在最终排版时加载。
+- [CSS Syntax 3 §4.3.6](https://www.w3.org/TR/css-syntax-3/#consume-url-token) 与 [CSS Backgrounds 3 §2.10](https://www.w3.org/TR/css-backgrounds-3/#background) 要求完整解析。未加引号的 URL 含未转义的内部空白，或背景简写在位置缺失时写了斜杠与尺寸，都会使整条声明无效，原来的图层和底色保持不变。
+- [宿主回归](../crates/fl_host/tests/resources/css_images.rs) 同时核对资源用途、包内键、文件系统与内存包的帧和 PNG、页码墨迹、未选地址零请求及重排后的密度选择。
 
 ## 容错首帧与加载诊断（X3 原型）
 

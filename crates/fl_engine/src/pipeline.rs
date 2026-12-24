@@ -854,8 +854,9 @@ impl<'a> FrameEnv<'a> {
             viewport,
             page_model,
         };
-        self.settle_containers(base_dir, &style_engine, &mut styled, opts)?;
-        style_engine.resolve_host_images(&mut styled.styles, base_dir);
+        let mut images = style_engine.image_loader(base_dir);
+        self.settle_containers(base_dir, &style_engine, &mut images, &mut styled, opts)?;
+        images.finish(&mut styled.styles, styled.page_model.as_mut());
         Ok(styled)
     }
 
@@ -870,6 +871,7 @@ impl<'a> FrameEnv<'a> {
         &self,
         base_dir: &Path,
         engine: &StyleEngine,
+        images: &mut crate::style::CssImageLoader<'_>,
         styled: &mut Styled,
         opts: &RenderOptions,
     ) -> Result<(), String> {
@@ -880,6 +882,8 @@ impl<'a> FrameEnv<'a> {
                 break;
             }
             let mut bound = styled.styles.clone();
+            // 生成内容、列表标记和浮动轮廓会改变容器尺寸。背景、边框与页边距留到终排。
+            images.measure(&mut bound);
             crate::fonts::font_match::bind_styles(&mut bound, &mut styled.fonts);
             let cfg = self.layout_config(opts, styled.viewport, styled.mode);
             let (output, _, _) = layout_scene_paged(

@@ -124,9 +124,9 @@ pub(super) fn apply(
                 style.background_paint = super::CascadedColor::Absolute([0; 4]);
             }
             _ => {
-                // 无效简写交给底色处理器按旧规则只取末层颜色。
+                // CSS Backgrounds 3 §2.10。任一层非法时丢弃整条简写，保留原来的底色和图层。
                 let Some((bg, color)) = layers::parse_shorthand(val, ctx) else {
-                    return false;
+                    return true;
                 };
                 style.backgrounds = Some(Box::new(bg));
                 style.background_paint = color;
@@ -423,8 +423,11 @@ fn enqueue_layers(scene: &mut Scene, style: &ComputedStyle, input: &BoxInput) {
         let gradient = match bg.images[i].as_ref() {
             None => continue,
             Some(LayerImage::Url(value)) => {
-                layers::paint_image(scene, bg, i, input, value, style.image.rendering);
-                continue;
+                let Some(gradient) = value.gradient(scene.dpr()) else {
+                    layers::paint_image(scene, bg, i, input, value, style.image.rendering);
+                    continue;
+                };
+                gradient
             }
             Some(LayerImage::Gradient(g)) => g,
         };

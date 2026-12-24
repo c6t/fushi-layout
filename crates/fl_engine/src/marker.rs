@@ -172,8 +172,9 @@ impl LayoutContext<'_> {
     /// 否则按默认对象尺寸（边长为标记字体 ascent 的一半的正方形）求具体尺寸；
     /// 图片无法解码时回退到 `list-style-type`（返回 `None`）。
     fn marker_image(&self, style: &ComputedStyle) -> Option<(String, f64, f64)> {
-        let url = style.marker_image()?;
+        let (url, density) = style.marker_image(self.dpr)?;
         let (w, h, ratio) = crate::images::data_url_intrinsic(url)?;
+        let (w, h) = (w.map(|v| v / density), h.map(|v| v / density));
         let (marker, _) = style.marker_content();
         let side = self.resolve_font_metrics(marker).ascent / 2.;
         let (w, h) = match (w, h, ratio) {
