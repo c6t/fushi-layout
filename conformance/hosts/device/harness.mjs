@@ -14,8 +14,8 @@ const root = resolve(here, '../../..');
 const assets = join(root, 'conformance', 'fonts');
 export const lock = JSON.parse(readFileSync(join(assets, 'fonts.json'), 'utf8')).files
   .find(x => x.file === 'NotoSansJP.ttf');
-export const resolutions = ['horizontal-tb', 'vertical-rl'];
-export const themes = ['light', 'dark', 'sepia'];
+export const resolutions = new Set(['horizontal-tb', 'vertical-rl']);
+export const themes = new Set(['light', 'dark', 'sepia']);
 const backends = ['flutter', 'webkit'];
 export const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export const positive = n => Number.isSafeInteger(n) && n > 0;
@@ -97,10 +97,21 @@ export function checkFrame(row, job, step, expectedUnits, maxRequests = 2) {
   }
 }
 
+function regressions(a, b) {
+  const slower = [];
+  for (const [stage, results] of Object.entries(a.metrics)) {
+    for (const q of ['p50','p95']) {
+      if (results.readyUs[q] > b.metrics[stage].readyUs[q]) slower.push(stage + '.' + q);
+    }
+  }
+  if (a.footprints.sampledBytes.max > b.footprints.sampledBytes.max) slower.push('sampledBytes.max');
+  return slower;
+}
+
 export function compareRuns(flutter, webkit, stages, checkRun, item = '') {
   if (flutter.length === 0 || flutter.length !== webkit.length) fail('两侧轮数不同');
   const ref = flutter[0][0];
-  if (!resolutions.includes(ref?.mode) || !themes.includes(ref.theme)) fail('配置不在矩阵内');
+  if (!resolutions.has(ref?.mode) || !themes.has(ref.theme)) fail('配置不在矩阵内');
   for (const [backend, runs] of [['flutter', flutter], ['webkit', webkit]]) {
     for (const rows of runs) {
       checkRun(rows, { backend, item, theme: ref.theme, mode: ref.mode });
@@ -109,13 +120,7 @@ export function compareRuns(flutter, webkit, stages, checkRun, item = '') {
     }
   }
   const a = summary(flutter, stages), b = summary(webkit, stages);
-  const slower = [];
-  for (const [stage, results] of Object.entries(a.metrics)) {
-    for (const q of ['p50','p95']) {
-      if (results.readyUs[q] > b.metrics[stage].readyUs[q]) slower.push(stage + '.' + q);
-    }
-  }
-  if (a.footprints.sampledBytes.max > b.footprints.sampledBytes.max) slower.push('sampledBytes.max');
+  const slower = regressions(a, b);
   return { ...(item ? { item } : {}), input: ref.html, theme: ref.theme, mode: ref.mode, flutter:a, webkit:b, slower };
 }
 
@@ -151,6 +156,17 @@ function versionInfo(rounds,env) {
   };
 }
 
+function addJobs(plan, item, round, order) {
+  for (const mode of resolutions) {
+    for (const theme of themes) {
+      for (const backend of order) {
+        const file = [round, item, backend, theme, mode].filter(Boolean).join('-') + '.jsonl';
+        plan.push({ round, item, backend, mode, theme, file });
+      }
+    }
+  }
+}
+
 // 命令行仅选择预定编号与轮数。编译目录、文件名和进程参数来自已登记方案。
 export function deviceSuite({ suite, items, schedule, checkRun, comparePair }) {
   const reader = suite === 'reader';
@@ -164,16 +180,8 @@ export function deviceSuite({ suite, items, schedule, checkRun, comparePair }) {
     if (!positive(rounds) || rounds > 100) fail('轮次应在 1 至 100 之间');
     const plan = [];
     for (let round = 1; round <= rounds; ++round) {
-      for (const item of items) {
-        for (const mode of resolutions) {
-          for (const theme of themes) {
-            for (const backend of (round % 2 ? backends : backends.slice().reverse())) {
-              const file = [round, item, backend, theme, mode].filter(Boolean).join('-') + '.jsonl';
-              plan.push({ round, item, backend, mode, theme, file });
-            }
-          }
-        }
-      }
+      const order = round % 2 ? backends : backends.slice().reverse();
+      for (const item of items) addJobs(plan, item, round, order);
     }
     return plan;
   }
@@ -189,7 +197,7 @@ export function deviceSuite({ suite, items, schedule, checkRun, comparePair }) {
   const limit = 2 ** 20;
 
   function slot(label) {
-    const id = /^conformance\/out\/(?:reader|host)-mac-([0-9]+)$/.exec(label)?.[1];
+    const id = /^conformance\/out\/(?:reader|host)-mac-(\d+)$/.exec(label)?.[1];
     const number = Number(id);
     if (!positive(number) || id !== String(number).padStart(2, '0')) fail('采样编号无效');
     const name = (suite === 'reader' ? 'reader-mac-' : 'host-mac-') + String(number).padStart(2, '0');
@@ -326,7 +334,7 @@ export function deviceSuite({ suite, items, schedule, checkRun, comparePair }) {
     const [command,label,rounds] = args;
     if (typeof label !== 'string') fail('未指定采样编号');
     slot(label);
-    if (command === 'run' && (args.length === 2 || args.length === 3 && /^[1-9][0-9]*$/.test(rounds))) {
+    if (command === 'run' && (args.length === 2 || args.length === 3 && /^[1-9]\d*$/.test(rounds))) {
       measure(label,Number(rounds ?? 4));
     } else if (command === 'report' && args.length === 2) {
       verify(label);

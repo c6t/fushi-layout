@@ -39,7 +39,9 @@ extension Scenario {
   var changes: Set<String> { ["reflow", "scroll", "turn"] }
 
   func verifyWeb(_ op: String, value: Int, result: Any) -> Bool {
-    guard let width = result as? Double else { return false }
+    guard let actual = result as? [String: Any], let width = actual["width"] as? Double,
+      actual["operation"] as? String == op, actual["value"] as? Double == Double(value)
+    else { return false }
     return width.isFinite && width > 0
   }
 
@@ -49,16 +51,19 @@ extension Scenario {
     if (innerWidth !== w || innerHeight !== h || devicePixelRatio !== dpr ||
         getComputedStyle(root).writingMode !== mode) throw Error('网页视口或书写方向不匹配');
     const vertical = mode === 'vertical-rl';
+    let applied = 0;
     if (op === 'load') {
       root.style.fontSize = '16px';
       if (!(await document.fonts.load('16px T', '風')).length) throw Error('锁定字体未加载');
       await document.fonts.ready;
     } else if (op === 'reflow') {
       root.style.fontSize = value + 'px';
-      if (parseFloat(getComputedStyle(body).fontSize) !== value) throw Error('改字号未生效');
+      applied = parseFloat(getComputedStyle(body).fontSize);
+      if (applied !== value) throw Error('改字号未生效');
     } else if (op === 'scroll') {
       scrollTo(vertical ? -value : 0, vertical ? 0 : value);
-      if ((vertical ? -scrollX : scrollY) !== value) throw Error('滚动越界');
+      applied = vertical ? -scrollX : scrollY;
+      if (applied !== value) throw Error('滚动越界');
     } else if (op === 'page') {
       if (!body.style.columnWidth) {
         scrollTo(0, 0);
@@ -70,12 +75,13 @@ extension Scenario {
       }
       const step = vertical ? h : w;
       body.scrollTo(vertical ? 0 : value*step, vertical ? value*step : 0);
-      if ((vertical ? body.scrollTop : body.scrollLeft) !== value*step ||
+      applied = (vertical ? body.scrollTop : body.scrollLeft) / step;
+      if (applied !== value ||
           (vertical ? body.scrollHeight : body.scrollWidth) < 3*step) {
         throw Error('分页越界 '+[body.scrollWidth, body.scrollHeight, body.scrollLeft, body.scrollTop]);
       }
     } else throw Error('未知操作');
-    return body.getBoundingClientRect().width;
+    return {operation: op, value: applied, width: body.getBoundingClientRect().width};
     """
   }
 }

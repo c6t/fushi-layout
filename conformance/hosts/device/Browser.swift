@@ -2,21 +2,36 @@ import Cocoa
 import FlutterMacOS
 import WebKit
 
-private let origin = URL(string: "fl-local://bench/reader.html")!
+/// 只注册本次测量需要的两种内存资源。文档与字体必须同源，外部 URL 一律拒绝。
+private enum Resource: String {
+  case page = "reader.html"
+  case font = "font.ttf"
+
+  static let scheme = "fl-local"
+
+  var url: URL {
+    var components = URLComponents()
+    components.scheme = Self.scheme
+    components.host = "bench"
+    components.path = "/" + rawValue
+    guard let result = components.url else { fail("无效的本地采样资源") }
+    return result
+  }
+}
 
 private final class Local: NSObject, WKURLSchemeHandler {
   let scene: Scenario
   init(_ scenario: Scenario) { scene = scenario }
 
-  func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+  func webView(_: WKWebView, start task: WKURLSchemeTask) {
     guard let url = task.request.url else { fail("缺少资源地址") }
     let bytes: Data
     let mime: String
     switch url.absoluteString {
-    case origin.absoluteString:
+    case Resource.page.url.absoluteString:
       bytes = Data(scene.html.utf8)
       mime = "text/html"
-    case "fl-local://bench/font.ttf":
+    case Resource.font.url.absoluteString:
       bytes = scene.font
       mime = "font/ttf"
     default: fail("禁止请求外部资源")
@@ -29,7 +44,9 @@ private final class Local: NSObject, WKURLSchemeHandler {
     task.didFinish()
   }
 
-  func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+  func webView(_: WKWebView, stop _: WKURLSchemeTask) {
+    // start 在当前调用内同步返回内存数据，没有后台任务需要取消。
+  }
 }
 
 final class Browser: NSObject, WKNavigationDelegate {
@@ -42,7 +59,7 @@ final class Browser: NSObject, WKNavigationDelegate {
     scene = scenario
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .nonPersistent()
-    configuration.setURLSchemeHandler(Local(scenario), forURLScheme: "fl-local")
+    configuration.setURLSchemeHandler(Local(scenario), forURLScheme: Resource.scheme)
     view = WKWebView(frame: parent.bounds, configuration: configuration)
     super.init()
     view.navigationDelegate = self
@@ -68,35 +85,35 @@ final class Browser: NSObject, WKNavigationDelegate {
     else { fail("非法或重叠的网页操作") }
     pending = result
     if op == "load" {
-      view.load(URLRequest(url: origin, cachePolicy: .reloadIgnoringLocalCacheData))
+      view.load(URLRequest(url: Resource.page.url, cachePolicy: .reloadIgnoringLocalCacheData))
     } else {
       perform(op, value: value)
     }
   }
 
   func webView(
-    _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+    _: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
-    decisionHandler(action.request.url == origin ? .allow : .cancel)
+    decisionHandler(action.request.url == Resource.page.url ? .allow : .cancel)
   }
 
-  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+  func webView(_: WKWebView, didFinish _: WKNavigation!) {
     perform("load", value: 0)
   }
 
-  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+  func webView(_: WKWebView, didFail _: WKNavigation!, withError error: Error) {
     fail("网页加载失败 \(error)")
   }
 
   func webView(
-    _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+    _: WKWebView, didFailProvisionalNavigation _: WKNavigation!,
     withError error: Error
   ) {
     fail("网页连接失败 \(error)")
   }
 
-  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail("网页内容进程已退出") }
+  func webViewWebContentProcessDidTerminate(_: WKWebView) { fail("网页内容进程已退出") }
 
   private func perform(_ op: String, value: Int) {
     let js = scene.operation
