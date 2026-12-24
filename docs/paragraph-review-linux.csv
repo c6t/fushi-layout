@@ -1,0 +1,239 @@
+用例,矩阵组合,L1差异,盒核验,断行定性,断行依据,叠加分片修订后的依据,断行变化盒数,叠加分片变化盒数,断行稳定还原主线,断行稳定且关闭默认悬挂还原主线,断行仅关闭默认悬挂还原主线,断行FreeType等于参考,断行DirectWrite等于参考,叠加分片稳定还原主线,叠加分片稳定且关闭默认悬挂还原主线,叠加分片仅关闭默认悬挂还原主线,叠加分片FreeType等于参考,叠加分片DirectWrite等于参考
+anywhere-ideographic-space-white-space.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,9,9,1,1,0,0,0,1,1,0,0,0
+anywhere-ideographic-space-white-space.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,9,9,1,1,0,0,0,1,1,0,0,0
+anywhere-ideographic-space-white-space.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,9,9,1,1,0,0,0,1,1,0,0,0
+breakable-ruby-column-ja.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,JLREQ §3.3 组注音的共用拆分位置与各轨占位,JLREQ §3.3 组注音的共用拆分位置与各轨占位,10,10,0,0,0,1,0,0,0,0,1,0
+color-scheme-meta.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+content-visibility-auto-settle.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+dict/dsl/nested-indents.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 词典条目各行余白平方与行费,§1.1 词典条目各行余白平方与行费,1,1,1,1,0,1,0,1,1,0,1,0
+dict/mdx/animations-script-sync.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+dict/mdx/animations-script-sync.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+dict/mdx/iframe-default-size.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+dict/mdx/iframe-default-size.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+dict/mdx/iframe-inline-baseline.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+dict/mdx/styled-entry.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 词典条目各行余白平方与行费,§1.1 词典条目各行余白平方与行费,0,0,1,1,0,1,0,1,1,0,1,0
+features/arabic/joining-line-start-context.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,0,1,1,0,1,0
+features/arabic/joining-line-start-context.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
+features/arabic/joining-line-start-context.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
+features/bengali/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1
+features/bengali/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
+features/bengali/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1
+features/cyrillic/combining-marks.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/cyrillic/hyphenate-character.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,3,3,1,1,0,0,0,1,1,0,0,0
+features/cyrillic/hyphenate-character.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,3,3,1,1,0,0,0,1,1,0,0,0
+features/cyrillic/hyphenate-character.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,3,3,1,1,0,0,0,1,1,0,0,0
+features/cyrillic/hyphens.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,4,4,1,1,0,0,0,1,1,0,0,0
+features/cyrillic/hyphens.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,4,4,1,1,0,0,0,1,1,0,0,0
+features/cyrillic/hyphens.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,4,4,1,1,0,1,0,1,1,0,1,0
+features/cyrillic/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,0,1,1,0,1,0
+features/cyrillic/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,0,1,1,0,1,0
+features/cyrillic/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,0,1,1,0,1,0
+features/cyrillic/text-decoration.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,2,2,1,1,0,1,0,1,1,0,1,0
+features/devanagari/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/devanagari/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/ethiopic/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/ethiopic/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/ethiopic/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+features/georgian/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,0,1,1,0,1,0
+features/georgian/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,0,1,1,0,1,0
+features/georgian/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,0,1,1,0,1,0
+features/greek/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/greek/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/greek/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+features/greek/text-transform.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/gujarati/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
+features/gujarati/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1
+features/gujarati/shaping.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/hangul/vertical.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,1,1,1,1,0,0,0,1,1,0,0,0
+features/hangul/vertical.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,1,1,1,1,0,0,0,1,1,0,0,0
+features/hangul/vertical.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,1,1,1,1,0,0,0,1,1,0,0,0
+features/hangul/word-break-keep-all.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,0,0,1,1,0,1,1,1,1,0,1,1
+features/hangul/word-break-keep-all.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,0,0,1,1,0,1,0,1,1,0,1,0
+features/hangul/word-break-keep-all.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,§1.1 与 §3.2 在作者指定的韩文断点内比较行费,0,0,1,1,0,1,1,1,1,0,1,1
+features/hebrew/bidi.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,0,0,1,1,0,1,0,1,1,0,1,0
+features/hebrew/bidi.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,0,0,1,1,0,1,0,1,1,0,1,0
+features/hebrew/bidi.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,0,0,1,1,0,1,1,1,1,0,1,1
+features/hebrew/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,3,3,1,1,0,1,1,1,1,0,1,1
+features/hebrew/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,3,3,1,1,0,1,0,1,1,0,1,0
+features/hebrew/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,3,3,1,1,0,1,1,1,1,0,1,1
+features/hebrew/marks.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,0,0,1,1,0,1,0,1,1,0,1,0
+features/hebrew/marks.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,§1.1 与 §3.3 保留字素和双向边界后比较整段行费,0,0,1,1,0,1,0,1,1,0,1,0
+features/japanese/emphasis-marks.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,4,4,0,1,1,1,0,0,1,1,1,0
+features/japanese/emphasis-marks.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,4,4,0,1,1,1,0,0,1,1,1,0
+features/japanese/emphasis-styles.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,9,9,0,1,1,0,0,0,1,1,0,0
+features/japanese/emphasis-styles.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,9,9,0,1,1,0,0,0,1,1,0,0
+features/japanese/emphasis-styles.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,9,9,0,1,1,0,0,0,1,1,0,0
+features/japanese/orthogonal-max-inline-size.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/japanese/orthogonal-max-inline-size.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/latin/combining-marks.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/latin/combining-marks.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphenate-character.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,0,0,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphenate-character.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,0,0,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphenate-character.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,0,0,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphenate-limit-chars.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,7,7,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphenate-limit-chars.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,7,7,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphenate-limit-chars.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,7,7,1,1,0,1,1,1,1,0,1,1
+features/latin/hyphens-auto.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,2,2,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphens-auto.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,2,2,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphens-auto.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,2,2,1,1,0,1,1,1,1,0,1,1
+features/latin/hyphens-ui-locales.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,0,0,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphens-ui-locales.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,0,0,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphens-ui-locales.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 自动断字候选与行尾连字符代价,§3.1 自动断字候选与行尾连字符代价,0,0,1,1,0,1,1,1,1,0,1,1
+features/latin/hyphens.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,5,5,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphens.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,5,5,1,1,0,0,0,1,1,0,0,0
+features/latin/hyphens.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,5,5,1,1,0,1,1,1,1,0,1,1
+features/latin/inline-fragments-trailing-space.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,2,1,1,0,0,0,1,1,0,0,0
+features/latin/inline-fragments-trailing-space.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,2,1,1,0,0,0,1,1,0,0,0
+features/latin/inline-fragments-trailing-space.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,2,1,1,0,0,0,1,1,0,0,0
+features/latin/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,5,5,1,1,0,0,0,1,1,0,0,0
+features/latin/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,5,5,1,1,0,0,0,1,1,0,0,0
+features/latin/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,5,5,1,1,0,0,0,1,1,0,0,0
+features/latin/max-inline-size.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+features/latin/text-align-justify.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,消除,标准,差异消除,§1.1 与 §3.1 两端对齐断点和末行词距,§1.1 与 §3.1 两端对齐断点和末行词距,2,2,0,0,0,1,0,0,0,0,1,0
+features/latin/text-align-justify.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,消除,标准,差异消除,§1.1 与 §3.1 两端对齐断点和末行词距,§1.1 与 §3.1 两端对齐断点和末行词距,2,2,0,0,0,1,0,0,0,0,1,0
+features/latin/text-align-justify.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,消除,标准,差异消除,§1.1 与 §3.1 两端对齐断点和末行词距,§1.1 与 §3.1 两端对齐断点和末行词距,2,2,0,0,0,1,1,0,0,0,1,1
+features/latin/text-decoration-geometry.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,0,1,1,0,1,0
+features/latin/text-decoration-geometry.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,0,1,1,0,1,0
+features/latin/text-wrap-balance.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,作者指定换行方式并按行数和各行余白平方比较,作者指定换行方式并按行数和各行余白平方比较,0,0,0,0,0,0,0,0,0,0,0,0
+features/latin/text-wrap-balance.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,作者指定换行方式并按行数和各行余白平方比较,作者指定换行方式并按行数和各行余白平方比较,0,0,0,0,0,1,0,0,0,0,1,0
+features/mongolian/vertical-inline-boundaries.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+features/mongolian/vertical-inline-boundaries.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/mongolian/vertical-inline-boundaries.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+features/myanmar/dictionary-line-start.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,5,5,1,1,0,1,0,1,1,0,1,0
+features/myanmar/dictionary-line-start.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,5,5,1,1,0,1,0,1,1,0,1,0
+features/myanmar/dictionary-line-start.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,5,5,1,1,0,1,0,1,1,0,1,0
+features/tamil/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
+features/tamil/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
+features/tamil/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
+features/telugu/line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1
+features/telugu/line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,0,1,1,0,1,0
+features/telugu/line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,3,3,1,1,0,1,1,1,1,0,1,1
+features/thai/dictionary-line-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/thai/dictionary-line-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+features/thai/dictionary-line-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-inline-midline.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-inline-midline.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-inline-midline.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-line-alignment.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-line-alignment.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-line-alignment.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-multicol-breakable.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-multicol-breakable.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-multicol-breakable.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+float-vertical-writing.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
+float-vertical-writing.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
+float-vertical-writing.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,1,1,1,1,0,1,1,1,1,0,1,1
+form-controls-baselines.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+form-controls-baselines.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+fragmentation-box-decoration-break.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-box-decoration-break.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-box-decoration-break.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-column-balance.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-column-balance.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-column-balance.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-early-break-lines.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-early-break-lines.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-early-break-lines.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-empty-block.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-empty-block.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-empty-block.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-inline-clone.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,CSS Break 3 §5.4 clone 每行两侧及嵌套 slice 末端装饰占宽,1,5,1,1,0,1,0,0,0,0,0,0
+fragmentation-inline-clone.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,CSS Break 3 §5.4 clone 每行两侧及嵌套 slice 末端装饰占宽,1,5,1,1,0,1,0,0,0,0,0,0
+fragmentation-inline-clone.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,CSS Break 3 §5.4 clone 每行两侧及嵌套 slice 末端装饰占宽,1,5,1,1,0,1,0,0,0,0,0,0
+fragmentation-page-margin-boxes.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-page-reflow.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+fragmentation-page-selectors.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+fragmentation-slice-shadow.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-slice-shadow.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-slice-shadow.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+fragmentation-vertical-columns.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,2,2,0,1,0,1,1,0,1,0,1,1
+fragmentation-vertical-columns.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,2,2,0,1,0,1,1,0,1,0,1,1
+fragmentation-vertical-columns.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,2,2,0,1,0,1,1,0,1,0,1,1
+fragmentation-vertical-inline.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,1,1,0,1,0,1,1,0,1,0,1,1
+fragmentation-vertical-inline.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,1,1,0,1,0,1,1,0,1,0,1,1
+fragmentation-vertical-inline.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,1,1,0,1,0,1,1,0,1,0,1,1
+fragmentation-vertical-root.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,4,4,0,1,1,1,1,0,1,1,1,1
+grid-vertical-anonymous-items.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+grid-vertical-anonymous-items.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+grid-vertical-anonymous-items.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+hebrew-break-all-hyphen.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,LB20a 与 LB21a 允许边界内按最小溢出平方选择连字符归属,LB20a 与 LB21a 允许边界内按最小溢出平方选择连字符归属,0,0,1,1,0,1,1,1,1,0,1,1
+hebrew-break-all-hyphen.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,LB20a 与 LB21a 允许边界内按最小溢出平方选择连字符归属,LB20a 与 LB21a 允许边界内按最小溢出平方选择连字符归属,0,0,1,1,0,1,1,1,1,0,1,1
+hebrew-break-all-hyphen.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,LB20a 与 LB21a 允许边界内按最小溢出平方选择连字符归属,LB20a 与 LB21a 允许边界内按最小溢出平方选择连字符归属,0,0,1,1,0,1,1,1,1,0,1,1
+ideographic-space-hang.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+ideographic-space-hang.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+ideographic-space-hang.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+images-decode-sampling.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,7,7,1,1,0,1,1,1,1,0,1,1
+images-decode-sampling.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,4,4,1,1,0,1,1,1,1,0,1,1
+line-break-anywhere-spaces.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+line-clamp-vertical.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+line-clamp-vertical.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+line-clamp-webkit-box.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+line-clamp-webkit-box.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+line-clamp-webkit-box.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+max-inline-size-intrinsic-keywords.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+max-inline-size-intrinsic-keywords.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+max-inline-size-intrinsic-keywords.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+orthogonal-vertical-overflow-padding.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+pseudo-first-line.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+pseudo-first-line.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+pseudo-first-line.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-sticky-images-standards.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-sticky-images-standards.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-sticky-images-standards.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-sticky-images.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-sticky-images.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-sticky-images.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-ua-sheet-standards.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-ua-sheet-standards.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-ua-sheet-standards.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-ua-sheet.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-ua-sheet.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+quirks-ua-sheet.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-basic-shapes.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-basic-shapes.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-basic-shapes.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-gradient-image.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-gradient-image.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-gradient-image.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-image-alpha.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-image-alpha.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-image-alpha.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-rect-xywh-path.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-rect-xywh-path.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-rect-xywh-path.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-reference-boxes.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-reference-boxes.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+shape-outside-reference-boxes.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+sideways-writing-modes.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+sideways-writing-modes.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+sideways-writing-modes.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+smoke/armenian/basic.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/armenian/basic.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/armenian/basic.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/cyrillic/basic.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,0,0,1,1,0,0,0,1,1,0,0,0
+smoke/cyrillic/basic.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,0,0,1,1,0,0,0,1,1,0,0,0
+smoke/cyrillic/basic.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§3.1 断字位置与连续断字惩罚及末行孤词,§3.1 断字位置与连续断字惩罚及末行孤词,0,0,1,1,0,1,1,1,1,0,1,1
+smoke/ethiopic/basic.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/ethiopic/basic.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/ethiopic/basic.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,1,1,1,0,1,1
+smoke/georgian/basic.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/georgian/basic.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/georgian/basic.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/hangul/basic.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,0,0,0,1,0,1,1,0,1,0,1,1
+smoke/hangul/basic.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,0,0,0,1,0,1,0,0,1,0,1,0
+smoke/hangul/basic.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,0,0,0,1,0,1,1,0,1,0,1,1
+smoke/japanese/text-wrap.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,作者指定换行方式并按行数和各行余白平方比较,作者指定换行方式并按行数和各行余白平方比较,0,0,0,0,0,1,0,0,0,0,1,0
+smoke/japanese/text-wrap.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,作者指定换行方式并按行数和各行余白平方比较,作者指定换行方式并按行数和各行余白平方比较,0,0,0,0,0,1,0,0,0,0,1,0
+smoke/latin/positioning-overflow.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+smoke/latin/positioning-overflow.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+smoke/latin/positioning-overflow.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+table-auto-colspan.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,1,0,1,1,0,1,0
+text-overflow-ellipsis.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+text-overflow-ellipsis.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,美学选择,§1.1 全段行费与余白平方及相邻行扩张词距重叠,§1.1 全段行费与余白平方及相邻行扩张词距重叠,0,0,1,1,0,0,0,1,1,0,0,0
+variable-font-gpos-variation.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,3,3,0,1,1,1,0,0,1,1,1,0
+variable-font-gpos-variation.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,3,3,0,1,1,1,0,0,1,1,1,0
+variable-font-gpos-variation.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,3,3,0,1,1,1,0,0,1,1,1,0
+vertical-baseline-replaced.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,竖排替换盒,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,16,16,0,1,1,0,0,0,1,1,0,0
+vertical-lr-layout.html,w360-h640-dpr2-f16-lhnormal-hor-light-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,13,13,0,1,0,1,0,0,1,0,1,0
+vertical-lr-orthogonal-and-flex.html,w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,3,3,0,1,0,1,1,0,1,0,1,1
+vertical-lr-orthogonal-and-flex.html,w390-h844-dpr3-f20-lh1.5-vrl-dark-s1,新增,标准,排版规范,§1.1 语种默认 allow-end 与句读净空,§1.1 语种默认 allow-end 与句读净空,3,3,0,1,0,1,1,0,1,0,1,1

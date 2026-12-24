@@ -81,3 +81,48 @@ test('归档按用例和矩阵组合核对，缺行与重复均报错', () => {
   assert.throws(() => archiveRows(head + row('A') + row('A')));
   assert.throws(() => archiveRows('未执行'));
 });
+
+// 外层每行两边各 3。内层终端有宽 5 的装饰，后文移到下一行后由它决定首行末端。
+function nestedSpan(wrap) {
+  const rect = (x,y,width) => ({x,y,width,height:16});
+  const cluster = (x,y,offset) => ({text:'甲',offset,rects:[rect(x,y,10)]});
+  const inner = rect(13,0,15);
+  return {
+    path:'', tag:'span',
+    rect:{x:0,y:0,width:wrap?31:41,height:wrap?36:16},
+    fragments:wrap?[rect(0,0,31),rect(0,20,16)]:[rect(0,0,41)],
+    texts:[{clusters:[cluster(3,0,0),wrap?cluster(3,20,1):cluster(28,0,1)]}],
+    children:[{path:'0',tag:'span',rect:inner,fragments:[{...inner}],texts:[{clusters:[cluster(13,0,0)]}]}],
+  };
+}
+
+test('内层行内装饰随断行成为外层的内容边', () => {
+  assert.equal(verifyBoxes(nestedSpan(false),nestedSpan(true),'内边'),1);
+  assert.equal(verifyBoxes(nestedSpan(true),nestedSpan(false),'内边'),1);
+});
+
+test('漏算、重复计算、篡改嵌套盒片段或缺片段都应报错', () => {
+  for (const change of [
+    n => { n.rect.width -= 5; n.fragments[0].width -= 5; },
+    n => { n.rect.width += 5; n.fragments[0].width += 5; },
+    n => { n.fragments[0].width++; },
+    n => { n.children[0].fragments[0].width--; },
+    n => { n.children[0].fragments.length = 0; },
+    n => { n.fragments[1].x = NaN; },
+  ]) {
+    const after = nestedSpan(true);
+    change(after);
+    assert.throws(() => verifyBoxes(nestedSpan(false),after,'内边'), /内边/);
+  }
+});
+
+test('片段列表保留零宽边，外包矩形取非空并集或首个空片段', () => {
+  const empty = {x:5,y:6,width:0,height:16};
+  const full = {x:11,y:22,width:16,height:16};
+  const span = {tag:'span',path:'',rect:full,fragments:[empty,full]};
+  assert.equal(verifyBoxes(span,span,'零宽'),0);
+  assert.throws(() => verifyBoxes(span,{...span,rect:empty},'零宽'), /零宽/);
+  const blank = {...span,rect:empty,fragments:[empty,{...empty,y:23}]};
+  assert.equal(verifyBoxes(blank,blank,'全空'),0);
+  assert.throws(() => verifyBoxes(blank,{...blank,rect:blank.fragments[1]},'全空'), /全空/);
+});

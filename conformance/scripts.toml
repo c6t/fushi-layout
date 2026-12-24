@@ -42,8 +42,8 @@ features = [
   "text-stroke",         # -webkit-text-stroke
   "letter-word-spacing",
   "text-align-justify",
-  "text-wrap-balance",   # text-wrap: balance（Blink 打分断行 / 二分平衡宽度）
-  "text-wrap-pretty",    # text-wrap: pretty（段末至多 4 行的打分断行）
+  "text-wrap-balance",   # text-wrap: balance（Exact 全段平衡，浏览器归档后端保留打分与二分）
+  "text-wrap-pretty",    # text-wrap: pretty（Exact 全段求解，仅浏览器归档后端保留末尾四行窗口）
   "max-inline-size",     # flex 项（主轴冻结 / 交叉轴）与 inline-block 的行内轴上限及内在尺寸贡献
   "opentype-features",   # font-kerning / font-variant-* / font-feature-settings / 合成小型大写
   "font-matching",       # @font-face 描述符匹配、合成粗斜体、可变轴与光学尺寸
@@ -103,7 +103,7 @@ features = [
   "emphasis-styles",     # 着重号全部形状、填充、字符串与位置组合（含竖排、纵中横）
   "vertical-decoration", # 竖排装饰线：over/under 互换、left/right、线型
   "font-fallback",
-  "text-wrap-balance",   # text-wrap: balance（含 ruby 时走二分平衡宽度）
+  "text-wrap-balance",   # text-wrap: balance（Exact 联合选择注音切片与断点，浏览器归档后端保留二分）
   "text-wrap-pretty",    # text-wrap: pretty
   "orthogonal-max-inline-size",  # 正交流里 max-inline-size 百分比按子盒行内轴方向的包含块尺寸解析
   "counter-styles",      # 漢数字・かな計数器様式（CSS Counter Styles 3 §7.1.2）与鉤括弧引号

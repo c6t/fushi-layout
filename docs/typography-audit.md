@@ -269,3 +269,67 @@ node "$script" dump --out "$out/rev-macos-arm64"
 node "$script" manifest "$out/rev-macos-arm64" "$out/rev-macos-arm64.json"
 node "$script" compare-manifests "$out"/rev-*.json
 ```
+
+## Linux Chrome 逐项复核
+
+本节补充 #111 与 #238。原 [macOS 审查表](paragraph-review.csv) 与 191 项历史检查保留。[Linux 对照表](paragraph-review-linux.csv) 只记录本次参考上发生 L1 通过状态变化的 238 个组合。主线为 `3bf12748`，全段断行为 `653dc6a`，叠加 #262 行内分片修订为 `28c657e`。各阶段都对同一份 Chrome 参考比较。所有数字都是诊断结果。
+
+| 版本 | L1 几何 | L2 像素 | L3 自绘 | L1 新增差异 | L1 消除差异 | 新增中有盒变化 | 新增中变化盒数 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 主线 | 1403/1731 | 97/1731 | 97/99 | — | — | — | — |
+| 全段断行 | 1171/1731 | 97/1731 | 97/99 | 235 | 3 | 82 | 316 |
+| 叠加分片 | 1171/1731 | 97/1731 | 97/99 | 235 | 3 | 85 | 334 |
+
+- Linux x64 参考在 macOS ARM64 上以 Rosetta 运行 Ubuntu 24.04 容器，使用仓库锁定的 Chrome for Testing 158.0.8127.88、Node 24.14.0、30 份锁定字体与断字数据。各组合记录的指针能力均为 `none`。每组有 252 个语料、297 个回归用例和 28 个交互帧。三组共 1,731 份布局、1,731 张截图与 6 份输入记录。引擎在 macOS ARM64 运行 Exact。独立分支均未叠加 #237。
+- 三组同时提取时出现内存不足和 CDP 超时。改为至多两个组合并行，每组一个提取进程，重跑受影响的整个语料组或回归组。保留默认时限。只采用完整成功的组，按相对路径核对全部 3,468 份文件。完整 Chrome 对照仍因归档差异退出 1，三份报告均完整，无工具执行错误。此轮只覆盖本地对照，不能替代正式参考端的连续运行。
+- 全段断行新增 212 项美学选择与 23 项规范变化。其中 210 项也在原审查表，另 25 项逐个强制顺序断行均能还原主线整棵布局树。3 项消除来自英文两端对齐。叠加分片后 3 个组合同时涉及行内装饰，表中分别列出两个阶段的依据。这些组合的强制顺序断行也会为装饰留空间。
+
+### 片段宽度的独立核对
+
+[CSS Fragmentation 3 §5.4](https://www.w3.org/TR/css-break-3/#break-decoration) 规定 `clone` 各片段都有自己的装饰，`slice` 的内部断边没有重复装饰。以 `fragmentation-inline-clone.html` 居中段为例，外层每行左右各占 11 px。内层只在末端保留 4 px 内边距与 1 px 边框。后文换到第三行时，第二行的内容末端由内层结束边确定。按字簇外包宽度会漏算 5 px。叠加分片修订后外层最宽片段从 271.015625 px 变为 239.78125 px，位于 260 px 的段内。
+
+核验时用直接文字和子行内盒的片段推算外层内容宽度，另按 [CSSOM View §6](https://www.w3.org/TR/cssom-view-1/#dom-element-getboundingclientrect) 检查外包矩形和空片段。对原 macOS 390 项重算，叠加分片修订后有 113 项盒变化，原 191 项内有 68 项。漏算、多算、移动或篡改片段的反例必须报错。
+
+### 重现
+
+在三份源码上分别执行 `node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --reference "$LINUX_REFERENCE" --glyph-metrics exact --hyphen-data "$HYPHEN_DATA" --output-dir "$OUTPUT"`。三个输出目录分开。Linux 参考使用仓库提取脚本的核心矩阵、`--record-pointers` 与 `--concurrency 1`，回归用例以 `crates/fl_engine/tests/corpus` 为 `--case-root`。
+
+```sh
+node --test tools/verify_paragraph_boxes.test.mjs tools/verify_paragraph_linux.test.mjs
+node tools/verify_paragraph_linux.mjs "$BASE" "$PARAGRAPH" "$FRAGMENTS"
+node tools/verify_paragraph_linux.mjs "$BASE" "$PARAGRAPH" "$FRAGMENTS" \
+  "$LINUX_REFERENCE" "$PARAGRAPH_CONTROLS" "$FRAGMENT_CONTROLS"
+```
+
+前一条核验命令从两次 L1 差集反查每一行，同时检查无变化组的键、各矩阵组数量和 L2、L3 记录。后一条还要求两套控制实验，分别在全段断行和分片修订的独立副本上进行。每套各有六个子目录，沿用发布转储相同的 `engine` / `engine-regression` 结构。运行同组参数、同一份断字数据、`--pointers none`、`--matrix-injection layer`，词典用例保留 `--scripts`。
+
+| 子目录 | 只在实验副本调整的条件 | 新增项中整树相等数，断行 / 叠加分片 |
+|---|---|---:|
+| `original` | 原样 Exact，分别对照本阶段发布程序 | 235 / 235 |
+| `stable` | 在 `text_wrap.rs` 选取换行策略时统一用 `TextWrapStyle::Stable`，对照主线 | 208 / 205 |
+| `stableplus` | 在上一项基础上关闭 `style.rs` 按语种默认开启的 `allow_end`，对照主线 | 230 / 227 |
+| `nohang` | 仅关闭语种默认悬挂，仍遵守显式声明，对照主线 | 10 / 10 |
+| `freetype` | 原样选择归档 FreeType 度量，对照参考 | 183 / 180 |
+| `directwrite` | 原样选择归档 DirectWrite 度量，对照参考 | 51 / 51 |
+
+表格的 0 和 1 由解析后的 `root` 严格深比较产生，包括数值的正零与负零。原样转储若与发布程序不同，立即报错。控制实验不改变发布默认值、验收基线或坐标容差。
+
+### 格子与平台度量
+
+[Linux 格子表](paragraph-linux-cells.csv) 按现有登记的 170 个键列出各阶段通过数。每个用例可以属于多个格子，不能把通过数相加当成用例数。历史列只标记 [#111](https://github.com/hajisensai/fushi-layout/issues/111) 曾列出的 29 个格子。工单取自 `290a92e`，本次以 `3bf12748` 的语料和登记为基准，各行分母采用本次实测值。
+
+| 低于仓库登记数的格子 | 主线 Exact | 断行 Exact | 叠加分片 Exact | 主线、断行 FreeType | 主线、断行 DirectWrite |
+|---|---:|---:|---:|---:|---:|
+| 文字 123 项 | 81 | 109 | 109 | 29 | 65 |
+| 词典 47 项 | 39 | 41 | 41 | 12 | 39 |
+| 其中 #111 列出的 29 项 | 27 | 29 | 29 | 12 | 22 |
+
+表内共用同一 Linux 参考。FreeType 和 DirectWrite 列表示主动指定的引擎归档度量后端。没有将 DirectWrite 一列当作 Windows Chrome 的实测参考。FreeType 仍有 29 个文字格子低于登记数，其中 12 个与 #111 重合，原表的其余 17 个已达到登记数。主线与断行分支在 FreeType 下同为 1,615/1,731，在 DirectWrite 下同为 1,493/1,731。两种后端分别逐项一致。在共同的语料上，按当前规范使用的 Exact 和旧版浏览器度量对照分列，两套结果均不回写 `ratchet.json`。
+
+主线和断行副本都对同一参考执行前述命令，分别将 `--glyph-metrics exact` 换成 `--geometry-only --glyph-metrics freetype` 与 `--geometry-only --glyph-metrics directwrite`。每轮给出独立目录。核验时保留全部失败记录，同时检查每个格子的分母和通过数、两次几何对照的键集合及通过状态。
+
+```sh
+node --test tools/verify_linux_cells.test.mjs
+node tools/verify_linux_cells.mjs "$BASE" "$PARAGRAPH" "$FRAGMENTS" \
+  "$BASE_FREETYPE" "$PARAGRAPH_FREETYPE" "$BASE_DIRECTWRITE" "$PARAGRAPH_DIRECTWRITE"
+```

@@ -15,15 +15,37 @@ function flatten(root) {
   return nodes;
 }
 
+function textRects(n) {
+  return (n.texts ?? []).flatMap(t => (t.clusters ?? []).flatMap(c => c.rects ?? []));
+}
+
 function fragments(n) {
-  const own = (n.texts ?? []).flatMap(t => (t.clusters ?? []).flatMap(c => c.rects ?? []));
+  const own = textRects(n);
   // ruby 的占用框由基文确定，注音允许向邻字探出。
   return n.tag === 'ruby' ? own : own.concat((n.children ?? []).flatMap(fragments));
 }
 
+// 行内盒内的另一层装饰也占用行宽。内层结束边可以独自成为外层内容的最右边。
+// 只使用直接子盒的片段，不能把待检查的外层片段当作自己的预期宽度。
+function contentRects(n) {
+  const nested = (n.children ?? []).flatMap(c => {
+    if (c.tag === 'span' && c.fragments?.length) return c.fragments.filter(nonempty);
+    return fragments(c);
+  });
+  return textRects(n).concat(nested);
+}
+
+function nonempty(r) {
+  return r.width > 0 && r.height > 0;
+}
+
 function extent(n, axis, dimension) {
-  const rects = fragments(n);
+  const rects = axis === 'x' && n.tag === 'span' ? contentRects(n) : fragments(n);
   assert.ok(rects.length, '变化盒缺少文字片段 ' + n.path);
+  return range(rects, axis, dimension);
+}
+
+function range(rects, axis, dimension) {
   const min = Math.min(...rects.map(r => r[axis]));
   const max = Math.max(...rects.map(r => r[axis] + r[dimension]));
   return {min, max, size: max - min};
@@ -205,8 +227,23 @@ function archiveAxis(a, b, old, n, key, id, rule) {
   }
 }
 
+// CSSOM View §6。空片段保留在列表内，外包矩形只取非空片段的并集。
+// 如果没有非空片段，外包矩形取第一片段。没有片段列表的普通节点沿用 rect。
+function checkSpanBounds(node, label) {
+  if (node.tag !== 'span' || !node.fragments?.length) return;
+  const rects = node.fragments.filter(nonempty);
+  if (!rects.length) rects.push(node.fragments[0]);
+  for (const [axis, dimension] of [['x','width'],['y','height']]) {
+    const {min,size} = range(rects,axis,dimension);
+    assert.equal(node.rect[axis], min, label + ' ' + axis);
+    assert.equal(node.rect[dimension], size, label + ' ' + dimension);
+  }
+}
+
 function checkNodeRects(node, label) {
   checkRect(node.rect, label);
+  for (const r of node.fragments ?? []) checkRect(r, label);
+  checkSpanBounds(node, label);
   for (const text of node.texts ?? []) {
     for (const cluster of text.clusters) {
       for (const rect of cluster.rects ?? []) checkRect(rect, label);
