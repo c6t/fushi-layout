@@ -19,6 +19,8 @@
 //! 选择关闭 `kern` 或 `vkrn`（Blink `IsVerticalAnyUpright`），因此竖排里侧转的拉丁文仍保留
 //! `kern`。`chws` / `vchw` 同理按书写模式选择。
 
+pub(crate) mod css;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::str::FromStr;
@@ -1044,7 +1046,6 @@ pub(crate) fn apply(
             | "font-variant-east-asian"
             | "font-variant-position"
             | "font-variant-alternates"
-            | "font-variant-emoji"
             | "font-variant"
             | "font-feature-settings"
             | "font-language-override"
@@ -1118,9 +1119,6 @@ pub(crate) fn apply(
                 }
             }
         },
-        // CSS Fonts 4 §6.11：`font-variant-emoji` 的关键字被接受（与 `font-variant` 简写一致），
-        // 本引擎字形选择不区分此项。
-        "font-variant-emoji" => {}
         "font-variant" => match wide {
             Some(i) => {
                 let s = src(i);
@@ -1132,7 +1130,7 @@ pub(crate) fn apply(
                 style.alternates = s.alternates.clone();
             }
             None => {
-                if let Some(v) = parse_font_variant(val.trim()) {
+                if let Some((v, _)) = parse_font_variant(val.trim()) {
                     style.ligatures = v.ligatures;
                     style.caps = v.caps;
                     style.numeric = v.numeric;
@@ -1444,15 +1442,15 @@ fn parse_alternates(v: &str) -> Option<Alternates> {
 }
 
 /// `font-variant` 简写（CSS Fonts 4 §6.11）：各分量关键字可任意顺序组合。
-/// `font-variant-emoji` 的关键字被接受但本引擎不区分。
-fn parse_font_variant(v: &str) -> Option<FontVariantStyle> {
+fn parse_font_variant(v: &str) -> Option<(FontVariantStyle, css::EmojiPreference)> {
     let mut out = FontVariantStyle::NORMAL;
+    let mut emoji = css::EmojiPreference::Normal;
     let lower = v.to_ascii_lowercase();
     match lower.as_str() {
-        "normal" => return Some(out),
+        "normal" => return Some((out, emoji)),
         "none" => {
             out.ligatures = Ligatures::NONE;
-            return Some(out);
+            return Some((out, emoji));
         }
         _ => {}
     }
@@ -1466,7 +1464,7 @@ fn parse_font_variant(v: &str) -> Option<FontVariantStyle> {
     let mut alt_seen = [false; 7];
     let mut caps_seen = false;
     let mut pos_seen = false;
-    let mut emoji_seen = false;
+
     for t in tokens {
         let tl = t.to_ascii_lowercase();
         if let Some((slot, state)) = ligature_keyword(&tl) {
@@ -1489,17 +1487,20 @@ fn parse_font_variant(v: &str) -> Option<FontVariantStyle> {
                 return None;
             }
             out.position = pos;
-        } else if matches!(tl.as_str(), "text" | "emoji" | "unicode") {
-            if std::mem::replace(&mut emoji_seen, true) {
+        } else if let Some(pref) =
+            css::EmojiPreference::parse(&tl).filter(|v| *v != css::EmojiPreference::Normal)
+        {
+            if emoji != css::EmojiPreference::Normal {
                 return None;
             }
+            emoji = pref;
         } else if numeric_keyword(&tl, &mut out.numeric, &mut num_seen).is_none()
             && east_asian_keyword(&tl, &mut out.east_asian, &mut ea_seen).is_none()
         {
             alternates_component(t, &mut out.alternates, &mut alt_seen)?;
         }
     }
-    Some(out)
+    Some((out, emoji))
 }
 
 /// `font-feature-settings: normal | [<string> [<integer [0,∞]> | on | off]?]#`。

@@ -81,7 +81,9 @@ enum Subst {
 }
 
 fn is_longhand_of(longhand: &str, shorthand: &str) -> bool {
-    longhand.len() > shorthand.len()
+    // font-size-adjust 与 font-size 分别层叠，名称前缀不表示简写关系。
+    shorthand != "font-size"
+        && longhand.len() > shorthand.len()
         && longhand.starts_with(shorthand)
         && longhand.as_bytes()[shorthand.len()] == b'-'
 }

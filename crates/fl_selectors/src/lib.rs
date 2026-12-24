@@ -21,6 +21,7 @@ pub use ast::{
     AttrCase, AttrOp, AttrSelector, Combinator, Complex, Compound, Dir, NthKind, PseudoClass,
     PseudoElement, Specificity,
 };
+pub use ident::{parse_name_list, CssName};
 pub use nth::Nth;
 pub use parse::{parse_selector_list, ParseError, ParseOptions};
 

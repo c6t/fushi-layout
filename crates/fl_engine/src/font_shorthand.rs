@@ -1,41 +1,50 @@
-//! `font` 简写展开（CSS Fonts 4 §2.8）。
-//!
-//! 语法解析与脚本的简化级联共用 [`fl_script::shorthand::parse_font_shorthand`]（全仓唯一的
-//! `font` 简写解析）；这里只把解析结果映射成引擎的长属性声明。简写把它包含的所有长属性复位：
-//! 没写出的取初始值（`font-style` / `font-weight` / `line-height` 为 `normal`，`font-size-adjust`
-//! 为 `none`，各 `font-variant-*`、`font-stretch`、`font-feature-settings` 等同样复位）。Blink 在
-//! 解析期把简写展开成长属性声明（`CSSParserImpl` → `FontShorthand`），层叠只看长属性；这里同样
-//! 在解析声明块时展开，展开出的长属性沿用简写的位置与 `!important`，之后与其它长属性声明照常层叠。
-//!
-//! 含 `var()` / `env()` 的简写要等代入后才能解析（pending-substitution），解析期不展开、保持原
-//! 声明，层叠时代入自定义属性后再展开（`style.rs`）；系统字体关键字（`caption`、`menu` 等）没有
-//! 确定的字体，同样不展开。
+//! CSS Fonts 4 §2.7。简写和全局关键字在解析期展开，含变量的声明在计算期
+//! 代入后展开。两条路径都要在逐属性回滚前保留原声明的位置和优先级。
+pub(crate) use fl_script::shorthand::font_declarations as expand;
 
-/// 展开 `font` 简写；语法不合法时为 `None`（整条声明无效）。
-pub(crate) fn expand(value: &str) -> Option<Vec<(&'static str, String)>> {
-    let f = fl_script::shorthand::parse_font_shorthand(value)?;
-    let or = |v: Option<String>, initial: &str| v.unwrap_or_else(|| initial.to_owned());
-    Some(vec![
-        ("font-style", or(f.style, "normal")),
-        ("font-variant-caps", or(f.variant_caps, "normal")),
-        ("font-variant-ligatures", "normal".to_owned()),
-        ("font-variant-numeric", "normal".to_owned()),
-        ("font-variant-east-asian", "normal".to_owned()),
-        ("font-variant-alternates", "normal".to_owned()),
-        ("font-variant-position", "normal".to_owned()),
-        ("font-variant-emoji", "normal".to_owned()),
-        ("font-weight", or(f.weight, "normal")),
-        ("font-stretch", or(f.stretch, "normal")),
-        ("font-size", f.size),
-        ("line-height", or(f.line_height, "normal")),
-        ("font-family", f.family),
-        ("font-size-adjust", "none".to_owned()),
-        ("font-kerning", "auto".to_owned()),
-        ("font-feature-settings", "normal".to_owned()),
-        ("font-variation-settings", "normal".to_owned()),
-        ("font-language-override", "normal".to_owned()),
-        ("font-optical-sizing", "auto".to_owned()),
-    ])
+pub(super) fn is_shorthand(name: &str) -> bool {
+    matches!(name, "font" | "font-variant")
+}
+
+pub(super) fn declarations(name: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
+    match name {
+        "font" => expand(value),
+        "font-variant" => crate::font_features::css::expand(value),
+        _ => None,
+    }
+}
+
+use super::{custom_props, pseudo_style, DeclKey, Pseudo};
+
+/// CSS Variables 1 §3.2。先展开待代入的字体简写，再逐长属性回滚。
+/// 代入后才发现语法错误时，各项取 unset，不能让低优先级声明重新胜出。
+pub(super) fn substitute<'a>(
+    stream: &mut Vec<(DeclKey, &'a str, &'a str)>,
+    props: &std::collections::BTreeMap<String, String>,
+    registry: &custom_props::PropertyRegistry,
+    pseudo: Option<Pseudo>,
+    values: &'a mut Vec<(DeclKey, &'static str, String)>,
+) {
+    if !stream.iter().any(|&(_, k, _)| is_shorthand(k)) {
+        return;
+    }
+    for &(key, name, raw) in stream.iter() {
+        if !is_shorthand(name) || super::first_var(raw).is_none() {
+            continue;
+        }
+        let longhands = custom_props::substitute_property(raw, props, registry)
+            .and_then(|value| declarations(name, &value))
+            .unwrap_or_else(|| declarations(name, "unset").expect("全局关键字可展开"));
+        values.extend(
+            longhands
+                .into_iter()
+                .filter(|(k, _)| pseudo.is_none_or(|kind| pseudo_style::allows(kind, k)))
+                .map(|(k, v)| (key, k, v)),
+        );
+    }
+    stream.retain(|&(_, k, _)| !is_shorthand(k));
+    stream.extend(values.iter().map(|(key, k, v)| (*key, *k, v.as_str())));
+    stream.sort_by_key(|&(key, _, _)| key);
 }
 
 #[cfg(test)]
@@ -81,5 +90,167 @@ mod tests {
         assert!(expand("var(--f)").is_none());
         assert!(expand("caption").is_none());
         assert!(expand("normal normal normal normal normal 12px serif").is_none());
+    }
+
+    fn styles(css: &str) -> std::collections::BTreeMap<String, super::super::ComputedStyle> {
+        use crate::{dom::DomTree, fonts::FontRegistry, style::load_document_styles};
+        let tree=DomTree::parse(&format!("<!doctype html><style>{css}</style><section id=base><h2 id=tag>Abcd</h2><div id=control>Abcd</div></section>"));
+        let mut fonts = FontRegistry::new();
+        let engine =
+            load_document_styles(&tree, std::path::Path::new("."), None, &mut fonts).unwrap();
+        engine
+            .compute_tree_with_viewport(&tree, 480., 320.)
+            .into_iter()
+            .filter_map(|(id, s)| Some((tree.attr(id, "id")?.to_owned(), s)))
+            .collect()
+    }
+
+    fn equivalent(a: &super::super::ComputedStyle, b: &super::super::ComputedStyle) {
+        assert_eq!(a.font_size, b.font_size);
+        assert_eq!(a.font_size_origin, b.font_size_origin);
+        assert_eq!(a.font_weight, b.font_weight);
+        assert_eq!(a.weight_axis, b.weight_axis);
+        assert_eq!(a.font_skew, b.font_skew);
+        assert_eq!(a.font_match, b.font_match);
+        assert_eq!(a.font_variant, b.font_variant);
+        assert_eq!(a.font_emoji, b.font_emoji);
+        assert_eq!(a.line_height, b.line_height);
+        assert_eq!(a.font_family, b.font_family);
+        assert_eq!(a.font_monospace, b.font_monospace);
+        assert_eq!(a.font_size_adjust, b.font_size_adjust);
+    }
+
+    const PARENT: &str = r#"section{font: italic 550 10px/20px serif; font-kerning:none; font-feature-settings:"kern" 0; font-variant-numeric: tabular-nums; font-variation-settings:"wght" 570; font-optical-sizing:none}"#;
+    const LOW:&str="h2{font:700 30px/1.8 monospace;font-variant-east-asian:traditional;font-variant-caps:small-caps}";
+
+    #[test]
+    fn css_wide_keywords_expand_to_every_subproperty() {
+        let keys = expand("italic 12px serif").unwrap();
+        for kw in ["inherit", "InItIaL", "unset", "REVERT", "revert-layer"] {
+            let wide = expand(kw).unwrap();
+            assert_eq!(wide.len(), keys.len());
+            for (name, _) in &keys {
+                assert_eq!(get(&wide, name), kw.to_ascii_lowercase());
+            }
+            for bad in [
+                format!("{kw} 12px serif"),
+                format!("italic {kw}"),
+                format!("12px {kw}"),
+            ] {
+                assert!(expand(&bad).is_none(), "{bad}");
+            }
+        }
+    }
+    #[test]
+    fn heading_shorthand_inherits_from_parent_including_reset_only_properties() {
+        for value in [
+            "inherit",
+            "unset",
+            "var(--missing,inherit)",
+            "var(--missing, unset)",
+            "var(--missing)",
+            "var(--bad)",
+        ] {
+            let css = format!("{PARENT}{LOW}h2{{--bad:20px;font:{value}}}");
+            let map = styles(&css);
+            equivalent(&map["tag"], &map["base"]);
+        }
+    }
+    #[test]
+    fn initial_restores_the_initial_face_metrics_and_all_feature_defaults() {
+        for value in ["initial", "var(--missing, INITIAL)"] {
+            let map = styles(&format!("{PARENT}{LOW}h2{{font:{value}}}"));
+            let init = styles("");
+            equivalent(&map["tag"], &init["control"]);
+        }
+    }
+    #[test]
+    fn revert_and_revert_layer_apply_each_longhands_own_cascade() {
+        for value in ["revert", "var(--missing, revert)"] {
+            let map = styles(&format!("{PARENT}{LOW}h2{{font:{value}}}"));
+            let expected = styles(PARENT);
+            equivalent(&map["tag"], &expected["tag"]);
+        }
+        for value in ["revert-layer", "var(--missing, revert-layer)"] {
+            let expected = styles(&format!("{PARENT}{LOW}"));
+            let map=styles(&format!("{PARENT}@layer lower{{{LOW}}}@layer upper{{h2{{line-height:60px;font-family:Foo;font-size:60px;font:{value}}}}}"));
+            equivalent(&map["tag"], &expected["tag"]);
+        }
+    }
+    #[test]
+    fn later_longhands_win_by_order_and_priority_without_touching_synthesis() {
+        let css=format!("{PARENT}{LOW}h2{{font-size:19px!important;--text:italic 18px/22px serif;font:var(--text);line-height:1.3;font-weight:normal}}div{{font:italic 19px/1.3 serif}}");
+        let map = styles(&css);
+        equivalent(&map["tag"], &map["control"]);
+        for wide in ["initial", "unset", "inherit", "revert", "var(--missing)"] {
+            let m = styles(&format!("h2{{font-synthesis:none;font:{wide}}}"));
+            let t = &m["tag"];
+            assert!(
+                !t.synthesize_style
+                    && !t.font_match.synthesize_weight
+                    && !t.font_variant.synthesis_small_caps,
+                "{wide}"
+            );
+        }
+    }
+    #[test]
+    fn invalid_literal_does_not_cancel_earlier_longhands() {
+        let a = styles(LOW);
+        for raw in ["bold serif", "italic inherit", "700 initial", "12px unset"] {
+            let b = styles(&format!("{LOW}h2{{font:{raw}}}"));
+            equivalent(&a["tag"], &b["tag"]);
+        }
+    }
+    #[test]
+    fn rollback_removes_prior_variant_shorthands_but_keeps_size_adjust_independent() {
+        let a = styles(PARENT);
+        for keyword in ["revert", "var(--missing,revert)"] {
+            let b = styles(&format!(
+                "{PARENT}h2{{font-variant:small-caps ruby;font:{keyword}}}"
+            ));
+            equivalent(&a["tag"], &b["tag"]);
+        }
+        for size in ["revert", "revert-layer", "var(--missing)"] {
+            let b = styles(&format!("h2{{font-size-adjust:0.51;font-size:{size}}}"));
+            assert_eq!(
+                b["tag"].font_size_adjust,
+                Some(super::super::FontSizeAdjust::ExHeight(0.51))
+            );
+        }
+    }
+    #[test]
+    fn rejects_invalid_components_without_mistaking_quoted_family_names_for_keywords() {
+        for good in [
+            r#"12px "inherit""#,
+            r#"12px "a,b", serif"#,
+            r#"12px "var(--face)""#,
+            r#"12px 'a\'b, c', Sans"#,
+            "12px 字体",
+            "12px/1.2 Aa Bb, sans-serif",
+            "12cqi/1rlh T",
+            "1e1px T",
+            "0/0 serif",
+            "0.5rem/calc(1em + 2px) serif",
+        ] {
+            assert!(expand(good).is_some(), "{good}");
+        }
+        for bad in [
+            "12px A, initial",
+            "12px ,-",
+            "12px A,,B",
+            "12px A,",
+            "12px / -1 T",
+            "12px/initial T",
+            "12px / 1 / 2 T",
+            "12garbage serif",
+            "12px 200px serif",
+            "12px 'A' B",
+            "12px-2 T",
+            "12px / 2abc T",
+            "12px serif !",
+            "oblique 100deg 12px T",
+        ] {
+            assert!(expand(bad).is_none(), "{bad}");
+        }
     }
 }

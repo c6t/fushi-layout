@@ -151,3 +151,55 @@ fn is_name_start(c: char) -> bool {
 fn is_name(c: char) -> bool {
     is_name_start(c) || c.is_ascii_digit() || c == '-'
 }
+
+/// CSS 值中允许的两种名称写法，保留引号区别以便调用者识别关键字。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CssName {
+    Quoted(String),
+    Identifiers(Vec<String>),
+}
+
+/// 非空的逗号分隔名称列表。使用和选择器相同的 CSS Syntax 3 字符串、
+/// 标识符及转义规则。转义的逗号、空格或引号都是名称的一部分。
+pub fn parse_name_list(text: &str) -> Option<Vec<CssName>> {
+    let mut cur = Cursor::new(text);
+    let mut names = Vec::new();
+    loop {
+        cur.skip_ws();
+        let name = if matches!(cur.peek(), Some('"' | '\'')) {
+            CssName::Quoted(cur.consume_string()?)
+        } else {
+            let mut parts = vec![cur.try_ident()?];
+            while cur.skip_ws() && cur.starts_ident() {
+                parts.push(cur.consume_ident());
+            }
+            CssName::Identifiers(parts)
+        };
+        names.push(name);
+        cur.skip_ws();
+        match cur.bump() {
+            Some(',') => {}
+            None => return Some(names),
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+    #[test]
+    fn commas_and_identifier_escapes_follow_css_syntax() {
+        assert_eq!(
+            parse_name_list(r#"\31 23 abc, 'A\'B,C', \,x"#),
+            Some(vec![
+                CssName::Identifiers(vec!["123".into(), "abc".into()]),
+                CssName::Quoted("A'B,C".into()),
+                CssName::Identifiers(vec![",x".into()]),
+            ])
+        );
+        for name in ["", "1a", "a,", "a,,b", "'a' b", "x#", "a / b", "'a\nb'"] {
+            assert!(parse_name_list(name).is_none(), "{name}");
+        }
+    }
+}

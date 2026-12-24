@@ -156,7 +156,7 @@ enum Mode<'p> {
 
 /// 解析单条声明。非法（无冒号、属性名含空白、普通属性值为空）时为空。
 ///
-/// CSS Fonts 4 §2.8：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置；
+/// CSS Fonts 4 §2.7：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置；
 /// 含 `var()` 的简写是 pending-substitution 值，留到计算期代入后再展开（见 compute_node）。
 fn declaration(text: &str) -> Vec<Declaration> {
     let Some((key, val, important)) = declaration_parts(text) else {
@@ -167,8 +167,14 @@ fn declaration(text: &str) -> Vec<Declaration> {
     } else {
         key.to_ascii_lowercase()
     };
-    if key == "font" {
-        if let Some(longhands) = font_shorthand::expand(val.trim()) {
+    // font-width 和旧名 font-stretch 必须在排序和回滚前归一为同一属性。
+    let key = if key == "font-width" {
+        "font-stretch".to_owned()
+    } else {
+        key
+    };
+    if font_shorthand::is_shorthand(&key) {
+        if let Some(longhands) = font_shorthand::declarations(&key, val.trim()) {
             return longhands
                 .into_iter()
                 .map(|(k, v)| Declaration {

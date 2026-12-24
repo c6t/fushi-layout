@@ -693,7 +693,11 @@ fn overflow_keyword(o: Overflow) -> &'static str {
 }
 
 /// 字体族名序列化：通用族与合法标识符原样，其余（含空格等）加双引号（Blink 的 font-family 序列化）。
-fn font_family(families: &[String]) -> String {
+fn font_family(s: &ComputedStyle) -> String {
+    // 未指定具体字族时让宿主选择默认衬线族，不泄露内部回退栈、合成实例或本机字体名。
+    if s.font_family.is_empty() {
+        return "serif".to_owned();
+    }
     const GENERIC: &[&str] = &[
         "serif",
         "sans-serif",
@@ -710,14 +714,30 @@ fn font_family(families: &[String]) -> String {
         "ui-rounded",
         "-webkit-body",
     ];
-    families
+    s.font_family
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
+            let quoted = s
+                .family_strings
+                .as_ref()
+                .is_some_and(|q| q.get(i) == Some(&true));
+            let generic = GENERIC.iter().any(|name| f.eq_ignore_ascii_case(name));
             let ident = !f.is_empty()
-                && !f.starts_with(|c: char| c.is_ascii_digit())
+                && !f.starts_with(|c: char| {
+                    c.is_ascii_digit()
+                        || c == '-' && f[1..].starts_with(|x: char| x.is_ascii_digit())
+                })
+                && f != "-"
                 && f.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii());
-            if GENERIC.contains(&f.as_str()) || ident {
+            let keyword = matches!(
+                f.to_ascii_lowercase().as_str(),
+                "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+            );
+            if generic && !quoted {
+                f.to_ascii_lowercase()
+            } else if !generic && !keyword && ident {
                 f.clone()
             } else {
                 format!("\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\""))
@@ -852,15 +872,17 @@ fn resolved_style(
     );
     put("color", css_color(s.color));
     put("background-color", css_color(s.background_color));
-    put("font-size", px(s.font_size));
     let adjust = s
         .text_size_adjust
         .percent()
         .map_or_else(|| "auto".to_owned(), |p| format!("{}%", css_number(p)));
     put("appearance", s.appearance.to_owned());
     put("text-size-adjust", adjust);
-    put("font-weight", s.font_weight.to_string());
+    let computed_size = s.size_before_adjust.unwrap_or(s.font_size);
+    put("font-size", px(computed_size));
+    put("font-weight", css_number(f64::from(s.font_match.weight)));
     put("font-style", s.font_style_keyword().serialize(css_number));
+    crate::font_features::css::resolved(s, css_number, &mut put);
     put("clear", format!("{:?}", s.clear).to_ascii_lowercase());
     put("order", s.order.to_string());
     put("min-width", min_size(s.min_width));
@@ -923,14 +945,12 @@ fn resolved_style(
         }
         .to_owned(),
     );
-    if !s.font_family.is_empty() {
-        put("font-family", font_family(&s.font_family));
-    }
+    put("font-family", font_family(s));
     put(
         "line-height",
         match s.line_height {
             LineHeight::Normal => "normal".to_owned(),
-            LineHeight::Number(n) => px(n * s.font_size),
+            LineHeight::Number(n) => px(n * computed_size),
             LineHeight::LengthPx(p) => px(p),
         },
     );

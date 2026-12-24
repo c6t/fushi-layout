@@ -134,6 +134,8 @@ fn is_underline_position(lower: &str) -> bool {
 fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
     Some(match name {
         // 这些属性在级联第一遍求值，不经过 apply_declaration 的通用分派。
+        "font" => super::font_shorthand::expand(raw).is_some(),
+        "font-family" => fl_script::shorthand::font_families(raw).is_some(),
         "font-size" => {
             super::font_size::Keyword::parse(raw).is_some()
                 || super::parse_font_size(raw, INITIAL_FONT_SIZE_PX, probe_ctx()).is_some()
@@ -245,6 +247,7 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
         "-epub-text-emphasis-position" | "-webkit-text-emphasis-position" => {
             "text-emphasis-position"
         }
+        "font-width" => "font-stretch",
         other => other,
     };
     let (value, _) = strip_important(raw_value);

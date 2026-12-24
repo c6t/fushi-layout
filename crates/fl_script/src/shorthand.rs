@@ -64,12 +64,13 @@ const SHORTHANDS: [&str; 29] = [
 
 /// `name` 是否是简写（不参与计算样式的枚举）。
 pub fn is_shorthand(name: &str) -> bool {
-    name == "transition" || SHORTHANDS.contains(&name)
+    matches!(name, "transition" | "font-variant") || SHORTHANDS.contains(&name)
 }
 
 /// 按层叠顺序落一条声明：简写展开为长属性，其余原样写入。
 pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: &str) {
     let name = match name {
+        "font-width" => "font-stretch",
         "-webkit-appearance" => "appearance",
         "-webkit-text-size-adjust" => "text-size-adjust",
         other => other,
@@ -98,7 +99,10 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
         }
     }
     // `var()` / `env()` 在简化级联里无法代入：放弃展开，长属性保持此前的值。
-    if (lower.contains("var(") || lower.contains("env(")) && longhands_of(name).is_some() {
+    if name != "font"
+        && (lower.contains("var(") || lower.contains("env("))
+        && longhands_of(name).is_some()
+    {
         return;
     }
     let expanded = match name {
@@ -320,6 +324,7 @@ fn serialize_paint_and_text<'a>(
     out: &mut Vec<(&'static str, String)>,
 ) {
     out.push(("font", serialize_font(get).unwrap_or_default()));
+    out.push(("font-variant", serialize_variant(get)));
     if let Some(v) = serialize_background_position(get) {
         out.push(("background-position", v));
     }
@@ -407,10 +412,39 @@ fn serialize_radius<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String>
     })
 }
 
+fn serialize_variant<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    let parts: Vec<_> = [
+        "font-variant-ligatures",
+        "font-variant-caps",
+        "font-variant-alternates",
+        "font-variant-numeric",
+        "font-variant-east-asian",
+        "font-variant-position",
+        "font-variant-emoji",
+    ]
+    .into_iter()
+    .filter_map(get)
+    .filter(|v| *v != "normal")
+    .collect();
+    match parts.as_slice() {
+        [] => "normal".to_owned(),
+        ["none", _, ..] => String::new(),
+        _ => parts.join(" "),
+    }
+}
+
 /// Blink `ComputedStyleUtils::ValueForFont`：样式 / 小型大写 / 字重 / 字宽只在不是初始值时出现，
 /// 字号与行高以 `/` 相连（行高为 `normal` 时省略），最后是字体族。`font-variant-caps` 不是
 /// `normal` / `small-caps`、或字宽不是关键字时简写不可表示，返回 `None`（序列化成空串）。
 fn serialize_font<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String> {
+    // CSSOM。只复位的分量只要有一个不是初始值，就不能用简写表示。
+    if FONT_PROPERTIES
+        .iter()
+        .skip(FONT_SETTABLE)
+        .any(|&(name, initial)| get(name).is_some_and(|value| value != initial))
+    {
+        return None;
+    }
     let style = get("font-style")?;
     let caps = get("font-variant-caps")?;
     let weight = get("font-weight")?;
@@ -557,15 +591,10 @@ pub(crate) fn longhands_of(name: &str) -> Option<Vec<String>> {
             "flex-basis".into(),
         ],
         "flex-flow" => vec!["flex-direction".into(), "flex-wrap".into()],
-        "font" => vec![
-            "font-style".into(),
-            "font-variant-caps".into(),
-            "font-weight".into(),
-            "font-stretch".into(),
-            "font-size".into(),
-            "line-height".into(),
-            "font-family".into(),
-        ],
+        "font" => FONT_PROPERTIES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect(),
         "list-style" => vec![
             "list-style-position".into(),
             "list-style-image".into(),
@@ -675,7 +704,12 @@ fn initial_value(name: &str) -> Option<&'static str> {
         "outline-color" => CURRENT_COLOR,
         "outline-style" => "none",
         "outline-width" => "3px",
-        _ => return None,
+        "font-family" => return None,
+        _ => {
+            return FONT_PROPERTIES
+                .iter()
+                .find_map(|(key, init)| (*key == name).then_some(*init))
+        }
     })
 }
 
@@ -863,7 +897,7 @@ fn expand_flex_flow(value: &str) -> Option<Vec<(String, String)>> {
     ])
 }
 
-/// `font` 简写（CSS Fonts 4 §2.8）解析出的各部分，保留作者写的记号（小写化的关键字），
+/// `font` 简写（CSS Fonts 4 §2.7）解析出的各部分，保留作者写的记号（小写化的关键字），
 /// 由调用方各自规范化：脚本的简化级联（[`expand_font`]）与排版引擎的样式解析
 /// （`fl_engine::style::font_shorthand`）共用这一份语法解析。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,10 +922,6 @@ pub struct FontShorthand {
 /// 含 `var()` / `env()` 的值要等代入后才能解析（pending-substitution），这里返回 `None`；系统字体
 /// 关键字（`caption`、`menu` 等）没有确定的字体，同样不展开。
 pub fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("var(") || lower.contains("env(") {
-        return None;
-    }
     let tokens = font_tokens(value);
     let mut style: Option<String> = None;
     let mut caps: Option<String> = None;
@@ -937,13 +967,15 @@ pub fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
     i += 1;
     let mut line_height: Option<String> = None;
     if tokens.get(i).map(String::as_str) == Some("/") {
-        line_height = Some(tokens.get(i + 1)?.clone());
+        let height = tokens.get(i + 1)?.to_ascii_lowercase();
+        if height != "normal" && !font_length(&height, true) {
+            return None;
+        }
+        line_height = Some(height);
         i += 2;
     }
     let family = tokens.get(i..)?.join(" ");
-    if family.trim().is_empty() || family.trim_start().starts_with(',') {
-        return None;
-    }
+    font_families(&family)?;
     Some(FontShorthand {
         style,
         variant_caps: caps,
@@ -966,7 +998,16 @@ fn font_tokens(value: &str) -> Vec<String> {
             out.push(std::mem::take(cur));
         }
     };
-    for c in value.chars() {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            cur.push(c);
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+
         if let Some(q) = quote {
             cur.push(c);
             if c == q {
@@ -1000,11 +1041,21 @@ fn font_tokens(value: &str) -> Vec<String> {
 }
 
 fn is_angle(s: &str) -> bool {
-    s == "0"
-        || ["deg", "grad", "rad", "turn"].iter().any(|u| {
-            s.strip_suffix(u)
-                .is_some_and(|n| !n.is_empty() && n.parse::<f64>().is_ok_and(f64::is_finite))
-        })
+    if s == "0" {
+        return true;
+    }
+    [
+        ("deg", 90.),
+        ("grad", 100.),
+        ("rad", std::f64::consts::FRAC_PI_2),
+        ("turn", 0.25),
+    ]
+    .iter()
+    .any(|(suffix, limit)| {
+        s.strip_suffix(suffix)
+            .and_then(|n| n.parse::<f64>().ok())
+            .is_some_and(|v| v.abs() <= *limit)
+    })
 }
 
 /// `<font-weight-absolute>` 的数字形式：`[1, 1000]`。
@@ -1046,56 +1097,170 @@ fn is_font_size(s: &str) -> bool {
     ) {
         return true;
     }
-    if l.contains('(') {
-        return ["calc(", "min(", "max(", "clamp("]
-            .iter()
-            .any(|f| l.starts_with(f));
+    font_length(&l, false)
+}
+
+fn font_length(value: &str, allow_number: bool) -> bool {
+    if value.contains('(') {
+        return value.ends_with(')')
+            && !value.contains("var(")
+            && !value.contains("env(")
+            && ["calc(", "min(", "max(", "clamp("].iter().any(|prefix| {
+                value
+                    .strip_prefix(prefix)
+                    .is_some_and(|args| args.len() > 1)
+            });
     }
-    let split = l
-        .find(|c: char| c.is_ascii_alphabetic() || c == '%')
-        .unwrap_or(l.len());
-    let (num, unit) = l.split_at(split);
+    let num = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    let unit = &value[num.len()..];
     let Ok(v) = num.parse::<f64>() else {
         return false;
     };
-    // 字号不能为负；无单位只接受 0。
-    v.is_finite() && v >= 0.0 && (!unit.is_empty() || v == 0.0)
+    if !v.is_finite() || v < 0. || num.ends_with('.') {
+        return false;
+    }
+    if unit.is_empty() {
+        return allow_number || v == 0.;
+    }
+    is_font_unit(unit)
 }
 
-/// `font` 简写展开成简化级联用的长属性计算值（字重转数字、字宽转百分比、长度规范化）。
+fn is_font_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "%" | "px"
+            | "cm"
+            | "mm"
+            | "in"
+            | "pt"
+            | "pc"
+            | "q"
+            | "em"
+            | "ex"
+            | "ch"
+            | "ic"
+            | "lh"
+            | "cap"
+            | "rem"
+            | "rex"
+            | "rch"
+            | "ric"
+            | "rlh"
+            | "rcap"
+            | "cqw"
+            | "cqh"
+            | "cqi"
+            | "cqb"
+            | "cqmin"
+            | "cqmax"
+    ) || ["v", "sv", "lv", "dv"].iter().any(|prefix| {
+        unit.strip_prefix(prefix)
+            .is_some_and(|end| matches!(end, "w" | "h" | "i" | "b" | "min" | "max"))
+    })
+}
+
+/// CSS Fonts 4 §2.1。保留名称是否写作字符串，区分带引号的字体名和通用族。
+pub fn font_families(value: &str) -> Option<Vec<(String, bool)>> {
+    fl_selectors::parse_name_list(value)?
+        .into_iter()
+        .map(|name| match name {
+            fl_selectors::CssName::Quoted(s) => Some((s, true)),
+            fl_selectors::CssName::Identifiers(parts) => {
+                if parts.iter().any(|word| {
+                    font_keyword(word).is_some() || word.eq_ignore_ascii_case("default")
+                }) {
+                    return None;
+                }
+                Some((parts.join(" "), false))
+            }
+        })
+        .collect()
+}
+
+/// CSS Fonts 4 §2.7。前七项可由语法指定，其余只复位。font-synthesis 和
+/// font-palette 不属于本简写。引擎和脚本共同使用这一张表。
+const FONT_SETTABLE: usize = 7;
+const FONT_PROPERTIES: [(&str, &str); 19] = [
+    ("font-style", "normal"),
+    ("font-variant-caps", "normal"),
+    ("font-weight", "normal"),
+    ("font-stretch", "normal"),
+    ("font-size", "medium"),
+    ("line-height", "normal"),
+    ("font-family", "initial"),
+    ("font-variant-ligatures", "normal"),
+    ("font-variant-numeric", "normal"),
+    ("font-variant-east-asian", "normal"),
+    ("font-variant-alternates", "normal"),
+    ("font-variant-position", "normal"),
+    ("font-variant-emoji", "normal"),
+    ("font-size-adjust", "none"),
+    ("font-kerning", "auto"),
+    ("font-feature-settings", "normal"),
+    ("font-variation-settings", "normal"),
+    ("font-language-override", "normal"),
+    ("font-optical-sizing", "auto"),
+];
+
+fn font_keyword(value: &str) -> Option<&'static str> {
+    ["inherit", "initial", "unset", "revert", "revert-layer"]
+        .into_iter()
+        .find(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// 展开给层叠使用的指定值。CSS Cascade 5 §3 要求全局关键字传给全部长属性，
+/// 包括只能被简写复位的项。无效声明及尚未代入变量的值在这里不展开。
+pub fn font_declarations(value: &str) -> Option<Vec<(&'static str, String)>> {
+    let value = value.trim();
+    if let Some(keyword) = font_keyword(value) {
+        return Some(
+            FONT_PROPERTIES
+                .into_iter()
+                .map(|(name, _)| (name, keyword.to_owned()))
+                .collect(),
+        );
+    }
+    let mut f = parse_font_shorthand(value)?;
+    Some(
+        FONT_PROPERTIES
+            .into_iter()
+            .map(|(name, initial)| {
+                let specified = match name {
+                    "font-style" => f.style.take(),
+                    "font-variant-caps" => f.variant_caps.take(),
+                    "font-weight" => f.weight.take(),
+                    "font-stretch" => f.stretch.take(),
+                    "font-size" => Some(std::mem::take(&mut f.size)),
+                    "line-height" => f.line_height.take(),
+                    "font-family" => Some(std::mem::take(&mut f.family)),
+                    _ => None,
+                };
+                (name, specified.unwrap_or_else(|| initial.to_owned()))
+            })
+            .collect(),
+    )
+}
+
+/// 脚本简化级联再将字重转数字、字宽转百分比、长度规范化。
 fn expand_font(value: &str) -> Option<Vec<(String, String)>> {
-    let f = parse_font_shorthand(value)?;
-    let weight = match f.weight.as_deref() {
-        None => "400".to_owned(),
-        Some("bold") => "700".to_owned(),
-        Some(w @ ("bolder" | "lighter")) => w.to_owned(),
-        Some(w) => number(w),
-    };
-    let stretch = f
-        .stretch
-        .as_deref()
-        .and_then(stretch_percent)
-        .unwrap_or("100%")
-        .to_owned();
-    Some(vec![
-        (
-            "font-style".to_owned(),
-            f.style.unwrap_or_else(|| "normal".to_owned()),
-        ),
-        (
-            "font-variant-caps".to_owned(),
-            f.variant_caps.unwrap_or_else(|| "normal".to_owned()),
-        ),
-        ("font-weight".to_owned(), weight),
-        ("font-stretch".to_owned(), stretch),
-        ("font-size".to_owned(), length(&f.size)),
-        (
-            "line-height".to_owned(),
-            f.line_height
-                .map_or_else(|| "normal".to_owned(), |l| length(&l)),
-        ),
-        ("font-family".to_owned(), f.family),
-    ])
+    Some(
+        font_declarations(value)?
+            .into_iter()
+            .map(|(key, v)| {
+                let value = match key {
+                    "font-weight" => match v.as_str() {
+                        "normal" => "400".to_owned(),
+                        "bold" => "700".to_owned(),
+                        _ => number(&v),
+                    },
+                    "font-stretch" => stretch_percent(&v).unwrap_or("100%").to_owned(),
+                    "font-size" | "line-height" => length(&v),
+                    _ => v,
+                };
+                (key.to_owned(), value)
+            })
+            .collect(),
+    )
 }
 
 fn stretch_percent(s: &str) -> Option<&'static str> {
