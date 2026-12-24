@@ -16,7 +16,7 @@ body { margin: 8px; font-family: var(--fl-font-japanese); }
 </head>
 <body>
 <!-- 三段正文完全相同，只有 line-break 值不同；标签放在段外，避免前缀宽度不同导致断点错位。
-     .col 宽 9em：第 10 字「ゃ」落在第 2 行行首，strict 禁止小假名起行、normal / loose 允许。 -->
+     .col 宽 9em：第 10 字「ゃ」考察小假名行首。CSS Text 3 §5.3 仅在 loose 允许，normal 和 strict 均禁止。 -->
 <div class="label">line-break: strict</div>
 <p class="col strict">あいうえおかきくっゃゅょー、。」『括弧』。</p>
 <div class="label">line-break: normal</div>
