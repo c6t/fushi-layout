@@ -269,6 +269,17 @@ impl Snapshot {
             "limits":self.layout.script_geometry.viewport_scroll_range,
             "semantics":entries,"document":self.version.document,"revision":self.version.revision,
             "schema":self.frame.schema,"viewport":self.frame.viewport,"dpr":self.frame.dpr});
+        let layer = self.layout.hit_map.pointer_layer(|route| {
+            route
+                .iter()
+                .try_fold(&self.text.frame_access, |scope, ordinal| {
+                    scope.0.get(ordinal)
+                })
+                .is_some()
+        });
+        if let Some(pointer) = layer {
+            result["pointer"] = pointer;
+        }
         if self.scroll_plan.is_some() {
             result["generation"] = json!(self.layout_revision);
         }

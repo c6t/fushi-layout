@@ -824,6 +824,19 @@ fn resolved_style(
     put("display", display.clone());
     // visibility 的计算值由引擎唯一的一份实现（visibility.rs，含表格的 collapse）求出。
     put("visibility", s.visibility.keyword().to_owned());
+    let input = s.input();
+    put("cursor", input.cursor.to_owned());
+    put("touch-action", input.touch.css());
+    put("-webkit-user-drag", input.drag.to_owned());
+    put("user-drag", input.drag.to_owned());
+    put(
+        "-webkit-touch-callout",
+        if input.callout { "default" } else { "none" }.to_owned(),
+    );
+    put(
+        "-webkit-tap-highlight-color",
+        css_color(s.tap_highlight().unwrap_or([0, 0, 0, 46])),
+    );
     put("user-select", s.user_select.keyword().to_owned());
     put("-webkit-user-select", s.user_select.keyword().to_owned());
     put(

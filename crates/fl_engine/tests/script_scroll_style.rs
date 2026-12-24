@@ -500,3 +500,6 @@ mod point;
 
 #[path = "script/sheet.rs"]
 mod sheet;
+
+#[path = "script/pointer.rs"]
+mod pointer;

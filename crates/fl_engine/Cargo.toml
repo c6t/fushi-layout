@@ -36,6 +36,8 @@ sha2 = "0.10"
 fl_script = { path = "../fl_script" }
 fl_selectors = { path = "../fl_selectors" }
 tiny-skia = "0.11"
+# 与 SVG 共用仓库锁定的贝塞尔路径实现，以绕数判断裁剪内外。
+kurbo = "0.11"
 resvg = { version = "0.45", default-features = false }
 brotli-decompressor.workspace = true
 fl_tree = { path = "../fl_tree" }

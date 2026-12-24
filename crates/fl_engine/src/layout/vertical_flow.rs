@@ -525,6 +525,7 @@ impl<'a> LayoutContext<'a> {
                 container_id,
                 vertical_pass_sides(&container_style)[0],
             );
+            self.record_caret_runs(col_items, &visual);
             let col_items = relocated.as_ref();
             // 竖排同样两端对齐与悬挂标点：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
             // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。
@@ -782,7 +783,7 @@ impl<'a> LayoutContext<'a> {
                 self.display_items
                     .record_vertical_column(paint_start, col_y);
             }
-            for (elem_id, rect) in inline_elem_bounds {
+            for (elem_id, rect) in self.visual_box_parts(inline_elem_bounds) {
                 if elem_id != container_id {
                     // 行内方向自下而上时，片段沿列方向镜像（与绘制项的 mirror_inline_axis 同一镜像和）。
                     let rect = if reversed {

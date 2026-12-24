@@ -132,6 +132,9 @@ fn is_underline_position(lower: &str) -> bool {
 /// 由专门解析器认领的属性：值由该解析器裁定（包括与初始值相同、扰动比较观察不到的合法值）。
 /// 返回 `None` 表示不认领，交给扰动比较。`lower` 已小写，`raw` 保留原大小写（特性标签区分大小写）。
 fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
+    if let Some(ok) = super::pointer_input::supports(name, lower) {
+        return Some(ok);
+    }
     Some(match name {
         // 这些属性在级联第一遍求值，不经过 apply_declaration 的通用分派。
         "font-size" => {
