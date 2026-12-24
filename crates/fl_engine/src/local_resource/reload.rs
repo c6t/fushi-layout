@@ -27,8 +27,11 @@ fn snapshot(
     key: &str,
     limit: u64,
 ) -> Option<Arc<Vec<u8>>> {
-    if let (Some(tree), ResourceKind::Font) = (scope, kind) {
-        return tree.font(key, limit);
+    if kind == ResourceKind::Font {
+        return match scope {
+            Some(tree) => tree.font(key, limit),
+            None => super::font_snapshot(source, key, limit),
+        };
     }
     source.read(kind, key, limit).map(|data| {
         if data.len() <= MAX_BYTES {
@@ -567,6 +570,67 @@ mod tests {
         assert_eq!(read(last.root()), Some(vec![3]));
         assert!(last.finish().is_some());
         assert_eq!(source.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn shared_fonts_reauthorize_and_keep_the_same_allocation_in_both_paths() {
+        struct Shared {
+            reads: Mutex<usize>,
+            bytes: Arc<Vec<u8>>,
+        }
+        impl ResourceProvider for Shared {
+            fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+                assert_eq!(kind, ResourceKind::Font);
+                self.read_shared_font(key, limit).map(Arc::unwrap_or_clone)
+            }
+            fn read_shared_font(&self, key: &str, limit: u64) -> Option<Arc<Vec<u8>>> {
+                assert_eq!(key, "a");
+                let mut n = self.reads.lock().unwrap();
+                *n += 1;
+                (*n < 3 && limit >= self.bytes.len() as u64).then(|| self.bytes.clone())
+            }
+        }
+        for script in [false, true] {
+            let source = Arc::new(Shared {
+                reads: Mutex::new(0),
+                bytes: Arc::new(vec![7; 131072]),
+            });
+            let root = ResourceRoot::package(source.clone());
+            let check = |prior: Option<&ReadHistory>| {
+                let scope = script.then(|| root.script_resources().unwrap().1);
+                let load = match &scope {
+                    Some(reads) => reads.check_result(prior),
+                    None => root.check_static(prior),
+                };
+                (scope, load)
+            };
+            let (_first, StaticLoad::Render(record)) = check(None) else {
+                panic!("首次需读取")
+            };
+            let api = record.root().provider.as_ref().unwrap();
+            let mut copy = api.read(ResourceKind::Font, "a", 200000).unwrap();
+            copy[0] = 99;
+            let history = record.finish().unwrap();
+            let Read::Asset(asset) = &history.calls[0] else {
+                panic!("字体记录")
+            };
+            assert!(Arc::ptr_eq(asset.data.as_ref().unwrap(), &source.bytes));
+            assert_eq!(source.bytes[0], 7);
+            assert!(matches!(check(Some(&history)).1, StaticLoad::Unchanged));
+            let (_third, StaticLoad::Render(changed)) = check(Some(&history)) else {
+                panic!("已撤销授权")
+            };
+            assert_eq!(
+                changed
+                    .root()
+                    .provider
+                    .as_ref()
+                    .unwrap()
+                    .read(ResourceKind::Font, "a", 200000),
+                None
+            );
+            assert_eq!(*source.reads.lock().unwrap(), 3);
+        }
     }
 
     #[test]

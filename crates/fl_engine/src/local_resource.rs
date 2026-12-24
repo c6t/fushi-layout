@@ -49,6 +49,13 @@ pub trait ResourceProvider: Send + Sync {
     }
 
     fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>>;
+
+    /// 返回本次授权后的只读字体字节。实现可在本次读取并逐字节核对后
+    /// 沿用相同的分配。拒绝和空文件必须分别返回 None 和空向量。
+    fn read_shared_font(&self, key: &str, max_bytes: u64) -> Option<Arc<Vec<u8>>> {
+        self.read(ResourceKind::Font, key, max_bytes)
+            .map(retained_bytes)
+    }
 }
 
 /// 同一次绘制的文档树共用字体原始字节。只有宿主明确返回的正向结果可以复用。
@@ -62,6 +69,19 @@ struct FontBytes {
 // 用尽容量的 Vec 直接移交原分配，不再复制字体。
 fn retained_bytes(data: Vec<u8>) -> Arc<Vec<u8>> {
     Arc::new(data.into_boxed_slice().into_vec())
+}
+
+fn font_snapshot(provider: &dyn ResourceProvider, key: &str, limit: u64) -> Option<Arc<Vec<u8>>> {
+    let data = provider.read_shared_font(key, limit)?;
+    if data.len() as u64 > limit {
+        return None;
+    }
+    // 实现方也可能传入有额外容量的共享向量。只保留逻辑内容。
+    if data.capacity() == data.len() {
+        Some(data)
+    } else {
+        Some(retained_bytes(Arc::unwrap_or_clone(data)))
+    }
 }
 
 struct TreeProvider {
@@ -94,16 +114,14 @@ impl TreeProvider {
             return (data.len() as u64 <= max).then(|| Arc::clone(data));
         }
         // 调用包提供方时不持有字体缓存锁。容量只限制缓存，超出时仍按原规则读取。
-        let data = self.source.read(ResourceKind::Font, key, max)?;
+        let data = font_snapshot(self.source.as_ref(), key, max)?;
         let mut fonts = self.fonts.lock().ok()?;
         if data.is_empty()
-            || data.len() as u64 > max
             || fonts.entries.len() >= 64
             || data.len() > 32 * 1024 * 1024 - fonts.used
         {
-            return Some(Arc::new(data));
+            return Some(data);
         }
-        let data = retained_bytes(data);
         fonts.used += data.len();
         fonts.entries.insert(key.to_owned(), Arc::clone(&data));
         Some(data)
