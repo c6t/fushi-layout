@@ -131,14 +131,15 @@ void main() {
                     .readAsBytes()
                 : null));
     final record = await start();
-    final fast = FlSession(record);
+    // 三张双倍密度图。滚动超出一个视口后，原点和最近两帧仍能同时保留。
+    final fast = FlSession(record, retainedBytes: 3 * 240 * 150 * 4 * 4);
     final full = FlSession(await start(), retainedBytes: 0);
     addTearDown(fast.close);
     addTearDown(full.close);
     final html = '''<!doctype html><html data-fl-flow="neutral"><style>
       @font-face{font-family:A;src:url(face.woff)}
       body{margin:0;font-family:A}p{margin:0;line-height:32px;orphans:1;widows:1}</style>
-      <body>${'<p>abcd</p>' * 16}''';
+      <body>${'<p>abcd</p>' * 28}''';
     for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
       final move = mode == 'horizontal-tb'
           ? const ui.Offset(0, 64)
@@ -147,12 +148,24 @@ void main() {
         final view =
             FlSettings(size: const ui.Size(240, 150), dpr: scale, mode: mode);
         Future<FlNativePage> open(FlSession session) async {
-          final first =
-              await session.loadChapter(html, view, chapter: 'c', units: 16);
-          final scrolled = await session.scrollTo(first.version, move);
-          first.image.dispose();
-          scrolled.image.dispose();
-          return session.pageAt(scrolled.version, 0);
+          var current =
+              await session.loadChapter(html, view, chapter: 'c', units: 28);
+          for (int i = 1; i <= 8; i++) {
+            final prior = current;
+            current =
+                await session.scrollTo(prior.version, move * i.toDouble());
+            try {
+              expect(current.offset, move * i.toDouble());
+              if (session == fast) {
+                expect(
+                    await session.prepareScroll(current, prior.offset), isTrue);
+              }
+            } finally {
+              prior.image.dispose();
+            }
+          }
+          current.image.dispose();
+          return session.pageAt(current.version, 0);
         }
 
         final a = await open(fast);

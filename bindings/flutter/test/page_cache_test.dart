@@ -58,6 +58,13 @@ class Book implements FlTransport {
         'schema': 'fl-display/2',
         'generation': revision,
         if (origin) 'page_origin': true,
+        if (op == 'scroll') ...{
+          'scroll': [request['x'], request['y']],
+          'limits': [
+            [-32, 32],
+            [-32, 32]
+          ]
+        },
         'units': 0,
         'png': base64Encode(png)
       };
@@ -362,6 +369,31 @@ void main() {
         {'document': 1, 'generation': 1, 'pages': [], 'origin': true});
     fresh.image.dispose();
     moved.image.dispose();
+  });
+
+  test('跨屏后仅在容得下三帧时为首次分页保留原点，最近画面仍可用于滚动', () async {
+    for (final budget in [16, 31, 32, 47, 48, 64, 160]) {
+      final book = Book(await pixels(), origin: true);
+      final session = FlSession(book, retainedBytes: budget);
+      addTearDown(session.close);
+      var version = await load(session);
+      for (final step in [4, 8, 12, 16, 20, 24, 28, 32]) {
+        final page =
+            await session.scrollTo(version, ui.Offset(0, step.toDouble()));
+        page.image.dispose();
+        version = page.version;
+        final sources = book.history.last['retained']['offsets'] as List;
+        expect(sources.length, lessThanOrEqualTo(budget ~/ 16));
+        expect(sources.first, [0, step - 4]);
+      }
+      final first = await session.pageAt(version, 0);
+      first.image.dispose();
+      expect(book.history.last['retained']?['origin'] == true, budget >= 48,
+          reason: 'budget=$budget');
+      final next = await session.pageAt(version, 1);
+      next.image.dispose();
+      expect(book.history.last['retained']?['origin'], isNull);
+    }
   });
 
   test('缺少原点或超出缓存预算时不能接受分页补片', () async {

@@ -188,6 +188,26 @@ final class FlSession {
     return before + after <= pixels;
   }
 
+  // 三帧以上才给首次分页留原点，至少两帧供滚动与预取轮换。先移除已被
+  // 前后帧完整覆盖的位图。跨过一屏后即使没有重叠，原点仍可用于逐像素比较。
+  Object _victim(Object key, ui.Image image, double? dpr, Set<Object> visible) {
+    for (final candidate in _prepared) {
+      if (!visible.contains(candidate)) return candidate;
+    }
+    final origin = _frames[ui.Offset.zero];
+    final keep = key is ui.Offset &&
+        dpr != null &&
+        dpr == _originDpr &&
+        origin != null &&
+        origin.width == image.width &&
+        origin.height == image.height &&
+        image.width * image.height * 12 <= retainedBytes;
+    final pinned = keep ? <Object>{...visible, ui.Offset.zero} : visible;
+    return _coveredOffset(key, image, dpr, pinned) ??
+        _frames.keys.firstWhere((k) => !pinned.contains(k),
+            orElse: () => _frames.keys.firstWhere((k) => !visible.contains(k)));
+  }
+
   void _remember(Object key, ui.Image image, int document, int? generation,
       {Set<Object> visible = const {}, double? dpr, Uint8List? full}) {
     if (generation == null ||
@@ -214,10 +234,7 @@ final class FlSession {
     drop(key);
     while (_frames.isNotEmpty &&
         (_bytes + cost > retainedBytes || _frames.length >= 8)) {
-      final Object oldest = _prepared.firstWhere((k) => !visible.contains(k),
-          orElse: () =>
-              _coveredOffset(key, image, dpr, visible) ??
-              _frames.keys.firstWhere((k) => !visible.contains(k)));
+      final Object oldest = _victim(key, image, dpr, visible);
       if (_prepared.remove(oldest) && oldest is int) {
         _unused.add(oldest);
         if (_unused.length > 8) _unused.remove(_unused.first);
