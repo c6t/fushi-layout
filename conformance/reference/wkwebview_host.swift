@@ -21,6 +21,7 @@
 // 窗口被遮挡或锁屏同理。提取器靠真实帧等待渲染落定，所以 SPI 不存在即报错退出，不静默降级。
 // 时区：进程池配置的 timeZoneOverride（SPI _WKProcessPoolConfiguration）设为 UTC（与引擎垫片一致：
 // 本地时间按 UTC 解释）。WebContent 进程由 launchd 拉起，不继承宿主的 TZ 环境变量（实测）。
+// --measure-dpr <宽> <高> 在相同位置创建离屏窗口并输出其实际倍率，不启动页面或代理。
 import AppKit
 import Foundation
 import Network
@@ -150,6 +151,16 @@ func makeUtcProcessPool() -> WKProcessPool {
     return configured
 }
 
+// 完全离屏的窗口没有所属屏幕。即使显式传入主屏，实际后备存储的倍率也可能不同。
+func offscreenWindow(_ frame: NSRect, content: NSView) -> NSWindow {
+    let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = content
+    let screens = NSScreen.screens.map(\.frame).reduce(NSRect.zero) { $0.union($1) }
+    window.setFrameOrigin(NSPoint(x: screens.minX - frame.width - 10_000, y: screens.minY - frame.height - 10_000))
+    window.orderFrontRegardless()
+    return window
+}
+
 final class Host: NSObject, WKNavigationDelegate {
     private var window: NSWindow?
     private var webView: WKWebView?
@@ -269,15 +280,10 @@ final class Host: NSObject, WKNavigationDelegate {
                 WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
-        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         let webView = WKWebView(frame: frame, configuration: config)
         disableOcclusionDetection(webView)
         webView.navigationDelegate = self
-        window.contentView = webView
-        let screens = NSScreen.screens.map(\.frame).reduce(NSRect.zero) { $0.union($1) }
-        window.setFrameOrigin(NSPoint(x: screens.minX - width - 10_000, y: screens.minY - height - 10_000))
-        window.orderFrontRegardless()
-        self.window = window
+        self.window = offscreenWindow(frame, content: webView)
         self.webView = webView
         self.pendingLoad = done
         webView.loadFileURL(url, allowingReadAccessTo: URL(fileURLWithPath: access))
@@ -323,6 +329,25 @@ final class Host: NSObject, WKNavigationDelegate {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+if CommandLine.arguments.dropFirst().first == "--measure-dpr" {
+    let args = CommandLine.arguments
+    guard args.count == 4,
+        let width = Double(args[2]), width.isFinite, width > 0,
+        let height = Double(args[3]), height.isFinite, height > 0
+    else {
+        FileHandle.standardError.write(Data("--measure-dpr 需要正数宽高\n".utf8))
+        exit(2)
+    }
+    DispatchQueue.main.async {
+        let frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let window = offscreenWindow(frame, content: NSView(frame: frame))
+        print(window.backingScaleFactor)
+        window.orderOut(nil)
+        exit(0)
+    }
+    app.run()
+    exit(2)
+}
 let proxy: DenyProxy
 let port: NWEndpoint.Port
 do {

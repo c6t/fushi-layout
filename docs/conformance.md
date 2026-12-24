@@ -170,7 +170,18 @@ L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI �
 
 ### 第二参考端：WebKit
 
-`conformance/reference/extract_webkit.mjs`：在 macOS 上经系统 WebKit（与 Safari 同一引擎）渲染同一批用例——宿主是 `conformance/reference/wkwebview_host.swift`（`swiftc -O conformance/reference/wkwebview_host.swift -o <宿主>`，再 `--wk-host <宿主>` 或 `FL_WK_HOST`），不用第三方打包的 WebKit 构建（版本与系统 WebKit 不同）。页面脚本跑在与 Chromium 端同一个虚拟时钟上（[脚本时间模型](interaction-steps.md#脚本时间模型)），交互步骤与 Chromium 端相同；DPR 取屏幕的 backingScaleFactor，与 `--dpr` 不符即报错。输出同构的 `fl-tree/2` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。
+`conformance/reference/extract_webkit.mjs`：在 macOS 上经系统 WebKit（与 Safari 同一引擎）渲染同一批用例——宿主是 `conformance/reference/wkwebview_host.swift`（`swiftc -O conformance/reference/wkwebview_host.swift -o <宿主>`，再 `--wk-host <宿主>` 或 `FL_WK_HOST`），不用第三方打包的 WebKit 构建（版本与系统 WebKit 不同）。页面脚本跑在与 Chromium 端同一个虚拟时钟上（[脚本时间模型](interaction-steps.md#脚本时间模型)），交互步骤与 Chromium 端相同。DPR 取实际离屏窗口的 backingScaleFactor，与 `--dpr` 不符即报错。输出同构的 `fl-tree/2` L1 JSON 与 L2 PNG（默认 `conformance/out/reference-webkit/`）。
+
+同一台 Mac 上各屏幕可使用不同倍率。离屏窗口可能没有所属屏幕，主屏倍率不能代表离屏窗口。下例在同一位置和尺寸创建空窗口测量倍率，随后用实际加载的页面检查这个值。
+
+```sh
+export FL_WK_HOST="$(mktemp -d)/wkhost"
+swiftc -O conformance/reference/wkwebview_host.swift -o "$FL_WK_HOST"
+dpr="$("$FL_WK_HOST" --measure-dpr 360 640)"
+node conformance/reference/extract_webkit.mjs --viewport 360x640 --dpr "$dpr" conformance/corpus/smoke/japanese/horizontal.html
+```
+
+虚拟时钟的浏览器测试在未设置 `FL_WK_DPR` 时自动测量。显式传入的 `FL_WK_DPR` 或 `--dpr` 必须和宿主窗口相符。测量后切换显示配置若导致实际倍率改变，应重新测量并用新的矩阵标识重新提取。
 
 宿主保证与 Chromium 端相同的取样条件（都在 macOS 27.2 / WebKit 22625 上实测过）：
 

@@ -7,7 +7,7 @@
 //
 // 渲染用 macOS 系统 WebKit（与 Safari 同一引擎），经 wkwebview_host.swift 编译出的宿主驱动（只在 macOS 上跑）：
 //     swiftc -O conformance/reference/wkwebview_host.swift -o <宿主路径>
-// 用 --wk-host <宿主路径>（或环境变量 FL_WK_HOST）指定。DPR 取屏幕的 backingScaleFactor，与 --dpr 不符即报错。
+// 用 --wk-host <宿主路径>（或环境变量 FL_WK_HOST）指定。DPR 取实际离屏窗口的 backingScaleFactor，与 --dpr 不符即报错。
 // 不用 Playwright 自带的 WebKit 构建：它与 Apple 发布的 WebKit 不是同一版本，而且拦不住 srcdoc 子框架的导航
 // （见 wkwebview_host.swift 的导航策略）。
 //
@@ -192,7 +192,7 @@ export async function wkwebviewDriver(hostPath, timeout) {
         goto: async (url) => {
           const readAccess = readAccessFor(fileURLToPath(url));
           const opened = await call({ cmd: 'open', url, readAccess, width: vw, height: vh, scripts });
-          if (opened.dpr !== dpr) throw new Error(`屏幕 DPR 为 ${opened.dpr}，与 --dpr ${dpr} 不符（WKWebView 不能模拟 DPR）`);
+          if (opened.dpr !== dpr) throw new Error(`离屏窗口 DPR 为 ${opened.dpr}，与 --dpr ${dpr} 不符（WKWebView 不能模拟 DPR）`);
         },
         evaluate: (js) => call({ cmd: 'eval', js }),
         screenshot: async () => Buffer.from(await call({ cmd: 'screenshot' }), 'base64'),
