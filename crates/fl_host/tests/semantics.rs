@@ -157,3 +157,36 @@ fn generated_first_letter_and_link_only_content_have_real_geometry() {
     assert_eq!(entries[1].bounds.x, 20.);
     assert_eq!(entries[1].bounds.width, 32.);
 }
+
+#[test]
+fn marker_only_speech_keeps_its_transform_when_the_list_item_ignores_pointers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus/assets");
+    let bounds = |offset: i32, pointer: &str| {
+        let html = format!(
+            r#"<!doctype html><style>
+          body{{margin:0;font:16px/20px A}}@font-face{{font-family:A;src:url(ahem.woff)}}
+          ol{{margin:0;padding-left:40px}}li{{pointer-events:{pointer};transform:translate({offset}px,10px)}}
+          li::marker{{content:"A" / "序号"}}
+          </style><ol><li></li></ol>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let entries = &session.snapshot(v).unwrap().text.semantics;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "序号");
+        entries[0].bounds
+    };
+    let original = bounds(0, "auto");
+    let moved = bounds(23, "none");
+    assert!(original.width > 0. && original.height > 0.);
+    assert_eq!(
+        (moved.x, moved.y, moved.width, moved.height),
+        (
+            original.x + 23.,
+            original.y,
+            original.width,
+            original.height
+        )
+    );
+    assert_eq!(moved, bounds(23, "auto"));
+}

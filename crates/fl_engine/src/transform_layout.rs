@@ -270,16 +270,19 @@ impl LayoutContext<'_> {
         self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
         let mut map = HitMap::default();
         for id in paint_order {
+            // 标记没有独立 DOM 盒。先用列表项的平面定位朗读区域，
+            // 后续的 pointer-events 过滤只决定交互目标。
+            if let Some(label) = speech.get_mut(id) {
+                if let Some((_, matrix, _)) = regions.get(id) {
+                    label.transform_marker(matrix);
+                }
+            }
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
+            if !style.pointer_events || !style.visibility.paints() {
+                continue;
+            }
             if let Some((shape, m, clips)) = regions.remove(id) {
-                // 标记没有独立 DOM 盒，和列表项共用平面。朗读与 pointer-events 无关。
-                if let Some(label) = speech.get_mut(id) {
-                    label.transform_marker(&m);
-                }
-                if !style.pointer_events || !style.visibility.paints() {
-                    continue;
-                }
                 // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
                 // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。
                 let mut target = Some(*id);
