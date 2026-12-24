@@ -270,6 +270,7 @@ impl LayoutContext<'_> {
         root: NodeId,
         paint_order: &[NodeId],
         source_len: usize,
+        speech: &mut crate::style::generated::speech::Map,
     ) -> HitMap {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = ClipStack::default();
@@ -285,6 +286,13 @@ impl LayoutContext<'_> {
             &mut map,
         );
         for id in paint_order {
+            // 标记没有独立 DOM 盒。先用列表项的平面定位朗读区域，
+            // 后续的 pointer-events 过滤只决定交互目标。
+            if let Some(label) = speech.get_mut(id) {
+                if let Some((_, matrix, _)) = regions.get(id) {
+                    label.transform_marker(matrix);
+                }
+            }
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
             if !style.pointer_events || !style.visibility.paints() {

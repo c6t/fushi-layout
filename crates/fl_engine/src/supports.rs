@@ -148,6 +148,10 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
             crate::writing_modes::parse_writing_mode(raw).is_some()
         }
         "direction" => matches!(lower, "rtl" | "ltr"),
+        "content" => super::generated::supported(raw),
+        "list-style" | "list-style-image" | "list-style-type" | "list-style-position" => {
+            super::list_style::supported(name, raw, probe_ctx())
+        }
         "user-select" | "-webkit-user-select" => super::UserSelect::parse(lower).is_some(),
         "pointer-events" => matches!(lower, "auto" | "none"),
         "color" | "background-color" => super::css_colors::is_color(lower),
@@ -265,7 +269,7 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
     let global = matches!(
         lower.as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-    ) || lower.contains("var(");
+    ) || super::first_var(value).is_some();
     if let Some(ok) = claimed(name, value, &lower) {
         // 属性已认领：全局关键字与 var() 恒真（var() 在解析期不校验）。
         return ok || global;
@@ -287,7 +291,7 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
     format!("{scratch:?}") != format!("{probe:?}")
 }
 
-fn probe_ctx() -> LengthContext {
+pub(super) fn probe_ctx() -> LengthContext {
     LengthContext {
         em: INITIAL_FONT_SIZE_PX,
         root_fs: INITIAL_FONT_SIZE_PX,
@@ -309,7 +313,7 @@ fn bases() -> (ComputedStyle, ComputedStyle) {
 
 #[cfg(test)]
 mod tests {
-    use super::enabled;
+    use super::{declaration_supported, enabled};
 
     #[test]
     fn transition_lists_use_the_script_grammar() {
@@ -374,6 +378,64 @@ mod tests {
         assert!(enabled("(color-scheme: light dark)"));
         assert!(!enabled("(color: oklch(70% 0.1 200%))"));
         assert!(enabled("(font-kerning: auto)"));
+    }
+
+    #[test]
+    fn generated_content_uses_the_same_grammar_in_queries_and_declarations() {
+        for value in [
+            r#"attr(data-label raw-string, "空") / counter(item)"#,
+            r#"a\74 tr(data\2d label) " " counters(part, ".")"#,
+            r#"open-quote '词' close-quote / '读音'"#,
+            "linear-gradient(to right, red, blue)",
+            r#"image-set('low.png' 1x,linear-gradient(red,blue) 2x)"#,
+            "none",
+            "normal",
+            "var(--word)",
+        ] {
+            assert!(declaration_supported("content", value), "{value}");
+            assert!(enabled(&format!("(content: {value})")), "{value}");
+        }
+        for value in [
+            "attr()",
+            "attr(data-x unknown)",
+            "attr(name, one, two)",
+            "counter(none)",
+            "counter(123)",
+            "counters(a)",
+            "'x' /",
+            "'x' / url(secret.png)",
+            "'x' / open-quote",
+            "'x' / 'alt' / 'extra'",
+            "url(a) unknown()",
+            "linear-gradient(red)",
+        ] {
+            assert!(!declaration_supported("content", value), "{value}");
+            assert!(!enabled(&format!("(content: {value})")), "{value}");
+        }
+    }
+
+    #[test]
+    fn list_shorthand_resolves_none_and_rejects_conflicting_parts() {
+        for value in [
+            "none",
+            "circle none inside",
+            "inside none none",
+            "none url(a)",
+            "outside image-set(url(a) 2x,linear-gradient(red,blue) 1x)",
+            "'a b'",
+        ] {
+            assert!(declaration_supported("list-style", value), "{value}");
+        }
+        for value in [
+            "inside outside",
+            "none none disc",
+            "disc circle",
+            "url(a) url(b)",
+            "none url(a) square",
+            "linear-gradient(red)",
+        ] {
+            assert!(!declaration_supported("list-style", value), "{value}");
+        }
     }
 
     #[test]

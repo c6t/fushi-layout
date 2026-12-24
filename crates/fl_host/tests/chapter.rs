@@ -806,6 +806,30 @@ fn nodes(host: &mut Endpoint, doc: &Reply, a: f64, b: f64) -> Result<Value, Erro
 }
 
 #[test]
+fn generated_labels_are_clipped_to_their_page_and_never_count_as_bookmark_units() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(
+            r#"<style>
+            @page{size:64px 64px}p{orphans:1;widows:1}
+            p::before {content:"+" / "前"}
+            p::after {content:"-" / "後"}
+            </style><p>ab<br>cd<br>ef<br>gh</p>"#,
+            4,
+        );
+        req["view"] = settings(mode, 16);
+        let doc = call(&mut host, req).unwrap();
+        for (index, text) in ["前ab\ncd\n", "ef\ngh後"].iter().enumerate() {
+            let page = native(&mut host, &doc, by_page(index)).unwrap();
+            assert_eq!(page.metadata["count"], 2, "{mode} {index}");
+            let entries = page.metadata["semantics"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{mode} {index}");
+            assert_eq!(entries[0]["label"], *text, "{mode} {index}");
+        }
+    }
+}
+
+#[test]
 fn spoken_text_is_split_by_actual_page_and_link_activation_is_scoped() {
     let mut host = Endpoint::package(Arc::new(Pack));
     for mode in ["horizontal-tb", "vertical-rl"] {

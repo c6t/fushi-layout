@@ -655,8 +655,13 @@ impl LayoutContext<'_> {
         let shape = match outside {
             ShapeOutside::Box(_) => Shape::Rounded(box_shape(&style.border_radius, w, h)),
             ShapeOutside::Basic { shape, .. } => basic_shape_geometry(shape, w, h),
-            ShapeOutside::Image(url) => {
-                Shape::Raster(self.image_shape(id, style, url, [ox, oy, w, h], margin_box)?)
+            ShapeOutside::Image(image) => {
+                let reference = [ox, oy, w, h];
+                Shape::Raster(if let Some(g) = image.gradient(self.dpr) {
+                    gradient_shape(g, style, reference, margin_box)?
+                } else {
+                    self.image_shape(id, style, image.pick(self.dpr)?, reference, margin_box)?
+                })
             }
             ShapeOutside::Gradient(g) => {
                 Shape::Raster(gradient_shape(g, style, [ox, oy, w, h], margin_box)?)
@@ -676,7 +681,7 @@ impl LayoutContext<'_> {
         &self,
         id: NodeId,
         style: &ComputedStyle,
-        url: &str,
+        (url, density): (&str, f64),
         reference: [f64; 4],
         margin_box: (f64, f64),
     ) -> Option<RasterIntervals> {
@@ -687,7 +692,9 @@ impl LayoutContext<'_> {
             // 边框盒原点到内容盒原点的偏移 = 参照盒原点 − 外边距。
             snapped(ox - ml, oy - mt, w, h)
         } else {
-            let (iw, ih) = crate::images::Intrinsic::of_url(url)?.default_sized((w, h));
+            let (iw, ih) = crate::images::Intrinsic::of_url(url)?
+                .scaled(density)
+                .default_sized((w, h));
             snapped(0., 0., iw.round(), ih.round())
         };
         let (_, _, iw, ih) = rect;

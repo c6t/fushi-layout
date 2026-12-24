@@ -554,17 +554,11 @@ pub(crate) fn split(
     })
 }
 
-/// 把首字母片段与剩余片段的字素簇矩形并回源文本节点（只处理源 DOM 里的文本）。
-pub(crate) fn merge_clusters(
-    clusters: &mut BTreeMap<NodeId, TextNodeClusters>,
-    splits: &[Split],
-    source_len: usize,
-) {
+/// 把首字母片段与剩余片段的字素簇矩形并回拆分前的文本节点。
+/// 生成文字的首字母参与朗读几何，源 DOM 导出仍只访问原有节点。
+pub(crate) fn merge_clusters(clusters: &mut BTreeMap<NodeId, TextNodeClusters>, splits: &[Split]) {
     for split in splits {
         let letter = clusters.remove(&split.letter);
-        if split.source >= source_len {
-            continue;
-        }
         let rest = clusters.remove(&split.source);
         let slices = crate::text::segment_graphemes(&split.text);
         if slices.is_empty() {

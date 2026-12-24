@@ -808,19 +808,7 @@ impl<'a> LayoutContext<'a> {
             // 行内标记参与首行行盒。外置标记仅在自身基线更低时向下推开内容，
             // 标记基线以下的部分不扩大列表项的首行行距。
             if idx == 0 && container_style.display == Display::ListItem {
-                let (marker, text) = container_style.marker_content();
-                let visible = text.map_or(
-                    container_style.list_style_type != ListStyleType::None,
-                    |s| !s.is_empty(),
-                );
-                if visible && marker.font_size > 0. {
-                    let metrics = self.marker_line_extent(container);
-                    if marker_width.is_some() {
-                        ext.unite(metrics);
-                    } else if container_style.list_style_position == ListStylePosition::Outside {
-                        ext.ascent = ext.ascent.max(metrics.ascent);
-                    }
-                }
+                self.include_marker_extent(container, marker_width.is_some(), false, &mut ext);
             }
             // CSS Line Grid 1 / JLREQ §3.3.3：行盒吸附至行网格，标准 50% `<ruby>` 落入行间留白，
             // 保持与普通正文行完全相等的基线步进 `grid_step`，彻底消除「行間ムラ」；同时在首行、
@@ -848,24 +836,12 @@ impl<'a> LayoutContext<'a> {
                         }
                     }
                     if idx == 0 && container_style.display == Display::ListItem {
-                        let (marker, text) = container_style.marker_content();
-                        let visible = text.map_or(
-                            container_style.list_style_type != ListStyleType::None,
-                            |s| !s.is_empty(),
+                        ctx.include_marker_extent(
+                            container,
+                            marker_width.is_some(),
+                            true,
+                            &mut nat,
                         );
-                        if visible && marker.font_size > 0.0 {
-                            let mm = ctx.resolve_font_metrics(marker);
-                            if marker_width.is_some() {
-                                nat.unite(VExtent {
-                                    ascent: mm.ascent,
-                                    descent: mm.descent,
-                                });
-                            } else if container_style.list_style_position
-                                == ListStylePosition::Outside
-                            {
-                                nat.ascent = nat.ascent.max(mm.ascent);
-                            }
-                        }
                     }
                     let has_annotations = items[line.range.clone()].iter().any(|it| {
                         matches!(it.payload, InlinePayload::RubyColumn { .. })

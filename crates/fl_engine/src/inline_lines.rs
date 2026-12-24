@@ -173,20 +173,8 @@ impl LayoutContext<'_> {
         children: &[NodeId],
         marker_width: Option<f64>,
     ) -> Collected {
-        let mut items: Vec<InlineItem> = Vec::new();
-        let mut buf = String::new();
-        let mut prev_was_space = true; // CSS Text 3：块首空白折叠。
-        if let Some(width) = marker_width {
-            buf.push('\u{FFFC}');
-            items.push(InlineItem {
-                edges: Vec::new(),
-                owner_elem: container_id,
-                shaped_text: "\u{FFFC}".to_owned(),
-                buf_start: 0,
-                buf_end: buf.len(),
-                payload: InlinePayload::ListMarker { width },
-            });
-        }
+        let (mut items, mut buf) = InlineItem::with_marker(container_id, marker_width);
+        let mut prev_was_space = true;
         let saved_log = self.collapse_log.replace(Vec::new());
         let children_with_oof = self.with_adjacent_oof(children);
         let saved_anchors = self.inline_float_anchors.replace(Vec::new());

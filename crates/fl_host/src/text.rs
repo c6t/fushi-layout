@@ -370,6 +370,9 @@ impl Model {
             self.body.finish_paragraph();
         }
         let ctx = parent.enter(dom, id, node, paragraph, visible, self);
+        if let Some(style) = style {
+            ctx.append_generated(self, style.spoken_prefix());
+        }
         let annotation = ctx.annotation;
         if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
             ctx.append(self, "\n", &[]);
@@ -430,6 +433,9 @@ impl Model {
                 }
                 _ => {}
             }
+        }
+        if let Some(style) = style {
+            ctx.append_generated(self, style.spoken_suffix());
         }
         if paragraph {
             self.body.finish_paragraph();

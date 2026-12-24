@@ -383,6 +383,8 @@ type RasterTask = Box<dyn FnOnce(f64, [f64; 2], RasterMode) -> RasterResult>;
 // 旧的显示列表与新命令由同一次布局产生，旧调用方无需反序列化新格式。
 #[derive(Default)]
 pub(crate) struct Scene {
+    /// 生成内容的朗读片段。终排后移交宿主，不属于绘制命令。
+    pub(crate) speech: crate::style::generated::speech::Map,
     /// 不随视口平移的纯色画布前缀。只用于宿主保留的未分层帧，不进入帧协议。
     pub(crate) canvas_prefix: usize,
     pub(crate) mode: RasterMode,
