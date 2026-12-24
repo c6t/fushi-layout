@@ -4723,15 +4723,45 @@ mod tests {
         }
     }
 
+    // 只有真正的阻塞请求使用 100 ms。初始化若先超时，就没有测到请求本身。
+    fn stall_session() -> ScriptSession {
+        let mut sess = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
+        sess.call_time_limit = Some(quick().call_time_limit);
+        sess
+    }
+
     /// 被丢弃线程的名额：达到上限后拒绝新建会话；名额已满时再有会话超时，宿主先等它退出，
     /// 退出了就不占名额；线程全部退出后计数回落到 0。
     ///
     /// 卡住的工作线程只由事件结束（测试放行 / 宿主取消标志），不靠「运算足够慢」或睡眠时长
     /// 维持「仍在运行」，所以计数断言在任何机器上都确定（issue #70）。
-    /// 本测试二进制里只有这一个测试会丢弃线程（集成测试在另一个进程），计数不受并行测试干扰；
-    /// 因此并发场景也放在同一个测试里顺序执行。
+    /// 名额是进程级的。独立运行这个测试，避免达到上限时把并行测试的正常会话也拒之门外。
     #[test]
     fn abandoned_workers_are_capped_atomically() {
+        const CHILD: &str = "FL_TEST_ABANDONED_WORKERS_CHILD";
+        const CASE: &str = "runtime::tests::abandoned_workers_are_capped_atomically";
+        const DONE: &str = "已核对并发饱和、准入拒绝和名额归还";
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(CASE)) {
+            check_abandoned_workers();
+            eprintln!("{DONE}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env(CHILD, CASE)
+            .output()
+            .expect("启动独立的线程饱和测试进程");
+        // libtest 在过滤后零项执行时也返回成功。必须见到全部断言之后的完成标记。
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.lines().any(|line| line == DONE),
+            "饱和测试未完整执行（{}）\n{}\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    fn check_abandoned_workers() {
         // 1. 同时卡住 MAX + 3 个会话：并发超时也不越过上限（多出来的等自己的线程退出）。
         let peak = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -4744,12 +4774,17 @@ mod tests {
                 }
             })
         };
-        let racers: Vec<_> = (0..MAX_ABANDONED_WORKERS + 3)
-            .map(|_| {
-                thread::spawn(|| {
-                    // 先完成初始化，再对受测的阻塞请求使用短时限，避免把启动调度误判为请求超时。
-                    let mut sess = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
-                    sess.call_time_limit = Some(quick().call_time_limit);
+        // 全部会话获准后再一起发阻塞请求。慢启动的线程不能在其他请求超时后才申请准入。
+        let sessions: Vec<_> = (0..MAX_ABANDONED_WORKERS + 3)
+            .map(|_| stall_session())
+            .collect();
+        let start = Arc::new(std::sync::Barrier::new(sessions.len()));
+        let racers: Vec<_> = sessions
+            .into_iter()
+            .map(|mut sess| {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
                     // 线程一直卡到宿主置取消标志：名额满时宿主等它退出，退出即不占名额。
                     let err = stall(&mut sess, Stall::UntilCancelled);
                     assert!(err.contains("墙钟上限"), "{err}");
@@ -4772,11 +4807,11 @@ mod tests {
         assert!(peak <= MAX_ABANDONED_WORKERS, "并发超时后计数峰值 {peak}");
 
         // 2. 占满名额后拒绝新建会话：卡住的线程在放行前一定仍在运行。
-        let mut live = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
+        let mut live = stall_session();
         let mut monitors = Vec::new();
         let mut releases = Vec::new();
         for _ in 0..MAX_ABANDONED_WORKERS {
-            let mut sess = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
+            let mut sess = stall_session();
             releases.push(stall_until_released(&mut sess));
             monitors.push(sess.worker_monitor());
         }
