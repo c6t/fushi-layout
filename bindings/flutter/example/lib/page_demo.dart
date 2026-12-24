@@ -71,6 +71,18 @@ h1{font-size:1.4em;color:#276650}a{color:inherit}p{margin:0 0 .75em;text-indent:
   return (html: html, units: units, entry: null);
 }
 
+/// 两种移动端入口共用单页起始布局，包内可用的能力由连接函数决定。
+void runPageDemo(Future<FlTransport> Function() connect,
+    {FontConnection? connectDevice}) {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: PageDemo(
+          connect: connect,
+          connectDevice: connectDevice,
+          initialPaired: false)));
+}
+
 class PageDemo extends StatefulWidget {
   const PageDemo(
       {super.key,

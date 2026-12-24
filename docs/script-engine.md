@@ -173,9 +173,9 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 
 ## 5. 构建与许可证
 
-- `rquickjs-sys` 内置 QuickJS-ng 源码，构建时用 `cc` 调本机 C 编译器编译，并使用 crate 自带的预生成绑定（不需要 libclang）。本仓经 `[patch.crates-io]` 使用 `third_party/rquickjs-sys`（`rquickjs-sys 0.11.0` 原样副本 + BigInt / 原生操作中断计费、Promise 任务上下文等补丁，逐条见其 `PATCHES.md`；工作区 `exclude` 该目录）。补丁只改 `quickjs.c` 的可移植 C 代码和 `build.rs` 的 `rerun-if-changed`，不碰 `build.rs` 的平台分支（MSVC 编译参数、WASI SDK）与 `quickjs.h`，预生成绑定继续有效，各目标的构建条件与上游相同。
+- `rquickjs-sys` 内置 QuickJS-ng 源码，构建时用 `cc` 调本机 C 编译器编译，并使用 crate 自带的预生成绑定（不需要 libclang）。本仓经 `[patch.crates-io]` 使用 `third_party/rquickjs-sys`（`rquickjs-sys 0.11.0` 原样副本 + BigInt / 原生操作中断计费、Promise 任务上下文等补丁，逐条见其 `PATCHES.md`；工作区 `exclude` 该目录）。本地预生成绑定的增补和复核命令也记录在补丁说明中。
 - 已验证：Windows x64 MSVC 本地（rustc 1.96.0）`cargo build` / `cargo test` / `cargo clippy --all-targets -- -D warnings` 通过；CI（ubuntu-latest，rustc 1.100.1，系统 gcc）`fmt` / `clippy -D warnings` / `test` 全绿；macOS arm64（Apple clang 21，rustc 1.99.1）在临时目录 clone 分支后离线（`cargo vendor` 依赖）`cargo test -p fl_script` 23 项全部通过；审查修复后（a9239a8）同法离线构建，debug 与 release 下 37 项（集成 36 + 单元 1）全部通过。
-- **iOS / Android 未测**：`rquickjs-sys 0.11` 自带的预生成绑定只覆盖 Linux / macOS / Windows / wasm 等目标，不含 `*-apple-ios` 与 `*-linux-android`；这两端需要开启 `rquickjs` 的 `bindgen` 特性（构建机需 libclang）或等上游补绑定，接入移动端时再定。
+- 移动端使用本仓库随附的 [QuickJS 绑定](../third_party/rquickjs-sys/PATCHES.md)。Android 覆盖 arm64、armv7、x86 和 x86_64，iOS 覆盖 arm64 真机及 arm64、x86_64 模拟器目标。普通构建不需要启用 bindgen。用 [Flutter 原生示例](../bindings/flutter/native/README.md) 在 Android 与 iOS 的 arm64 模拟器上验证了脚本改字和链接动作。真机与产品内容另行验收。
 - 许可证：`rquickjs`、`rquickjs-core`、`rquickjs-sys` 为 MIT；内置的 QuickJS-ng 为 MIT（版权归 Fabrice Bellard、Charlie Gordon、Ben Noordhuis、Saúl Ibarra Corretgé）。MIT 与本仓 `MPL-2.0` 兼容，分发时保留其版权与许可声明。
 
 ## 6. 迁移带来的接口变化（相对 PR #33 的 Boa 版）

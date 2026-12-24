@@ -116,8 +116,8 @@ Chromium 核心与全量矩阵在导航前采集每个组合的指针和悬停�
 CI 实测（`.github/workflows/ci.yml`）：
 
 - 实际运行并参与逐字节比较的八路：linux-x86_64、linux-i686（`i686-unknown-linux-gnu`，gcc-multilib）、linux-aarch64（`ubuntu-24.04-arm`）、windows-x86_64、windows-i686（`i686-pc-windows-msvc`）、windows-x86_64-skia（`--features fl_engine/windows-skia` 构建）、macos-arm64（`determinism` job，各自构建 release 引擎），以及 x86_64 Android 14 模拟器（`determinism-android` job，NDK 交叉编译 `x86_64-linux-android`，经 adb 运行；`crates/fl_engine/scripts/android_determinism.sh`、`android_engine.mjs`；词典脚本只认编译期仓库根下的语料，引擎因此在主机上与设备镜像相同的绝对路径 `/data/local/tmp/fl` 下构建）。
-- 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化，arm64 指令的运行结果由 linux-aarch64 与 macos-arm64 实测代表，但 bionic 上的 arm64 与 32 位 Android 本身没有运行过）。
-- 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 iOS 与 `riscv64-linux-android` 没有 QuickJS 预生成绑定（`third_party/rquickjs-sys/PATCHES.md` B1）。
+- 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化。Linux 和 macOS 的 arm64 结果不能代替 Android 的 bionic 环境）。
+- 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 `riscv64-linux-android` 没有 QuickJS 预生成绑定。Android 和 iOS 的绑定见 [B1、B2](../third_party/rquickjs-sys/PATCHES.md)。[Flutter 移动端巡检](../bindings/flutter/native/README.md)可在本地验证会话、分页和脚本交互，不计入上述 CI 八路。
 
 **PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 

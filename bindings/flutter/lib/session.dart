@@ -10,6 +10,7 @@ enum FlActionKind { sound, entry, pycmd }
 typedef FlAction = ({FlActionKind kind, String target});
 
 /// 同一会话按到达顺序发送命令，生产端与离线试验共用消息格式。
+/// 含位图的回复可携带 Uint8List 类型的 png。标准流仍可用 Base64 字符串。
 abstract interface class FlTransport {
   Future<Map<String, dynamic>> send(Map<String, dynamic> message);
   Future<void> close();
@@ -144,8 +145,12 @@ final class FlSession {
     _bytes += cost;
   }
 
-  static Future<ui.Image> _decode(String encoded) async {
-    final Uint8List bytes = base64Decode(encoded);
+  static Future<ui.Image> _decode(Object? encoded) async {
+    final bytes = switch (encoded) {
+      Uint8List value => value,
+      String value => base64Decode(value),
+      _ => throw const FormatException('缺少 PNG 位图'),
+    };
     final ui.Codec codec = await ui.instantiateImageCodec(bytes);
     try {
       return (await codec.getNextFrame()).image;
@@ -157,7 +162,7 @@ final class FlSession {
   Future<ui.Image> _compose(
       Map<String, dynamic> data, List<ui.Offset> sources) async {
     final Object? patch = data['reuse'];
-    if (patch == null) return _decode(data['png'] as String);
+    if (patch == null) return _decode(data['png']);
     if (patch
         case {
           'index': int index,
@@ -191,7 +196,7 @@ final class FlSession {
           h != (dy == 0 ? height : dy.abs())) {
         throw const FormatException('视口补片越界');
       }
-      final ui.Image stripe = await _decode(data['png'] as String);
+      final ui.Image stripe = await _decode(data['png']);
       try {
         if (stripe.width != w || stripe.height != h)
           throw const FormatException('补片尺寸不符');
@@ -383,7 +388,7 @@ final class FlSession {
         if (_readVersion(data) != version ||
             data['chapter'] != c.key ||
             data['total'] != c.units) throw StateError('分页版本或章节不一致');
-        final image = await _decode(data['png'] as String);
+        final image = await _decode(data['png']);
         try {
           return FlNativePage._read(_owner, version, image, data, target);
         } catch (_) {

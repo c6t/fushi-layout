@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/device_fonts.dart';
@@ -52,12 +51,4 @@ final class _AndroidHost implements FlTransport {
   }
 }
 
-void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(const MaterialApp(
-      debugShowCheckedModeBanner: false,
-      home: PageDemo(
-          connect: connectAndroid,
-          connectDevice: connectWithFonts,
-          initialPaired: false)));
-}
+void main() => runPageDemo(connectAndroid, connectDevice: connectWithFonts);

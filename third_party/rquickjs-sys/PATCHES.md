@@ -476,7 +476,29 @@
 - `i686-pc-windows-msvc`：不能复用 `i686-unknown-linux-gnu.rs`。32 位 Windows 上 `uint64_t` / `double` 在结构体里按 8 字节对齐，i386 SysV 是 4 字节，生成结果里 `JSPropertyDescriptor` 为 32 字节（Linux 28 字节）、`value` / `getter` / `setter` 偏移为 8 / 16 / 24（Linux 4 / 12 / 20），`JSMemoryUsage` 对齐 8（Linux 4）；另外 MSVC 的枚举底层类型是 `int`（`JSTypedArrayEnum` 为 `c_int`，Linux 为 `c_uint`），`size_t` 为 `c_uint`。生成时清空了 `INCLUDE`（本机的 `INCLUDE` 只指向一个无关 SDK，会让 clang 找不到 UCRT 头）。
 - 验证：`cargo build -p fl_script --target {i686-pc-windows-msvc,aarch64-linux-android,x86_64-linux-android}` 通过（Android 用 NDK r28 的 `*-linux-android21-clang.cmd` 作 `CC_<target>`、`llvm-ar` 作 `AR_<target>`；只编库，不链接）；`cargo test -p fl_script --target i686-pc-windows-msvc` 在本机（64 位 Windows 直接运行 32 位测试）通过。
 - 32 位 Android（`i686-linux-android`、`armv7-linux-androideabi`）：同样方法，NDK r28.2.13676358 的 sysroot，libclang 22.1.6；同一次运行重新生成的 `x86_64-linux-android.rs` 与入库文件逐字节相同。`i686-linux-android.rs` 与 `i686-unknown-linux-gnu.rs` 只差匿名枚举编号（i386 SysV：`uint64_t` / `double` 在结构体里 4 字节对齐）；`armv7-linux-androideabi.rs` 与 i686 版只差 8 处对齐 / 偏移断言（AAPCS32 下 64 位类型 8 字节对齐：`JSPropertyDescriptor` 32 字节、`value` / `getter` / `setter` 偏移 8 / 16 / 24，`JSMemoryUsage`、`JSCFunctionListEntry` 对齐 8）。验证：本机用 NDK 的 `*-linux-android24-clang` 交叉编译并链接 `fl_engine` 通过；CI 的 `determinism-android` job 每次交叉编译四个 Android 目标的引擎（只有 x86_64 在模拟器里运行）。
-- 仍没有绑定的目标：`riscv64-linux-android`、iOS（`aarch64-apple-ios` 等）、`armv7-unknown-linux-gnueabihf` 等，引擎没有在这些目标上构建或测试（见 docs/conformance.md「跨平台确定性」）。
+- iOS 目标见 B2。仍没有绑定的目标包括 `riscv64-linux-android`、`armv7-unknown-linux-gnueabihf` 等，引擎没有在这些目标上构建或测试（见 docs/conformance.md「跨平台确定性」）。
+
+## B2 `src/bindings/` 的 iOS 三个目标
+
+新增 `src/bindings/aarch64-apple-ios.rs`、`src/bindings/aarch64-apple-ios-sim.rs` 与 `src/bindings/x86_64-apple-ios.rs`。各自在独立副本中用 B1 方法生成，和同架构的 Apple 绑定逐字节比较后共用文件。未修改 QuickJS 的 C 实现、Rust 内联函数和绑定生成器。更新 QuickJS、头文件或生成器时应对三个目标重新检查，出现差异时应使用目标自己的生成文件。
+
+在 macOS 上将本目录复制到仓库外，在副本中使用锁定的 bindgen 0.72.1。下面以 Xcode 26.2、iOS 最低版本 13 为例。Clang 接受的模拟器目标串使用带版本的 `-simulator`，Rust 目标名中的 `-sim` 不能原样传给 libclang。
+
+```sh
+set -eu
+export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+export IPHONEOS_DEPLOYMENT_TARGET=13.0
+check_ios_binding() {
+  export BINDGEN_EXTRA_CLANG_ARGS="--target=$2 -isysroot $(xcrun --sdk "$3" --show-sdk-path)"
+  cargo build --features update-bindings --target "$1"
+  cmp "src/bindings/$1.rs" "src/bindings/${1%%-*}-apple-darwin.rs"
+}
+check_ios_binding aarch64-apple-ios arm64-apple-ios13.0 iphoneos
+check_ios_binding aarch64-apple-ios-sim arm64-apple-ios13.0-simulator iphonesimulator
+check_ios_binding x86_64-apple-ios x86_64-apple-ios13.0-simulator iphonesimulator
+```
+
+本次三个输出与对应绑定的 SHA-256 均为 `cfec349bbf429f1c690aed75b53306713fbef86c5066f334a7d2e3a7799de0ab`。
 
 ## 未处理（上游已有，与本补丁无关）
 

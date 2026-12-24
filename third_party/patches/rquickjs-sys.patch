@@ -3863,6 +3863,22 @@ index 95cea901334d33f33057abd2f9f28365df328f55..546e68bc3f85d5116eceff2ce67ca997
  pub const JS_PROP_CONFIGURABLE: u32 = 1;
  pub const JS_PROP_WRITABLE: u32 = 2;
  pub const JS_PROP_ENUMERABLE: u32 = 4;
+diff --git b/src/bindings/aarch64-apple-ios-sim.rs b/src/bindings/aarch64-apple-ios-sim.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..28fb4f58ee4732fb3ca4b64ec4c50879ca81a339
+--- /dev/null
++++ b/src/bindings/aarch64-apple-ios-sim.rs
+@@ -0,0 +1,2 @@
++// 通过本目标的 bindgen 输出逐字节核验，见 PATCHES.md B2。
++include!("aarch64-apple-darwin.rs");
+diff --git b/src/bindings/aarch64-apple-ios.rs b/src/bindings/aarch64-apple-ios.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..28fb4f58ee4732fb3ca4b64ec4c50879ca81a339
+--- /dev/null
++++ b/src/bindings/aarch64-apple-ios.rs
+@@ -0,0 +1,2 @@
++// 通过本目标的 bindgen 输出逐字节核验，见 PATCHES.md B2。
++include!("aarch64-apple-darwin.rs");
 diff --git b/src/bindings/aarch64-linux-android.rs b/src/bindings/aarch64-linux-android.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..4dc9b81cc28de3897aa1fd8dfa9f547477dc910c
@@ -17383,6 +17399,14 @@ index 95cea901334d33f33057abd2f9f28365df328f55..546e68bc3f85d5116eceff2ce67ca997
  pub const JS_PROP_CONFIGURABLE: u32 = 1;
  pub const JS_PROP_WRITABLE: u32 = 2;
  pub const JS_PROP_ENUMERABLE: u32 = 4;
+diff --git b/src/bindings/x86_64-apple-ios.rs b/src/bindings/x86_64-apple-ios.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c2f45157c446673d2f87e630f3b2cdedb01d458
+--- /dev/null
++++ b/src/bindings/x86_64-apple-ios.rs
+@@ -0,0 +1,2 @@
++// 通过本目标的 bindgen 输出逐字节核验，见 PATCHES.md B2。
++include!("x86_64-apple-darwin.rs");
 diff --git b/src/bindings/x86_64-linux-android.rs b/src/bindings/x86_64-linux-android.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..4dc9b81cc28de3897aa1fd8dfa9f547477dc910c

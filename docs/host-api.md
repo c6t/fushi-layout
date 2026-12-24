@@ -64,7 +64,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 回复含 PNG、viewport、dpr、页内版心 area、page、pages、CSS 左右页 side、页带向左推进标志 reverse、所在页首尾学习单位 first 和 last、该页有首字素的单位数 count。按内容定位时另有 selected 和 landing。点包含序号、首码点、DOM 路径、文本节点、UTF-16 偏移及页内字形矩形。跨页单词按首字素归属，注音不另占学习单位。unplaced 是全章没有可归页首字素的单位数（含隐藏文字），ordered 标记正文单位所属页号是否单调。二者只作诊断，不代表全部像素均已验证。
 
-排版阶段仍生成整章命令，建立索引后释放分页布局树及计算样式，取图时只分配目标页的输出位图。页内坐标不能直接交给连续视图的 hit。当前仍需保留分页命中图、布局文本及其字素坐标。Flutter 宿主可在分页边界切换章节，连续拼接另用独立会话。移动端桥接尚未接入。入口讨论见 [#144](https://github.com/hajisensai/fushi-layout/issues/144)。
+排版阶段仍生成整章命令，建立索引后释放分页布局树及计算样式，取图时只分配目标页的输出位图。页内坐标不能直接交给连续视图的 hit。当前仍需保留分页命中图、布局文本及其字素坐标。Flutter 宿主可在分页边界切换章节，连续拼接另用独立会话。[Flutter 原生通道](../bindings/flutter/native/README.md)可直接连接包会话，真机切换还须单独验收。入口讨论见 [#144](https://github.com/hajisensai/fushi-layout/issues/144)。
 
 ### 书脊与片段
 
@@ -111,7 +111,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 `Endpoint::dispatch` 接收协议版本 1 和 UTF-8 JSON 请求。load 由调用方提供 HTML 与 view，资源根只在端点创建时指定。reflow、scroll、frame、search、hit 和 highlight 都要传入 document 与 revision，旧版拒绝。静态会话关闭脚本。close 释放文档。一次请求上限 1 MiB，限制 DPR、字号和视口面积；这些上限不能代替不可信内容的完整沙箱。
 
-加载、重排和滚动在绘制、PNG 编码成功后才发布快照。返回元数据和 PNG，搜索、点击与选区只回传覆盖层，减少重复绘制。搜索按字素边界匹配，不跨语义段。桌面试验用一行一条 JSON 的标准流传输，PNG 经 Base64 包装。正式 C ABI 的句柄、所有权、错误码和跨端测试仍需按 #145 实施。进程桥不计作 ABI 通过。
+加载、重排和滚动在绘制、PNG 编码成功后才发布快照。返回元数据和 PNG，搜索、点击与选区只回传覆盖层，减少重复绘制。搜索按字素边界匹配，不跨语义段。桌面试验用一行一条 JSON 的标准流传输，PNG 经 Base64 包装。进程内通道经 H5 的 ABI 分区读取元数据和 PNG，Flutter 直接接收字节。进程桥的测试独立报告。
 
 ## H5 句柄与结果所有权（D5 / #145）
 
@@ -129,7 +129,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 调用方可以在线程间交接会话。每个端点及 QuickJS 实例始终由同一个工作线程构造、使用和销毁。查表后释放全局锁，独占当前会话直到本次操作结束。资源回调必须及时返回，不得同步重入内核或等待正在请求它的调用线程。直接从工作线程重入返回 Busy。全部 `extern "C"` 导出函数均在 `catch_unwind` 边界内执行，panic 不会展开穿越 C 边界；回调中的可展开 panic 让该会话停止，首次观察到异常返回 Panic（`9`）。内存耗尽、进程终止、栈溢出和阻塞不返回的外部回调不在恢复范围内。
 
-C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证，覆盖协议 1 多语种排版视图配置（`default_lang`、`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）经 `load`/`reflow` 的端到端透传、相同视图修订号保稳与切换配置递增、以及非法 `punctuation_style` 或含控制字符 `default_lang` 精确返回 `InvalidView`（`18`）且保留原有正常快照；移动端静态链接与 Flutter 真机 FFI 切换由 H6 / H11 接续完成。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
+C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证，覆盖协议 1 多语种排版视图配置（`default_lang`、`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）经 `load`/`reflow` 的端到端透传、相同视图修订号保稳与切换配置递增、以及非法 `punctuation_style` 或含控制字符 `default_lang` 精确返回 `InvalidView`（`18`）且保留原有正常快照；Flutter 的 [原生入口](../bindings/flutter/native/README.md)在 iOS 静态链接，在 Android 载入随包动态库。移动真机的产品切换由 H6 / H11 接续验收。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
 
 ## 滚动请求的可选复用字段
 
