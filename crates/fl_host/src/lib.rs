@@ -338,6 +338,7 @@ pub enum Input {
 
 #[derive(Default)]
 pub struct Session {
+    recorded: Option<endpoint::initial::Recorded>,
     document: Option<Document>,
     inputs: VecDeque<Input>,
     closed: bool,
@@ -432,6 +433,7 @@ impl Session {
         )?;
         let reply = prepare(&snapshot)?;
         let base = snapshot.scroll_base();
+        self.recorded = None;
         self.document = Some(Document {
             pages: None,
             chapter: chapter.map(std::sync::Arc::new),
@@ -572,6 +574,7 @@ impl Session {
     }
 
     pub fn close(&mut self) {
+        self.recorded = None;
         self.document = None;
         self.inputs.clear();
         self.closed = true;

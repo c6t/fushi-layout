@@ -15,6 +15,9 @@
 //! 资源根的定义见 [`crate::RenderOptions::resource_root`]：缺省为顶层文档的基准目录，同一次渲染里的
 //! 子框架文档共用顶层的资源根。
 
+mod reload;
+pub use reload::{ReadHistory, StaticLoad, StaticRecording};
+
 use crate::style::unsupported::{denied, resource_error};
 use std::fs::File;
 use std::io::Read;

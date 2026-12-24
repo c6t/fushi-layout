@@ -97,9 +97,7 @@ impl Endpoint {
         let mut root = self.root.clone();
         let (parsed, scripts, reads) =
             self.prepare_interactive(html, &view, realtime, preloads, frames, &mut root)?;
-        let reply =
-            self.session
-                .load_parsed(parsed, root, None, Some(&reads), view, Self::frame)?;
+        let reply = self.load_result(parsed, root, view, &reads)?;
         self.scripts = scripts;
         Ok(reply)
     }
@@ -436,29 +434,11 @@ fn publish(
         frames: None,
     };
     let mut parsed = page.snapshot(&mut root)?;
-    let snapshot = crate::render(
-        &parsed,
-        &root,
-        target.unwrap_or_else(|| doc.snapshot.view.clone()),
-        next,
-        [0., 0.],
-        doc.snapshot.rasters.clone(),
-        Some(reads),
-    )?;
-    // 当帧使用脚本序列化的滚动值。后续重排从最新快照取偏移，防止旧属性覆盖零位置。
-    parsed
-        .set_viewport_scroll([0., 0.])
-        .map_err(Error::Render)?;
-    let reply = Endpoint::frame(&snapshot)?;
+    let view = target.unwrap_or_else(|| doc.snapshot.view.clone());
+    let reply = session.publish_result(next, &mut parsed, &root, view, reads)?;
     let current = session.document.as_mut().ok_or(Error::Empty)?;
     current.root = root;
     current.parsed = parsed;
-    if current.snapshot.view != snapshot.view {
-        current.pages = None;
-    }
-    current.base = snapshot.scroll_base();
-    current.snapshot = snapshot;
-    session.inputs.clear();
     Ok(reply)
 }
 
