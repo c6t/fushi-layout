@@ -503,10 +503,8 @@ impl StyleEngine {
                     .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(rest))));
                 self.body(body, mode, &sub, fonts);
             }
-            AtRule::Supports => {
-                if supports::enabled(rest) {
-                    self.body(body, mode, &Self::deeper(ctx), fonts);
-                }
+            AtRule::Supports if supports::enabled(rest) => {
+                self.body(body, mode, &Self::deeper(ctx), fonts);
             }
             AtRule::Container => {
                 let Some(q) = ContainerQuery::parse(rest) else {

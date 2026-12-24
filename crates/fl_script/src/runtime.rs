@@ -2003,6 +2003,13 @@ struct RealmBase {
     origin: FrameOrigin,
 }
 
+fn bind_budget(runtime: &Runtime, shared: &Rc<Shared>) {
+    let handler_shared = Rc::clone(shared);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        handler_shared.guard.on_interrupt_poll()
+    })));
+}
+
 impl Worker {
     /// `base` 为 `None` 时建立主框架（新的运行时与执行预算）；否则在主框架的运行时里建立子框架 realm。
     fn new(
@@ -2106,10 +2113,7 @@ impl Worker {
         });
         if base.is_none() {
             // 中断回调属于整个运行时，子框架 realm 共用主框架的执行预算与墙钟守卫。
-            let handler_shared = Rc::clone(&shared);
-            runtime.set_interrupt_handler(Some(Box::new(move || {
-                handler_shared.guard.on_interrupt_poll()
-            })));
+            bind_budget(&runtime, &shared);
         }
 
         // 不注册 `Performance`（`performance.now()` 读真实时钟，破坏确定性）；其余标准内建全开。
@@ -2193,6 +2197,11 @@ impl Worker {
                 return Err(format!("初始化 DOM 子集垫片失败：{detail}"));
             }
         };
+        if !is_subframe {
+            // 安装额度与页面额度的唯一交界（P17）。把轮询区间也恢复为新上下文的起点。
+            // 子框架安装由页面付费，不得重置正在执行的父框架或其他上下文的计数器。
+            bind_budget(&runtime, &shared);
+        }
         if let Some(link) = agent.realms.borrow_mut().get_mut(realm) {
             link.global = Some(global);
             link.wrap_node = Some(wrap_node);
