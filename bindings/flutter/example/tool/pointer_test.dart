@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:fl_view_example/wheel.dart';
 import 'package:fl_view_example/preview_transport.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -84,5 +85,61 @@ void main() {
     expect(hit.cursor, SystemMouseCursors.copy);
     expect(hit.beginPan(origin, const Offset(-15, 1)).allowed, isTrue);
     expect(hit.beginPan(origin, const Offset(15, 1)).allowed, isFalse);
+  });
+  test('滚轮连续输入不跨文档、命中点或方向合并', () {
+    final queue = WheelQueue();
+    const v = (document: 3, revision: 0);
+    const v1 = (document: 3, revision: 1);
+    const first = Offset(10, 10),
+        second = Offset(40, 40),
+        forward = Offset(0, 6);
+    queue.add(v, first, forward);
+    queue.add(v, first, forward);
+    queue.add(v, second, forward);
+    queue.add(v, second, -forward);
+    expect(queue.take(v1), (version: v1, point: first, delta: forward * 2));
+    expect(queue.take(v1), (version: v1, point: second, delta: forward));
+    expect(queue.take(v1), (version: v1, point: second, delta: -forward));
+    queue.add(v1, first, forward);
+    expect(queue.take((document: 4, revision: 0)), isNull);
+  });
+
+  test('原生宿主按命中点分配滚动，一个方向截断，另一个方向留给外层', () async {
+    final session = await open();
+    const html = '''<!doctype html><style>
+        body{margin:0}
+        section{height:100px;width:100px;overflow:auto;overscroll-behavior:none auto;scrollbar-width:none}
+        div{height:260px;width:200px;background:linear-gradient(red,blue)}
+        </style><section><div></div></section>''';
+    for (final load in [
+      session.load,
+      session.loadInteractive,
+      session.loadRealtime
+    ]) {
+      final entry =
+          await load(html, const FlSettings(size: Size(300, 300), dpr: 2));
+      addTearDown(entry.image.dispose);
+      final moved = await session.scrollAt(
+          entry.version, const Offset(25, 20), const Offset(135, 178));
+      addTearDown(moved.image.dispose);
+      expect(moved.overscroll,
+          (remaining: const Offset(0, 18), allowX: false, allowY: true));
+      expect(moved.offset, Offset.zero);
+      expect(moved.version.revision, entry.version.revision + 1);
+      expect(moved.timeline == null, entry.timeline == null);
+      final edge = await session.scrollAt(
+          moved.version, const Offset(25, 20), const Offset(1, 30));
+      addTearDown(edge.image.dispose);
+      expect(edge.version, moved.version);
+      expect(edge.overscroll?.remaining, const Offset(0, 30));
+      expect(edge.timeline == null, entry.timeline == null);
+      await expectLater(
+          session.scrollAt(
+              edge.version, const Offset(double.infinity, 0), Offset.zero),
+          throwsArgumentError);
+      final reset = await session.scrollTo(edge.version, Offset.zero);
+      addTearDown(reset.image.dispose);
+      expect(reset.overscroll, isNull);
+    }
   });
 }

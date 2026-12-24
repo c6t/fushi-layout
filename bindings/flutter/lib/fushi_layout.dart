@@ -51,6 +51,27 @@ final class FlReadingNode {
 /// 文档加载后经过的时间。next 为空表示没有需要推进的任务。
 typedef FlTimeline = ({Duration elapsed, Duration? next});
 
+/// 用户滚动到达边界后的反馈。remaining 是可传到宿主的 CSS 像素量。
+/// allowX / allowY 指示对应方向可显示局部边缘反馈，不授权导航。
+typedef FlOverscroll = ({Offset remaining, bool allowX, bool allowY});
+
+FlOverscroll _readOverscroll(Object? value) {
+  if (value
+      case {
+        'remaining': [num x, num y],
+        'affordance': [bool allowX, bool allowY],
+      }) {
+    if (x.isFinite && y.isFinite && (allowX || x == 0) && (allowY || y == 0)) {
+      return (
+        remaining: Offset(x.toDouble(), y.toDouble()),
+        allowX: allowX,
+        allowY: allowY
+      );
+    }
+  }
+  throw const FormatException('无效的滚动边界回复');
+}
+
 /// 解析帧元数据，在第一帧之前拒绝错误协议、缩放和尺寸。
 final class FlRaster {
   FlRaster.fromFrame(this.version, this.image, Map<String, dynamic> frame) {
@@ -97,6 +118,9 @@ final class FlRaster {
           offset = Offset.zero;
           limits = Rect.zero;
         }
+        overscroll = frame.containsKey('overscroll')
+            ? _readOverscroll(frame['overscroll'])
+            : null;
         final clock = frame['timeline'];
         if (clock == null) {
           timeline = null;
@@ -136,6 +160,9 @@ final class FlRaster {
 
   late final List<FlReadingNode> semantics;
   late final FlTimeline? timeline;
+
+  /// 只属于发起滚动的那次请求，普通帧没有边界反馈。
+  late final FlOverscroll? overscroll;
   late final Offset offset;
   late final Rect limits;
   late final Size size;
@@ -151,6 +178,7 @@ class FlView extends StatefulWidget {
       this.onLongPress,
       this.onDrag,
       this.onScroll,
+      this.onScrollAt,
       this.onActivateLink,
       this.controller});
   final FlRaster raster;
@@ -165,6 +193,11 @@ class FlView extends StatefulWidget {
 
   /// 设置时滚轮交由宿主处理文档滚动，缩放仍可用双指手势。
   final void Function(FlVersion version, Offset cssDelta)? onScroll;
+
+  /// 滚轮命中点与增量都经过视图和祖先变换，坐标单位为 CSS 像素。
+  /// 需要处理嵌套滚动口时设置它。与 onScroll 同时提供时只调用本回调。
+  final void Function(FlVersion version, Offset cssPoint, Offset cssDelta)?
+      onScrollAt;
   final void Function(FlVersion version, String path)? onActivateLink;
   final TransformationController? controller;
   @override
@@ -441,16 +474,28 @@ class _FlViewState extends State<FlView> {
     _point(details.localPosition, widget.onLongPress);
   }
 
+  bool get _routesScroll =>
+      widget.onScrollAt != null || widget.onScroll != null;
+
   void _signal(PointerSignalEvent event) {
-    final callback = widget.onScroll;
-    if (callback == null || event is! PointerScrollEvent) return;
-    final version = widget.raster.version;
+    if (!_routesScroll || event is! PointerScrollEvent) return;
+    final at = widget.onScrollAt;
+    final legacy = widget.onScroll;
+    final page = widget.raster;
+    final point = _controller.toScene(event.localPosition);
+    if (at != null && !page.size.contains(point)) return;
+    final delta = _controller.toScene(PointerEvent.transformPosition(
+            event.transform, event.position + event.scrollDelta)) -
+        point;
+    if (!point.isFinite || !delta.isFinite) return;
     GestureBinding.instance.pointerSignalResolver.register(event,
         (PointerSignalEvent _) {
-      final Offset delta = _controller.toScene(PointerEvent.transformPosition(
-              event.transform, event.position + event.scrollDelta)) -
-          _controller.toScene(event.localPosition);
-      callback(version, delta);
+      if (!mounted || widget.raster.version != page.version) return;
+      if (at != null) {
+        at(page.version, point, delta);
+      } else {
+        legacy?.call(page.version, delta);
+      }
     });
   }
 
@@ -475,10 +520,9 @@ class _FlViewState extends State<FlView> {
         onInteractionStart: (d) {
           if (d.pointerCount == 0 && _contacts.isEmpty) _transform.start(null);
         },
-        scaleFactor: widget.onScroll == null
-            ? kDefaultMouseScrollToScaleFactor
-            : double.infinity,
-        trackpadScrollCausesScale: widget.onScroll != null,
+        scaleFactor:
+            !_routesScroll ? kDefaultMouseScrollToScaleFactor : double.infinity,
+        trackpadScrollCausesScale: _routesScroll,
         constrained: false,
         alignment: Alignment.topLeft,
         transformationController: _transform,

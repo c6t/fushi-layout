@@ -50,8 +50,8 @@ pub(super) fn extend_bridge<'js>(
         ("viewportScrollJson", native_viewport_scroll_json),
         ("setViewportScroll", native_set_viewport_scroll),
         ("specifiedValue", native_specified_value),
-        ("transitionParts", native_transition_parts),
-        ("transitionText", native_transition_text),
+        ("inlineParts", native_inline_parts),
+        ("inlineText", native_inline_text),
         ("matchMedia", native_match_media),
         ("serializeMedia", native_serialize_media),
     ];
@@ -491,8 +491,8 @@ fn native_parse_html_document<'js>(
     })
 }
 
-/// 过渡简写先验证、后展开。无效时不覆盖原先的任何一个长属性。
-fn native_transition_parts<'js>(
+/// 成组声明先验证、后展开。无效时不覆盖原先的任何一个长属性。
+fn native_inline_parts<'js>(
     ctx: &Ctx<'js>,
     _sh: &Shared,
     _cache: &RefCell<LayoutCache>,
@@ -500,16 +500,27 @@ fn native_transition_parts<'js>(
 ) -> JsResult<Value<'js>> {
     let name = arg_str(ctx, args, 0)?;
     let raw = arg_str(ctx, args, 1)?;
-    let parts = crate::transition::inline::parts(&name, &raw);
+    let parts = if crate::scroll_view::boundary::axes(&name, false).is_some() {
+        crate::scroll_view::boundary::parts(&name, &raw)
+    } else {
+        crate::transition::inline::parts(&name, &raw)
+    };
     json_value(ctx, &parts, "null")
 }
 
-fn native_transition_text<'js>(
+fn native_inline_text<'js>(
     ctx: &Ctx<'js>,
     _sh: &Shared,
     _cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
+    if args.len() == 2 {
+        let value = crate::scroll_view::boundary::shorthand(
+            &arg_str(ctx, args, 0)?,
+            &arg_str(ctx, args, 1)?,
+        );
+        return js_string(ctx, value.as_deref().unwrap_or_default());
+    }
     let value = crate::transition::inline::shorthand([
         &arg_str(ctx, args, 0)?,
         &arg_str(ctx, args, 1)?,

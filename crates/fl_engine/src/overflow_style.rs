@@ -120,6 +120,8 @@ pub(crate) struct Extras {
     pub(crate) scrollbar_gutter_both: bool,
     pub(crate) scrollbar_width: ScrollbarWidth,
     pub(crate) scroll_smooth: bool,
+    /// CSS Overscroll Behavior 1 §4。物理轴的边界默认动作，不继承。
+    pub(crate) boundary: [fl_script::scroll_view::boundary::Behavior; 2],
     pub(crate) scroll_insets: Option<Box<super::scroll_style::Insets>>,
     pub(crate) clip_margin: Option<(ClipBox, f64)>,
     /// `filter` 取非初始值（含颜色矩阵以外的 blur / drop-shadow 等）。

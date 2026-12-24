@@ -1,5 +1,6 @@
 //! CSSOM View §6 和 CSS Scroll Snap 1 §5。脚本与静态书签共享从内向外的滚动计划。
 //! 每层只传递实际可滚动量，防止把被夹取的部分也从外层目标扣掉。
+pub mod boundary;
 mod pin;
 pub use pin::Pin;
 
@@ -9,6 +10,14 @@ use std::sync::Arc;
 
 pub type Offset = [f64; 2];
 pub type Sides = [f64; 4];
+
+/// 宿主按已发布版本验证和夹取的一次用户滚动。空句柄表示当前窗口视口。
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct UserScroll {
+    pub handle: Option<crate::dom::NodeHandle>,
+    pub from: Offset,
+    pub to: Offset,
+}
 
 /// 物理坐标的滚动口。rect 是扣除边框和滚动条的客户区，padding 顺序为上右下左。
 #[derive(Debug, Default, Clone, Copy)]

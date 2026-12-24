@@ -64,7 +64,7 @@ mod stylesheet;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attributes {
     items: Vec<(String, String)>,
-    transitions: Option<Box<[Entry]>>,
+    groups: Option<Box<[Entry]>>,
 }
 
 impl Attributes {
@@ -79,7 +79,7 @@ impl Attributes {
     /// 设置属性：已存在则原位改值，否则追加到末尾（与浏览器 `setAttribute` 一致）。
     pub fn set(&mut self, name: String, value: String) {
         if name == "style" {
-            self.transitions = None;
+            self.groups = None;
         }
         if let Some(slot) = self.items.iter_mut().find(|(k, _)| *k == name) {
             slot.1 = value;
@@ -98,7 +98,7 @@ impl Attributes {
     /// 删除属性。
     pub fn remove(&mut self, name: &str) {
         if name == "style" {
-            self.transitions = None;
+            self.groups = None;
         }
         self.items.retain(|(k, _)| k != name);
     }
@@ -121,7 +121,7 @@ impl Attributes {
     fn stored_value_len(&self, key: &str) -> Option<usize> {
         let size = self.get(key)?.len();
         Some(if key == "style" {
-            size + transition_bytes(self.transitions.as_deref())
+            size + inline_group_bytes(self.groups.as_deref())
         } else {
             size
         })
@@ -133,11 +133,11 @@ impl Attributes {
             .iter()
             .map(|(k, v)| k.len() + v.len())
             .sum::<usize>()
-            + transition_bytes(self.transitions.as_deref())
+            + inline_group_bytes(self.groups.as_deref())
     }
 }
 
-fn transition_bytes(entries: Option<&[Entry]>) -> usize {
+fn inline_group_bytes(entries: Option<&[Entry]>) -> usize {
     entries
         .unwrap_or_default()
         .iter()
@@ -972,11 +972,11 @@ impl ScriptDom {
         self.set_attribute_data(id, name, value, None)
     }
 
-    pub(crate) fn inline_transitions(&self, id: NodeId) -> Option<&[Entry]> {
+    pub(crate) fn inline_groups(&self, id: NodeId) -> Option<&[Entry]> {
         let NodeKind::Element { attrs, .. } = &self.nodes.get(id)?.kind else {
             return None;
         };
-        attrs.transitions.as_deref()
+        attrs.groups.as_deref()
     }
 
     pub(crate) fn set_attribute_data(
@@ -988,7 +988,7 @@ impl ScriptDom {
     ) -> Result<(), DomError> {
         let key = name.to_ascii_lowercase();
         let entries = entries.filter(|_| key == "style");
-        let size = value.len() + transition_bytes(entries.as_deref());
+        let size = value.len() + inline_group_bytes(entries.as_deref());
         let old_len = match self.nodes.get(id).map(|n| &n.kind) {
             Some(NodeKind::Element { attrs, .. }) => attrs.stored_value_len(&key),
             _ => return Ok(()),
@@ -1003,7 +1003,7 @@ impl ScriptDom {
             let style = key == "style";
             attrs.set(key, value.to_owned());
             if style {
-                attrs.transitions = entries;
+                attrs.groups = entries;
             }
         }
         match old_len {
@@ -1605,6 +1605,9 @@ impl ScriptDom {
                             crate::node_state::reserved_name(
                                 crate::node_state::SHEET_DISABLED_ATTR,
                             ),
+                            crate::node_state::reserved_name(
+                                crate::node_state::SCROLL_DECLARATIONS_ATTR,
+                            ),
                         ]
                     });
                     for (k, v) in attrs.iter() {
@@ -1627,6 +1630,13 @@ impl ScriptDom {
                                 names[3],
                                 self.disabled_styles.contains(&id).then(String::new),
                             ),
+                            (
+                                names[4],
+                                attrs
+                                    .groups
+                                    .as_deref()
+                                    .and_then(crate::scroll_view::boundary::snapshot),
+                            ),
                         ];
                         for (name, value) in reserved {
                             if let Some(value) = value {
@@ -1634,7 +1644,7 @@ impl ScriptDom {
                                 out.push(' ');
                                 out.push_str(name);
                                 out.push_str("=\"");
-                                out.push_str(&value);
+                                escape_html_attr(&value, out);
                                 out.push('"');
                                 if name == names[1] {
                                     if let Some(snap) = snapshot.as_deref_mut() {
@@ -2003,7 +2013,7 @@ impl ScriptDom {
             }
         }
         if let Some(inline) = self.attr(id, "style") {
-            let saved = self.inline_transitions(id);
+            let saved = self.inline_groups(id);
             let mut push = |name, value, important, from_shorthand| {
                 cascade.push((
                     if important { 3 } else { 1 },
@@ -2018,7 +2028,10 @@ impl ScriptDom {
                 order += 1;
             };
             for (k, v, important) in parse_declarations(inline) {
-                if saved.is_none() || crate::transition::canonical(&k).is_none() {
+                if saved.is_none()
+                    || (crate::transition::canonical(&k).is_none()
+                        && crate::scroll_view::boundary::axes(&k, false).is_none())
+                {
                     push(k, v, important, false);
                 }
             }

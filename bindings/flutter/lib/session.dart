@@ -229,7 +229,7 @@ final class FlSession {
           {void Function(FlRaster, Map<String, dynamic>)? validate}) =>
       _serial(() async {
         final List<ui.Offset> sources = [];
-        if (request['op'] == 'scroll' &&
+        if ((request['op'] == 'scroll' || request['op'] == 'scroll_at') &&
             request['version']['document'] == _document &&
             _generation != null) {
           sources.addAll(_frames.keys.toList().reversed);
@@ -846,6 +846,30 @@ final class FlSession {
 
   Future<FlRaster> scrollTo(FlVersion v, ui.Offset offset) => _render(
       {'op': 'scroll', 'version': _version(v), 'x': offset.dx, 'y': offset.dy});
+
+  /// 把用户增量交给当前画面的滚动链。程序定位仍使用 scrollTo。
+  Future<FlRaster> scrollAt(
+      FlVersion v, ui.Offset point, ui.Offset delta) async {
+    if (!point.isFinite || !delta.isFinite) {
+      throw ArgumentError('滚动输入必须是有限的 CSS 坐标');
+    }
+    return _render({
+      'op': 'scroll_at',
+      'version': _version(v),
+      'x': point.dx,
+      'y': point.dy,
+      'dx': delta.dx,
+      'dy': delta.dy,
+    }, validate: (page, data) {
+      if (page.version.document != v.document ||
+          (page.version.revision != v.revision &&
+              page.version.revision != v.revision + 1) ||
+          page.overscroll == null ||
+          data.containsKey('action')) {
+        throw const FormatException('滚动回复的版本、边界或动作无效');
+      }
+    });
+  }
 
   Future<FlMark> _mark(FlVersion version, Map<String, dynamic> request) =>
       _serial(() async {

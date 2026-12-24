@@ -162,6 +162,7 @@ pub(super) fn apply(
 }
 
 pub(crate) fn write_cssom(s: &ComputedStyle, mut put: impl FnMut(&str, String)) {
+    s.write_boundary(&mut put);
     if s.overflow_ext.scroll_smooth {
         put("scroll-behavior", "smooth".into());
     }

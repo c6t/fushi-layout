@@ -155,7 +155,7 @@ impl<'a> Value<'a> {
     }
 }
 
-pub(super) fn valid(raw: &str) -> bool {
+pub(crate) fn valid(raw: &str) -> bool {
     Value::parse(raw).is_some_and(|v| !v.variables.is_empty())
 }
 

@@ -367,6 +367,32 @@ pub(crate) fn frame_sizes<'a>(
         .collect()
 }
 
+fn path_element(dom: &DomTree, id: NodeId) -> bool {
+    matches!(dom.node(id).kind, NodeKind::Element { .. })
+        && dom.attr(id, MATRIX_LAYER_MARKER).is_none()
+}
+
+impl DomTree {
+    /// 反查单一命中元素的脚本路径。跳过内部注入的样式标记，与整表导出使用同一判定。
+    pub fn element_path(&self, mut id: NodeId) -> Option<String> {
+        let root = self.document_element()?;
+        let mut indices = Vec::new();
+        while id != root {
+            let parent = self.nodes.get(id)?.parent?;
+            let index = self
+                .node(parent)
+                .children
+                .iter()
+                .filter(|&&child| path_element(self, child))
+                .position(|&child| child == id)?;
+            indices.push(index.to_string());
+            id = parent;
+        }
+        indices.reverse();
+        Some(indices.join("/"))
+    }
+}
+
 /// 元素路径 → 节点（从 `<html>` 起，每层取「在父元素的元素子节点里的下标」）。
 pub(crate) fn element_paths(dom: &DomTree) -> HashMap<String, NodeId> {
     let mut out = HashMap::new();
@@ -377,9 +403,7 @@ pub(crate) fn element_paths(dom: &DomTree) -> HashMap<String, NodeId> {
     while let Some((id, path)) = stack.pop() {
         let mut index = 0usize;
         for &child in &dom.node(id).children {
-            if !matches!(dom.node(child).kind, NodeKind::Element { .. })
-                || dom.attr(child, MATRIX_LAYER_MARKER).is_some()
-            {
+            if !path_element(dom, child) {
                 continue;
             }
             let child_path = if path.is_empty() {

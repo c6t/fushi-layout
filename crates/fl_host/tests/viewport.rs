@@ -596,3 +596,6 @@ fn scroll_projection_applies_cssom_rounding_and_clamping_even_after_scripted_ini
         page = next;
     }
 }
+
+#[path = "viewport/wheel.rs"]
+mod wheel;

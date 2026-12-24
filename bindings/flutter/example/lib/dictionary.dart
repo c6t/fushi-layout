@@ -9,6 +9,7 @@ import 'package:fushi_layout/session.dart';
 
 import 'preview_transport.dart';
 import 'practice.dart';
+import 'wheel.dart';
 
 /// 仅用于随包的原创 MDX 词条和练习卡。脚本拿不到主机路径或文件句柄。
 class DictionaryPage extends StatefulWidget {
@@ -69,7 +70,9 @@ class _DictionaryPageState extends State<DictionaryPage> {
   }
 
   final editor = TextEditingController();
-  Offset? pendingScroll;
+  final _wheelQueue = WheelQueue();
+  final _outer = ScrollController();
+  bool _scrolling = false;
   @override
   void initState() {
     super.initState();
@@ -166,31 +169,27 @@ class _DictionaryPageState extends State<DictionaryPage> {
       });
   }
 
-  void _wheel(FlVersion version, Offset delta) {
-    final current = page;
-    if (current == null ||
-        current.version != version ||
-        session == null ||
-        busy && pendingScroll == null) return;
-    final base = pendingScroll ?? current.offset;
-    pendingScroll = Offset(
-        base.dx,
-        (base.dy + delta.dy)
-            .clamp(current.limits.top, current.limits.bottom)
-            .toDouble());
-    if (!busy) unawaited(_drain());
+  void _wheel(FlVersion version, Offset point, Offset delta) {
+    if (page?.version != version || session == null || (busy && !_scrolling))
+      return;
+    _wheelQueue.add(version, point, delta);
+    if (!_scrolling) unawaited(_drain());
   }
 
   Future<void> _drain() async {
     busy = true;
+    _scrolling = true;
     try {
-      while (mounted && pendingScroll != null) {
-        final target = pendingScroll!;
-        final current = page!;
-        if (current.offset == target) break;
-        final next = await session!.scrollTo(current.version, target);
+      while (mounted && page != null && session != null) {
+        final input = _wheelQueue.take(page!.version);
+        if (input == null) break;
+        final next =
+            await session!.scrollAt(input.version, input.point, input.delta);
+        final remaining = next.overscroll!.remaining.dy;
+        if (mounted && _outer.hasClients && remaining != 0) {
+          _outer.position.pointerScroll(remaining);
+        }
         _replace(next, '已滚动 ${next.offset.dy.round()} px');
-        if (pendingScroll == target) break;
       }
     } catch (_) {
       if (mounted)
@@ -198,7 +197,8 @@ class _DictionaryPageState extends State<DictionaryPage> {
           status = '滚动未完成';
         });
     } finally {
-      pendingScroll = null;
+      _wheelQueue.clear();
+      _scrolling = false;
       busy = false;
       _inputChanged();
     }
@@ -300,6 +300,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
   @override
   void dispose() {
     _mouse.removeListener(_inputChanged);
+    _outer.dispose();
     editor.dispose();
     page?.image.dispose();
     final host = session;
@@ -334,6 +335,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
       ]),
       body: SafeArea(
           child: SingleChildScrollView(
+        controller: _outer,
         padding: const EdgeInsets.all(16),
         child: Center(
             child: Column(children: [
@@ -346,7 +348,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
                 child: FlView(
                     raster: current,
                     onTap: d?.staticFallback == true ? null : _tap,
-                    onScroll: widget.practice ? _wheel : null))
+                    onScrollAt: _wheel))
           else if (busy)
             const CircularProgressIndicator(),
         ])),

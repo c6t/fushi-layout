@@ -1060,6 +1060,17 @@ impl ScriptSession {
         }
     }
 
+    /// 宿主先按当前帧命中、授权并计算滚动链。同一窗口的目标在执行前统一验证。
+    pub fn scroll_input(
+        &mut self,
+        changes: Vec<crate::scroll_view::UserScroll>,
+    ) -> Result<(), String> {
+        match self.call(Request::ScrollInput(changes))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 读取并验证加载后 DOM 里的交互声明。使用同一解析器计算预期步数和回放动作。
     pub fn step_count(&mut self) -> Result<usize, String> {
         match self.call(Request::StepCount)? {
@@ -1363,6 +1374,7 @@ enum Request {
         range: [[f64; 2]; 2],
         offset: [f64; 2],
     },
+    ScrollInput(Vec<crate::scroll_view::UserScroll>),
     ScrollTo([f64; 2], Option<bool>),
     Steps(usize),
     Step(usize),
@@ -1841,6 +1853,7 @@ struct HostEntry {
     dispatch_details: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
     scroll_to: Persistent<Function<'static>>,
+    host_scroll_input: Option<Persistent<Function<'static>>>,
     host_scroll_to: Option<Persistent<Function<'static>>>,
     invoke_timer: Persistent<Function<'static>>,
     dispatch_script_event: Persistent<Function<'static>>,
@@ -2473,6 +2486,13 @@ impl Worker {
                 inner.dom.set_viewport_scroll(offset);
                 Ok(Reply::Count(0))
             }
+            Request::ScrollInput(changes) => {
+                self.scroll_input(changes)?;
+                if self.auto_settle() {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
             Request::ScrollTo(offset, rendered) => {
                 self.start_scroll(offset, rendered)?;
                 if self.auto_settle() {
@@ -2656,6 +2676,37 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn scroll_input(&mut self, changes: Vec<crate::scroll_view::UserScroll>) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let func = self
+            .entry
+            .host_scroll_input
+            .clone()
+            .ok_or("未启用用户滚动")?;
+        {
+            let inner = self.shared.state.borrow();
+            let dom = &inner.dom;
+            if changes.len() > dom.nodes.len() {
+                return Err("滚动目标过多".into());
+            }
+            for change in &changes {
+                if !change.from.into_iter().chain(change.to).all(f64::is_finite) {
+                    return Err("滚动坐标无效".into());
+                }
+                if let Some(handle) = change.handle {
+                    let id = dom.resolve(handle).map_err(|_| "滚动目标已失效")?;
+                    if dom.tag_name(id).is_none() || !dom.is_connected(id) {
+                        return Err("无效的滚动目标".into());
+                    }
+                }
+            }
+        }
+        let source = serde_json::to_string(&changes).map_err(|_| "无效的滚动输入")?;
+        self.call_entry_with_value(&func, &[], Some(&source))
     }
 
     fn start_scroll(&mut self, offset: [f64; 2], rendered: Option<bool>) -> Result<(), String> {
@@ -3826,10 +3877,10 @@ fn install_shim<'js>(
                     }
                 "#,
                 )
-                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport, hostScrollTo,")
+                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport, hostScrollTo, hostScrollInput,")
                 .replace(
                     "/* HOST_VIEWPORT_ENTRY */",
-                    "fireViewport: webHooks.fireViewport, hostScrollTo: webHooks.hostScrollTo,",
+                    "fireViewport: webHooks.fireViewport, hostScrollTo: webHooks.hostScrollTo, hostScrollInput: webHooks.hostScrollInput,",
                 ),
         );
     }
@@ -3916,6 +3967,13 @@ fn install_shim<'js>(
             .config
             .live_viewport
             .then(|| get_fn("fireViewport"))
+            .transpose()?,
+        host_scroll_input: shared
+            .state
+            .borrow()
+            .config
+            .live_viewport
+            .then(|| get_fn("hostScrollInput"))
             .transpose()?,
         host_scroll_to: shared
             .state
@@ -4111,7 +4169,7 @@ fn native_get_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
     let name = arg_str(ctx, args, 1)?;
     if name == "style" && args.len() > 2 && arg_bool(ctx, args, 2)? {
         let saved = read_node(ctx, sh, h, |dom, id| {
-            dom.inline_transitions(id).map(<[_]>::to_vec)
+            dom.inline_groups(id).map(<[_]>::to_vec)
         })?;
         return json_value(ctx, &saved, "null");
     }
@@ -4125,7 +4183,7 @@ fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
     let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
     let val = arg_str(ctx, args, 2)?;
-    // 垫片只在通过 CSSOM 更新行内过渡时附加长属性。与可见属性一次提交或全部失败。
+    // 垫片只在通过 CSSOM 更新成组行内声明时附加长属性。与可见属性一次提交或全部失败。
     let entries = if args.len() > 3 && name == "style" {
         let json = arg_str(ctx, args, 3)?;
         Some(

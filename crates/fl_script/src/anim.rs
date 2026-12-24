@@ -115,7 +115,7 @@ pub(crate) fn sync(
         // 相同的 CSSOM 序列化不代表长属性列表相同，替换为同标记的新节点也必须取消旧动画。
         dom.walk_descendant_elements(dom.document, false, &mut |id| {
             dom.handle_of(id).hash(&mut hasher);
-            dom.inline_transitions(id).hash(&mut hasher);
+            dom.inline_groups(id).hash(&mut hasher);
         });
         hasher.finish()
     };

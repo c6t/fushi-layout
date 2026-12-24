@@ -449,6 +449,7 @@ pub struct HitRegion {
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     pub(crate) pointers: Pointers,
+    pub(crate) ports: crate::scroll_context::Ports,
     regions: Vec<HitRegion>,
     pub(crate) mirrors: std::collections::BTreeMap<crate::dom::NodeId, [bool; 2]>,
     pub(crate) directions: std::collections::BTreeMap<(crate::dom::NodeId, u32), bool>,
@@ -545,6 +546,15 @@ impl HitMap {
         }
     }
 
+    /// 只进入命中点所在的一层子视口。宿主可在每一层先核对授权，再继续处理输入。
+    pub fn frame_at(
+        &self,
+        point: [f64; 2],
+    ) -> Option<([f64; 2], &crate::export::EmbeddedDocument)> {
+        let (region, local) = self.region_at(point)?;
+        region.child_at(local)
+    }
+
     /// 按实际绘制的嵌入变换进入子视口，返回树序路径和子文档命中。边框不属于子视口。
     pub fn embedded_hit(&self, x: f64, y: f64) -> Option<FrameHit<'_>> {
         let mut map = self;
@@ -553,11 +563,7 @@ impl HitMap {
         let mut dom = None;
         loop {
             let (region, local) = map.region_at(point)?;
-            let next = region
-                .child
-                .as_deref()
-                .and_then(|(placement, input)| Some((placement.local(local)?, input)));
-            let Some((p, input)) = next else {
+            let Some((p, input)) = region.child_at(local) else {
                 return Some(FrameHit {
                     route,
                     dom: dom?,
@@ -631,6 +637,11 @@ pub struct EmbeddedView<'a> {
 }
 
 impl HitRegion {
+    fn child_at(&self, local: [f64; 2]) -> Option<([f64; 2], &crate::export::EmbeddedDocument)> {
+        let (placement, document) = self.child.as_deref()?;
+        Some((placement.local(local)?, document))
+    }
+
     pub fn embedded_view(&self) -> Option<EmbeddedView<'_>> {
         let (placement, child) = self.child.as_deref()?;
         let forward = projective_mul(
@@ -709,9 +720,7 @@ pub struct FrameHit<'a> {
 }
 impl FrameHit<'_> {
     pub fn path(&self) -> Option<String> {
-        crate::script_layout::element_paths(self.dom)
-            .into_iter()
-            .find_map(|(path, id)| (id == self.node).then_some(path))
+        self.dom.element_path(self.node)
     }
 }
 

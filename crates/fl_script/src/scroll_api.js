@@ -79,6 +79,18 @@ function scrollPoint(el, left, top, by, behavior, done) {
   scrollFromInfo(el, view, info, { __proto__: null, left, top, by, behavior }, done);
 }
 
+// 用户的滚轮输入不受 scroll-behavior 的平滑动画影响。一次手势的多个滚动口
+// 都写入之后才允许执行微任务、定时器和事件回调。
+function hostScrollInput(source) {
+  const rows = jsonParse(source);
+  let index = 0;
+  while (index < rows.length) {
+    const row = rows[index++];
+    const target = row.handle === null ? documentNode : wrapNode(row.handle);
+    performScroll(target, row, 'instant', () => {});
+  }
+}
+
 // 只在宿主入口使用上一帧已发布的范围。滚动处理器中的 CSSOM 读取仍按新纪元求值。
 function hostScrollTo(left, top, x, y, ...bounds) {
   const info = {

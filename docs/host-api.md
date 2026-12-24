@@ -131,6 +131,15 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证，覆盖协议 1 多语种排版视图配置（`default_lang`、`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）经 `load`/`reflow` 的端到端透传、相同视图修订号保稳与切换配置递增、以及非法 `punctuation_style` 或含控制字符 `default_lang` 精确返回 `InvalidView`（`18`）且保留原有正常快照；移动端静态链接与 Flutter 真机 FFI 切换由 H6 / H11 接续完成。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
 
+## 命中滚动口与边界反馈
+
+用户滚轮通过 `scroll_at` 提交当前 `version`、视口点 `x` / `y` 和物理轴增量 `dx` / `dy`，四者以 CSS 像素为单位。只接受视口内的有限坐标，拒绝过期版本、额外的选择器和子窗口标识。Flutter 的 `FlView.onScrollAt` 把祖先变换和查看器缩放同时应用于命中点和位移。提供此回调时不重复调用 `onScroll`。调用 `FlSession.scrollAt` 取得下一帧，程序定位继续使用 `scrollTo`。
+
+- [CSS Overscroll Behavior 1 §3–4](https://www.w3.org/TR/css-overscroll-1/) 规定滚动边界的处理。按已发布帧的绘制顺序、逆变换与裁剪命中。子窗口逐层核对当前导航与交互权限。沿包含块链处理内层、外层和视口，绝对定位与固定定位跳过不约束它们的滚动口。
+- 每个滚动口逐轴消耗能移动的部分。`auto` 传递余量，`contain` 截断传递并允许边缘反馈，`none` 同时禁止反馈。没有溢出距离的滚动容器也有边界。`hidden` 不由用户推动，`clip` 本身不建立滚动容器。HTML 正文的溢出规则可传播给视口，边界策略只取根元素。
+- 回复中 `overscroll.remaining` 是仍可传给宿主的两个有符号增量，`overscroll.affordance` 是两个方向能否显示边缘反馈。Flutter 通过 `FlRaster.overscroll` 读取。由宿主决定具体的边缘效果，不隐式触发导航或刷新。没有实际位移时也给出反馈并保留版本。
+- 只移动主视口时可以传 `retained`。脚本监听器执行后重新比对整份排版输入。改变元素偏移、子文档或内容时重新出帧。完全复用图像时仍返回实时时钟。静态页面在新帧生成成功后才替换原文档。
+
 ## 滚动请求的可选复用字段
 
 兼容原版仅传位置的请求。可复用的快照另给 generation，即最近一次真实重排的修订号。版本中的 revision 每次移动仍递增，过期请求仍拒绝。客户端在 scroll 中通过 retained 传回同一文档与 generation 的 offsets 数组，按最近使用顺序排列。回复中的 reuse.index 指向该次请求的数组，delta 为旧图在新视口中的设备像素位移，strip 给出新图补片的左、上、宽、高。完全重合时不再传 PNG。未提供 reuse 时必须按整图处理。客户端应校验索引、范围、版本和物理尺寸。参见 [Flutter 实现](../bindings/flutter/README.md)。

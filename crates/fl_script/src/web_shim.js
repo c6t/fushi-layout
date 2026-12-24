@@ -1242,7 +1242,7 @@ function installWebApis(api) {
       const rest = sSlice(key, 8);
       // CSSOM 中别名、优先级、删除与枚举都使用同一个长属性槽位。
       if (rest === 'appearance' || rest === 'text-size-adjust') return rest;
-      if (rest === 'transition' || (isTransitionField(rest) && rest !== 'transition-behavior')) return rest;
+      if (rest === 'transition' || (arrayIncludes(transitionFields, rest) && rest !== 'transition-behavior')) return rest;
     }
     return key;
   }
@@ -1376,8 +1376,26 @@ function installWebApis(api) {
   const transitionFields = ['transition-property', 'transition-duration', 'transition-delay',
     'transition-timing-function', 'transition-behavior'];
 
-  function isTransitionField(name) {
-    return arrayIncludes(transitionFields, name);
+  const boundaryFields = ['overscroll-behavior-x', 'overscroll-behavior-y'];
+
+  function fieldsOf(name) {
+    if (name === 'transition') return transitionFields;
+    if (name === 'overscroll-behavior') return boundaryFields;
+    return null;
+  }
+
+  function shorthandOf(name) {
+    if (arrayIncludes(transitionFields, name)) return 'transition';
+    if (arrayIncludes(boundaryFields, name)) return 'overscroll-behavior';
+    return null;
+  }
+
+  function logicalBoundary(name) {
+    return name === 'overscroll-behavior-inline' || name === 'overscroll-behavior-block';
+  }
+
+  function grouped(name) {
+    return fieldsOf(name) !== null || shorthandOf(name) !== null || logicalBoundary(name);
   }
 
   function putDeclared(decls, name, value, important, fromText, pending) {
@@ -1385,15 +1403,25 @@ function installWebApis(api) {
       const prev = mapGet(decls, name);
       if (prev !== undefined && prev.important && !important) return;
       if (prev !== undefined) mapDelete(decls, name);
+    } else if (logicalBoundary(name) || arrayIncludes(boundaryFields, name)) {
+      // 重设某一轴时，必须越过与它竞争的逻辑或物理长属性。
+      const logical = logicalBoundary(name);
+      let seen = false;
+      let reorder = false;
+      mapForEach(decls, (_, k) => {
+        if (k === name) seen = true;
+        else if (seen && (logical ? arrayIncludes(boundaryFields, k) : logicalBoundary(k))) reorder = true;
+      });
+      if (reorder) mapDelete(decls, name);
     }
     mapSet(decls, name, { __proto__: null, value, important, pending });
   }
 
   function putInline(decls, name, value, important, fromText) {
-    if (name === 'transition' || isTransitionField(name)) {
-      const parts = jsonParse(native.transitionParts(name, value));
+    if (grouped(name)) {
+      const parts = jsonParse(native.inlineParts(name, value));
       if (parts === null) return false;
-      const pending = name === 'transition' && sIndexOf(asciiLower(value), 'var(') !== -1;
+      const pending = fieldsOf(name) !== null && sIndexOf(asciiLower(value), 'var(') !== -1;
       for (let i = 0; i < parts.length; i++) {
         putDeclared(decls, parts[i][0], parts[i][1], important, fromText, pending);
       }
@@ -1406,11 +1434,12 @@ function installWebApis(api) {
   }
 
   function readInline(decls, name) {
-    if (name !== 'transition') return mapGet(decls, name);
-    const first = mapGet(decls, transitionFields[0]);
+    const fields = fieldsOf(name);
+    if (fields === null) return mapGet(decls, name);
+    const first = mapGet(decls, fields[0]);
     if (first === undefined) return undefined;
     const values = list();
-    const compatible = arrayEvery(transitionFields, (key) => {
+    const compatible = arrayEvery(fields, (key) => {
       const d = mapGet(decls, key);
       if (d === undefined || d.important !== first.important || d.pending !== first.pending) return false;
       if (d.pending && d.value !== first.value) return false;
@@ -1418,16 +1447,16 @@ function installWebApis(api) {
       return true;
     });
     if (!compatible) return undefined;
-    const value = first.pending ? first.value :
-      native.transitionText(values[0], values[1], values[2], values[3], values[4]);
+    const value = first.pending ? first.value : reflectApply(native.inlineText, native, values);
     if (value === '') return undefined;
     return { __proto__: null, value, important: first.important, pending: false };
   }
 
   function removeInline(decls, name) {
-    if (name !== 'transition') return mapDelete(decls, name);
+    const fields = fieldsOf(name);
+    if (fields === null) return mapDelete(decls, name);
     let removed = false;
-    arrayEach(transitionFields, (key) => {
+    arrayEach(fields, (key) => {
       if (mapDelete(decls, key)) removed = true;
     });
     return removed;
@@ -1449,7 +1478,7 @@ function installWebApis(api) {
         important = true;
       }
       if (name === '' || value === '') return;
-      if (saved !== null && (name === 'transition' || isTransitionField(name))) return;
+      if (saved !== null && grouped(name)) return;
       putInline(decls, name, value, important, true);
     });
     if (saved === null) return decls;
@@ -1475,20 +1504,23 @@ function installWebApis(api) {
   // Chromium 的序列化：`name: value;` 以空格连接，!important 写成 ` !important`。
   function serializeDecls(decls, entries) {
     const parts = list();
-    const combined = readInline(decls, 'transition');
-    let written = false;
+    const combined = { __proto__: null };
     let index = 0;
     mapForEach(decls, (d, name) => {
-      if (entries !== undefined && isTransitionField(name)) {
+      const group = shorthandOf(name);
+      if (entries !== undefined && (group !== null || logicalBoundary(name))) {
         listPush(entries, { __proto__: null, index, name, value: d.value,
           important: d.important, pending: d.pending });
       }
       index++;
-      if (combined !== undefined && isTransitionField(name)) {
-        if (written) return;
-        written = true;
-        name = 'transition';
-        d = combined;
+      if (group !== null) {
+        if (combined[group]) return;
+        const pair = readInline(decls, group);
+        if (pair !== undefined) {
+          combined[group] = true;
+          name = group;
+          d = pair;
+        }
       }
       listPush(parts, name + ': ' + (d.pending ? '' : d.value) + (d.important ? ' !important' : '') + ';');
     });
@@ -1498,7 +1530,8 @@ function installWebApis(api) {
   function createInlineStyle(nodeId) {
     function read() {
       const raw = native.getAttr(nodeId, 'style');
-      const saved = raw !== null && sIndexOf(raw, 'transition') !== -1 ?
+      const saved = raw !== null && (sIndexOf(raw, 'transition') !== -1 ||
+          sIndexOf(raw, 'overscroll-behavior') !== -1) ?
         jsonParse(native.getAttr(nodeId, 'style', true)) : null;
       return parseStyleAttr(raw, saved);
     }

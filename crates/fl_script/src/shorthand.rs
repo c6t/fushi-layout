@@ -126,6 +126,8 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
             expand_border(value, &[&name["border-".len()..]])
         }
         "border-radius" => expand_radius(value),
+        "overscroll-behavior" => crate::scroll_view::boundary::parts(name, value)
+            .map(|parts| parts.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
         "overflow" => expand_pair(value, "overflow-x", "overflow-y"),
         "gap" | "grid-gap" => expand_pair(value, "row-gap", "column-gap").map(|mut v| {
             for (_, val) in &mut v {
@@ -288,6 +290,12 @@ fn serialize_layout_pairs<'a>(
     get: &dyn Fn(&str) -> Option<&'a str>,
     out: &mut Vec<(&'static str, String)>,
 ) {
+    use crate::scroll_view::boundary;
+    if let (Some(x), Some(y)) = (get(boundary::X), get(boundary::Y)) {
+        if let Some(value) = boundary::shorthand(x, y) {
+            out.push((boundary::SHORTHAND, value));
+        }
+    }
     if let (Some(x), Some(y)) = (get("overflow-x"), get("overflow-y")) {
         out.push((
             "overflow",
@@ -549,6 +557,10 @@ pub(crate) fn longhands_of(name: &str) -> Option<Vec<String>> {
             .iter()
             .map(|c| format!("border-{c}-radius"))
             .collect(),
+        "overscroll-behavior" => vec![
+            "overscroll-behavior-x".into(),
+            "overscroll-behavior-y".into(),
+        ],
         "overflow" => vec!["overflow-x".into(), "overflow-y".into()],
         "gap" | "grid-gap" => vec!["row-gap".into(), "column-gap".into()],
         "flex" => vec![
@@ -621,6 +633,9 @@ pub(crate) fn transition_initial(name: &str) -> Option<&'static str> {
 
 /// 长属性的初始计算值（`font-family` 由引擎给出，这里不猜）。
 fn initial_value(name: &str) -> Option<&'static str> {
+    if crate::scroll_view::boundary::axes(name, false).is_some() {
+        return Some("auto");
+    }
     if name.starts_with("scroll-padding-") || name == "scroll-behavior" {
         return Some("auto");
     }

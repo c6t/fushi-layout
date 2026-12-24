@@ -58,6 +58,8 @@ mod list_ordinal;
 pub(crate) mod media;
 #[path = "overflow_style.rs"]
 pub(crate) mod overflow_style;
+#[path = "overscroll.rs"]
+mod overscroll;
 #[path = "pointer_input.rs"]
 pub(crate) mod pointer_input;
 #[path = "position_style.rs"]
@@ -2512,6 +2514,21 @@ impl StyleEngine {
         );
         // 普通属性的 `var()` 在计算期替换；`revert` / `revert-layer` 与计算期无效（按 unset）
         // 在这里回滚（cascade_fixup.rs）。后续各遍拿到的都是替换后的值。
+        // 同一物理轴可能有简写和流向长属性。保留其层序，待 writing-mode 确定后再回退。
+        // 只留下一个待替换的长属性时，CSSOM 会把值序列化为空，普通声明解析器会忽略它。
+        let saved = if pseudo.is_none()
+            && dom
+                .attr(id, "style")
+                .is_some_and(|text| text.contains("overscroll-behavior"))
+        {
+            dom.attr(
+                id,
+                fl_script::reserved_name(fl_script::node_state::SCROLL_DECLARATIONS_ATTR),
+            )
+        } else {
+            None
+        };
+        let boundary = overscroll::collect(&decl_stream, &style, &self.registry, saved);
         let mut substituted: Vec<String> = Vec::new();
         let mut decl_stream = cascade_fixup::finalize(
             &decl_stream,
@@ -2864,6 +2881,7 @@ impl StyleEngine {
         }
 
         style.finish_box_values(parent_style);
+        style.cascade_boundary(&boundary, parent_style);
         // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
         forms::adjust(&mut style);
         style.resolve_box_colors();

@@ -14,6 +14,8 @@ use interactive::Scripts;
 
 pub const PROTOCOL: u32 = 1;
 
+mod wheel;
+
 fn package_parent(name: &str) -> Result<std::path::PathBuf, Error> {
     if name.contains(['\\', ':', '\0', '?', '#'])
         || name.split('/').any(|s| matches!(s, "" | "." | ".."))
@@ -219,6 +221,14 @@ enum Request {
         version: Version,
         x: f64,
         y: f64,
+    },
+    ScrollAt {
+        version: Version,
+        retained: Option<Retained>,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
     },
     SetValue {
         version: Version,
@@ -439,6 +449,14 @@ impl Endpoint {
                 elapsed_ms,
             } => self.tick(version, elapsed_ms),
             Request::Activate { version, x, y } => self.interact(version, x, y, None),
+            Request::ScrollAt {
+                version,
+                retained,
+                x,
+                y,
+                dx,
+                dy,
+            } => self.scroll_at(version, [x, y], [dx, dy], retained.as_ref()),
             Request::SetValue {
                 version,
                 x,
@@ -532,7 +550,7 @@ impl Endpoint {
                 })
             }
         }?;
-        if !reply.png.is_empty() {
+        if !reply.png.is_empty() || reply.metadata.get("reuse").is_some() {
             self.scripts.annotate(&mut reply);
         }
         Ok(reply)

@@ -392,27 +392,7 @@ impl Endpoint {
         if value.is_some() && field_kind(dom, hit).is_none() {
             return Err(Error::InvalidRequest);
         }
-        // 脚本快照经 HTML5 重解析，树形可能变化。元素类型、标识和链接也必须与画面一致。
-        let verified = js
-            .window(context)
-            .with_dom(|live| {
-                let id = live
-                    .query_selector(live.document, &selector)
-                    .ok()
-                    .flatten()?;
-                if live.tag_name(id) != dom.tag_name(hit)
-                    || ["id", "href"]
-                        .iter()
-                        .any(|name| live.attr(id, name) != dom.attr(hit, name))
-                {
-                    return None;
-                }
-                fl_script::layout_bridge::element_path(live, id)
-            })
-            .map_err(failed)?;
-        if verified.as_deref() != Some(path.as_str()) {
-            return Err(Error::InvalidPoint);
-        }
+        verified_handle(js.window(context), dom, hit, &path, &selector)?;
         self.event(
             version,
             Update {
@@ -425,6 +405,35 @@ impl Endpoint {
                     Some(value) => js.set_value(&selector, &value),
                     None => js.click(&selector),
                 }
+            },
+        )
+    }
+
+    pub(super) fn scroll_windows(
+        &mut self,
+        version: Version,
+        batches: Vec<(usize, Vec<fl_script::scroll_view::UserScroll>)>,
+        retained: Option<&Retained>,
+    ) -> Result<Reply, Error> {
+        // 仅主视口移动才可能平移复用。执行完监听器后，publish 还会复核完整排版输入。
+        let scroll = match batches.as_slice() {
+            [(0, steps)] if steps.len() == 1 && steps[0].handle.is_none() => Some(ScrollInput {
+                to: steps[0].to,
+                retained,
+            }),
+            _ => None,
+        };
+        self.event(
+            version,
+            Update {
+                scroll,
+                ..Update::default()
+            },
+            |page| {
+                for (context, steps) in batches {
+                    page.window(context).scroll_input(steps)?;
+                }
+                Ok(true)
             },
         )
     }
@@ -549,7 +558,34 @@ fn publish(
     Ok(reply)
 }
 
-fn selector(path: &str) -> Result<String, Error> {
+/// 脚本快照经 HTML5 重解析可能改变树形。点击、字段编辑和滚动共用目标身份校验。
+pub(super) fn verified_handle(
+    js: &mut fl_script::ScriptSession,
+    dom: &DomTree,
+    hit: usize,
+    path: &str,
+    selector: &str,
+) -> Result<fl_script::dom::NodeHandle, Error> {
+    js.with_dom(|live| {
+        let id = live
+            .query_selector(live.document, selector)
+            .ok()
+            .flatten()?;
+        if live.tag_name(id) != dom.tag_name(hit)
+            || ["id", "href"]
+                .iter()
+                .any(|name| live.attr(id, name) != dom.attr(hit, name))
+            || fl_script::layout_bridge::element_path(live, id).as_deref() != Some(path)
+        {
+            return None;
+        }
+        Some(live.handle_of(id))
+    })
+    .map_err(failed)?
+    .ok_or(Error::InvalidPoint)
+}
+
+pub(super) fn selector(path: &str) -> Result<String, Error> {
     let mut selector = String::from(":root");
     if !path.is_empty() {
         for part in path.split('/') {

@@ -256,6 +256,7 @@ impl Scope<ClipWindow> {
 /// 一次布局里滚动相关的结果（键为节点，含生成内容；导出时只保留源 DOM 节点）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScrollOutcome {
+    pub ports: crate::scroll_context::Ports,
     /// 各滚动容器实际采用的偏移（夹取后，含 0）。列出排版快照里带了偏移的容器，以及初始偏移 0
     /// 落在区间外、被夹成非零值的容器（稳定槽让原点在右 / 下侧的轴最大值为负）。
     pub offsets: BTreeMap<NodeId, [f64; 2]>,
@@ -288,10 +289,12 @@ impl LayoutContext<'_> {
     ) -> ScrollOutcome {
         let mut out = ScrollOutcome::default();
         self.apply_viewport_scroll(root, root_wm, viewport, &mut out);
-        for id in self.collect_scroll_containers(root) {
+        out.ports.viewport(self.dom, root, self.styles);
+        for id in self.collect_scroll_containers(root, &mut out.ports) {
             let Some(ScrollExtent { range, size }) = self.scroll_range(id) else {
                 continue;
             };
+            out.ports.add(id, self.style(id));
             out.ranges.insert(id, range);
             out.sizes.insert(id, size);
             let strut = self.scrollbar_strut(id, self.style(id));
@@ -430,12 +433,16 @@ impl LayoutContext<'_> {
     }
 
     /// 文档先序的滚动容器（跳过 `display: none` 子树；不含把 overflow 传给视口的元素）。
-    fn collect_scroll_containers(&self, root: NodeId) -> Vec<NodeId> {
+    fn collect_scroll_containers(
+        &self,
+        root: NodeId,
+        ports: &mut crate::scroll_context::Ports,
+    ) -> Vec<NodeId> {
         let dom = self.dom;
         let styles = self.styles;
         let mut out = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(root, Scope::viewport(root))];
+        while let Some((id, scope)) = stack.pop() {
             if !matches!(dom.node(id).kind, NodeKind::Element { .. }) {
                 continue;
             }
@@ -450,7 +457,21 @@ impl LayoutContext<'_> {
             {
                 out.push(id);
             }
-            stack.extend(dom.node(id).children.iter().rev().copied());
+            // 沿用滚动位移和裁剪选包含块的规则。普通流无须为每个节点存一份父指针。
+            if id != root
+                && s.display != Display::Contents
+                && matches!(s.position, Position::Fixed | Position::Absolute)
+            {
+                ports.jump(id, scope.select(s, root));
+            }
+            let next = scope.descend(s, id, id == root);
+            stack.extend(
+                dom.node(id)
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|&child| (child, next)),
+            );
         }
         out
     }

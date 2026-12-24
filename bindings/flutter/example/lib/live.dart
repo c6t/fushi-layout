@@ -9,6 +9,7 @@ import 'package:fushi_layout/device_fonts.dart';
 import 'dictionary.dart';
 import 'time_demo.dart';
 import 'page_demo.dart';
+import 'wheel.dart';
 
 const String sample =
     '朝の｜東京《とうきょう》は、まだ静かだった。\n窓を開けると、遠くで電車の音がした。\n\n雨停了。河岸的灯光落在水面上。\n\n｜東京《とうきょう》の空に、雲が流れていく。';
@@ -95,39 +96,30 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
-  Offset? _desired;
+  final _wheelQueue = WheelQueue();
   bool _scrolling = false;
 
-  // 在途时只更新目标位置，不为积压的每一格滚轮重画一帧。
-  void _wheel(FlVersion version, Offset delta) {
-    final FlRaster? current = page;
-    if (current == null ||
-        current.version != version ||
+  void _wheel(FlVersion version, Offset point, Offset delta) {
+    if (page?.version != version ||
         loaded != text.text ||
         (busy && !_scrolling)) return;
-    final Offset base = _desired ?? current.offset;
-    final double distance = delta.dy == 0 ? delta.dx : delta.dy;
-    final Rect bounds = current.limits;
-    _desired = vertical
-        ? Offset(
-            (base.dx - distance).clamp(bounds.left, bounds.right).toDouble(),
-            base.dy)
-        : Offset(base.dx,
-            (base.dy + distance).clamp(bounds.top, bounds.bottom).toDouble());
+    // 示例的竖排正文从右向左推进。触控板已有水平分量时沿用实际的物理轴。
+    final input = vertical && delta.dx == 0 ? Offset(-delta.dy, 0) : delta;
+    _wheelQueue.add(version, point, input);
     if (!_scrolling) unawaited(_drainScroll());
   }
 
   Future<void> _drainScroll() async {
     _scrolling = true;
     try {
-      while (mounted && session != null && _desired != null) {
-        final Offset target = _desired!;
-        if (page?.offset == target) break;
-        await _render(scroll: target);
-        if (_desired == target) break;
+      while (
+          mounted && session != null && page != null && loaded == text.text) {
+        final input = _wheelQueue.take(page!.version);
+        if (input == null) break;
+        await _render(wheel: input);
       }
     } finally {
-      _desired = null;
+      _wheelQueue.clear();
       _scrolling = false;
     }
   }
@@ -142,12 +134,13 @@ class _LivePageState extends State<LivePage> {
     await _render(scroll: target);
   }
 
-  Future<void> _render({Offset? scroll, List<FlDeviceFont>? change}) async {
+  Future<void> _render(
+      {Offset? scroll, WheelInput? wheel, List<FlDeviceFont>? change}) async {
     FlSession? candidate;
     if (busy) return;
     setState(() {
       busy = true;
-      if (scroll == null) status = '排版中…';
+      if (scroll == null && wheel == null) status = '排版中…';
     });
     try {
       final String input = text.text;
@@ -164,9 +157,11 @@ class _LivePageState extends State<LivePage> {
           change != null || previous == null || loaded != input
               ? await host.load(
                   buildDocument(input, device: chain.isNotEmpty), view)
-              : scroll != null
-                  ? await host.scrollTo(previous.version, scroll)
-                  : await host.reflow(previous.version, view);
+              : wheel != null
+                  ? await host.scrollAt(wheel.version, wheel.point, wheel.delta)
+                  : scroll != null
+                      ? await host.scrollTo(previous.version, scroll)
+                      : await host.reflow(previous.version, view);
       if (!mounted) {
         next.image.dispose();
         if (candidate != null) await _end(candidate);
@@ -342,7 +337,7 @@ class _LivePageState extends State<LivePage> {
                         : const Text('等待排版'))
                 : FlView(
                     raster: current,
-                    onScroll: _wheel,
+                    onScrollAt: _wheel,
                     overlay: overlay,
                     onTap: (FlVersion v, Offset pos) => _mark(pos))));
     return Scaffold(

@@ -2,7 +2,7 @@
 pub(crate) mod inline;
 mod syntax;
 mod time;
-mod variables;
+pub(crate) mod variables;
 use std::rc::Rc;
 use variables::Map;
 

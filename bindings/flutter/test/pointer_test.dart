@@ -555,4 +555,61 @@ void main() {
     await tester.pumpAndSettle();
     expect(events, [const Offset(1, 5)]);
   });
+  testWidgets('滚轮按同一逆变换传递命中点与增量，兼容回调不重复调用', (tester) async {
+    final c = zoomed();
+    final events = <(FlVersion, Offset, Offset)>[];
+    await tester.pumpWidget(host(Transform.scale(
+        alignment: Alignment.topLeft,
+        scale: 2,
+        child: FlView(
+            raster: raster(blank(), const []),
+            controller: c,
+            onScroll: (_, __) => fail('重复滚动'),
+            onScrollAt: (v, p, d) => events.add((v, p, d))))));
+    await tester.sendEventToBinding(const PointerScrollEvent(
+        position: Offset(44, 60), scrollDelta: Offset(-12, 20)));
+    await tester.pumpAndSettle();
+    expect(events, [(frameV, const Offset(36, 40), const Offset(-3, 5))]);
+  });
+
+  testWidgets('滚动反馈逐轴验证，普通帧不继承反馈', (tester) async {
+    final image = blank();
+    FlRaster parse(Object? boundary) => FlRaster.fromFrame(frameV, image, {
+          'schema': 'fl-display/2',
+          'dpr': 2,
+          'viewport': [120, 120],
+          'overscroll': boundary
+        });
+    expect(
+        parse({
+          'remaining': [-6, 0],
+          'affordance': [true, false]
+        }).overscroll,
+        (remaining: const Offset(-6, 0), allowX: true, allowY: false));
+    expect(raster(image, const []).overscroll, isNull);
+    for (final value in [
+      null,
+      {
+        'remaining': [0, 0]
+      },
+      {
+        'remaining': [0, 0],
+        'affordance': [1, 1]
+      },
+      {
+        'remaining': [double.nan, 0],
+        'affordance': [true, true]
+      },
+      {
+        'remaining': [0, 5],
+        'affordance': [true, false]
+      },
+      {
+        'remaining': [0, 0, 0],
+        'affordance': [false, false]
+      }
+    ]) {
+      expect(() => parse(value), throwsFormatException);
+    }
+  });
 }

@@ -36,6 +36,8 @@ pub const TEXT_RUNS_ATTR: &str = "data-fl-text-runs";
 
 /// CSSOM 中属于样式表的禁用标志。不是 HTMLStyleElement 上的内容属性。
 pub const SHEET_DISABLED_ATTR: &str = "data-fl-sheet-disabled";
+/// CSSOM 展开后无法仅从 cssText 还原的滚动边界声明。
+pub const SCROLL_DECLARATIONS_ATTR: &str = "data-fl-scroll-declarations";
 
 /// HTML §4.2.6 更新样式块时严格按 ASCII 大小写比较，不接受 MIME 参数。
 pub fn css_style_block(mime: Option<&str>) -> bool {
@@ -47,7 +49,7 @@ pub fn css_style_block(mime: Option<&str>) -> bool {
 /// 保留属性，标记不在脚本 DOM 里），所以页面写不出能被引擎当真的保留属性或标记；没有脚本的静态页
 /// 同样无法注入。`fl_engine` 用同一个函数识别它们。
 pub fn reserved_name(base: &str) -> &'static str {
-    static NAMES: OnceLock<[String; 5]> = OnceLock::new();
+    static NAMES: OnceLock<[String; 6]> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
         let nonce = snapshot_nonce();
         [
@@ -56,6 +58,7 @@ pub fn reserved_name(base: &str) -> &'static str {
             ANIMATION_MARKER_NAME,
             TEXT_RUNS_ATTR,
             SHEET_DISABLED_ATTR,
+            SCROLL_DECLARATIONS_ATTR,
         ]
         .map(|b| format!("{b}-{nonce}"))
     });
@@ -65,6 +68,7 @@ pub fn reserved_name(base: &str) -> &'static str {
         ANIMATION_MARKER_NAME => &names[2],
         TEXT_RUNS_ATTR => &names[3],
         SHEET_DISABLED_ATTR => &names[4],
+        SCROLL_DECLARATIONS_ATTR => &names[5],
         _ => "",
     }
 }

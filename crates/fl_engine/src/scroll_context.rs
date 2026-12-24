@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 mod scroll_plane;
 pub(crate) use scroll_plane::Planes;
 
+mod input;
+pub(crate) use input::Ports;
+pub use input::ScrollDelta;
+
 pub(crate) struct Rule {
     transform: Option<scroll_plane::Transform>,
     attachment: Attachment,
