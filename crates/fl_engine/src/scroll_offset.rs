@@ -264,6 +264,12 @@ impl LayoutContext<'_> {
                 continue;
             }
             if offset != [0.0, 0.0] {
+                // 规则线在容器上绘制，却和其流内内容一起滚动。
+                if let Some(marks) = self.tracks.rules.get_mut(&id) {
+                    for mark in marks {
+                        mark.scroll(offset);
+                    }
+                }
                 self.restick(Some(id), offset);
                 let positioned = establishes_containing_block(self.style(id));
                 let seeds = self.child_seeds(id, positioned);

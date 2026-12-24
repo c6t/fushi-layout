@@ -608,11 +608,11 @@ impl<'a> LayoutContext<'a> {
         let content_y = box_y + bt + pt + scrollbar[0];
 
         // CSS Multi-column Layout 1 §2：流内内容以列盒为包含块。竖排的列盒行内尺寸是物理高度，
-        // 各栏沿行内方向排开（向下；`direction: rtl` 时首栏贴内容区底边）。外边距不穿过列盒折叠。
+        // 首栏位于物理行内起点，sideways-lr 的行内方向反转。外边距不穿过列盒折叠。
         let multicol = style.columns.active();
         let (flow_y, flow_h) = if multicol {
             let column = style.columns.inline_size(avail_content_h, style.font_size);
-            let offset = if style.direction == Direction::Rtl {
+            let offset = if crate::writing_modes::inline_axis_direction(&style) == Direction::Rtl {
                 avail_content_h - column
             } else {
                 0.

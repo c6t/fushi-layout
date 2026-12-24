@@ -9,6 +9,8 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
+#[path = "column_rules.rs"]
+mod column_rules;
 #[path = "decoration_geometry.rs"]
 pub(crate) mod decoration_geometry;
 #[path = "decoration_paint.rs"]

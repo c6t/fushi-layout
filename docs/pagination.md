@@ -108,7 +108,15 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 
 ## 竖排分栏
 
-竖排多栏容器的列盒行内尺寸是物理高度：内容先按栏宽（`column-width` / `column-count` 对容器内容高度求值）排成一栏，再沿块轴（物理 x）断开，各栏沿行内方向（物理 y）排开，`direction: rtl` 时首栏贴内容区底边、向上排。顺序填充要求块向尺寸（物理 `width`）确定；否则按上节平衡，`vertical-rl` 的内容在换成平衡栏高后整体平移，保持贴住右侧的块起始边。行盒按竖排的列（逻辑块偏移）记录，与横排的行盒共用 B 类断点。与碎片化上下文书写模式正交的盒不可分。
+竖排多栏容器的列盒行内尺寸是物理高度：内容先按栏宽（`column-width` / `column-count` 对容器内容高度求值）排成一栏，再沿块轴（物理 x）断开，各栏沿行内方向（物理 y）排开。竖排和 `sideways-rl` 在 `direction: rtl` 时首栏贴底边、向上排，`sideways-lr` 的行内轴相反。顺序填充要求块向尺寸（物理 `width`）确定；否则按上节平衡，`vertical-rl` 的内容在换成平衡栏高后整体平移，保持贴住右侧的块起始边。行盒按竖排的列（逻辑块偏移）记录，与横排的行盒共用 B 类断点。与碎片化上下文书写模式正交的盒不可分。
+
+### 分栏线
+
+按 [CSS Multi-column Layout 1 §4](https://www.w3.org/TR/css-multicol-1/#column-rule)，`column-rule` 的线宽、线型和颜色独立层叠。计算宽度遵循 [CSS Values 4 §6](https://www.w3.org/TR/css-values-4/#snap-a-length-as-a-border-width)。`none` 与 `hidden` 对应零宽，显式继承取得父级的计算值。立体线型按 [CSS 2.2 §17.6.3](https://www.w3.org/TR/CSS22/tables.html#table-border-styles) 处理。
+
+- 正式分片时记录有内容的栏，包括浮动和跨栏碎片。每排仅在相邻两栏都有内容时画线，在实际栏隙中央连接内容区两端。尺寸变化的页面重新排栏。跨栏元素处中断，强制分页跳过的空栏不产生线。
+- 两端扣除当前片段实际保留的边框与内边距，栏宽和起点同时扣除占位的滚动条及稳定槽。线绘制在容器边框上方、内容下方，随栏滚动和变换。即使线比栏隙更宽，也不改变栏宽、断点、滚动尺寸和命中。
+- `column_rules.rs` 集成测试按像素、页内绘制命令、布局矩形和脚本读回值分别核验。
 
 ## 多栏跨页
 

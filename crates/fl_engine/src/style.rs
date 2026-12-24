@@ -20,6 +20,8 @@ pub use table_style::{BorderKind, CellAlign, Role as TableRole, TableStyle};
 mod button;
 #[path = "clip_path.rs"]
 pub(crate) mod clip_path;
+#[path = "column_rule.rs"]
+mod column_rule;
 #[path = "columns.rs"]
 mod columns;
 #[path = "page_style.rs"]
@@ -2555,6 +2557,13 @@ impl StyleEngine {
         // 普通属性的 `var()` 在计算期替换；`revert` / `revert-layer` 与计算期无效（按 unset）
         // 在这里回滚（cascade_fixup.rs）。后续各遍拿到的都是替换后的值。
         let mut substituted: Vec<String> = Vec::new();
+        let mut rule_values = Vec::new();
+        column_rule::prepare(
+            &mut decl_stream,
+            &style.custom_props,
+            &self.registry,
+            &mut rule_values,
+        );
         let mut decl_stream = cascade_fixup::finalize(
             &decl_stream,
             &style.custom_props,
@@ -2909,6 +2918,7 @@ impl StyleEngine {
         // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
         forms::adjust(&mut style);
         style.resolve_box_colors();
+        style.finish_column_rule(self.device_pixel_ratio);
         // CSS Display §2.7：绝对/固定定位会把行内外部显示类型块化。这里在级联
         // 结束后统一处理，伪元素和普通元素的 transform 判定才与实际定位盒一致。
         style.original_display_inline = matches!(

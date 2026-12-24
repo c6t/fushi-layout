@@ -205,6 +205,7 @@ impl Rows<'_> {
             if rank == 0 {
                 rows.push(Row {
                     outer,
+                    rules: Vec::new(),
                     at: pass.starts.get(&index).copied().flatten(),
                     used: 0.,
                     sum: 0.,
@@ -212,6 +213,9 @@ impl Rows<'_> {
             }
             let extent = pass.probe.extents.get(index).copied().unwrap_or_default();
             let row = rows.last_mut().expect("首栏开启一排");
+            if rank > 0 && pass.separates(index) {
+                row.rules.push(rank);
+            }
             row.sum += extent;
             row.used = row.used.max(extent);
         }
@@ -222,6 +226,8 @@ impl Rows<'_> {
 #[derive(Clone)]
 struct Row {
     outer: usize,
+    /// 间隙后方一栏的逻辑序号。强制换页前未使用的栏不生成分隔线。
+    rules: Vec<usize>,
     at: Option<ResumeAt>,
     used: f64,
     sum: f64,
@@ -394,9 +400,8 @@ impl LayoutContext<'_> {
     fn group(&self, id: NodeId, parent: Columns<'_>, first: Offset, pass: &Pass) -> Group {
         let flow = parent.flow;
         let rect = self.box_rects[&id];
-        let style = self.style(id);
-        let pad = self.resolved_padding(id);
-        let edge = |i: usize| pad[i] + style.border_width[i];
+        let insets = self.column_insets(id);
+        let edge = |i: usize| insets[i];
         let available = if flow == Flow::Down {
             rect.width - edge(1) - edge(3)
         } else {
@@ -599,6 +604,7 @@ impl LayoutContext<'_> {
                 let outer = last.outer + 1;
                 bands.push(Row {
                     outer,
+                    rules: Vec::new(),
                     used: 0.,
                     sum: 0.,
                     at: None,
@@ -627,11 +633,21 @@ impl LayoutContext<'_> {
             if !pass.dry {
                 let r = flow.with_range(rect, top, end.max(top));
                 let (x, y) = parent.origin(row.outer);
-                pieces.push(Rect {
+                let piece = Rect {
                     x: r.x + x,
                     y: r.y + y,
                     ..r
-                });
+                };
+                if !row.rules.is_empty() {
+                    let before = rows.start(row.outer) - top;
+                    let after = if i + 1 == bands.len() {
+                        g.after
+                    } else {
+                        rows.foot
+                    };
+                    self.record_rules(g.id, (i, piece), [before, after], row.rules.iter().copied());
+                }
+                pieces.push(piece);
             }
         }
         if let Some(bounding) = pieces.iter().copied().reduce(union_rect) {

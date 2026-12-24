@@ -657,6 +657,20 @@ fn column_styles(s: &ComputedStyle, put: &mut impl FnMut(&str, String)) {
         put(&format!("-webkit-{name}"), value);
     }
     put("column-fill", fill.to_owned());
+    let (width, line, color) = s.column_rule();
+    let color = css_color(color);
+    let width = px(width);
+    let line = line.keyword();
+    let shorthand = format!("{width} {line} {color}");
+    for (name, value) in [
+        ("column-rule", shorthand),
+        ("column-rule-width", width),
+        ("column-rule-color", color),
+        ("column-rule-style", line.to_owned()),
+    ] {
+        put(name, value.clone());
+        put(&format!("-webkit-{name}"), value);
+    }
 }
 
 /// `getComputedStyle` 的已解析值，全部取自引擎的真实级联（含继承、`var()` 代入、`!important`

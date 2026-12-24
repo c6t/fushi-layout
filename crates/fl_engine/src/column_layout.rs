@@ -45,6 +45,8 @@ use column_pages::Rows;
 #[derive(Default)]
 pub(super) struct Tracks {
     pub enabled: bool,
+    /// 只在正式碎片化后记录。坐标相对于每个容器片段，外部平移和变换由绘制阶段施加。
+    pub rules: BTreeMap<NodeId, Vec<super::column_rules::Mark>>,
     /// 记录实际使用连字符的行，碎片化时才知道下一行是否换栏、翻页或跨对页。
     pub hyphen_ends: BTreeMap<NodeId, BTreeMap<usize, crate::style::HyphenateLimitLast>>,
     /// 每个行内格式化上下文的行盒：（行盒块起点相对内容区块起点的逻辑偏移，该行首个绘制项序号），
@@ -715,6 +717,8 @@ pub(super) struct Pass {
     levels: Vec<Level>,
     rewind: Option<BreakAt>,
     probe: Probe,
+    /// 只记录有规则线且需要绘制的栏，不按作者给的 column-count 预分配。
+    occupied: Option<Vec<bool>>,
     /// 碎片化根的逻辑块起点。
     origin: f64,
     /// 排完后的位置（最后一段所在的碎片容器）。
@@ -737,6 +741,7 @@ impl Pass {
             }],
             rewind: None,
             probe: Probe::default(),
+            occupied: None,
             origin,
             end: Offset::default(),
             segments: Vec::new(),
@@ -827,7 +832,27 @@ impl Pass {
         }
     }
 
+    fn occupy(&mut self, column: usize) {
+        if let Some(items) = &mut self.occupied {
+            if items.len() <= column {
+                items.resize(column + 1, false);
+            }
+            items[column] = true;
+        }
+    }
+
+    fn separates(&self, index: usize) -> bool {
+        index > 0
+            && self
+                .occupied
+                .as_ref()
+                .is_some_and(|v| v.get(index) == Some(&true) && v[index - 1])
+    }
+
     fn note_extent(&mut self, column: usize, bottom: f64) {
+        if bottom > self.origin + EPSILON {
+            self.occupy(column);
+        }
         if self.probe.extents.len() <= column {
             self.probe.extents.resize(column + 1, 0.);
         }
@@ -889,6 +914,21 @@ fn distribute_implicit_breaks(runs: &[f64], count: usize) -> f64 {
 }
 
 impl LayoutContext<'_> {
+    /// 从边框盒还原排栏时使用的内容盒。真实滚动条和稳定槽都占据内边距外侧的位置。
+    pub(super) fn column_insets(&self, id: NodeId) -> [f64; 4] {
+        let style = self.style(id);
+        let pad = self.resolved_padding(id);
+        let gutter = self.scrollbar_strut(id, style);
+        std::array::from_fn(|i| {
+            let p = if !style.writing_mode.is_vertical() && i % 2 == 1 {
+                super::floor_layout_unit(pad[i])
+            } else {
+                pad[i]
+            };
+            p + style.border_width[i] + gutter[i]
+        })
+    }
+
     pub(super) fn fragment_columns(&mut self, page_mode: Option<WritingMode>) {
         if !self.tracks.enabled {
             return;
@@ -907,8 +947,8 @@ impl LayoutContext<'_> {
                 continue;
             };
             let flow = Flow::of(style.writing_mode);
-            let pad = self.resolved_padding(id);
-            let edge = |i: usize| pad[i] + style.border_width[i];
+            let insets = self.column_insets(id);
+            let edge = |i: usize| insets[i];
             let (inline_size, block_auto) = match flow {
                 Flow::Down => (
                     r.width - edge(1) - edge(3),
@@ -943,7 +983,16 @@ impl LayoutContext<'_> {
                 None => continue,
             };
             let settled = self.settle(root, cols);
-            self.run_pass(root, cols, false, false, settled.early);
+            let done = self.run_pass(root, cols, false, false, settled.early);
+            let insets = [edge(flow.start_side()), edge(flow.end_side())];
+            if let Some(used) = &done.occupied {
+                self.record_rules(
+                    id,
+                    (0, r),
+                    insets,
+                    (1..used.len()).filter(|&rank| done.separates(rank)),
+                );
+            }
         }
     }
 
@@ -962,7 +1011,7 @@ impl LayoutContext<'_> {
             shrink: 0.,
             stride: Stride {
                 columns: style.columns.stride(available, style.font_size),
-                sign: if style.direction == Direction::Rtl {
+                sign: if crate::writing_modes::inline_axis_direction(style) == Direction::Rtl {
                     -1.
                 } else {
                     1.
@@ -1185,6 +1234,13 @@ impl LayoutContext<'_> {
             rows.reset();
         }
         let mut pass = Pass::new(dry, rewindable, early, cols.top);
+        if !dry {
+            if let Root::Children(id) | Root::Lines(id) = root {
+                if self.style(id).has_column_rule() {
+                    pass.occupied = Some(Vec::new());
+                }
+            }
+        }
         let mut pos = Offset::default();
         match root {
             Root::Children(id) => {
@@ -2031,6 +2087,10 @@ impl LayoutContext<'_> {
             } else {
                 cols.end_at(index)
             };
+            // 一个有高度的空盒也会在中间栏产生片段，不能只看它的最后一栏。
+            if bottom > top + EPSILON {
+                pass.occupy(index);
+            }
             let rect = flow.with_range(r, top, bottom);
             let (ox, oy) = cols.origin(index);
             fragments.push(Rect {
@@ -2093,9 +2153,17 @@ impl LayoutContext<'_> {
             return;
         }
         let mut sub = Pass::new(pass.dry, false, BTreeSet::new(), pass.origin);
+        sub.occupied = pass.occupied.as_ref().map(|_| Vec::new());
         sub.segments.push((f64::NEG_INFINITY, at));
         let mut pos = at;
         self.fragment_block(id, cols, &mut pos, false, Appeal::Perfect, &mut sub);
+        if let Some(used) = sub.occupied {
+            for (i, occupied) in used.into_iter().enumerate() {
+                if occupied {
+                    pass.occupy(i);
+                }
+            }
+        }
         for (column, &extent) in sub.probe.extents.iter().enumerate() {
             if extent > 0. {
                 pass.note_extent(column, extent + pass.origin);

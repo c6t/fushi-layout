@@ -14,6 +14,7 @@ pub(crate) struct Columns {
     line: Option<bool>,
     /// 跨栏断开后续片段对应的源元素。
     pub(crate) continuation: Option<crate::dom::NodeId>,
+    pub(super) rule: Option<Box<super::column_rule::Rule>>,
     count: Option<u32>,
     fill: Fill,
     /// `break-inside`（含 `page-break-inside`、`-webkit-column-break-inside`）。不继承。
@@ -215,6 +216,7 @@ impl Columns {
     pub(crate) fn line(&self, last: bool) -> Self {
         Self {
             count: self.count,
+            rule: self.rule.clone(),
             width: self.width,
             gap: self.gap.clone(),
             fill: if last || self.fill == Fill::BalanceAll {
@@ -403,6 +405,9 @@ pub(super) fn apply(
     let inherit = value.eq_ignore_ascii_case("inherit");
     let auto = initial || value.eq_ignore_ascii_case("auto");
     match key.strip_prefix("-webkit-").unwrap_or(key) {
+        "column-rule-color" | "column-rule-style" | "column-rule-width" => {
+            super::column_rule::apply(cols, &parent.columns, key, value, ctx);
+        }
         "column-fill" => match value.to_ascii_lowercase().as_str() {
             "auto" => cols.fill = Fill::Auto,
             "balance" | "initial" | "unset" => cols.fill = Fill::Balance,

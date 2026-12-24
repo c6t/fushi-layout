@@ -469,6 +469,20 @@ impl<'a> LayoutContext<'a> {
         scale: BoxScale,
         rect: Rect,
     ) {
+        self.paint_box_decoration(id, canvas, scene, scale, rect);
+        if !self.tracks.rules.is_empty() && self.surface_paints(id) {
+            self.paint_column_rules(id, scene, scale, rect);
+        }
+    }
+
+    fn paint_box_decoration(
+        &self,
+        id: NodeId,
+        canvas: NodeId,
+        scene: &mut Scene,
+        scale: BoxScale,
+        rect: Rect,
+    ) {
         let style = self.style(id);
         // CSS 2.2 §17.6.1.1：`empty-cells: hide` 的空单元格不绘制背景与边框。
         // `visibility` 不是 visible 的盒、因排版隐藏的盒也不绘制自身（visibility_paint.rs）。

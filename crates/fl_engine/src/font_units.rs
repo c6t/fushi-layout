@@ -37,6 +37,16 @@ pub(super) struct FontUnits {
 }
 
 impl FontUnits {
+    /// 只供声明的语法检查。实际级联经过 new，以最终选中的字体换算。
+    pub(super) fn probe(value: &str) -> String {
+        Self {
+            ex: 1.,
+            ch: 1.,
+            used_size: 1.,
+        }
+        .resolve(value)
+    }
+
     pub(super) fn new(style: &ComputedStyle, fonts: &FontRegistry) -> Self {
         let weight = style.weight_axis.unwrap_or(style.font_weight);
         let face = |c| {

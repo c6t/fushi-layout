@@ -320,6 +320,8 @@ impl<'a> LayoutContext<'a> {
             let inner = (snap_layout_unit(border_width)
                 - floor_layout_unit(pl)
                 - floor_layout_unit(pr)
+                - scrollbar[1]
+                - scrollbar[3]
                 - bl
                 - br)
                 .max(0.);
@@ -331,7 +333,7 @@ impl<'a> LayoutContext<'a> {
                 0.
             };
             (
-                snap_layout_unit(box_x) + bl + floor_layout_unit(pl) + offset,
+                snap_layout_unit(box_x) + bl + floor_layout_unit(pl) + scrollbar[3] + offset,
                 width,
             )
         } else {

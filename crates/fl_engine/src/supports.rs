@@ -153,6 +153,7 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
         "color-scheme" => super::color_scheme::parse(lower).is_some(),
         "forced-color-adjust" => matches!(lower, "auto" | "none" | "preserve-parent-color"),
         "table-layout" => matches!(lower, "auto" | "fixed"),
+        key if super::column_rule::recognized(key) => super::column_rule::supported(key, raw),
         "column-span" | "-webkit-column-span" => matches!(lower, "none" | "all"),
         "text-orientation"
         | "-epub-text-orientation"
@@ -275,7 +276,7 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
     format!("{scratch:?}") != format!("{probe:?}")
 }
 
-fn probe_ctx() -> LengthContext {
+pub(super) fn probe_ctx() -> LengthContext {
     LengthContext {
         em: INITIAL_FONT_SIZE_PX,
         root_fs: INITIAL_FONT_SIZE_PX,
