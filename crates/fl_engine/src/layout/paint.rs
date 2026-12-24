@@ -469,10 +469,106 @@ impl<'a> LayoutContext<'a> {
         scale: BoxScale,
         rect: Rect,
     ) {
-        self.paint_box_decoration(id, canvas, scene, scale, rect);
-        if !self.tracks.rules.is_empty() && self.surface_paints(id) {
+        // CSS 2.2 §17.6.1.1 的空单元格以及排版隐藏的盒不绘制自身的表面。
+        if self.hides_empty_cell(id) || !self.surface_paints(id) {
+            return;
+        }
+        if !self.paint_surface_fragments(id, canvas, scene, scale) {
+            self.paint_box_decoration(id, canvas, scene, scale, rect);
+        }
+        if !self.tracks.rules.is_empty() {
             self.paint_column_rules(id, scene, scale, rect);
         }
+    }
+
+    /// 有边框盒片段时，在各片段内独立处理切片与克隆。匿名块占位不生成行内装饰。
+    fn paint_surface_fragments(
+        &self,
+        id: NodeId,
+        canvas: NodeId,
+        scene: &mut Scene,
+        scale: BoxScale,
+    ) -> bool {
+        let Some(parts) = self.tracks.fragments.get(&id) else {
+            return false;
+        };
+        let style = self.style(id);
+        let viewport = [self.viewport_width, self.viewport_height];
+        if style.display == Display::Inline {
+            let visible;
+            let parts = if let Some(slots) = self.tracks.block_slots.get(&id) {
+                visible = parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| (!slots.contains(&i)).then_some(*r))
+                    .collect::<Vec<_>>();
+                &visible
+            } else {
+                parts
+            };
+            Self::paint_inline_surface(style, scene, scale, parts, viewport);
+        } else if style.button.is_none() && style.table.role == crate::style::TableRole::Other {
+            Self::paint_block_fragments(style, scene, scale, parts, id != canvas, viewport);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// 表格行组与跨栏片段各画自己的底色。只为完整、未裁切的单个边框盒返回渗色处理位置。
+    fn paint_surface_color(
+        &self,
+        id: NodeId,
+        scene: &mut Scene,
+        rect: Rect,
+        radii: crate::frame::Radii,
+        transformed: bool,
+    ) -> Option<usize> {
+        use crate::style::TableRole;
+        let style = self.style(id);
+        if matches!(
+            style.table.role,
+            TableRole::Header | TableRole::Group | TableRole::Footer | TableRole::Row
+        ) {
+            self.paint_table_background(id, scene, transformed);
+            return None;
+        }
+        let source = style.background_paint_color().source;
+        let parts = self.tracks.fragments.get(&id).map(Vec::as_slice);
+        for &part in parts.unwrap_or(std::slice::from_ref(&rect)) {
+            let index = scene.command_count();
+            let clipped = crate::style::gradient::color_area(style, part, radii, transformed);
+            let (area, inner) = clipped.unwrap_or((part, radii));
+            scene.background_item_source(area, inner, style.background_color, source, transformed);
+            if parts.is_none() && clipped.is_none() && scene.command_count() > index {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// 变换前按设备绘制规则对齐 legend 缺口。变换后的局部矩形保留小数。
+    fn exclude_legend(scene: &mut Scene, cutout: Rect, transformed: bool) {
+        let clip = if transformed {
+            cutout
+        } else {
+            let c = cutout;
+            let [x, y, w, h] =
+                crate::pixel_snap::to_pixel_snapped_rect([c.x, c.y, c.width, c.height]);
+            Rect {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+            }
+        };
+        scene.commands.push(Command::PushOutside {
+            clip: crate::frame::Clip {
+                rect: clip,
+                radii: [[0.; 2]; 4],
+                transform: None,
+            },
+        });
     }
 
     fn paint_box_decoration(
@@ -484,35 +580,6 @@ impl<'a> LayoutContext<'a> {
         rect: Rect,
     ) {
         let style = self.style(id);
-        // CSS 2.2 §17.6.1.1：`empty-cells: hide` 的空单元格不绘制背景与边框。
-        // `visibility` 不是 visible 的盒、因排版隐藏的盒也不绘制自身（visibility_paint.rs）。
-        if self.hides_empty_cell(id) || !self.surface_paints(id) {
-            return;
-        }
-        if style.display == Display::Inline {
-            if let Some(parts) = self.tracks.fragments.get(&id) {
-                let viewport = [self.viewport_width, self.viewport_height];
-                let visible;
-                let parts = if let Some(slots) = self.tracks.block_slots.get(&id) {
-                    visible = parts
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, r)| (!slots.contains(&i)).then_some(*r))
-                        .collect::<Vec<_>>();
-                    &visible
-                } else {
-                    parts
-                };
-                Self::paint_inline_surface(style, scene, scale, parts, viewport);
-                return;
-            }
-        } else if style.button.is_none() && style.table.role == crate::style::TableRole::Other {
-            if let Some(parts) = self.tracks.fragments.get(&id) {
-                let viewport = [self.viewport_width, self.viewport_height];
-                Self::paint_block_fragments(style, scene, scale, parts, id != canvas, viewport);
-                return;
-            }
-        }
         // 有渲染 legend 的 fieldset：背景、阴影与边框画在块起始侧内收后的盒上，边框在 legend 处
         // 断开（Blink `FieldsetPainter::PaintBoxDecorationBackground`）。
         let fieldset = self.fieldset_paint(id, rect, scale);
@@ -525,52 +592,11 @@ impl<'a> LayoutContext<'a> {
         // 原生主题接手背景与边框的按钮和表单控件不再绘制 CSS 背景与边框。
         let native_button =
             style.button.is_some_and(|b| b.native()) || style.control.is_some_and(|c| c.themed());
-        // 单个背景盒的下标：渗色规避写在这条命令上（表格行组与分片的内联盒不做）。
-        let mut background = None;
-        if !native_button && id != canvas && style.background_color[3] > 0 {
-            if matches!(
-                style.table.role,
-                crate::style::TableRole::Header
-                    | crate::style::TableRole::Group
-                    | crate::style::TableRole::Footer
-                    | crate::style::TableRole::Row
-            ) {
-                self.paint_table_background(id, scene, transformed);
-            } else if let Some(parts) = self.tracks.fragments.get(&id) {
-                // 跨栏的块按栏分段画底色（与 fl-tree/2 的逐段矩形一致）。
-                let source = style.background_paint_color().source;
-                for &part in parts {
-                    let (area, inner) =
-                        crate::style::gradient::color_area(style, part, radii, transformed)
-                            .unwrap_or((part, radii));
-                    scene.background_item_source(
-                        area,
-                        inner,
-                        style.background_color,
-                        source,
-                        transformed,
-                    );
-                }
-            } else {
-                let index = scene.command_count();
-                // 走 Skia 光栅流水线的背景色附带浮点源色（paint_color）。
-                let source = style.background_paint_color().source;
-                // background-clip 为 padding-box / content-box 时底色只铺到对应的盒；
-                // 渗色规避只针对铺到边框盒的背景。
-                let clipped = crate::style::gradient::color_area(style, rect, radii, transformed);
-                let (area, inner) = clipped.unwrap_or((rect, radii));
-                scene.background_item_source(
-                    area,
-                    inner,
-                    style.background_color,
-                    source,
-                    transformed,
-                );
-                if clipped.is_none() && scene.command_count() > index {
-                    background = Some(index);
-                }
-            }
-        }
+        let background = if !native_button && id != canvas && style.background_color[3] > 0 {
+            self.paint_surface_color(id, scene, rect, radii, transformed)
+        } else {
+            None
+        };
         // 背景图片层（渐变与 url）画在底色之上、边框之下；传播到画布的背景由画布绘制。
         let viewport = [self.viewport_width, self.viewport_height];
         let parts = self.tracks.fragments.get(&id).map(Vec::as_slice);
@@ -593,26 +619,7 @@ impl<'a> LayoutContext<'a> {
                     || style.image.border_image.source.is_some())
         });
         if let Some(f) = &cutout {
-            let clip = if transformed {
-                f.cutout
-            } else {
-                let c = f.cutout;
-                let [x, y, w, h] =
-                    crate::pixel_snap::to_pixel_snapped_rect([c.x, c.y, c.width, c.height]);
-                Rect {
-                    x: f64::from(x),
-                    y: f64::from(y),
-                    width: f64::from(w),
-                    height: f64::from(h),
-                }
-            };
-            scene.commands.push(Command::PushOutside {
-                clip: crate::frame::Clip {
-                    rect: clip,
-                    radii: [[0.; 2]; 4],
-                    transform: None,
-                },
-            });
+            Self::exclude_legend(scene, f.cutout, transformed);
         }
         // border-image 加载成功时取代普通边框（CSS Backgrounds 3 §6）。
         let border_image = !native_button

@@ -76,6 +76,30 @@ impl<'p> Columns<'p> {
 }
 
 impl Rows<'_> {
+    /// 定高盒的留白也要续到新页，不能把后继兄弟提前到最后一个有字的栏底。
+    fn extend_definite(&self, bands: &mut Vec<Row>) {
+        if !self.bounds.definite {
+            return;
+        }
+        while let Some(last) = bands.last_mut() {
+            if self.parent.in_preamble(last.outer) {
+                break;
+            }
+            last.used = self.space(last.outer);
+            if self.terminal.get().is_some() {
+                break;
+            }
+            let outer = last.outer + 1;
+            bands.push(Row {
+                outer,
+                rules: Vec::new(),
+                used: 0.,
+                sum: 0.,
+                at: None,
+            });
+        }
+    }
+
     pub(super) fn reset(&self) {
         if let Some(chain) = self.parent.chain() {
             chain.frames.borrow_mut().truncate(self.seed);
@@ -591,26 +615,7 @@ impl LayoutContext<'_> {
         let flow = parent.flow;
         let rect = self.box_rects[&g.id];
         let mut pieces = Vec::new();
-        // 定高盒的留白也要续到新页，不能把后继兄弟提前到最后一个有字的栏底。
-        if rows.bounds.definite {
-            while let Some(last) = bands.last_mut() {
-                if parent.in_preamble(last.outer) {
-                    break;
-                }
-                last.used = rows.space(last.outer);
-                if rows.terminal.get().is_some() {
-                    break;
-                }
-                let outer = last.outer + 1;
-                bands.push(Row {
-                    outer,
-                    rules: Vec::new(),
-                    used: 0.,
-                    sum: 0.,
-                    at: None,
-                });
-            }
-        }
+        rows.extend_definite(&mut bands);
         for (i, row) in bands.iter().enumerate() {
             let top = if i == 0 {
                 flow.start(rect) + g.first.dy
