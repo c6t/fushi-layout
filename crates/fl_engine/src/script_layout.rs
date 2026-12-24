@@ -41,7 +41,34 @@ pub(crate) const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
 const MEMO_ENTRIES: usize = 32;
 #[path = "script_scroll.rs"]
 pub(crate) mod script_scroll;
-use script_scroll::{Feedback, Measured};
+use fl_script::{PaintHitTest, ViewLayout};
+use script_scroll::Feedback;
+
+/// 只保存当前文档的命中图和源元素路径，不保存脚本 DOM 或节点句柄。
+#[derive(Debug)]
+struct ScriptHits {
+    map: crate::transform3d::HitMap,
+    paths: HashMap<NodeId, String>,
+}
+
+impl PaintHitTest for ScriptHits {
+    fn paths_at(&self, point: [f64; 2], first_only: bool) -> Vec<&str> {
+        let mut targets = Vec::new();
+        for (region, _) in self.map.regions_at(point) {
+            let Some(path) = self.paths.get(&region.node) else {
+                continue;
+            };
+            // 同一源元素的多个相邻片段只交付一次。
+            if targets.last().copied() != Some(path.as_str()) {
+                targets.push(path.as_str());
+            }
+            if first_only {
+                break;
+            }
+        }
+        targets
+    }
+}
 
 /// 以给定矩阵参数排版的布局提供者（矩阵轴与渲染相同，见 [`EngineLayout::with_axes`]）。
 #[derive(Debug, Clone)]
@@ -61,7 +88,7 @@ pub struct EngineLayout {
     srcdoc: bool,
     default_lang: Option<String>,
     host_matrix_css: Option<String>,
-    memo: Arc<Mutex<Vec<(String, Measured)>>>,
+    memo: Arc<Mutex<Vec<(String, ViewLayout)>>>,
 }
 
 impl EngineLayout {
@@ -138,16 +165,27 @@ impl EngineLayout {
         &self,
         html: &str,
         frames: Option<&mut HashMap<String, [f64; 2]>>,
-    ) -> Result<Measured, String> {
+    ) -> Result<ViewLayout, String> {
         let mut rules = BTreeMap::new();
+        let mut paths = HashMap::new();
+        let hit_map = std::cell::Cell::default();
         let snapshot = self.snapshot_with(
             html,
             Feedback {
                 frames,
                 rules: &mut rules,
+                paths: &mut paths,
+                hit_map: &hit_map,
             },
         )?;
-        Ok(script_scroll::resolve(snapshot, rules))
+        Ok(ViewLayout {
+            scroll: Some(script_scroll::resolve(&snapshot, rules)),
+            hits: Some(Arc::new(ScriptHits {
+                map: hit_map.into_inner(),
+                paths,
+            })),
+            snapshot,
+        })
     }
 
     fn snapshot_with(&self, html: &str, feedback: Feedback<'_>) -> Result<LayoutSnapshot, String> {
@@ -212,7 +250,7 @@ impl EngineLayout {
         &self,
         html: &str,
         frames: Option<&mut HashMap<String, [f64; 2]>>,
-    ) -> Result<Measured, String> {
+    ) -> Result<ViewLayout, String> {
         if self.package.is_some() {
             // 宿主会话只保留脚本桥的最近一次快照，避免积累 32 份动态页面。
             return self.compute(html, frames);
@@ -235,14 +273,14 @@ impl EngineLayout {
 
 impl LayoutProvider for EngineLayout {
     fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
-        self.measured(html, None).map(|(s, _)| s)
+        self.measured(html, None).map(|v| v.snapshot)
     }
     fn layout_with_frames(
         &self,
         html: &str,
         frames: &mut HashMap<String, [f64; 2]>,
     ) -> Result<LayoutSnapshot, String> {
-        self.measured(html, Some(frames)).map(|(s, _)| s)
+        self.measured(html, Some(frames)).map(|v| v.snapshot)
     }
 
     fn layout_with_scroll(
@@ -251,7 +289,15 @@ impl LayoutProvider for EngineLayout {
         frames: &mut HashMap<String, [f64; 2]>,
     ) -> Result<(LayoutSnapshot, Option<fl_script::scroll_view::Context>), String> {
         self.measured(html, Some(frames))
-            .map(|(s, context)| (s, Some(context)))
+            .map(|v| (v.snapshot, v.scroll))
+    }
+
+    fn layout_for_view(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<ViewLayout, String> {
+        self.measured(html, Some(frames))
     }
 
     fn resized(&self, [width, height]: [f64; 2]) -> Option<Arc<dyn LayoutProvider>> {

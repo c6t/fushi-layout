@@ -459,6 +459,8 @@ struct FrameEnv<'a> {
     frames_left: Cell<usize>,
     /// 同步排版只读取 iframe 的内容盒，既不加载子文档，也不占用加载预算。
     frame_sizes: crate::layout::FrameSizes<'a>,
+    /// 同步脚本只取本窗口终排的命中图，既不重建可视树也不复制命中区域。
+    script_hits: Option<&'a Cell<crate::transform3d::HitMap>>,
     /// 本次渲染的本地资源根（[`RenderOptions::resource_root`]，缺省为顶层文档的基准目录）：
     /// 子框架文档与全部文档的样式表、字体都限定在它之下。
     root: crate::local_resource::ResourceRoot,
@@ -498,11 +500,17 @@ pub(crate) fn layout_for_script(
         None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
     };
     env.pointers = pointers;
+    env.script_hits = Some(feedback.hit_map);
     if let Some(frames) = feedback.frames {
         env.frame_sizes = crate::script_layout::frame_sizes(&document.dom, frames);
     }
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
-    crate::script_layout::script_scroll::capture(feedback.rules, &styled.dom, &styled.styles);
+    crate::script_layout::script_scroll::capture(
+        feedback.rules,
+        feedback.paths,
+        &styled.dom,
+        &styled.styles,
+    );
     let computed = styled.styles.clone();
     let (output, _scene, _) =
         env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
@@ -743,6 +751,7 @@ impl<'a> FrameEnv<'a> {
             keep_local_frames: false,
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
             frame_sizes: Default::default(),
+            script_hits: None,
             root,
         })
     }
@@ -985,6 +994,10 @@ impl<'a> FrameEnv<'a> {
         };
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
             font_registry.adopt(&key, &font);
+        }
+        let mut output = output;
+        if let Some(hits) = self.script_hits {
+            hits.set(std::mem::take(&mut output.hit_map));
         }
         Ok((output, scene, pages))
     }

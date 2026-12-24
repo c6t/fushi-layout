@@ -95,6 +95,8 @@ pub(super) struct Page {
     root: ResourceRoot,
     dpr: f64,
     enabled: bool,
+    // 仅单窗口比较，快照仍受 MAX_BYTES 限制。页面各窗口可独立导航，不能只比较父 DOM。
+    published_content: Option<String>,
     realtime: bool,
     remaining: usize,
     attempts: usize,
@@ -136,6 +138,7 @@ impl Page {
             root: resources.source.clone(),
             dpr,
             enabled,
+            published_content: None,
             realtime,
             remaining: MAX_BYTES,
             attempts: 0,
@@ -349,16 +352,55 @@ impl Page {
         Ok(())
     }
 
-    pub(super) fn snapshot(&mut self, root: &mut Resources) -> Result<ParsedDocument, Error> {
-        let mut left = MAX_BYTES;
-        let html = self.serialize(0, &mut left)?;
+    /// 页面主动上报的 error 和失败断言可能来自已经捕获的异常。
+    /// 只向宿主汇总次数，和导致脚本失败的未捕获异常分列。
+    pub(super) fn take_console_errors(&mut self) -> Result<usize, Error> {
+        let mut count = 0usize;
+        for context in &mut self.contexts {
+            let report = context
+                .js
+                .take_console_report()
+                .map_err(super::interactive::failed)?;
+            for level in ["error", "assert"] {
+                count =
+                    count.saturating_add(report.messages.get(level).copied().unwrap_or_default());
+            }
+        }
+        Ok(count)
+    }
+
+    pub(super) fn can_project(&self) -> bool {
+        self.published_content.is_some()
+    }
+
+    /// 返回 None 只表示已在分发全部事件后验证过：目标正是请求的位置，且没有任何
+    /// 其他排版输入变化。无论能否复用，都用同一次动画采样和同一份文档做判断。
+    pub(super) fn snapshot(
+        &mut self,
+        root: &mut Resources,
+        to: Option<[f64; 2]>,
+    ) -> Result<Option<ParsedDocument>, Error> {
+        let source = self
+            .main()
+            .serialize_snapshot()
+            .map_err(super::interactive::failed)?;
+        let mut left = MAX_BYTES
+            .checked_sub(source.html().len())
+            .ok_or(Error::InvalidRequest)?;
+        if let (Some(to), Some(previous)) = (to, &self.published_content) {
+            if source.is_scroll_of(previous, to) {
+                return Ok(None);
+            }
+        }
         root.frames = if self.enabled {
             Some(self.children(0, &mut left)?)
         } else {
             None
         };
         root.frame_access = self.access(0);
-        Ok(DomTree::parse_document_scripting(&html, true))
+        let parsed = DomTree::parse_document_scripting(source.html(), true);
+        self.published_content = (!self.enabled).then(|| source.into_content());
+        Ok(Some(parsed))
     }
 
     fn access(&self, i: usize) -> crate::semantics::FrameAccess {

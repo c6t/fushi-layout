@@ -742,6 +742,16 @@ fn fire_due_timers(
     }
 }
 
+/// 当前窗口的 Console 汇总。宿主仅能得到固定名称、计数、层级及虚拟计时，
+/// 页面输出的文字、对象和标签留在沙箱内。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConsoleReport {
+    pub messages: BTreeMap<&'static str, usize>,
+    pub max_group_depth: usize,
+    pub max_timer_ms: u64,
+}
+
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptReport {
@@ -1032,7 +1042,19 @@ impl ScriptSession {
         if !offset.iter().all(|v| v.is_finite()) {
             return Err("滚动坐标无效".into());
         }
-        match self.call(Request::ScrollTo(offset))? {
+        match self.call(Request::ScrollTo(offset, None))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 已发布画面收到宿主滚动输入。调用方须刚用 sync_viewport 同步同一版本，
+    /// 并从该版本的根元素取得 scroll-behavior。回调、计时器和脚本读取均照常执行。
+    pub fn scroll_rendered(&mut self, offset: [f64; 2], smooth: bool) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标无效".into());
+        }
+        match self.call(Request::ScrollTo(offset, Some(smooth)))? {
             Reply::Count(_) => Ok(()),
             _ => Err("脚本会话协议错误".into()),
         }
@@ -1185,6 +1207,12 @@ impl ScriptSession {
 
     /// 导出脚本执行后的完整 HTML 文档字符串。
     pub fn serialize_html(&mut self) -> Result<String, String> {
+        self.serialize_snapshot()
+            .map(crate::dom::SerializedDocument::into_html)
+    }
+
+    /// 与 serialize_html 使用同一次快照，可逐字节检验是否仅视口位置改变。
+    pub fn serialize_snapshot(&mut self) -> Result<crate::dom::SerializedDocument, String> {
         match self.call(Request::Serialize)? {
             Reply::Html(s) => Ok(s),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
@@ -1219,6 +1247,14 @@ impl ScriptSession {
     pub fn take_script_errors(&mut self) -> Result<Vec<String>, String> {
         match self.call(Request::TakeErrors)? {
             Reply::Errors(e) => Ok(e),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 取走本窗口自上次读取以来的 Console 汇总。记录日志不会将会话判为脚本失败。
+    pub fn take_console_report(&mut self) -> Result<ConsoleReport, String> {
+        match self.call(Request::TakeConsole)? {
+            Reply::Console(report) => Ok(report),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
         }
     }
@@ -1327,7 +1363,7 @@ enum Request {
         range: [[f64; 2]; 2],
         offset: [f64; 2],
     },
-    ScrollTo([f64; 2]),
+    ScrollTo([f64; 2], Option<bool>),
     Steps(usize),
     Step(usize),
     StepCount,
@@ -1361,6 +1397,7 @@ enum Request {
         take: bool,
     },
     TakeErrors,
+    TakeConsole,
     StepsUsed,
     /// 测试用：本 realm 垫片安装消耗的执行步。
     #[cfg(test)]
@@ -1387,10 +1424,11 @@ enum Reply {
     Bool(Result<bool, String>),
     Count(usize),
     StepCount(Result<usize, String>),
-    Html(String),
+    Html(crate::dom::SerializedDocument),
     Dom(Box<ScriptDom>),
     Actions(Vec<HostAction>),
     Errors(Vec<String>),
+    Console(ConsoleReport),
     Frames(Vec<(FrameElement, u64)>),
     Timer(Option<(u64, u64)>),
     Pending(PendingScript),
@@ -1596,6 +1634,7 @@ struct HostInner {
     config: ScriptConfig,
     host_actions: Vec<HostAction>,
     errors: Vec<String>,
+    console: ConsoleReport,
     /// `errors` 里文本的 UTF-8 字节总量（受 `max_error_bytes` 约束）。
     error_bytes: usize,
     /// 因 `max_errors` / `max_error_bytes` 被丢弃、尚未报告的错误条数。
@@ -1802,6 +1841,7 @@ struct HostEntry {
     dispatch_details: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
     scroll_to: Persistent<Function<'static>>,
+    host_scroll_to: Option<Persistent<Function<'static>>>,
     invoke_timer: Persistent<Function<'static>>,
     dispatch_script_event: Persistent<Function<'static>>,
     /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
@@ -1901,12 +1941,23 @@ fn compact_shim_js(src: &str) -> String {
     out
 }
 
+// 产品源码和插入空白的测试源码必须具有完全相同的入口和模块，
+// 否则 P16 比较到的是两个不同的程序，无法检验源码文本本身对计费的影响。
+fn install_dom_modules(source: &str) -> String {
+    source
+        .replace("/* HOST_TRAVERSAL */", include_str!("traversal_shim.js"))
+        .replace("/* HOST_CONSOLE */", include_str!("console_shim.js"))
+}
+
 fn compact_dom_shim(config: &ScriptConfig) -> &'static str {
     static PLAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static MEDIA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let enabled = config.media_environment();
     let source = if enabled { &MEDIA } else { &PLAIN };
-    source.get_or_init(|| media_query_shim(&compact_shim_js(DOM_SHIM_JS), enabled))
+    source.get_or_init(|| {
+        let shim = install_dom_modules(DOM_SHIM_JS);
+        media_query_shim(&compact_shim_js(&shim), enabled)
+    })
 }
 
 /// 无布局提供者时保留原有的近似几何与轻量滚动入口，保持其可观察的 GC 时机与内存配额。
@@ -1973,7 +2024,10 @@ fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
     out.push_str(&DOM_SHIM_JS[inner..body_end]);
     out.push_str(&pad);
     out.push_str(&DOM_SHIM_JS[body_end..]);
-    std::borrow::Cow::Owned(media_query_shim(&out, config.media_environment()))
+    std::borrow::Cow::Owned(media_query_shim(
+        &install_dom_modules(&out),
+        config.media_environment(),
+    ))
 }
 
 fn worker_main(
@@ -2252,6 +2306,7 @@ impl Worker {
                 config,
                 host_actions: Vec::new(),
                 errors: Vec::new(),
+                console: ConsoleReport::default(),
                 error_bytes: 0,
                 errors_dropped: 0,
                 clock,
@@ -2408,9 +2463,8 @@ impl Worker {
                 inner.dom.set_viewport_scroll(offset);
                 Ok(Reply::Count(0))
             }
-            Request::ScrollTo(offset) => {
-                let scroll = self.entry.scroll_to.clone();
-                self.call_entry(&scroll, &offset)?;
+            Request::ScrollTo(offset, rendered) => {
+                self.start_scroll(offset, rendered)?;
                 if self.auto_settle() {
                     self.settle_timers()?;
                 }
@@ -2522,6 +2576,9 @@ impl Worker {
                 }))
             }
             Request::TakeErrors => Ok(Reply::Errors(self.shared.state.borrow_mut().take_errors())),
+            Request::TakeConsole => Ok(Reply::Console(std::mem::take(
+                &mut self.shared.state.borrow_mut().console,
+            ))),
             Request::StepsUsed => {
                 let budget = self.shared.state.borrow().config.instruction_budget;
                 Ok(Reply::Steps(
@@ -2589,6 +2646,31 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn start_scroll(&mut self, offset: [f64; 2], rendered: Option<bool>) -> Result<(), String> {
+        let (Some(smooth), Some(entry)) = (rendered, self.entry.host_scroll_to.as_ref()) else {
+            let entry = self.entry.scroll_to.clone();
+            return self.call_entry(&entry, &offset);
+        };
+        let entry = entry.clone();
+        let args = {
+            let state = self.shared.state.borrow();
+            let [x, y] = state.dom.viewport_scroll();
+            let [[x0, x1], [y0, y1]] = state.viewport_range;
+            [
+                offset[0],
+                offset[1],
+                x,
+                y,
+                x0,
+                x1,
+                y0,
+                y1,
+                f64::from(smooth),
+            ]
+        };
+        self.call_entry(&entry, &args)
     }
 
     /// 调用宿主入口函数；普通错误记入错误列表，致命错误上抛。
@@ -2703,11 +2785,11 @@ impl Worker {
     }
 
     /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
-    fn serialize_with_animations(&mut self) -> Result<String, String> {
+    fn serialize_with_animations(&mut self) -> Result<crate::dom::SerializedDocument, String> {
         let func = self.entry.export_animations.clone();
         let exported = self.call_entry_text(&func)?;
         let inner = self.shared.state.borrow();
-        Ok(crate::anim::document_with_marker(&inner.dom, &exported))
+        Ok(crate::anim::snapshot_with_marker(&inner.dom, &exported))
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
@@ -3737,10 +3819,10 @@ fn install_shim<'js>(
                     }
                 "#,
                 )
-                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport,")
+                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport, hostScrollTo,")
                 .replace(
                     "/* HOST_VIEWPORT_ENTRY */",
-                    "fireViewport: webHooks.fireViewport,",
+                    "fireViewport: webHooks.fireViewport, hostScrollTo: webHooks.hostScrollTo,",
                 ),
         );
     }
@@ -3828,6 +3910,13 @@ fn install_shim<'js>(
             .live_viewport
             .then(|| get_fn("fireViewport"))
             .transpose()?,
+        host_scroll_to: shared
+            .state
+            .borrow()
+            .config
+            .live_viewport
+            .then(|| get_fn("hostScrollTo"))
+            .transpose()?,
         dispatch_click: get_fn("dispatchClick")?,
         dispatch_focus: get_fn("dispatchFocus")?,
         dispatch_details: get_fn("dispatchDetails")?,
@@ -3896,6 +3985,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("activateAnchor", native_activate_anchor),
         ("navigate", native_navigate),
         ("reportError", native_report_error),
+        ("consoleMessage", native_console_message),
         ("scheduleTimer", native_schedule_timer),
         ("cancelTimer", native_cancel_timer),
         ("now", native_now),
@@ -4546,6 +4636,46 @@ fn native_card_command<'js>(
 fn native_navigate<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
     let href = arg_str(ctx, args, 0)?;
     with_inner(ctx, sh, |inner| record_host_action(inner, &href))?;
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// Console 与未捕获异常分开统计。将键锁定为常量，避免不同页面标签累积到宿主堆中。
+fn native_console_message<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    const LEVELS: &[&str] = &[
+        "assert",
+        "clear",
+        "debug",
+        "error",
+        "info",
+        "log",
+        "table",
+        "trace",
+        "warn",
+        "dir",
+        "dirxml",
+        "count",
+        "countReset",
+        "group",
+        "groupCollapsed",
+        "timeLog",
+        "timeEnd",
+    ];
+    let level = arg_str(ctx, args, 0)?;
+    let depth = arg_num(ctx, args, 1)? as usize;
+    let elapsed = arg_num(ctx, args, 2)? as u64;
+    if let Some(&key) = LEVELS.iter().find(|&&item| item == level) {
+        with_inner(ctx, sh, |inner| {
+            let report = &mut inner.console;
+            let entry = report.messages.entry(key).or_default();
+            *entry = entry.saturating_add(1);
+            report.max_group_depth = report.max_group_depth.max(depth);
+            report.max_timer_ms = report.max_timer_ms.max(elapsed);
+        })?;
+    }
     Ok(Value::new_undefined(ctx.clone()))
 }
 

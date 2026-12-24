@@ -1,7 +1,7 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
 use super::{
     frames::{Page, ScriptBudget},
-    Endpoint, Reply,
+    Endpoint, Reply, Retained,
 };
 use crate::{Error, Session, Version, View};
 use fl_engine::{
@@ -11,6 +11,20 @@ use fl_engine::{
 };
 use fl_script::{HostAction, ScriptConfig};
 use serde_json::json;
+
+#[derive(Clone, Copy)]
+struct ScrollInput<'a> {
+    to: [f64; 2],
+    retained: Option<&'a Retained>,
+}
+
+#[derive(Default)]
+struct Update<'a> {
+    activated: bool,
+    advance: Option<u64>,
+    target: Option<View>,
+    scroll: Option<ScrollInput<'a>>,
+}
 
 pub(super) enum Scripts {
     Disabled,
@@ -126,10 +140,14 @@ impl Endpoint {
         let mut root = self.package_root(entry.as_deref())?;
         root.source = root.source.with_image_validation();
         let mut fallback = false;
+        let mut console_errors = None;
         let (result, report) = unsupported::collect(|| {
             if scripts {
                 match self.prepare_interactive(html, &view, false, preloads, frames, &mut root) {
-                    Ok((parsed, running, reads)) => {
+                    Ok((parsed, mut running, reads)) => {
+                        if let Scripts::Running(page, _) = &mut running {
+                            console_errors = Some(page.take_console_errors()?);
+                        }
                         let reply = self.session.load_parsed(
                             parsed,
                             root,
@@ -160,6 +178,10 @@ impl Endpoint {
             "script_errors": scripts.then(|| report.script_errors.unwrap_or_default().max(usize::from(fallback))),
             "static_fallback": fallback,
         });
+        // 仅活动脚本窗口实际采集了控制台，静态页和回退页保留原有协议输出。
+        if let Some(count) = console_errors {
+            reply.metadata["diagnostics"]["console_errors"] = json!(count);
+        }
         Ok(reply)
     }
 
@@ -213,7 +235,7 @@ impl Endpoint {
         } else {
             None
         };
-        let parsed = page.snapshot(root)?;
+        let parsed = page.snapshot(root, None)?.ok_or(Error::InvalidRequest)?;
         Ok((parsed, Scripts::Running(Box::new(page), timeline), reads))
     }
 
@@ -227,10 +249,17 @@ impl Endpoint {
             return Self::frame(current);
         }
         let resized = current.view.width != view.width || current.view.height != view.height;
-        self.event(version, false, None, Some(view), |js| {
-            js.main().fire_viewport(resized)?;
-            Ok(true)
-        })
+        self.event(
+            version,
+            Update {
+                target: Some(view),
+                ..Update::default()
+            },
+            |js| {
+                js.main().fire_viewport(resized)?;
+                Ok(true)
+            },
+        )
     }
 
     pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {
@@ -244,13 +273,21 @@ impl Endpoint {
         if elapsed_ms == t.elapsed_ms {
             return Self::frame(current);
         }
-        self.event(version, false, Some(elapsed_ms), None, |_| Ok(true))
+        self.event(
+            version,
+            Update {
+                advance: Some(elapsed_ms),
+                ..Update::default()
+            },
+            |_| Ok(true),
+        )
     }
 
     pub(super) fn scroll_interactive(
         &mut self,
         version: Version,
         mut offset: [f64; 2],
+        retained: Option<&Retained>,
     ) -> Result<Reply, Error> {
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
@@ -261,10 +298,25 @@ impl Endpoint {
             *value = value.clamp(min, max);
         }
         if offset == g.viewport_scroll {
-            return Self::frame(current);
+            return Self::scrolled(current, retained);
         }
-        self.event(version, false, None, None, |js| {
-            js.main().scroll_to(offset).map(|_| true)
+        let smooth = current
+            .scroll_plan
+            .as_ref()
+            .map(fl_engine::ScrollPlan::smooth);
+        let update = Update {
+            scroll: smooth.map(|_| ScrollInput {
+                to: offset,
+                retained,
+            }),
+            ..Update::default()
+        };
+        self.event(version, update, |page| {
+            match smooth {
+                Some(smooth) if page.can_project() => page.main().scroll_rendered(offset, smooth),
+                _ => page.main().scroll_to(offset),
+            }
+            .map(|_| true)
         })
     }
 
@@ -351,9 +403,10 @@ impl Endpoint {
         }
         self.event(
             version,
-            value.is_none() && context == 0,
-            None,
-            None,
+            Update {
+                activated: value.is_none() && context == 0,
+                ..Update::default()
+            },
             |page| {
                 let js = page.window(context);
                 match value {
@@ -367,11 +420,15 @@ impl Endpoint {
     fn event(
         &mut self,
         version: Version,
-        activated: bool,
-        advance: Option<u64>,
-        target: Option<View>,
+        update: Update<'_>,
         run: impl FnOnce(&mut Page) -> Result<bool, String>,
     ) -> Result<Reply, Error> {
+        let Update {
+            activated,
+            advance,
+            target,
+            scroll,
+        } = update;
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
         let view = target.as_ref().unwrap_or(&current.view);
@@ -407,7 +464,14 @@ impl Endpoint {
         if !activated && !actions.is_empty() {
             return Err(Error::InvalidRequest);
         }
-        let mut reply = publish(&mut self.session, version, &mut page, &reads, target)?;
+        let mut reply = publish(
+            &mut self.session,
+            version,
+            &mut page,
+            &reads,
+            target,
+            scroll,
+        )?;
         if let Some(action) = actions.first() {
             reply.metadata["action"] = match action {
                 HostAction::PlaySound(key) => json!({"kind":"sound","target":key}),
@@ -426,6 +490,7 @@ fn publish(
     page: &mut Page,
     reads: &ScriptReads,
     target: Option<View>,
+    scroll: Option<ScrollInput<'_>>,
 ) -> Result<Reply, Error> {
     let doc = session.current(version)?;
     let next = Version {
@@ -439,7 +504,12 @@ fn publish(
         frames: None,
         frame_access: Default::default(),
     };
-    let mut parsed = page.snapshot(&mut root)?;
+    let Some(mut parsed) = page.snapshot(&mut root, scroll.map(|input| input.to))? else {
+        let input = scroll.ok_or(Error::InvalidRequest)?;
+        return session.scroll_with(version, input.to, |snapshot| {
+            Endpoint::scrolled(snapshot, input.retained)
+        });
+    };
     let snapshot = crate::render(
         &parsed,
         &root,

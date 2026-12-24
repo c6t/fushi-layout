@@ -468,3 +468,131 @@ fn chrome_media_query_text_and_matches() {
         }
     }
 }
+
+// 有脚本的页面滚动后也能复用，但只有在本次任务结束后核对完所有排版输入时才行。
+fn rolling_page(host: &mut Endpoint, js: &str) -> Reply {
+    let html = format!(
+        r#"<!doctype html>
+        <style>@font-face{{font-family:A;src:url(a.woff)}}
+        body{{margin:0;font:16px/20px A;background:white}}
+        p{{margin:0;height:80px;background:#888}}
+        div{{height:800px;background:#ccc}}</style>
+        <p id=msg>start</p><div>tail</div>
+        <script>const msg = document.getElementById('msg');{js}</script>"#
+    );
+    load(host, "load_interactive", &html)
+}
+
+fn move_view(host: &mut Endpoint, old: &Reply, top: f64) -> Reply {
+    let offset = &old.metadata["scroll"];
+    let generation = old.metadata["generation"].as_u64().unwrap();
+    call(
+        host,
+        json!({
+            "op":"scroll", "x":0, "y":top, "version":version(old),
+            "retained":{"generation":generation, "offsets":[offset]},
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn scroll_reuses_exact_published_input_without_losing_script_state_or_events() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+    impl ResourceProvider for Counting {
+        fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Assets.read(kind, key, limit)
+        }
+    }
+    let assets = Arc::new(Counting::default());
+    let mut host = Endpoint::interactive(assets.clone());
+    let page = rolling_page(
+        &mut host,
+        r#"
+        let n=0;
+        addEventListener('scroll', ()=>{ if (++n===3) msg.textContent='n='+n; });
+        window.scrollTo=()=>{throw Error('override')};"#,
+    );
+    let reads = assets.0.load(Ordering::Relaxed);
+    assert!(reads > 0);
+    let first = move_view(&mut host, &page, 24.);
+    assert_eq!(first.metadata["generation"], page.metadata["generation"]);
+    assert_eq!(first.metadata["revision"], 1);
+    assert_eq!(
+        first.metadata["reuse"]["strip"],
+        json!([0., 176., 300., 24.])
+    );
+    let returned = move_view(&mut host, &first, 0.);
+    assert_eq!(returned.metadata["generation"], page.metadata["generation"]);
+    assert_eq!(returned.metadata["reuse"]["delta"], json!([0., 24.]));
+    assert_eq!(
+        assets.0.load(Ordering::Relaxed),
+        reads,
+        "只读监听器不触发额外排版或字体授权"
+    );
+    let full = call(
+        &mut host,
+        json!({"op":"frame","version":version(&returned)}),
+    )
+    .unwrap();
+    assert_eq!(full.png, page.png);
+    assert_eq!(full.metadata["semantics"], page.metadata["semantics"]);
+    let changed = move_view(&mut host, &returned, 12.);
+    assert_ne!(changed.metadata["generation"], page.metadata["generation"]);
+    assert!(changed.metadata.get("reuse").is_none());
+    assert_eq!(label(&changed), "n=3");
+    assert!(assets.0.load(Ordering::Relaxed) > reads);
+    let back = move_view(&mut host, &changed, 0.);
+    assert_eq!(label(&back), "n=3");
+    assert_eq!(back.metadata["generation"], changed.metadata["generation"]);
+    assert!(back.metadata["reuse"].is_object());
+    assert!(call(
+        &mut host,
+        json!({"op":"frame","version":version(&returned)})
+    )
+    .is_err());
+}
+
+#[test]
+fn scroll_into_modified_styles_and_script_redirects_never_reuses_stale_pixels() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page = rolling_page(
+        &mut host,
+        "addEventListener('scrollend',()=>{msg.style.background='#f00'});",
+    );
+    let after = move_view(&mut host, &page, 16.);
+    assert_eq!(label(&after), "start");
+    assert!(after.metadata.get("reuse").is_none());
+    assert_ne!(after.metadata["generation"], page.metadata["generation"]);
+    let mut other = Endpoint::interactive(Arc::new(Assets));
+    let direct = rolling_page(&mut other, "msg.style.background='#f00'; scrollTo(0,16);");
+    assert_eq!(after.png, direct.png);
+    let redirected = rolling_page(
+        &mut host,
+        "let seen=false;addEventListener('scroll',()=>{if(!seen){seen=true;scrollTo(0,45)}});",
+    );
+    let next = move_view(&mut host, &redirected, 12.);
+    assert_eq!(next.metadata["scroll"], json!([0., 45.]));
+    assert!(next.metadata.get("reuse").is_none());
+    assert_eq!(next.metadata["revision"], 1);
+}
+
+#[test]
+fn scroll_projection_applies_cssom_rounding_and_clamping_even_after_scripted_initial_scroll() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let mut page = rolling_page(&mut host, "scrollTo(0,30)");
+    assert_eq!(page.metadata["scroll"], json!([0., 30.]));
+    for amount in [40.75, 0., 32.25, 9999.] {
+        let next = move_view(&mut host, &page, amount);
+        let expected = amount.round().min(680.);
+        assert_eq!(next.metadata["scroll"], json!([0., expected]));
+        let mut other = Endpoint::interactive(Arc::new(Assets));
+        let direct = rolling_page(&mut other, &format!("scrollTo(0,{amount})"));
+        let frame = call(&mut host, json!({"op":"frame","version":version(&next)})).unwrap();
+        assert_eq!(direct.png, frame.png);
+        page = next;
+    }
+}

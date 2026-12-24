@@ -236,6 +236,7 @@ impl DomTree {
                 return;
             };
             if tag == "link"
+                && !attrs.contains_key("disabled")
                 && attrs.get("rel").is_some_and(|r| {
                     r.split_ascii_whitespace()
                         .any(|t| t.eq_ignore_ascii_case("stylesheet"))
@@ -244,7 +245,12 @@ impl DomTree {
                 if let Some(href) = attrs.get("href") {
                     out.push((id, StyleSource::Link(href.clone())));
                 }
-            } else if tag == "style" {
+            } else if tag == "style"
+                && fl_script::node_state::css_style_block(attrs.get("type").map(String::as_str))
+                && !attrs.contains_key(fl_script::reserved_name(
+                    fl_script::node_state::SHEET_DISABLED_ATTR,
+                ))
+            {
                 let mut text = String::new();
                 for &c in &self.nodes[id].children {
                     if let NodeKind::Text(t) = &self.nodes[c].kind {

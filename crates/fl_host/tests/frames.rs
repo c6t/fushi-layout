@@ -104,6 +104,7 @@ fn frame_errors_revert_the_entire_tree() {
     assert_eq!(page.metadata["semantics"][0]["label"], "Original");
     assert_eq!(page.metadata["diagnostics"]["static_fallback"], true);
     assert_eq!(page.metadata["diagnostics"]["script_errors"], 1);
+    assert!(page.metadata["diagnostics"].get("console_errors").is_none());
 }
 
 #[test]
@@ -747,4 +748,29 @@ fn percent_and_fixed_frame_insets_match_script_paint_and_input() {
         };
         assert!(render("10px 20px") == render("5% 10%"), "{parent} {owner}");
     }
+}
+
+#[test]
+fn aggregate_only_console_failures_from_scripting_contexts() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let mut req = request(
+        r#"<p>Frame</p><script>console.warn('private');console.error('private');console.assert(true)</script>
+        <iframe srcdoc="<script>console.assert(false, 'private')</script>"></iframe>"#,
+    );
+    req["op"] = json!("load_resilient");
+    req["scripts"] = json!(true);
+    let page = call(&mut host, req.clone()).unwrap();
+    assert_eq!(page.metadata["diagnostics"]["script_errors"], 0);
+    assert_eq!(page.metadata["diagnostics"]["console_errors"], 2);
+    assert_eq!(page.metadata["diagnostics"]["static_fallback"], false);
+    assert!(!page.metadata.to_string().contains("private"));
+    req["html"] = json!("<p>Other</p>");
+    let clean = call(&mut host, req.clone()).unwrap();
+    assert_eq!(clean.metadata["diagnostics"]["console_errors"], 0);
+    req.as_object_mut().unwrap().remove("frame_document");
+    req["scripts"] = json!(false);
+    let inert = call(&mut host, req).unwrap();
+    assert!(inert.metadata["diagnostics"]
+        .get("console_errors")
+        .is_none());
 }

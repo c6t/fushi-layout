@@ -693,11 +693,18 @@ fn marker_tag(json: &str) -> String {
 /// 算进计算样式（Blink `StyleResolver::ApplyAnimatedStyle`，见 `fl_engine::style::animation`），
 /// 快照与 `getComputedStyle` / 几何读取因此看到同一时刻的动画值。
 pub(crate) fn document_with_marker(dom: &ScriptDom, exported: &str) -> String {
+    snapshot_with_marker(dom, exported).into_html()
+}
+
+pub(crate) fn snapshot_with_marker(
+    dom: &ScriptDom,
+    exported: &str,
+) -> crate::dom::SerializedDocument {
     let marker = (!exported.is_empty())
         .then(|| marker_json(dom, exported))
         .flatten()
         .map(|json| marker_tag(&json));
-    dom.serialize_document_with(marker.as_deref())
+    dom.serialize_snapshot(marker.as_deref())
 }
 
 /// 把垫片导出的动画（`{"now", "animations": [{"h": 句柄, …}]}`）换成快照标记的 JSON：

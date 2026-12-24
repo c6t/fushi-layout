@@ -26,12 +26,14 @@ mod steps;
 
 /// 结算「定时器 → 静止」的轮数上限；排版引擎的容器查询多轮级联共用同一上限。
 pub use anim::REST_MAX_ROUNDS;
-pub use layout_bridge::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
+pub use layout_bridge::{
+    ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot, PaintHitTest, ViewLayout,
+};
 pub use node_state::{
     reserved_name, ANIMATION_MARKER_NAME, SCROLL_OFFSET_ATTR, TEXT_RUNS_ATTR, VIEWPORT_SCROLL_ATTR,
 };
 pub use runtime::{
-    advance_frames, scripts_available, settle_frames, FrameElement, FrameSet, HostAction,
-    OriginPolicy, PendingScript, ScriptConfig, ScriptReport, ScriptSession, SessionError,
-    SharedClock,
+    advance_frames, scripts_available, settle_frames, ConsoleReport, FrameElement, FrameSet,
+    HostAction, OriginPolicy, PendingScript, ScriptConfig, ScriptReport, ScriptSession,
+    SessionError, SharedClock,
 };

@@ -238,6 +238,22 @@ function installWebApis(api) {
     contains: native.contains,
   };
 
+  // 样式表的 disabled 标记与同名内容属性独立。外链和表单仍沿用属性反射。
+  const reflectedDisabled = objectGetOwnPropertyDescriptor(elementProto, 'disabled');
+  defineAccessor(elementProto, 'disabled', function () {
+    const disabled = native.inlineStyleDisabled(thisId(this));
+    return disabled === null ? reflectApply(reflectedDisabled.get, this, []) : disabled;
+  }, function (value) {
+    const id = thisId(this);
+    const disabled = !!value;
+    const before = native.inlineStyleDisabled(id, disabled);
+    if (before === null) reflectApply(reflectedDisabled.set, this, [disabled]);
+    else if (before !== disabled) touch(id);
+  });
+
+  /* HOST_TRAVERSAL */
+  /* HOST_CONSOLE */
+
   // ---- MutationObserver 状态 ----
   // 观察者按创建顺序登记；每个观察者的注册与待投递记录存在私有表里。
   const observers = list();
@@ -472,7 +488,9 @@ function installWebApis(api) {
     if (registrationCount > 0 && anyInterest(target, 'childList')) {
       removed = wrapHandles(childHandles(target));
     }
+    const commit = prepareTraversalRemoval(target, -1, -1);
     const r = reflectApply(rawFn, native, [id, value]);
+    if (commit && !failed(r)) commit();
     if (removed !== null && !failed(r)) {
       const added = wrapHandles(childHandles(target));
       if (added.length > 0 || removed.length > 0) {
@@ -528,7 +546,9 @@ function installWebApis(api) {
     }
     let r;
     try {
+      const commit = prepareTraversalRemoval(-1, childId, -1);
       r = reflectApply(rawFn, native, args);
+      if (commit && !failed(r)) commit();
     } catch (err) {
       retract(concatMade(prep.removals, made));
       throw err;
@@ -551,7 +571,9 @@ function installWebApis(api) {
     touch(parentId);
     pastNamesDetaching(childId);
     const made = registrationCount > 0 ? queueRemoval(parentId, childId) : list();
+    const commit = prepareTraversalRemoval(-1, -1, childId);
     const r = reflectApply(raw.removeChild, native, [parentId, childId]);
+    if (commit && !failed(r)) commit();
     if (failed(r)) retract(made);
     pastNamesRecheck();
     return r;
@@ -579,7 +601,9 @@ function installWebApis(api) {
         made = queueRecord('childList', parentId, null, null, prep.added, [wrapNode(oldId)], prev, next);
       }
     }
+    const commit = prepareTraversalRemoval(-1, newId, oldId);
     const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId]);
+    if (commit && !failed(r)) commit();
     if (failed(r)) retract(concatMade(prep.removals, made));
     pastNamesRecheck();
     return r;
@@ -721,6 +745,28 @@ function installWebApis(api) {
     });
     return out;
   }
+
+  // CSSOM View §5。独立解析的文档没有视口。只接收当前文档源元素的句柄，
+  // 即使命中的是嵌入内容，也不在这里跨进子窗口。
+  function elementsAt(doc, x, y, firstOnly) {
+    if (jsonParse(native.getNodeInfoJson(thisId(doc))).nodeType !== 9) {
+      throw new NativeTypeError('Illegal invocation');
+    }
+    x = +x;
+    if (!numberIsFinite(x)) throw new NativeTypeError('Non-finite x');
+    y = +y;
+    if (!numberIsFinite(y)) throw new NativeTypeError('Non-finite y');
+    if (doc !== documentNode || x < 0 || y < 0) return [];
+    const epoch = currentEpoch();
+    return wrapIdList(native.elementsAtJson(x, y, firstOnly, epoch, animationState(epoch)));
+  }
+  defineMethod(documentProto, 'elementFromPoint', function elementFromPoint(x, y) {
+    const matches = elementsAt(this, x, y, true);
+    return matches.length ? matches[0] : null;
+  });
+  defineMethod(documentProto, 'elementsFromPoint', function elementsFromPoint(x, y) {
+    return elementsAt(this, x, y, false);
+  });
 
   function geometryOf(el) {
     const epoch = currentEpoch();

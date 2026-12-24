@@ -72,6 +72,16 @@ function scrollPoint(el, left, top, by, behavior, done) {
   const info = jsonParse(view ? native.viewportScrollJson(epoch, animations, true) :
     native.layoutGeometryJson(thisId(el), epoch, animations, true));
   if (info === null) return done(true);
+  scrollFromInfo(el, view, info, left, top, by, behavior, done);
+}
+
+// 只在宿主入口使用上一帧已发布的范围。滚动处理器中的 CSSOM 读取仍按新纪元求值。
+function hostScrollTo(left, top, x, y, minX, maxX, minY, maxY, smooth) {
+  scrollFromInfo(documentNode, true, {
+    __proto__: null, scroll: [x, y], range: [[minX, maxX], [minY, maxY]], smooth: !!smooth,
+  }, left, top, false, 'auto', () => {});
+}
+function scrollFromInfo(el, view, info, left, top, by, behavior, done) {
   const from = view ? info.scroll : info.scroll_offset;
   const position = (axis, v) => {
     if (v === undefined) return from[axis];

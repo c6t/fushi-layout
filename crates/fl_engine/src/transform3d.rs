@@ -529,8 +529,16 @@ impl HitMap {
         self.region_at([x, y]).map(|(region, _)| region.node)
     }
 
-    fn region_at(&self, [x, y]: [f64; 2]) -> Option<(&HitRegion, [f64; 2])> {
-        self.regions.iter().rev().find_map(|region| {
+    fn region_at(&self, point: [f64; 2]) -> Option<(&HitRegion, [f64; 2])> {
+        self.regions_at(point).next()
+    }
+
+    /// 宿主点击和 CSSOM View 使用相同的绘制顺序、局部逆变换和祖先裁剪。
+    pub(crate) fn regions_at(
+        &self,
+        [x, y]: [f64; 2],
+    ) -> impl Iterator<Item = (&HitRegion, [f64; 2])> {
+        self.regions.iter().rev().filter_map(move |region| {
             let local = unproject(&region.inverse, x, y)?;
             if !contains(&region.rect, local) {
                 return None;

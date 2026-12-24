@@ -201,6 +201,14 @@ QuickJS 一列对应三条回归测试：`q1_deep_nesting_reports_error_instead_
 - iframe 子框架（多 realm）新增：`ScriptSession::open_frame(owner, html, config, origin)` 在主框架的工作线程与 QuickJS `Runtime` 里为子框架开一个新 realm（新 `Context`、独立 DOM 与垫片），返回共享该线程的子会话句柄；`OriginPolicy`（`Inherit` / `File` / `Opaque`）决定 realm 的源。同一页的全部 realm 共用一个中断守卫，每次宿主调用按目标 realm 的 `call_time_limit` 设截止；子句柄析构只放下自己的发送端，主句柄析构关闭整个线程（先释放各 realm 登记的 `Persistent`，再从后往前销毁 realm）。`ScriptConfig::scripting`（默认 `true`）为假时文档按「脚本禁用」解析（`<noscript>` 内容是标记，序列化时其文本按普通文本转义）、`<script>` 不执行、内联事件处理器不编译。`FrameElement` 增加 `loading`。跨 realm 的原生桥（`frameRealm` / `parentRealm` / `topRealm` / `childRealmsJson` / `realmWindow` / `realmOrigin` / `frameElement` / `postMessage`）只在私有 native 对象上，参数校验同其余桥。语义见 [interaction-steps.md](interaction-steps.md) 子框架一节。
 - `ScriptDom` 序列化按 HTML 片段序列化算法：`script` / `style` / `xmp` / `iframe` / `noembed` / `noframes` / `plaintext` 的文本子节点原样输出，`noscript` 只在文档启用脚本时原样输出；新增 `ScriptDom::parse_document_limited_scripting`。
 
+## 文档遍历、样式和命中
+
+- [DOM §6](https://dom.spec.whatwg.org/#traversal) 的 `TreeWalker` 和 `NodeIterator` 按原生节点身份沿实时的父子、兄弟边移动。`whatToShow` 先于过滤器。遍历器遇到拒绝时仍检查后代，树遍历器跳过整个被拒子树。过滤器可以改树或抛错，递归过滤报 `InvalidStateError`。节点移除前为迭代器的公开位置和当前候选位置分别计算新指针，只有操作成功才提交。登记表只保留弱引用。
+- [HTML style 元素](https://html.spec.whatwg.org/multipage/semantics.html#the-style-element) 的 `disabled` 操作关联的 CSS 样式表。未连接或类型不是 CSS 时没有样式表。禁用状态随快照传递，移除或重建样式表时清除，不写进 `innerHTML`，也不触发属性观察器。外链禁用在加载资源前处理。
+- [CSSOM View §5](https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint) 的 `elementFromPoint` 与 `elementsFromPoint` 以本窗口的 CSS 像素查询。布局提供者通过 `layout_for_view` 一并返回几何和绘制命中表。逆变换、裁剪、堆叠和指针穿透与宿主输入共用实现。按本次布局的源路径返回活动元素，禁止把旧路径重新绑定到新节点。无视口的文档、越界和无有效快照时返回空结果。没有绘制信息的第三方布局提供者可继续只实现原来的 `layout`。
+- [Console](https://console.spec.whatwg.org/) 的参数转换留在脚本预算内。计数器、组和虚拟计时器按窗口独立。宿主取得固定类别的消息次数、最大组深度和最大耗时。标签、字符串、对象及调用栈不写入宿主日志。页面主动调用 `console.error` 或断言失败不会冒充未捕获异常。
+- 新增的常驻类和闭包改变了 QuickJS 启动后的存活堆。`script_tests.rs` 的 P14 用原脚本逐个锁定五种分配的 GC 时机、终结回调和六种分配在 16 MiB 上限下的触顶点与异常类型。P16 的填充构建和产品构建先组合完全相同的模块，确保加注释和空白不改变任何一项计费。
+
 ## 宿主输入、滚动和卡片命令
 
 `ScriptSession::set_value` 经现有控件入口写入最终值，派发 input 和 change。未装同步排版提供者时，宿主用 sync_viewport 更新上次发布的尺寸、可滚范围和位置，再用 scroll_to 发起移动。脚本自己覆盖 window.scrollTo 不会替换宿主持有的函数。默认脚本对照仍通过原有布局提供者得到实际几何。

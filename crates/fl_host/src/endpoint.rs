@@ -443,7 +443,7 @@ impl Endpoint {
                 retained,
             } => {
                 if matches!(self.scripts, Scripts::Running(..)) {
-                    self.scroll_interactive(version, [x, y])
+                    self.scroll_interactive(version, [x, y], retained.as_ref())
                 } else {
                     self.session.scroll_with(version, [x, y], |snapshot| {
                         Self::scrolled(snapshot, retained.as_ref())

@@ -35,6 +35,8 @@ pub(super) fn extend_bridge<'js>(
 ) -> JsResult<()> {
     let functions: &[(&str, WebFn)] = &[
         ("layoutGeometryJson", native_layout_geometry_json),
+        ("elementsAtJson", native_elements_at_json),
+        ("inlineStyleDisabled", native_inline_style_disabled),
         ("getComputedStyleJson", native_computed_style_json),
         ("getRectJson", native_rect_json),
         ("viewportJson", native_viewport_json),
@@ -63,6 +65,7 @@ pub(super) fn extend_bridge<'js>(
             if matches!(
                 name,
                 "layoutGeometryJson"
+                    | "elementsAtJson"
                     | "getComputedStyleJson"
                     | "getRectJson"
                     | "viewportJson"
@@ -280,6 +283,43 @@ fn scroll_options<'js>(
     })
 }
 
+fn native_inline_style_disabled<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let set = args.get(1).and_then(Value::as_bool);
+    let state = with_node(ctx, sh, h, |inner, id| {
+        inner.dom.inline_style_disabled(id, set)
+    })?;
+    Ok(match state {
+        Some(disabled) => Value::new_bool(ctx.clone(), disabled),
+        None => Value::new_null(ctx.clone()),
+    })
+}
+
+/// CSSOM View §5。同步布局、命中与脚本视口滚动共用同一代，不进入子文档。
+fn native_elements_at_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let point = [arg_num(ctx, args, 0)?, arg_num(ctx, args, 1)?];
+    let first_only = super::arg_bool(ctx, args, 2)?;
+    let epoch = arg_epoch(ctx, args, 3)?;
+    let animations = arg_animations(args, 4);
+    let handles = with_inner(ctx, sh, |inner| {
+        with_layout(inner, &sh.guard, cache, (epoch, &animations), |_, _| ());
+        cache
+            .borrow()
+            .elements_at(&inner.dom, epoch, &animations, point, first_only)
+    })?;
+    json_value(ctx, &handles, "[]")
+}
+
 /// `layoutGeometryJson(handle, epoch, animations)`：元素的完整几何（border box、片段、边框、滚动尺寸、
 /// 视口、`position` / `display`），供 `getBoundingClientRect` / `offset*` / `client*` / `scroll*`。
 fn native_layout_geometry_json<'js>(
@@ -301,7 +341,7 @@ fn native_layout_geometry_json<'js>(
             let snapshot = cached.current_at(epoch, &animations)?;
             scroll_steps(
                 snapshot,
-                cached.scroll.as_ref(),
+                cached.scroll(),
                 &inner.dom,
                 id,
                 inner.config.layout_provider.as_deref()?,

@@ -34,12 +34,20 @@ pub const VIEWPORT_SCROLL_ATTR: &str = "data-fl-viewport-scroll";
 /// 脚本构造的相邻文本及空文本节点的边界，仅供同进程的布局快照传递。
 pub const TEXT_RUNS_ATTR: &str = "data-fl-text-runs";
 
+/// CSSOM 中属于样式表的禁用标志。不是 HTMLStyleElement 上的内容属性。
+pub const SHEET_DISABLED_ATTR: &str = "data-fl-sheet-disabled";
+
+/// HTML §4.2.6 更新样式块时严格按 ASCII 大小写比较，不接受 MIME 参数。
+pub fn css_style_block(mime: Option<&str>) -> bool {
+    mime.is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("text/css"))
+}
+
 /// 排版快照里由 fl_script 写出的保留名（滚动偏移属性、动画快照标记和文本边界）的实际名字：`base` 加进程级随机
 /// 后缀 `-<32 位十六进制>`。后缀只在本进程内的快照字符串里出现，页面脚本读不到（`innerHTML` 等不带
 /// 保留属性，标记不在脚本 DOM 里），所以页面写不出能被引擎当真的保留属性或标记；没有脚本的静态页
 /// 同样无法注入。`fl_engine` 用同一个函数识别它们。
 pub fn reserved_name(base: &str) -> &'static str {
-    static NAMES: OnceLock<[String; 4]> = OnceLock::new();
+    static NAMES: OnceLock<[String; 5]> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
         let nonce = snapshot_nonce();
         [
@@ -47,6 +55,7 @@ pub fn reserved_name(base: &str) -> &'static str {
             VIEWPORT_SCROLL_ATTR,
             ANIMATION_MARKER_NAME,
             TEXT_RUNS_ATTR,
+            SHEET_DISABLED_ATTR,
         ]
         .map(|b| format!("{b}-{nonce}"))
     });
@@ -55,6 +64,7 @@ pub fn reserved_name(base: &str) -> &'static str {
         VIEWPORT_SCROLL_ATTR => &names[1],
         ANIMATION_MARKER_NAME => &names[2],
         TEXT_RUNS_ATTR => &names[3],
+        SHEET_DISABLED_ATTR => &names[4],
         _ => "",
     }
 }
@@ -70,6 +80,28 @@ fn snapshot_nonce() -> String {
 }
 
 impl ScriptDom {
+    /// 返回 None 表示该元素使用原来的 disabled 属性语义。尚未关联样式表时，对
+    /// style.disabled 赋值不生效。已关联时只改变样式表状态，不发送属性变更记录。
+    pub(crate) fn inline_style_disabled(&mut self, id: NodeId, set: Option<bool>) -> Option<bool> {
+        if self.tag_name(id) != Some("style") {
+            return None;
+        }
+        if !self.is_connected(id) || !css_style_block(self.attr(id, "type")) {
+            return Some(false);
+        }
+        let was = self.disabled_styles.contains(&id);
+        match set {
+            Some(true) => {
+                self.disabled_styles.insert(id);
+            }
+            Some(false) => {
+                self.disabled_styles.remove(&id);
+            }
+            None => {}
+        }
+        Some(was)
+    }
+
     /// `<template>` 的模板内容片段；元素不是模板时为 `None`，模板还没有内容片段时现建一个
     /// （脚本 `createElement('template')` 建出的模板）。
     pub fn template_content(&mut self, id: NodeId) -> Result<Option<NodeId>, DomError> {
@@ -222,7 +254,10 @@ impl ScriptDom {
     /// 位置随旧的 `PaintLayerScrollableArea` 一起丢弃）。
     /// iframe 被移除时销毁子可导航对象，不能因同一任务内重新插入而恢复旧文档。
     pub(crate) fn forget_detached_state(&mut self, root: NodeId) {
-        if self.scroll_offsets.is_empty() && self.frame_revisions.is_empty() {
+        if self.scroll_offsets.is_empty()
+            && self.frame_revisions.is_empty()
+            && self.disabled_styles.is_empty()
+        {
             return;
         }
         let mut stack = vec![root];
@@ -233,6 +268,7 @@ impl ScriptDom {
             }
             self.scroll_offsets.remove(&id);
             self.frame_revisions.remove(&id);
+            self.disabled_styles.remove(&id);
             if let Some(node) = self.nodes.get(id) {
                 stack.extend(node.children.iter().copied());
             }
@@ -253,6 +289,7 @@ impl ScriptDom {
         self.template_contents.remove(&id);
         self.scroll_offsets.remove(&id);
         self.frame_revisions.remove(&id);
+        self.disabled_styles.remove(&id);
     }
 }
 

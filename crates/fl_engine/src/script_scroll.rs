@@ -6,15 +6,16 @@ use fl_script::scroll_view::{client_box, Context};
 use fl_script::LayoutSnapshot;
 use std::collections::{BTreeMap, HashMap};
 
-pub(crate) type Measured = (LayoutSnapshot, Context);
-
 pub(crate) struct Feedback<'a> {
     pub frames: Option<&'a mut HashMap<String, [f64; 2]>>,
     pub rules: &'a mut BTreeMap<String, Rule>,
+    pub paths: &'a mut HashMap<crate::dom::NodeId, String>,
+    pub hit_map: &'a std::cell::Cell<crate::transform3d::HitMap>,
 }
 
 pub(crate) fn capture(
     rules: &mut BTreeMap<String, Rule>,
+    paths: &mut HashMap<crate::dom::NodeId, String>,
     dom: &DomTree,
     styles: &BTreeMap<crate::dom::NodeId, ComputedStyle>,
 ) {
@@ -31,12 +32,13 @@ pub(crate) fn capture(
             continue;
         };
         if let Some(rule) = Rule::new(style, id == root, body == Some(id) && propagate) {
-            rules.insert(path, rule);
+            rules.insert(path.clone(), rule);
         }
+        paths.insert(id, path);
     }
 }
 
-pub(crate) fn resolve(snapshot: LayoutSnapshot, rules: BTreeMap<String, Rule>) -> Measured {
+pub(crate) fn resolve(snapshot: &LayoutSnapshot, rules: BTreeMap<String, Rule>) -> Context {
     let mut context = Context::default();
     let mut planes = crate::scroll_context::Planes::default();
     for (path, rule) in rules {
@@ -66,5 +68,5 @@ pub(crate) fn resolve(snapshot: LayoutSnapshot, rules: BTreeMap<String, Rule>) -
         context.elements.insert(path, element);
     }
     planes.bind(&mut context);
-    (snapshot, context)
+    context
 }

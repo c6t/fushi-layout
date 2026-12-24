@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -89,6 +90,21 @@ pub struct LayoutSnapshot {
     pub viewport_scroll_range: [[f64; 2]; 2],
 }
 
+/// 视口点落在的可交互盒，按绘制顺序从前到后给出源元素路径。
+/// 在当前文档的嵌入元素处停下，不能返回另一个文档中的路径。
+pub trait PaintHitTest: Send + Sync + Debug {
+    /// 坐标为视口 CSS 像素。单目标查询可在首次命中时停止。
+    fn paths_at(&self, point: [f64; 2], first_only: bool) -> Vec<&str>;
+}
+
+/// 同一代布局的三个视图。保持已有 LayoutSnapshot 结构字面量和 LayoutProvider 实现可用。
+#[derive(Clone, Debug, Default)]
+pub struct ViewLayout {
+    pub snapshot: LayoutSnapshot,
+    pub scroll: Option<crate::scroll_view::Context>,
+    pub hits: Option<Arc<dyn PaintHitTest>>,
+}
+
 /// 由宿主（排版引擎）实现的脚本↔布局接口：同步布局与媒体查询求值。
 ///
 /// 在会话的工作线程里同步调用，期间不经过 QuickJS 轮询点：实现应当只做有界的排版工作。
@@ -125,6 +141,21 @@ pub trait LayoutProvider: Send + Sync + Debug {
         frames: &mut HashMap<String, [f64; 2]>,
     ) -> Result<(LayoutSnapshot, Option<crate::scroll_view::Context>), String> {
         self.layout_with_frames(html, frames).map(|s| (s, None))
+    }
+
+    /// 同步取得命中图与几何，避免读位置后再重排一次。旧提供者未给出可命中的盒时，
+    /// CSSOM View 的视口内查询仍按规范落到文档根元素。
+    fn layout_for_view(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<ViewLayout, String> {
+        let (snapshot, scroll) = self.layout_with_scroll(html, frames)?;
+        Ok(ViewLayout {
+            snapshot,
+            scroll,
+            hits: None,
+        })
     }
 
     /// 保持同一资源权限和环境，按嵌入视口重建样式及媒体查询提供者。
@@ -202,9 +233,8 @@ pub(crate) struct LayoutCache {
     animations: String,
     /// 最近一次交给提供者的排版快照（序列化文档）。
     html: Option<String>,
-    snapshot: Option<LayoutSnapshot>,
+    view: Option<ViewLayout>,
     pub(crate) frames: HashMap<String, [f64; 2]>,
-    pub(crate) scroll: Option<crate::scroll_view::Context>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
     /// 当前任务的标识（工作线程每处理一个宿主请求加一的单调序号）与本任务里已排版的次数。
@@ -256,15 +286,13 @@ impl LayoutCache {
         self.epoch = Some(epoch);
         animations.clone_into(&mut self.animations);
         self.frames.clear();
-        self.scroll = None;
-        match provider.layout_with_scroll(&html, &mut self.frames) {
-            Ok((snapshot, scroll)) => {
-                self.scroll = scroll;
-                self.snapshot = Some(snapshot);
+        match provider.layout_for_view(&html, &mut self.frames) {
+            Ok(view) => {
+                self.view = Some(view);
                 self.last_error = None;
             }
             Err(e) => {
-                self.snapshot = None;
+                self.view = None;
                 self.last_error = Some(e);
             }
         }
@@ -293,8 +321,74 @@ impl LayoutCache {
 
     /// 当前缓存的布局（最近一次布局失败时为 `None`）。
     pub(crate) fn current(&self) -> Option<&LayoutSnapshot> {
-        self.snapshot.as_ref()
+        self.view.as_ref().map(|v| &v.snapshot)
     }
+
+    pub(crate) fn scroll(&self) -> Option<&crate::scroll_view::Context> {
+        self.view.as_ref()?.scroll.as_ref()
+    }
+
+    /// 文档序列化相同也可能是替换成了一批新节点。命中图只记路径，每次用当前树映射，
+    /// 每个父节点的子元素序列至多扫描一次。布局配额用尽后禁止把旧路径指向另一棵树。
+    pub(crate) fn elements_at(
+        &self,
+        dom: &ScriptDom,
+        epoch: u64,
+        animations: &str,
+        [x, y]: [f64; 2],
+        first_only: bool,
+    ) -> Vec<crate::dom::NodeHandle> {
+        let Some(snapshot) = self.current_at(epoch, animations) else {
+            return Vec::new();
+        };
+        let [w, h] = snapshot.viewport;
+        if w <= 0. || h <= 0. || !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+            return Vec::new();
+        }
+        let Some(root) = dom.document_element() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(hits) = self.view.as_ref().and_then(|view| view.hits.as_ref()) {
+            let mut siblings = HashMap::new();
+            for path in hits.paths_at([x, y], first_only) {
+                if let Some(id) = element_at_path(dom, root, path, &mut siblings) {
+                    out.push(dom.handle_of(id));
+                    if first_only {
+                        return out;
+                    }
+                }
+            }
+        }
+        let root = dom.handle_of(root);
+        if out.last() != Some(&root) {
+            out.push(root);
+        }
+        out
+    }
+}
+
+/// 与 element_path 互逆，忽略注入层序标记与非元素节点。
+fn element_at_path(
+    dom: &ScriptDom,
+    mut node: NodeId,
+    path: &str,
+    siblings: &mut HashMap<NodeId, Vec<NodeId>>,
+) -> Option<NodeId> {
+    if path.is_empty() {
+        return Some(node);
+    }
+    for segment in path.split('/') {
+        let index = segment.parse::<usize>().ok()?;
+        let elements = siblings.entry(node).or_insert_with(|| {
+            dom.element_children(node)
+                .into_iter()
+                .filter(|&id| dom.attr(id, MATRIX_LAYER_MARKER).is_none())
+                .collect()
+        });
+        node = *elements.get(index)?;
+    }
+    Some(node)
 }
 
 /// 交给垫片的单个元素几何（JSON）。坐标都相对视口。
