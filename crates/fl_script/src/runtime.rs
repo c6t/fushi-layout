@@ -75,6 +75,8 @@ const DOM_SHIM_JS: &str = concat!(
 /// `toString()` 也像 Chrome 的内建函数一样给出 `[native code]`，不再泄露垫片源码。页面脚本用默认
 /// 文件名求值，`eval` / `Function` 用 `<input>`，都照常保留源码。
 const SHIM_FILENAME: &str = "<host-native>";
+/// 仅允许主框架安装编译时内置的垫片时使用。见内置 QuickJS 补丁 P18。
+const PREPARED_FILENAME: &str = "<host-prepared>";
 /// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
 const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
@@ -1904,10 +1906,16 @@ fn script_eval_options() -> EvalOptions {
     options
 }
 
-/// 垫片的求值选项：同 [`script_eval_options`]，另用保留文件名 [`SHIM_FILENAME`]（不保留源码与行号表）。
-fn shim_eval_options() -> EvalOptions {
+/// 主框架只还原内置程序。子框架在共享运行时里按源码编译，保持对子框架的计费。
+/// 两种途径都按 P16 省略源码和行号表。不得把这组求值选项传给页面代码。
+fn shim_eval_options(main: bool) -> EvalOptions {
     let mut options = script_eval_options();
-    options.filename = Some(SHIM_FILENAME.to_owned());
+    let filename = if main {
+        PREPARED_FILENAME
+    } else {
+        SHIM_FILENAME
+    };
+    options.filename = Some(filename.to_owned());
     options
 }
 
@@ -3848,17 +3856,55 @@ fn media_query_shim(source: &str, enabled: bool) -> String {
     }
 }
 
-/// 求值垫片得到初始化函数，以 (globalThis, 私有原生桥, 选项) 调用，取回宿主入口。
-fn install_shim<'js>(
-    ctx: &Ctx<'js>,
-    shared: &Rc<Shared>,
-    time_origin: u64,
-    max_error_bytes: usize,
-) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
-    let bridge = build_native_bridge(ctx, shared)?;
-    let mut source = dom_shim_source(&shared.state.borrow().config);
+// 只有编译期内嵌的文本可以进入表。配置中的命令名、页面、原生桥、文档句柄、
+// 设备参数和 JS 对象始终留在当前会话。布局分三种，另有媒体和卡片两个开关。
+#[derive(Clone, Copy)]
+struct DomModules {
+    live: bool,
+    media: bool,
+    commands: bool,
+}
+
+impl DomModules {
+    const COUNT: usize = 3 * 2 * 2;
+
+    fn slot(self, enable_reveal: bool) -> usize {
+        let window = if self.live {
+            2
+        } else {
+            usize::from(enable_reveal)
+        };
+        window * 4 + usize::from(self.media) * 2 + usize::from(self.commands)
+    }
+}
+
+type BuiltinSource = std::borrow::Cow<'static, str>;
+
+fn prepared_dom(config: &ScriptConfig, enable_reveal: bool) -> BuiltinSource {
+    static SOURCES: [std::sync::OnceLock<BuiltinSource>; DomModules::COUNT] =
+        [const { std::sync::OnceLock::new() }; DomModules::COUNT];
+    let features = DomModules {
+        live: config.live_viewport,
+        media: config.media_requests,
+        commands: !config.card_commands.is_empty(),
+    };
+    let build = || assemble_dom(dom_shim_source(config), features, enable_reveal);
+    // P16 的填充样本必须真正走源码编译，不允许被先前的普通会话命中。
+    #[cfg(test)]
+    if config.shim_padding != 0 {
+        return build();
+    }
+    let source = SOURCES[features.slot(enable_reveal)].get_or_init(build);
+    std::borrow::Cow::Borrowed(source.as_ref())
+}
+
+fn assemble_dom(
+    mut source: BuiltinSource,
+    features: DomModules,
+    enable_reveal: bool,
+) -> BuiltinSource {
     // 只组合编译时内置的代码。未启用的会话不分配新增类、闭包或原生桥。
-    if shared.state.borrow().config.live_viewport {
+    if features.live {
         source = std::borrow::Cow::Owned(
             source
                 .replace("/* HOST_VIEWPORT */", include_str!("viewport_shim.js"))
@@ -3884,7 +3930,7 @@ fn install_shim<'js>(
                 ),
         );
     }
-    if shared.state.borrow().config.media_requests {
+    if features.media {
         source = std::borrow::Cow::Owned(
             source
                 .replace("/* HOST_MEDIA_INTERFACES */", include_str!("media_shim.js"))
@@ -3897,7 +3943,7 @@ fn install_shim<'js>(
                 ),
         );
     }
-    if !shared.state.borrow().config.card_commands.is_empty() {
+    if features.commands {
         source = std::borrow::Cow::Owned(source.replace(
             "/* HOST_CARD_COMMAND */",
             r#"
@@ -3907,15 +3953,39 @@ fn install_shim<'js>(
         "#,
         ));
     }
-    // 包宿主在窗口创建后、执行第一条脚本前绑定布局提供者。
-    let enable_reveal = {
-        let inner = shared.state.borrow();
-        inner.config.live_viewport || inner.config.layout_provider.is_some()
-    };
     if enable_reveal {
         source = std::borrow::Cow::Owned(scroll_api_shim(&source));
     }
-    let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
+    source
+}
+
+fn prepared_animation(realtime: bool) -> &'static str {
+    let base = compact_anim_shim();
+    if !realtime {
+        return base;
+    }
+    static SAMPLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SAMPLE.get_or_init(|| {
+        base.replace(
+            "/* HOST_ANIMATION_FRAME */",
+            concat!("sample:", include_str!("frame_sample.js"), ","),
+        )
+    })
+}
+
+/// 求值垫片得到初始化函数，以 (globalThis, 私有原生桥, 选项) 调用，取回宿主入口。
+fn install_shim<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<Shared>,
+    time_origin: u64,
+    max_error_bytes: usize,
+) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
+    let bridge = build_native_bridge(ctx, shared)?;
+    // 包宿主在执行页面脚本前绑定布局提供者，是否创建滚动入口与媒体环境一致。
+    let enable_reveal = shared.state.borrow().config.media_environment();
+    let source = prepared_dom(&shared.state.borrow().config, enable_reveal);
+    let main = shared.realm == 0;
+    let init: Function = ctx.eval_with_options(&*source, shim_eval_options(main))?;
     drop(source);
     let options = Object::new(ctx.clone())?;
     options.set("virtualEpoch", time_origin as f64)?;
@@ -3939,16 +4009,8 @@ fn install_shim<'js>(
     let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
     let hooks: Object = entry.get("animationHooks")?;
     let realtime = shared.state.borrow().config.realtime;
-    let anim_base = compact_anim_shim();
-    let animation_source = if realtime {
-        std::borrow::Cow::Owned(anim_base.replace(
-            "/* HOST_ANIMATION_FRAME */",
-            concat!("sample:", include_str!("frame_sample.js"), ","),
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(anim_base)
-    };
-    let anim_init: Function = ctx.eval_with_options(&*animation_source, shim_eval_options())?;
+    let anim_init: Function =
+        ctx.eval_with_options(prepared_animation(realtime), shim_eval_options(main))?;
     let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
     let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = anim_entry.get(name)?;
@@ -5173,6 +5235,219 @@ mod tests {
     use super::*;
 
     const EMPTY_DOC: &str = "<html><body></body></html>";
+
+    #[derive(Debug)]
+    struct LayoutOnly;
+    impl crate::layout_bridge::LayoutProvider for LayoutOnly {
+        fn layout(&self, _html: &str) -> Result<crate::layout_bridge::LayoutSnapshot, String> {
+            Err("不应在组合内置源码时访问布局".into())
+        }
+        fn match_media(&self, _query: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn builtin_sources_only_share_with_the_same_modules() {
+        fn check_program(source: &str) {
+            // P18 表的每种模块组合都要放得下。超过时执行语义不变，但会失去复用。
+            const LIMIT: usize = 384 * 1024;
+            assert!(source.len() <= LIMIT);
+            let rt = Runtime::new_with_alloc(RustAllocator).unwrap();
+            let realm = Context::full(&rt).unwrap();
+            let before = rt.memory_usage();
+            realm.with(|ctx| {
+                let _init = ctx
+                    .eval_with_options::<Function, _>(source, shim_eval_options(true))
+                    .unwrap();
+            });
+            let after = rt.memory_usage();
+            assert_eq!(after.binary_object_count - before.binary_object_count, 1);
+            assert!((1..=LIMIT)
+                .contains(&((after.binary_object_size - before.binary_object_size) as usize)));
+        }
+        let mut slots = std::collections::BTreeSet::new();
+        let mut variants = std::collections::BTreeSet::new();
+        for window in 0..3 {
+            for (media, commands) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut cfg = ScriptConfig {
+                    live_viewport: window == 2,
+                    media_requests: media,
+                    ..ScriptConfig::default()
+                };
+                if window == 1 {
+                    cfg.layout_provider = Some(Arc::new(LayoutOnly));
+                }
+                if commands {
+                    cfg.card_commands.insert("only-in-this-session".to_owned());
+                }
+                let layout = cfg.media_environment();
+                let flags = DomModules {
+                    live: cfg.live_viewport,
+                    media,
+                    commands,
+                };
+                assert!(slots.insert(flags.slot(layout)));
+                let expected = assemble_dom(dom_shim_source(&cfg), flags, layout);
+                let ready = prepared_dom(&cfg, layout);
+                assert_eq!(expected, ready);
+                check_program(&ready);
+                assert!(!ready.contains("only-in-this-session"));
+                assert!(variants.insert(ready.as_ptr()));
+                cfg.device_pixel_ratio = 2.;
+                cfg.realtime = true;
+                if commands {
+                    cfg.card_commands.insert("different".to_owned());
+                }
+                let again = prepared_dom(&cfg, layout);
+                assert!(std::ptr::eq(ready.as_ref(), again.as_ref()));
+                cfg.shim_padding = 300;
+                let padded = prepared_dom(&cfg, layout);
+                assert_ne!(ready, padded);
+                assert_eq!(padded, assemble_dom(dom_shim_source(&cfg), flags, layout));
+            }
+        }
+        assert_eq!(slots.len(), DomModules::COUNT);
+        assert_ne!(prepared_animation(false), prepared_animation(true));
+        for on in [false, true] {
+            check_program(prepared_animation(on));
+            assert!(std::ptr::eq(prepared_animation(on), prepared_animation(on)));
+        }
+    }
+
+    #[test]
+    fn concurrent_windows_never_share_card_authority_or_script_state() {
+        let names = ["alpha", "beta", "gamma"];
+        let handles = names.map(|allowed| {
+            std::thread::spawn(move || {
+                let cfg = ScriptConfig {
+                    live_viewport: true,
+                    media_requests: true,
+                    card_commands: [allowed.to_owned()].into_iter().collect(),
+                    ..ScriptConfig::default()
+                };
+                let html = format!("<button id='target'>{allowed}</button>");
+                let mut page = ScriptSession::new(&html, cfg).unwrap();
+                let caller = page
+                    .eval_script(
+                        "globalThis.secret=document.body.textContent;
+                     document.getElementById('target').onclick=()=>{
+                       pycmd('alpha'); pycmd('beta'); pycmd('gamma');
+                     };
+                     secret",
+                    )
+                    .unwrap();
+                assert_eq!(caller, allowed);
+                assert!(page.click("#target").unwrap());
+                assert_eq!(
+                    page.take_host_actions().unwrap(),
+                    [HostAction::CardCommand(allowed.into())]
+                );
+            })
+        });
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut other = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
+        assert_eq!(
+            other
+                .eval_script("[typeof secret,typeof pycmd].join(',')")
+                .unwrap(),
+            "undefined,undefined"
+        );
+    }
+
+    /// 用引擎自己的读取统计区分内置程序与普通求值，避免只比较耗时。
+    /// 第二次安装仍要逐次检查取消，不能因为编译已经完成而少记一次。
+    #[test]
+    fn prepared_programs_replay_polls_and_keep_source_private() {
+        let source = prepared_dom(&ScriptConfig::default(), false);
+        let read = |cancel_at: usize| -> (usize, i64) {
+            let rt = Runtime::new_with_alloc(RustAllocator).unwrap();
+            let realm = Context::full(&rt).unwrap();
+            let before = rt.memory_usage();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed) + 1 >= cancel_at
+            })));
+            realm.with(|ctx| {
+                let got = ctx.eval_with_options::<Function, _>(&*source, shim_eval_options(true));
+                if cancel_at == usize::MAX {
+                    let function = got.unwrap();
+                    ctx.globals().set("installed", function).unwrap();
+                    assert!(ctx
+                        .eval::<bool, _>("String(installed).includes('[native code]')")
+                        .unwrap());
+                } else {
+                    assert!(got.is_err());
+                    drop(ctx.catch());
+                }
+            });
+            let after = rt.memory_usage();
+            let completed = i64::from(cancel_at == usize::MAX);
+            assert_eq!(
+                after.binary_object_count - before.binary_object_count,
+                completed
+            );
+            (
+                calls.load(Ordering::Relaxed),
+                after.binary_object_size - before.binary_object_size,
+            )
+        };
+        assert_eq!(read(2), (2, 0));
+        let cost = read(usize::MAX);
+        assert!(cost.0 > 2 && cost.1 > 0);
+        assert_eq!(read(2), (2, 0));
+        assert_eq!(read(usize::MAX), cost);
+
+        let rt = Runtime::new_with_alloc(RustAllocator).unwrap();
+        let realm = Context::full(&rt).unwrap();
+        let before = rt.memory_usage().binary_object_count;
+        realm.with(|ctx| {
+            let _function = ctx
+                .eval_with_options::<Function, _>(&*source, shim_eval_options(false))
+                .unwrap();
+            let code =
+                "function fromPage(){return 726;}\nString(fromPage)\n//# sourceURL=<host-prepared>";
+            let text = ctx
+                .eval_with_options::<String, _>(code, script_eval_options())
+                .unwrap();
+            assert_eq!(text, "function fromPage(){return 726;}");
+        });
+        assert_eq!(rt.memory_usage().binary_object_count, before);
+    }
+
+    /// 即使还原或安装在分配中途失败，下一次会话也从全新的堆开始。
+    #[test]
+    fn small_window_heaps_fail_cleanly_during_installation() {
+        let open = |kib: usize| -> Result<ScriptSession, String> {
+            ScriptSession::new(
+                EMPTY_DOC,
+                ScriptConfig {
+                    memory_limit: kib * 1024,
+                    enforce_call_time_limit: false,
+                    ..ScriptConfig::default()
+                },
+            )
+        };
+        assert!(open(512).is_err());
+        for kib in (1536..=3072).step_by(7) {
+            if let Ok(mut page) = open(kib) {
+                assert_eq!(
+                    page.eval_script("typeof document.createElement").unwrap(),
+                    "function"
+                );
+            }
+        }
+        let mut healthy = open(16 * 1024).unwrap();
+        assert_eq!(
+            healthy
+                .eval_script("document.createElement('b').localName")
+                .unwrap(),
+            "b"
+        );
+    }
 
     fn quick() -> ScriptConfig {
         ScriptConfig {

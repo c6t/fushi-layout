@@ -93,6 +93,7 @@
 /* fushi-layout patch (PATCHES.md P16): file name reserved for host-internal
    code that is compiled without source text and line tables */
 #define JS_STRIP_FILENAME "<host-native>"
+#define JS_PREPARED_FILENAME "<host-prepared>"
 #define JS_CANON_CLASS                40
 #define JS_CANON_BOUND_FUNCTION       40
 #define JS_CANON_ASYNC_FUNCTION_DATA  176
@@ -1808,6 +1809,15 @@ void *js_mallocz(JSContext *ctx, size_t size)
         return NULL;
     }
     return ptr;
+}
+
+/* P14 / P18。编译与还原必须以相同的规范字节数计费，内部偏移仍用实际大小。 */
+static JSFunctionBytecode *js_alloc_function_bytecode(JSContext *ctx,
+                                                       size_t size, size_t locals)
+{
+    return js_mallocz(ctx, size +
+                      (JS_CANON_FUNCTION_BYTECODE - sizeof(JSFunctionBytecode)) +
+                      locals * (JS_CANON_VARDEF - sizeof(JSVarDef)));
 }
 
 void js_free(JSContext *ctx, void *ptr)
@@ -6143,6 +6153,9 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
     JSBoundFunction *bf = p->u.bound_function;
     int i;
 
+    /* P18。创建对象后绑定记录分配失败，清理和标记时记录仍为空。 */
+    if (!bf)
+        return;
     JS_FreeValueRT(rt, bf->func_obj);
     JS_FreeValueRT(rt, bf->this_val);
     for(i = 0; i < bf->argc; i++) {
@@ -6158,6 +6171,9 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
     JSBoundFunction *bf = p->u.bound_function;
     int i;
 
+    /* P18。创建对象后绑定记录分配失败，清理和标记时记录仍为空。 */
+    if (!bf)
+        return;
     JS_MarkValue(rt, bf->func_obj, mark_func);
     JS_MarkValue(rt, bf->this_val, mark_func);
     for(i = 0; i < bf->argc; i++)
@@ -6844,6 +6860,8 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         case JS_CLASS_BOUND_FUNCTION:    /* u.bound_function */
             {
                 JSBoundFunction *bf = p->u.bound_function;
+                if (!bf)
+                    break;
                 /* func_obj and this_val are objects */
                 for (i = 0; i < bf->argc; i++) {
                     compute_value_size(bf->argv[i], hp);
@@ -34682,12 +34700,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     byte_code_offset = function_size;
     function_size += fd->byte_code.size;
 
-    /* fushi-layout patch (PATCHES.md P14): request the canonical size (the offsets above use
-       the real sizes) */
-    b = js_mallocz(ctx, function_size +
-                   (JS_CANON_FUNCTION_BYTECODE - sizeof(*b)) +
-                   (fd->arg_count + fd->var_count) *
-                   (JS_CANON_VARDEF - sizeof(*b->vardefs)));
+    b = js_alloc_function_bytecode(ctx, function_size, fd->arg_count + fd->var_count);
     if (!b)
         goto fail;
     b->header.ref_count = 1;
@@ -35904,9 +35917,16 @@ JSValue JS_EvalThis2(JSContext *ctx, JSValueConst this_obj,
     return ret;
 }
 
+static JSValue host_eval_program(JSContext *ctx, const char *src, size_t len);
+
 JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len,
                 const char *filename, int eval_flags)
 {
+    /* 只用于宿主在主框架初始化阶段求值的内置代码。页面使用默认文件名，
+       eval / Function 和子框架均不走这里。 */
+    if (eval_flags == JS_EVAL_TYPE_GLOBAL && filename && !ctx->rt->current_stack_frame &&
+        !strcmp(filename, JS_PREPARED_FILENAME))
+        return host_eval_program(ctx, input, input_len);
     JSEvalOptions options = {
         .version = JS_EVAL_OPTIONS_VERSION,
         .filename = filename,
@@ -36468,7 +36488,8 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         bc_put_leb128(s, b->line_num);
         bc_put_leb128(s, b->col_num);
         bc_put_leb128(s, b->pc2line_len);
-        dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+        if (b->pc2line_len)
+            dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
         if (s->allow_source && b->source) {
             bc_put_leb128(s, b->source_len);
             dbuf_put(&s->dbuf, b->source, b->source_len);
@@ -36932,6 +36953,7 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
 }
 
 typedef struct BCReaderState {
+    bool host_program;
     JSContext *ctx;
     const uint8_t *buf_start, *ptr, *buf_end;
     uint32_t first_atom;
@@ -37327,6 +37349,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
     memset(&bc, 0, sizeof(bc));
     bc.header.ref_count = 1;
+    bc.strip_debug = s->host_program; /* P16 也适用于所有嵌套函数。 */
     //bc.gc_header.mark = 0;
 
     if (bc_get_u16(s, &v16))
@@ -37375,7 +37398,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     byte_code_offset = function_size;
     function_size += bc.byte_code_len;
 
-    b = js_mallocz(ctx, function_size);
+    b = js_alloc_function_bytecode(ctx, function_size, local_count);
     if (!b)
         goto fail;
 
@@ -38175,8 +38198,8 @@ static void bc_reader_free(BCReaderState *s)
     js_free(s->ctx, s->objects);
 }
 
-JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
-                       int flags, JSSABTab *psab_tab)
+static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                              int flags, JSSABTab *psab_tab, bool host_program)
 {
     BCReaderState ss, *s = &ss;
     JSValue obj;
@@ -38186,6 +38209,7 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
 
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
+    s->host_program = host_program;
     s->buf_start = buf;
     s->buf_end = buf + buf_len;
     s->ptr = buf;
@@ -38209,6 +38233,154 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     }
     bc_reader_free(s);
     return obj;
+}
+
+JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                       int flags, JSSABTab *psab_tab)
+{
+    return js_read_object(ctx, buf, buf_len, flags, psab_tab, false);
+}
+
+/* fushi-layout P18。只在进程内复用宿主内置源码的编译结果。入口不接收
+   二进制输入，不写文件，不跨版本。只发布完整字节串，不保留 JS 值或原子。 */
+#define HOST_PROGRAM_COUNT 14
+#define HOST_SOURCE_BYTES (384 * 1024)
+#define HOST_CODE_BYTES   (384 * 1024)
+
+typedef struct HostProgram {
+    size_t source_len;
+    size_t code_len;
+    unsigned polls;
+    char source[HOST_SOURCE_BYTES];
+    uint8_t code[HOST_CODE_BYTES];
+} HostProgram;
+
+#if JS_HAVE_THREADS
+static js_once_t host_program_once = JS_ONCE_INIT;
+static js_mutex_t host_program_lock;
+
+static void host_program_init(void)
+{
+    js_mutex_init(&host_program_lock);
+}
+#endif
+
+/* 表项只写一次。查找和发布都在锁内，编译、反序列化、回调与执行均在锁外。
+   超出表容量时仍走相同的独立编译与读取流程，绝不改变页面堆上的分配顺序。 */
+static const HostProgram *host_program_find(const char *src, size_t len,
+                                            const uint8_t *code, size_t code_len,
+                                            unsigned polls)
+{
+    static HostProgram table[HOST_PROGRAM_COUNT];
+    static unsigned count;
+    const HostProgram *result = NULL;
+    unsigned i;
+    if (len > HOST_SOURCE_BYTES || code_len > HOST_CODE_BYTES)
+        return NULL;
+#if JS_HAVE_THREADS
+    js_once(&host_program_once, host_program_init);
+    js_mutex_lock(&host_program_lock);
+#endif
+    for (i = 0; i < count; i++) {
+        if (table[i].source_len == len && !memcmp(table[i].source, src, len)) {
+            result = &table[i];
+            break;
+        }
+    }
+    if (!result && code && count < HOST_PROGRAM_COUNT) {
+        HostProgram *entry = &table[count++];
+        memcpy(entry->source, src, len);
+        memcpy(entry->code, code, code_len);
+        entry->source_len = len;
+        entry->code_len = code_len;
+        entry->polls = polls;
+        result = entry;
+    }
+#if JS_HAVE_THREADS
+    js_mutex_unlock(&host_program_lock);
+#endif
+    return result;
+}
+
+typedef struct HostCompiler {
+    JSContext *owner;
+    unsigned polls;
+    bool cancelled;
+} HostCompiler;
+
+/* 编译期间仍由本次安装的守卫检查取消与固定额度。命中时逐次重放同样的轮询。 */
+static int host_compiler_poll(JSRuntime *rt, void *opaque)
+{
+    HostCompiler *c = opaque;
+    (void)rt;
+    /* 解析失败后的栈展开仍可能询问守卫。取消已经生效，不重入宿主，也不覆盖首次异常。 */
+    if (c->cancelled)
+        return 1;
+    c->polls++;
+    if (__js_poll_interrupts(c->owner))
+        c->cancelled = true;
+    return c->cancelled;
+}
+
+static JSValue host_compile_program(JSContext *ctx, const char *src, size_t len)
+{
+    HostCompiler meter = { ctx, 0, false };
+    JSRuntime *runtime = JS_NewRuntime();
+    JSContext *compiler;
+    JSValue compiled, result = JS_EXCEPTION;
+    uint8_t *code;
+    size_t code_len;
+    if (!runtime)
+        return JS_ThrowOutOfMemory(ctx);
+    JS_SetMemoryLimit(runtime, 16 * 1024 * 1024);
+    compiler = JS_NewContext(runtime);
+    if (!compiler) {
+        JS_FreeRuntime(runtime);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    JS_SetInterruptHandler(runtime, host_compiler_poll, &meter);
+    compiled = JS_Eval(compiler, src, len, JS_STRIP_FILENAME,
+                       JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(compiled) || meter.cancelled) {
+        if (!meter.cancelled)
+            JS_ThrowInternalError(ctx, "host program compilation failed");
+        goto done;
+    }
+    /* 保留 P16 的文件名原子和起始位置。源码和行号表已由编译器剥离。 */
+    code = JS_WriteObject(compiler, &code_len, compiled,
+                          JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+    if (!code) {
+        JS_ThrowOutOfMemory(ctx);
+        goto done;
+    }
+    host_program_find(src, len, code, code_len, meter.polls);
+    result = js_read_object(ctx, code, code_len, JS_READ_OBJ_BYTECODE, NULL, true);
+    js_free(compiler, code);
+done:
+    JS_FreeValue(compiler, compiled);
+    JS_FreeContext(compiler);
+    JS_FreeRuntime(runtime);
+    return result;
+}
+
+static JSValue host_eval_program(JSContext *ctx, const char *src, size_t len)
+{
+    const HostProgram *program = host_program_find(src, len, NULL, 0, 0);
+    JSValue compiled;
+    unsigned i;
+    if (program) {
+        for (i = 0; i < program->polls; i++) {
+            if (__js_poll_interrupts(ctx))
+                return JS_EXCEPTION;
+        }
+        compiled = js_read_object(ctx, program->code, program->code_len,
+                                  JS_READ_OBJ_BYTECODE, NULL, true);
+    } else {
+        compiled = host_compile_program(ctx, src, len);
+    }
+    if (JS_IsException(compiled))
+        return compiled;
+    return JS_EvalFunction(ctx, compiled);
 }
 
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
