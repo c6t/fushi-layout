@@ -35,6 +35,21 @@ def word_count(body: ET.Element) -> int:
     return count
 
 
+def fixed_style(files: dict[str, bytes], head: ET.Element, text: str) -> str:
+    links = head.findall(HTML + "link")
+    if not links:
+        return text
+    ensure(len(links) == 1, "固定页只应引用一份样式表")
+    link = links[0]
+    ensure(link.get("href") == "fixed.css" and link.get("rel") == "stylesheet", "未登记的样式表")
+    # 原书保留定位规则。以锁定字体替代没有随附的 STIX 字体文件。
+    css = files["EPUB/fixed.css"].decode("utf-8")
+    css = css.replace("fonts/STIXTwoText-Regular.otf", FONT)
+    text, n = re.subn(r"<link\b[^>]+/>", lambda _: f"<style>{css}</style>", text)
+    ensure(n == 1, "固定版式样式表未载入")
+    return text
+
+
 def chapter(files: dict[str, bytes], ref: ET.Element, path: str) -> dict:
     text = files[path].decode("utf-8")
     doc = ET.fromstring(text)
@@ -48,13 +63,7 @@ def chapter(files: dict[str, bytes], ref: ET.Element, path: str) -> dict:
         match = re.search(r"(?:^|;)\s*writing-mode\s*:\s*([\w-]+)\s*;", rule[1])
         ensure(match is not None, "未读到根元素书写方向")
         mode = match[1]
-    for link in head.findall(HTML + "link"):
-        ensure(link.get("href") == "fixed.css" and link.get("rel") == "stylesheet", "未登记的样式表")
-        # 固定版式例只带 CSS，不带所引用的 STIX。保留其定位规则，用同一锁定字体代替缺失的文件。
-        css = files["EPUB/fixed.css"].decode("utf-8")
-        css = css.replace("fonts/STIXTwoText-Regular.otf", FONT)
-        text, n = re.subn(r"<link\b[^>]+/>", lambda _: f"<style>{css}</style>", text)
-        ensure(n == 1, "固定版式样式表未载入")
+    text = fixed_style(files, head, text)
     return {
         "resource": path, "properties": ref.get("properties", ""),
         "viewport": viewport.get("content") if viewport is not None else None,
