@@ -601,6 +601,46 @@ pub enum TextCombineUpright {
     Digits(u8),
 }
 
+/// EPUB 3.3 附录 E.1.3 的旧版 horizontal <number> 没有无前缀等价值。
+pub(crate) fn epub_combine_limit(value: &str) -> Option<f64> {
+    let mut parts = value.split_ascii_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("horizontal") {
+        return None;
+    }
+    let number = parts.next()?;
+    if parts.next().is_some() || number.split(['e', 'E']).next()?.ends_with('.') {
+        return None;
+    }
+    animation::easing::parse_number(number)
+}
+
+fn apply_combine(style: &mut ComputedStyle, parent: &ComputedStyle, key: &str, val: &str) {
+    use TextCombineUpright as T;
+    let legacy = key == "-epub-text-combine";
+    let value = val.trim().to_ascii_lowercase();
+    let (combine, limit) = match value.as_str() {
+        "initial" | "none" => (T::None, None),
+        "inherit" if legacy => (parent.text_combine_upright, parent.epub_combine_limit),
+        "inherit" | "unset" => (parent.text_combine_upright, None),
+        "horizontal" if legacy || key == "-webkit-text-combine" => (T::All, None),
+        _ if legacy => {
+            let Some(n) = epub_combine_limit(&value) else {
+                return;
+            };
+            (T::None, Some(n))
+        }
+        _ if key == "-webkit-text-combine" => return,
+        _ => {
+            let Some(parsed) = parse_text_combine_upright(&value) else {
+                return;
+            };
+            (parsed, None)
+        }
+    };
+    style.text_combine_upright = combine;
+    style.epub_combine_limit = limit;
+}
+
 /// 解析 CSS Writing Modes 4 §9.1 `text-combine-upright` 声明值（不含 CSS 全局关键字）。
 ///
 /// 接受 `none`、`all`、`digits`（默认 `2`）及 `digits <integer [2,4]>`（允许可选前导 `+`）。
@@ -934,6 +974,8 @@ pub struct ComputedStyle {
     pub ruby_align: RubyAlign,
     pub ruby_overhang: RubyOverhang,
     pub text_combine_upright: TextCombineUpright,
+    /// 旧 EPUB 限定当前元素的字素总数，与可继承的 digits 数字分组不同。
+    pub(crate) epub_combine_limit: Option<f64>,
     pub text_spacing_trim: TextSpacingTrim,
     pub text_autospace: TextAutospace,
     pub text_justify: TextJustify,
@@ -1127,6 +1169,7 @@ impl ComputedStyle {
             ruby_align: RubyAlign::SpaceAround,
             ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
+            epub_combine_limit: None,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_autospace: TextAutospace::Normal,
             text_justify: TextJustify::Auto,
@@ -1313,6 +1356,7 @@ impl ComputedStyle {
             ruby_align: parent.ruby_align,
             ruby_overhang: parent.ruby_overhang,
             text_combine_upright: parent.text_combine_upright,
+            epub_combine_limit: None,
             text_spacing_trim: parent.text_spacing_trim,
             text_autospace: parent.text_autospace,
             text_justify: parent.text_justify,
@@ -3676,7 +3720,7 @@ fn apply_writing_and_font_declaration(
         }
         "text-orientation" | "-epub-text-orientation" | "-webkit-text-orientation" => {
             if let Some(v) =
-                crate::writing_modes::parse_text_orientation(val, parent.text_orientation)
+                crate::writing_modes::parse_text_orientation(key, val, parent.text_orientation)
             {
                 style.text_orientation = v;
             }
@@ -3985,26 +4029,9 @@ fn apply_text_declaration(
         }
         "text-combine-upright"
         | "-epub-text-combine-horizontal"
-        | "-webkit-text-combine-upright" => {
-            let trimmed = val.trim();
-            if trimmed.eq_ignore_ascii_case("initial") {
-                style.text_combine_upright = TextCombineUpright::None;
-            } else if trimmed.eq_ignore_ascii_case("inherit")
-                || trimmed.eq_ignore_ascii_case("unset")
-            {
-                style.text_combine_upright = parent.text_combine_upright;
-            } else if let Some(parsed) = parse_text_combine_upright(trimmed) {
-                style.text_combine_upright = parsed;
-            }
-        }
-        "-epub-text-combine" | "-webkit-text-combine" => {
-            match val.trim().to_ascii_lowercase().as_str() {
-                "none" | "initial" => style.text_combine_upright = TextCombineUpright::None,
-                "horizontal" => style.text_combine_upright = TextCombineUpright::All,
-                "inherit" | "unset" => style.text_combine_upright = parent.text_combine_upright,
-                _ => {}
-            }
-        }
+        | "-webkit-text-combine-upright"
+        | "-epub-text-combine"
+        | "-webkit-text-combine" => apply_combine(style, parent, key, val),
         "text-spacing" => {
             let lower = val.trim().to_ascii_lowercase();
             match lower.as_str() {

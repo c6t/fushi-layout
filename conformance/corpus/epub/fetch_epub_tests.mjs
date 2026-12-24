@@ -22,7 +22,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFORMANCE = path.resolve(HERE, "..", "..");
 export const MANIFEST_PATH = path.join(HERE, "epub-tests.json");
 export const GROUPS = ["layout", "pagination", "reading-order"];
-export const CHECKS = ["spine"];
+export const CHECKS = ["spine", "layout", "pagination"];
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -48,6 +48,11 @@ export function validateManifest(manifest) {
     if (!c.topic) errors.push(`${where}: 缺少 topic`);
     if (!Array.isArray(c.checks) || c.checks.some((k) => !CHECKS.includes(k))) {
       errors.push(`${where}: checks 只能取 ${CHECKS.join(" / ")}`);
+    }
+    if (Array.isArray(c.checks) &&
+        (new Set(c.checks).size !== c.checks.length ||
+        c.checks.some((tag) => tag !== "spine" && tag !== c.group))) {
+      errors.push(`${where}: 检查重复或与组别不符`);
     }
     const files = c.files ?? {};
     for (const required of ["mimetype", "META-INF/container.xml"]) {

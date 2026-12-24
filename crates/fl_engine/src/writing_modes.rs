@@ -89,10 +89,16 @@ pub(crate) fn parse_writing_mode(val: &str) -> Option<(WritingMode, bool)> {
 
 /// 解析 `text-orientation`（继承属性）。不认识的值返回 `None`，声明被忽略。
 pub(crate) fn parse_text_orientation(
+    name: &str,
     val: &str,
     parent: TextOrientation,
 ) -> Option<TextOrientation> {
     Some(match val.trim().to_ascii_lowercase().as_str() {
+        // EPUB 3.3 附录 E.1.1 只为该前缀属性保留这三个旧值。
+        "vertical-right" if name == "-epub-text-orientation" => TextOrientation::Mixed,
+        "rotate-right" | "rotate-normal" if name == "-epub-text-orientation" => {
+            TextOrientation::Sideways
+        }
         "mixed" | "initial" => TextOrientation::Mixed,
         "upright" => TextOrientation::Upright,
         "sideways" | "sideways-right" => TextOrientation::Sideways,
@@ -119,7 +125,7 @@ pub(crate) fn parse_unicode_bidi(val: &str, parent: UnicodeBidi) -> Option<Unico
 pub(crate) fn supports(name: &str, value: &str) -> Option<bool> {
     Some(match name {
         "text-orientation" | "-epub-text-orientation" | "-webkit-text-orientation" => {
-            parse_text_orientation(value, TextOrientation::Mixed).is_some()
+            parse_text_orientation(name, value, TextOrientation::Mixed).is_some()
                 && !matches!(value, "inherit" | "initial" | "unset")
         }
         "unicode-bidi" => {
@@ -512,14 +518,17 @@ mod tests {
     #[test]
     fn text_orientation_accepts_legacy_alias() {
         assert_eq!(
-            parse_text_orientation("sideways-right", TextOrientation::Mixed),
+            parse_text_orientation("text-orientation", "sideways-right", TextOrientation::Mixed),
             Some(TextOrientation::Sideways)
         );
         assert_eq!(
-            parse_text_orientation("inherit", TextOrientation::Upright),
+            parse_text_orientation("text-orientation", "inherit", TextOrientation::Upright),
             Some(TextOrientation::Upright)
         );
-        assert_eq!(parse_text_orientation("auto", TextOrientation::Mixed), None);
+        assert_eq!(
+            parse_text_orientation("text-orientation", "auto", TextOrientation::Mixed),
+            None
+        );
     }
 
     #[test]

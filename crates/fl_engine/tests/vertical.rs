@@ -410,6 +410,42 @@ fn text_combine_preserves_narrow_text_and_fits_wide_runs() {
 
 #[test]
 #[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn epub_combine_counts_graphemes_across_inline_boundaries() {
+    let sample = |mode: &str, text: &str, style: &str| {
+        body(&format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body{{writing-mode:{mode};font:20px var(--fl-font-japanese)}}
+        span{{{style}}}</style><body>前<span>{text}</span>後</body>"#
+        ))
+    };
+    let old = "-epub-text-combine:horizontal 2";
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for (content, fits) in [
+            ("12", true),
+            ("108", false),
+            ("A\u{301}B", true),
+            ("A<b>B</b>", true),
+            ("A<b>BC</b>", false),
+            ("A<b style='display:none'>BC</b>D", true),
+        ] {
+            let normal = sample(mode, content, "text-combine-upright:none");
+            let combined = sample(mode, content, "text-combine-upright:all");
+            assert_ne!(normal, combined, "{mode} {content}");
+            assert_eq!(
+                sample(mode, content, old),
+                if fits { combined } else { normal },
+                "{mode} {content}"
+            );
+        }
+    }
+    assert_eq!(
+        sample("horizontal-tb", "12", old),
+        sample("horizontal-tb", "12", "")
+    );
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
 fn scaled_digit_positions_are_quantized_independently_of_width() {
     let node = body(
         r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">

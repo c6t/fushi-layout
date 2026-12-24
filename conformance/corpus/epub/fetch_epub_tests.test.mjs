@@ -24,6 +24,14 @@ test("清单拒绝越界路径、错误 id 与未知分组", () => {
   assert.ok(errors.some((e) => e.includes("group 只能取")));
 });
 
+test("检查标签不能重复或挂到无关的书组", () => {
+  for (const checks of [["spine", "spine"], ["pagination"], ["missing"]]) {
+    const copy = structuredClone(manifest);
+    copy.cases.find((c) => c.group === "layout").checks = checks;
+    assert.ok(validateManifest(copy).length > 0);
+  }
+});
+
 test("CRC-32 与标准校验值一致", () => {
   assert.equal(crc32(Buffer.from("123456789")), 0xcbf43926);
   assert.equal(crc32(Buffer.alloc(0)), 0);

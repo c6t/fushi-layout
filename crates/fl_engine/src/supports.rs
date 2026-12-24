@@ -179,9 +179,10 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
         "text-combine-upright"
         | "-epub-text-combine-horizontal"
         | "-webkit-text-combine-upright" => super::parse_text_combine_upright(lower).is_some(),
-        "-epub-text-combine" | "-webkit-text-combine" => {
-            matches!(lower, "none" | "horizontal")
+        "-epub-text-combine" => {
+            matches!(lower, "none" | "horizontal") || super::epub_combine_limit(lower).is_some()
         }
+        "-webkit-text-combine" => matches!(lower, "none" | "horizontal"),
         "ruby-position" | "-epub-ruby-position" | "-webkit-ruby-position" => {
             super::parse_ruby_position(lower).is_some()
         }
@@ -455,6 +456,17 @@ mod tests {
     }
 
     #[test]
+    fn epub_orientation_legacy_values_stay_on_the_epub_property() {
+        for value in ["vertical-right", "ROTATE-RIGHT", "rotate-normal"] {
+            assert!(enabled(&format!("(-epub-text-orientation: {value})")));
+            for prop in ["text-orientation", "-webkit-text-orientation"] {
+                assert!(!enabled(&format!("({prop}: {value})")));
+            }
+        }
+        assert!(!enabled("(-epub-text-orientation: rotate-left)"));
+    }
+
+    #[test]
     fn epub3_prefixes_text_transform_box_percentages_and_false_negative_fixes() {
         // EPUB 3 与 WebKit 前缀属性
         for prop in ["writing-mode", "-epub-writing-mode", "-webkit-writing-mode"] {
@@ -517,6 +529,13 @@ mod tests {
             assert!(enabled(&format!("({prop}: digits 2)")));
             assert!(!enabled(&format!("({prop}: horizontal)")));
         }
+        for good in ["2", "+2.5", ".5", "1e2", "-1", "0"] {
+            assert!(enabled(&format!("(-epub-text-combine: horizontal {good})")));
+        }
+        for bad in ["2.", "NaN", "2px", "2 3", "2%", "3.e2", "Infinity"] {
+            assert!(!enabled(&format!("(-epub-text-combine: horizontal {bad})")));
+        }
+        assert!(!enabled("(-webkit-text-combine: horizontal 2)"));
         for prop in ["-epub-text-combine", "-webkit-text-combine"] {
             assert!(enabled(&format!("({prop}: none)")));
             assert!(enabled(&format!("({prop}: horizontal)")));

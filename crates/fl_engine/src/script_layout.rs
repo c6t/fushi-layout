@@ -794,6 +794,18 @@ fn resolved_style(
         }
         .to_owned(),
     );
+    let orientation = match s.text_orientation {
+        crate::writing_modes::TextOrientation::Mixed => "mixed",
+        crate::writing_modes::TextOrientation::Upright => "upright",
+        crate::writing_modes::TextOrientation::Sideways => "sideways",
+    };
+    for name in [
+        "text-orientation",
+        "-epub-text-orientation",
+        "-webkit-text-orientation",
+    ] {
+        put(name, orientation.to_owned());
+    }
     put("opacity", css_number(s.opacity));
     put("transform", resolved_transform(s, border_box));
     let ox = overflow_keyword(s.overflow_x);
@@ -872,6 +884,19 @@ fn resolved_style(
             ListStylePosition::Inside => "inside",
         }
         .to_owned(),
+    );
+    let combined = s.text_combine_upright == TextCombineUpright::All;
+    put(
+        "-epub-text-combine",
+        match s.epub_combine_limit {
+            Some(limit) => format!("horizontal {limit}"),
+            None if combined => "horizontal".to_owned(),
+            None => "none".to_owned(),
+        },
+    );
+    put(
+        "-epub-text-combine-horizontal",
+        if combined { "all" } else { "none" }.to_owned(),
     );
     put(
         "text-combine-upright",
@@ -1004,6 +1029,94 @@ mod tests {
         assert_eq!(dom.tag_name(paths[""]), Some("html"));
     }
 
+    fn typography_options() -> RenderOptions {
+        RenderOptions {
+            case_id: "script-layout-typography".to_owned(),
+            viewport_width: 210.0,
+            viewport_height: 320.0,
+            device_pixel_ratio: 1.0,
+            font_size_px: 20.0,
+            line_height: "normal".to_owned(),
+            matrix_injection: crate::style::MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: None,
+        }
+    }
+
+    #[test]
+    fn epub_orientation_cascades_and_resolves_in_the_script_view() {
+        let layout = EngineLayout::new(PathBuf::from("."), typography_options());
+        let snap = layout
+            .layout(concat!(
+            "<!doctype html><style>body{writing-mode:vertical-rl;text-orientation:upright}",
+            "p{--axis:rotate-normal} @supports(-epub-text-orientation:vertical-right){",
+            "p:first-child{-epub-text-orientation:vertical-right}}</style><body>",
+            "<p>文A</p><p style='-epub-text-orientation:ROTATE-RIGHT'>文B</p>",
+            "<p style='-epub-text-orientation:var(--axis)'>文C</p>",
+            "<p style='text-orientation:rotate-normal'>文D</p>",
+            "<p style='-webkit-text-orientation:rotate-right'>文E</p>",
+            "<p style='-epub-text-orientation:rotate-right;text-orientation:mixed'>文F</p>",
+            "<p style='-epub-text-orientation:rotate-right;-epub-text-orientation:unset'>文G</p>",
+            "<p style='text-orientation:upright;-epub-text-orientation:unsupported'>文H</p>"
+        ))
+            .unwrap();
+        for (i, expected) in [
+            "mixed", "sideways", "sideways", "upright", "upright", "mixed", "upright", "upright",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("1/{i}");
+            let style = &snap.elements[&key].style;
+            for name in ["text-orientation", "-epub-text-orientation"] {
+                assert_eq!(
+                    style.get(name).map(String::as_str),
+                    Some(expected),
+                    "{name} @ {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn epub_combine_keeps_only_valid_numeric_limits() {
+        let layout = EngineLayout::new(PathBuf::from("."), typography_options());
+        let html = concat!(
+            "<!doctype html><style>p{-epub-text-combine:horizontal 3}",
+            "@supports(-epub-text-combine: horizontal +2.50){",
+            "p:first-child{--n:+2.50;-epub-text-combine:Horizontal var(--n)}}</style>",
+            "<body><p>AB</p><p style='-epub-text-combine:horizontal 2px'>AB</p>",
+            "<p style='-epub-text-combine:horizontal 3 1'>AB</p>",
+            "<p style='text-combine-upright:all'>AB</p>",
+            "<p style='-epub-text-combine:initial'>AB</p>",
+            "<p style='-webkit-text-combine:horizontal 2'>AB</p>",
+            "<p style='-epub-text-combine:horizontal 1e3'>AB</p>"
+        );
+        let snap = layout.layout(html).unwrap();
+        for (i, value) in [
+            "horizontal 2.5",
+            "horizontal 3",
+            "horizontal 3",
+            "horizontal",
+            "none",
+            "horizontal 3",
+            "horizontal 1000",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("1/{i}");
+            assert_eq!(
+                snap.elements[&key]
+                    .style
+                    .get("-epub-text-combine")
+                    .map(String::as_str),
+                Some(value),
+                "{key}"
+            );
+        }
+    }
+
     #[test]
     fn hanging_punctuation_and_host_matrix_serialize_for_script_layout() {
         assert_eq!(hanging_punctuation(HangingPunctuation::NONE), "none");
@@ -1025,17 +1138,7 @@ mod tests {
             "first force-end last"
         );
 
-        let opts = RenderOptions {
-            case_id: "script-layout-typography".to_owned(),
-            viewport_width: 210.0,
-            viewport_height: 320.0,
-            device_pixel_ratio: 1.0,
-            font_size_px: 20.0,
-            line_height: "normal".to_owned(),
-            matrix_injection: crate::style::MatrixInjection::Layer,
-            hyphen_data_dir: None,
-            resource_root: None,
-        };
+        let opts = typography_options();
         let host_css = [
             "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }",
             "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }",

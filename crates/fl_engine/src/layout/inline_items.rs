@@ -67,6 +67,31 @@ struct AnnotationBlanks {
 }
 
 impl<'a> LayoutContext<'a> {
+    /// CSS Writing Modes 2010 §7。按整个元素的扩展字素簇计数，不能把节点边界
+    /// 当作字素边界，也不能把超长内容切成多组。只为旧版带数字的声明遍历后代。
+    fn text_combine_applies(&self, id: NodeId, combine: TextCombineUpright) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(limit) = self.style(id).epub_combine_limit else {
+            return combine == TextCombineUpright::All;
+        };
+        let mut text = String::new();
+        let mut pending = vec![id];
+        while let Some(n) = pending.pop() {
+            let node = self.dom.node(n);
+            match &node.kind {
+                NodeKind::Text(s) => text.push_str(s),
+                NodeKind::Element { .. } if self.style(n).display == Display::None => {}
+                NodeKind::Element { tag, .. }
+                    if tag == "br" || crate::images::is_replaced(Some(tag)) =>
+                {
+                    text.push('\u{fffc}')
+                }
+                _ => pending.extend(node.children.iter().rev().copied()),
+            }
+        }
+        text.graphemes(true).count() as f64 <= limit
+    }
+
     fn collect_inline_items_raw(
         &mut self,
         elem_id: NodeId,
@@ -273,7 +298,7 @@ impl<'a> LayoutContext<'a> {
                             // 行内盒生成盒片段），它和其中同样为空的 `<rb>` 等取光标位置。
                             self.log_empty_inline_tree(child, before.checked_sub(1));
                         }
-                    } else if vertical && c_tcu == TextCombineUpright::All && !c_horiz_typo {
+                    } else if vertical && !c_horiz_typo && self.text_combine_applies(child, c_tcu) {
                         // Blink `LayoutTextCombine::IsSupportedMode`：sideways-* 是横排排版模式，不做纵中横。
                         self.collect_text_combine(child, items, buf, prev_was_space);
                     } else {
