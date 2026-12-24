@@ -171,6 +171,8 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 
 兼容原版仅传位置的请求。可复用的快照另给 generation，即最近一次真实重排的修订号。版本中的 revision 每次移动仍递增，过期请求仍拒绝。客户端在 scroll 中通过 retained 传回同一文档与 generation 的 offsets 数组，按最近使用顺序排列。回复中的 reuse.index 指向该次请求的数组，delta 为旧图在新视口中的设备像素位移，strip 给出新图补片的左、上、宽、高。完全重合时不再传 PNG。未提供 reuse 时必须按整图处理。客户端应校验索引、范围、版本和物理尺寸。参见 [Flutter 实现](../bindings/flutter/README.md)。
 
+`reuse.strip` 与 `origin_patch` 的非空补片仍是 8 位 PNG。完全不透明的灰度图只写一个通道，其他不透明图有至多 256 种颜色时按首次出现顺序写原色调色板。存在透明度或超出调色板容量时沿用 RGBA，整帧编码不变。宿主应使用 PNG 解码器读取像素，按设备像素坐标原样贴回，不可假定补片有四个通道。
+
 ## 文档级后备字体（H8 原型）
 
 设备字面由宿主用 `LoadedFont::device_face` 从共享 SFNT 字节和从零开始的索引构造。非集合只允许索引 0。每个字面独立缓存覆盖信息和整形数据，避免同一个 TTC 中不同语言的结果相互覆盖。桌面 [Flutter 预览](../bindings/flutter/README.md#本机字体h8) 可为包会话显式开启 `--device-fonts`。启动时按小端 u32 写入字面数量，再依次写入索引、文件字节数和原始字节。宿主校验完整列表后回复协议版本与字面数量，随后沿用原有命令。启动失败直接结束进程，不能把未消费的字体字节解释成命令。未启用时标准流格式不变。

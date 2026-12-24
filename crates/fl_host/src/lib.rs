@@ -2,6 +2,7 @@
 pub mod endpoint;
 pub mod overlay;
 mod page_origin;
+mod patch_png;
 mod reveal;
 pub mod semantics;
 pub mod text;

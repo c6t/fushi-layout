@@ -33,7 +33,7 @@ impl Origin {
             .as_ref()
             .filter(|_| held)
             .and_then(|old| difference(old, &page));
-        let image = match delta {
+        match delta {
             Some(Delta::Same) => {
                 metadata["origin_patch"] = json!([0, 0, 0, 0]);
                 return Ok(Reply {
@@ -45,14 +45,15 @@ impl Origin {
                 if let Some(region) = page.clone_rect(rect) {
                     metadata["origin_patch"] =
                         json!([rect.x(), rect.y(), rect.width(), rect.height()]);
-                    region
-                } else {
-                    page
+                    return Ok(Reply {
+                        metadata,
+                        png: crate::patch_png::encode(&region)?,
+                    });
                 }
             }
-            None => page,
-        };
-        let png = image
+            None => {}
+        }
+        let png = page
             .encode_png()
             .map_err(|e| Error::Render(e.to_string()))?;
         Ok(Reply { metadata, png })
