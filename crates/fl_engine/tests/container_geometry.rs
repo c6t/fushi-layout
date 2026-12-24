@@ -137,3 +137,57 @@ fn vertical_inline_container_uses_its_pre_transform_physical_axis() {
     assert_eq!(probe.layout_box.unwrap().height, 50.);
     assert_eq!(probe.border_box.width, 50.);
 }
+
+#[test]
+fn logical_font_units_use_the_final_axis_even_when_the_declaration_comes_first() {
+    for (kind, horizontal, vertical) in [
+        ("size", [12., 18.], [12., 18.]),
+        ("inline-size", [12., 25.], [38., 18.]),
+        ("normal", [38., 25.], [38., 25.]),
+    ] {
+        for (parent, wh) in [("horizontal-tb", horizontal), ("vertical-rl", vertical)] {
+            for (own, [i, b]) in [("horizontal-tb", wh), ("vertical-rl", [wh[1], wh[0]])] {
+                let html = format!(
+                    r#"<!doctype html><style>
+                .outer {{ width:380px;height:250px;container-type:size }}
+                .inner {{ width:120px;height:180px;container-type:{kind};writing-mode:{parent} }}
+                @supports (font-size: 10cqi) {{
+                    .before {{font-size:10cqi;writing-mode:var(--own);--own:{own} }}
+                    .after {{writing-mode:{own};font-size:10cqb }}
+                }}
+                .inner div {{ width:1em; height:1em }}
+                </style><div class=outer><div class=inner><div class=before></div><div class=after></div></div></div>"#
+                );
+                let s = snapshot(&html);
+                for (idx, size) in [i, b].into_iter().enumerate() {
+                    let element = &s.elements[&format!("1/0/0/{idx}")];
+                    let rect = element.border_box;
+                    assert_eq!(
+                        (rect.width, rect.height),
+                        (size, size),
+                        "{kind} / {parent} / {own}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn value_diagnostics_share_the_same_parser_as_supports_and_cascade() {
+    let (s, diag) = fl_engine::style::unsupported::collect(|| {
+        snapshot(
+            r#"<!doctype html>
+        <style>.parent{width:240px;container-type:inline-size}
+        .child{font-size:5cqi;height:1em;width:calc(5E1cqw + 1px)}</style>
+        <div class=parent><div class=child></div></div>"#,
+        )
+    });
+    let rect = s.elements["1/0/0"].border_box;
+    assert_eq!((rect.width, rect.height), (121., 12.));
+    assert!(
+        diag.unsupported_values.is_empty(),
+        "{:?}",
+        diag.unsupported_values
+    );
+}

@@ -98,6 +98,8 @@ use crate::data_url::{
 use crate::dom::{DomTree, NodeId, NodeKind, StyleSource};
 use crate::fonts::FontRegistry;
 use crate::frame::{BorderEdge, BorderLine};
+#[path = "style_dimensions.rs"]
+mod dimensions;
 #[path = "font_units.rs"]
 mod font_units;
 use font_units::FontUnits;
@@ -2670,6 +2672,17 @@ impl StyleEngine {
             viewport_h,
             percent_base: None,
         };
+        // 字号本身可以依赖逻辑容器单位。先完成书写方向级联，再按当前元素的轴
+        // 选择能回答对应物理尺寸的祖先，与声明在规则中的前后顺序无关。
+        for &(_, k, raw_v) in &decl_stream {
+            if matches!(
+                k,
+                "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode"
+            ) {
+                let resolved = resolve_vars(raw_v, &style.custom_props);
+                apply_writing_mode(&mut style, parent_style, &resolved);
+            }
+        }
         for &(_, k, raw_v) in &decl_stream {
             match k {
                 "font-size" => {
@@ -2683,7 +2696,7 @@ impl StyleEngine {
                     };
                     let resolved = tree
                         .containers
-                        .resolve_units(&resolved, !parent_style.writing_mode.is_vertical());
+                        .resolve_units(&resolved, !style.writing_mode.is_vertical());
                     let t = resolved.trim();
                     if t.eq_ignore_ascii_case("inherit") || t.eq_ignore_ascii_case("unset") {
                         style.font_size = parent_fs;
@@ -2723,23 +2736,6 @@ impl StyleEngine {
                 | "color" => {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
                     apply_declaration(&mut style, parent_style, k, &resolved, early_ctx);
-                }
-                "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
-                    let resolved = resolve_vars(raw_v, &style.custom_props);
-                    let trimmed = resolved.trim();
-                    if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(trimmed)
-                    {
-                        style.writing_mode = wm;
-                        style.sideways = sideways;
-                    } else if trimmed.eq_ignore_ascii_case("initial") {
-                        style.writing_mode = WritingMode::HorizontalTb;
-                        style.sideways = false;
-                    } else if trimmed.eq_ignore_ascii_case("inherit")
-                        || trimmed.eq_ignore_ascii_case("unset")
-                    {
-                        style.writing_mode = parent_style.writing_mode;
-                        style.sideways = parent_style.sideways;
-                    }
                 }
                 "direction" => {
                     let resolved = resolve_vars(raw_v, &style.custom_props);
@@ -3590,19 +3586,7 @@ fn apply_writing_and_font_declaration(
             }
         }
         "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
-            let trimmed = val.trim();
-            if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(trimmed) {
-                style.writing_mode = wm;
-                style.sideways = sideways;
-            } else if trimmed.eq_ignore_ascii_case("initial") {
-                style.writing_mode = WritingMode::HorizontalTb;
-                style.sideways = false;
-            } else if trimmed.eq_ignore_ascii_case("inherit")
-                || trimmed.eq_ignore_ascii_case("unset")
-            {
-                style.writing_mode = parent.writing_mode;
-                style.sideways = parent.sideways;
-            }
+            apply_writing_mode(style, parent, val);
         }
         "text-orientation" | "-epub-text-orientation" | "-webkit-text-orientation" => {
             if let Some(v) =
@@ -5584,11 +5568,26 @@ fn parse_line_height(raw: &str, ctx: LengthContext) -> Option<LineHeight> {
     eval_length_px(val, ctx).map(LineHeight::LengthPx)
 }
 
+fn apply_writing_mode(style: &mut ComputedStyle, parent: &ComputedStyle, val: &str) {
+    let trimmed = val.trim();
+    if let Some((wm, sideways)) = crate::writing_modes::parse_writing_mode(trimmed) {
+        style.writing_mode = wm;
+        style.sideways = sideways;
+    } else if trimmed.eq_ignore_ascii_case("initial") {
+        style.writing_mode = WritingMode::HorizontalTb;
+        style.sideways = false;
+    } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+        style.writing_mode = parent.writing_mode;
+        style.sideways = parent.sideways;
+    }
+}
+
 fn has_metric_unit(value: &str) -> bool {
-    value.as_bytes().windows(3).any(|s| {
-        s[0].is_ascii_digit()
-            && (s[1..].eq_ignore_ascii_case(b"ch") || s[1..].eq_ignore_ascii_case(b"ex"))
-    })
+    value.contains('\\')
+        || value.as_bytes().windows(3).any(|s| {
+            s[0].is_ascii_digit()
+                && (s[1..].eq_ignore_ascii_case(b"ch") || s[1..].eq_ignore_ascii_case(b"ex"))
+        })
 }
 
 fn legacy_font_size(raw: &str) -> Option<font_size::Keyword> {

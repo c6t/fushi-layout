@@ -418,7 +418,6 @@ impl<'a> CascadeContainers<'a> {
         if !has_cq_unit(value) {
             return std::borrow::Cow::Borrowed(value);
         }
-        self.used.set(true);
         let stack = self.stack.borrow();
         let axis = |want_w: bool| -> Option<f64> {
             let f = stack.iter().rev().find(|f| f.supports(want_w, !want_w));
@@ -438,15 +437,18 @@ impl<'a> CascadeContainers<'a> {
         let w = axis(true);
         let h = axis(false);
         let (i, b) = if horizontal { (w, h) } else { (h, w) };
-        std::borrow::Cow::Owned(replace_units(value, |unit| match unit {
-            "cqw" => w,
-            "cqh" => h,
-            "cqi" => i,
-            "cqb" => b,
-            "cqmin" => i.zip(b).map(|(i, b)| i.min(b)),
-            "cqmax" => i.zip(b).map(|(i, b)| i.max(b)),
-            _ => None,
-        }))
+        replace_units(value, |unit| {
+            self.used.set(true);
+            match unit {
+                "cqw" => w,
+                "cqh" => h,
+                "cqi" => i,
+                "cqb" => b,
+                "cqmin" => i.zip(b).map(|(i, b)| i.min(b)),
+                "cqmax" => i.zip(b).map(|(i, b)| i.max(b)),
+                _ => None,
+            }
+        })
     }
 }
 
@@ -470,73 +472,30 @@ fn normalize(v: &str) -> String {
 const CQ_UNITS: [&str; 6] = ["cqmin", "cqmax", "cqw", "cqh", "cqi", "cqb"];
 
 pub(super) fn has_cq_unit(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    lower.contains("cq")
-        && CQ_UNITS.iter().any(|u| {
-            lower.match_indices(u).any(|(i, _)| {
-                i > 0
-                    && (lower.as_bytes()[i - 1].is_ascii_digit() || lower.as_bytes()[i - 1] == b'.')
-            })
-        })
+    value.contains('\\')
+        || value
+            .as_bytes()
+            .windows(3)
+            .any(|s| s[0].is_ascii_digit() && s[1..].eq_ignore_ascii_case(b"cq"))
 }
 
-/// 把 `数字+单位` 记号换成 px；`factor` 返回 `None` 的单位保持原文。跳过字符串与 `url()`。
-fn replace_units(value: &str, factor: impl Fn(&str) -> Option<f64>) -> String {
-    let b = value.as_bytes();
-    let mut out = String::with_capacity(value.len());
-    let mut i = 0;
-    let mut start = 0;
-    while i < b.len() {
-        if matches!(b[i], b'"' | b'\'') {
-            let q = b[i];
-            i += 1;
-            while i < b.len() && b[i] != q {
-                if b[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if !(b[i].is_ascii_digit() || b[i] == b'.') {
-            i += 1;
-            continue;
-        }
-        let begin = i;
-        // 标识符中间的数字（`a5cqw`、`--x1cqw`）不是数值记号。
-        let in_ident = begin > 0
-            && (b[begin - 1].is_ascii_alphabetic()
-                || b[begin - 1] == b'_'
-                || (b[begin - 1] == b'-' && begin > 1 && b[begin - 2].is_ascii_alphanumeric()));
-        if in_ident {
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
-                i += 1;
-            }
-            continue;
-        }
-        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-            i += 1;
-        }
-        // 允许指数部分之外的普通数字；单位是紧随的字母串。
-        let unit_start = i;
-        while i < b.len() && b[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let unit = value[unit_start..i].to_ascii_lowercase();
-        if !CQ_UNITS.contains(&unit.as_str()) {
-            continue;
-        }
-        let (Ok(n), Some(f)) = (value[begin..unit_start].parse::<f64>(), factor(&unit)) else {
-            continue;
-        };
-        // 负号保留在原文里（`-5cqw` → `-` + `Npx`）。
-        out.push_str(&value[start..begin]);
-        out.push_str(&format!("{}px", n * f / 100.));
-        start = i;
+fn replace_units(
+    value: &str,
+    mut factor: impl FnMut(&str) -> Option<f64>,
+) -> std::borrow::Cow<'_, str> {
+    super::dimensions::replace(value, |unit, n| {
+        let name = CQ_UNITS.iter().find(|u| u.eq_ignore_ascii_case(unit))?;
+        Some(n * factor(name)? / 100.)
+    })
+}
+
+/// 条件判断只检验声明能否解析，不能依赖页面眼下有没有匹配的容器。
+pub(super) fn probe_units(value: &str) -> std::borrow::Cow<'_, str> {
+    if has_cq_unit(value) {
+        replace_units(value, |_| Some(100.))
+    } else {
+        std::borrow::Cow::Borrowed(value)
     }
-    out.push_str(&value[start..]);
-    out
 }
 
 #[cfg(test)]

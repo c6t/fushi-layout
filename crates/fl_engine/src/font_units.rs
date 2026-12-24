@@ -116,77 +116,31 @@ impl FontUnits {
         }
     }
 
+    /// 条件判断只校验语法，无需取得实际字体。与级联共用单位名判定。
+    pub(super) fn probe_units(value: &str) -> std::borrow::Cow<'_, str> {
+        if super::has_metric_unit(value) {
+            Self::replace(value, 1., 1.)
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        }
+    }
+
     /// 仅换算数值单位，不改写标识符、引号内字符串或 URL。
     /// 在长度语法分析之前换算，故四边简写、数学函数、变换等共用同一实现。
     pub(super) fn resolve(&self, value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        let b = value.as_bytes();
-        let mut i = 0;
-        let mut start = 0;
-        while i < b.len() {
-            if matches!(b[i], b'"' | b'\'') {
-                let q = b[i];
-                i += 1;
-                while i < b.len() {
-                    let c = b[i];
-                    i += 1;
-                    if c == q {
-                        break;
-                    }
-                    if c == b'\\' && i < b.len() {
-                        i += 1
-                    }
-                }
-                continue;
-            }
-            if b.get(i..i + 4)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"url("))
-            {
-                i += 4;
-                let Some(end) = super::find_matching_paren(&value[i..]) else {
-                    break;
-                };
-                i += end + 1;
-                continue;
-            }
-            if !(b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-                continue;
-            }
-            let begin = i;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-            }
-            if begin > 0
-                && (b[begin - 1].is_ascii_alphanumeric()
-                    || b[begin - 1] == b'_'
-                    || b[begin - 1] >= 128)
-            {
-                continue;
-            }
-            let Some(unit) = b.get(i..i + 2) else { break };
-            let factor = if unit.eq_ignore_ascii_case(b"ch") {
-                self.ch
-            } else if unit.eq_ignore_ascii_case(b"ex") {
-                self.ex
+        Self::replace(value, self.ch, self.ex).into_owned()
+    }
+
+    fn replace(value: &str, ch: f64, ex: f64) -> std::borrow::Cow<'_, str> {
+        super::dimensions::replace(value, |unit, n| {
+            if unit.eq_ignore_ascii_case("ch") {
+                Some(n * ch)
+            } else if unit.eq_ignore_ascii_case("ex") {
+                Some(n * ex)
             } else {
-                continue;
-            };
-            if b.get(i + 2)
-                .is_some_and(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-') || *v >= 128)
-            {
-                continue;
+                None
             }
-            let Ok(n) = value[begin..i].parse::<f64>() else {
-                continue;
-            };
-            out.push_str(&value[start..begin]);
-            out.push_str(&format!("{}px", n * factor));
-            i += 2;
-            start = i;
-        }
-        out.push_str(&value[start..]);
-        out
+        })
     }
 }
 

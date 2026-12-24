@@ -245,6 +245,8 @@ pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
         other => other,
     };
     let (value, _) = strip_important(raw_value);
+    let value = super::container_query::probe_units(value);
+    let value = super::FontUnits::probe_units(&value);
     let value = value.trim();
     if value.is_empty() {
         return false;
@@ -298,6 +300,21 @@ fn bases() -> (ComputedStyle, ComputedStyle) {
 #[cfg(test)]
 mod tests {
     use super::enabled;
+
+    #[test]
+    fn query_units_are_dimensions_even_without_an_evaluated_container() {
+        for unit in ["cqw", "CQH", "cqi", "cqb", "cqmin", "cqmax"] {
+            assert!(enabled(&format!("(font-size: 5{unit})")));
+            assert!(enabled(&format!("(padding-top: calc(1px + 3{unit}))")));
+        }
+        for val in ["5cqi-2", "tcqi", "x1cqi", "5cqx", "5cqi2", "5cqb?"] {
+            assert!(!enabled(&format!("(font-size: {val})")));
+        }
+        assert!(!enabled("(color: 5cqi)"));
+        assert!(enabled("(width: calc(3ch + .5EX + 2cqi))"));
+        assert!(enabled(r"(width: calc(3\63 h + 2\63 qi))"));
+        assert!(!enabled("(width: 3chx)"));
+    }
 
     #[test]
     fn conditions() {
