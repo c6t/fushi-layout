@@ -1,6 +1,7 @@
 //! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
 pub mod endpoint;
 pub mod overlay;
+mod page_origin;
 mod reveal;
 pub mod semantics;
 pub mod text;
@@ -131,6 +132,7 @@ pub struct Snapshot {
     scroll_plan: Option<fl_engine::ScrollPlan>,
     layout_revision: u64,
     chapter_flow: Option<fl_engine::layout::ChapterFlow>,
+    page_origin: page_origin::Origin,
     rasters: fl_engine::RasterCache,
 }
 
@@ -356,6 +358,7 @@ fn render(
         scroll_context: Default::default(),
         layout_revision: version.revision,
         chapter_flow,
+        page_origin: Default::default(),
         rasters,
         scroll_plan,
         text: text::Model::with_context(

@@ -7,11 +7,11 @@ import 'package:fushi_layout/fushi_layout.dart' show FlVersion;
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/spread.dart';
 
-Future<Uint8List> pixels() async {
+Future<Uint8List> pixels({int size = 2, int color = 0xff0044aa}) async {
   final recorder = ui.PictureRecorder();
-  ui.Canvas(recorder).drawColor(const ui.Color(0xff0044aa), ui.BlendMode.src);
+  ui.Canvas(recorder).drawColor(ui.Color(color), ui.BlendMode.src);
   final picture = recorder.endRecording();
-  final image = await picture.toImage(2, 2);
+  final image = await picture.toImage(size, size);
   picture.dispose();
   try {
     return (await image.toByteData(format: ui.ImageByteFormat.png))!
@@ -23,7 +23,8 @@ Future<Uint8List> pixels() async {
 }
 
 class Book implements FlTransport {
-  Book(this.png, {this.legacy = false});
+  Book(this.png, {this.legacy = false, this.origin = false});
+  final bool origin;
   final Uint8List png;
   final bool legacy;
   final history = <Map<String, dynamic>>[];
@@ -56,6 +57,7 @@ class Book implements FlTransport {
         ...common,
         'schema': 'fl-display/2',
         'generation': revision,
+        if (origin) 'page_origin': true,
         'units': 0,
         'png': base64Encode(png)
       };
@@ -267,5 +269,113 @@ void main() {
     final current = await session.pageAt(v, 4);
     expect(await session.preparePage(current, 5), isTrue);
     current.image.dispose();
+  });
+  test('只在端点声明能力后引用完整原点，支持二进制和 Base64，透明像素原样替换', () async {
+    final clear = await pixels(size: 1, color: 0);
+    for (final encoded in [clear, base64Encode(clear)]) {
+      final book = Book(await pixels(), origin: true);
+      final session = FlSession(book);
+      addTearDown(session.close);
+      final v = await load(session);
+      book.modify = {
+        'origin_patch': [1, 0, 1, 1],
+        'png': encoded
+      };
+      final page = await session.pageAt(v, 0);
+      expect(book.history.last['retained'],
+          {'document': 1, 'generation': 0, 'pages': [], 'origin': true});
+      final data = (await page.image.toByteData())!.buffer.asUint8List();
+      expect(data,
+          [0, 68, 170, 255, 0, 0, 0, 0, 0, 68, 170, 255, 0, 68, 170, 255]);
+      book.modify = {};
+      final repeat = await session.pageAt(v, 0);
+      expect(repeat.image.isCloneOf(page.image), isTrue);
+      expect(book.history.last['retained'], isNot(contains('origin')));
+      page.image.dispose();
+      repeat.image.dispose();
+    }
+  });
+
+  test('同图免传输，拒绝错误代号、补片越界、错尺寸和冲突指令，失败保留原图', () async {
+    final book = Book(await pixels(), origin: true);
+    final session = FlSession(book);
+    addTearDown(session.close);
+    final frame =
+        await session.loadChapter('<p></p>', view, chapter: 'c', units: 0);
+    final v = frame.version;
+    final same = <String, Object?>{
+      'origin_patch': [0, 0, 0, 0],
+      'png': null
+    };
+    for (final bad in <Map<String, Object?>>[
+      {'page_generation': 1},
+      {'page_generation': null},
+      {'document': 9},
+      {'revision': 3},
+      {'chapter': 'x'},
+      {'total': 2},
+      {'dpr': 2},
+      {'page': 2},
+      {'reused_page': 0},
+      {'reuse': {}},
+      {
+        'origin_patch': [0.5, 0, 1, 1]
+      },
+      {
+        'origin_patch': [1, 0, 0, 0]
+      },
+      {
+        'origin_patch': [-1, 1, 1, 1]
+      },
+      {
+        'origin_patch': [2, 1, 1, 1]
+      },
+      {
+        'origin_patch': [0, 1, 2, 2]
+      },
+      {
+        'origin_patch': [1, 0, 1, 0]
+      },
+      {
+        'origin_patch': [0, 1, 1, 1],
+        'png': book.png
+      },
+      {'png': book.png},
+      {'origin_patch': {}},
+      {
+        'origin_patch': [0, 1, 1, 1]
+      },
+    ]) {
+      book.modify = {...same, ...bad};
+      await expectLater(session.pageAt(v, 0), throwsFormatException,
+          reason: bad.keys.join(','));
+    }
+    book.modify = same;
+    final exact = await session.pageAt(v, 0);
+    expect(frame.image.isCloneOf(exact.image), isTrue);
+    frame.image.dispose();
+    exact.image.dispose();
+    book.modify = {};
+    final moved = await session.reflow(v, view.copyWith(fontSize: 20));
+    final fresh = await session.pageAt(moved.version, 1);
+    expect(book.history.last['retained'],
+        {'document': 1, 'generation': 1, 'pages': [], 'origin': true});
+    fresh.image.dispose();
+    moved.image.dispose();
+  });
+
+  test('缺少原点或超出缓存预算时不能接受分页补片', () async {
+    for (final settings in [(false, 32), (true, 0), (true, 15)]) {
+      final book = Book(await pixels(), origin: settings.$1);
+      final session = FlSession(book, retainedBytes: settings.$2);
+      addTearDown(session.close);
+      final v = await load(session);
+      book.modify = {
+        'origin_patch': [0, 0, 0, 0],
+        'png': null
+      };
+      await expectLater(session.pageAt(v, 0), throwsFormatException);
+      expect(book.history.last, isNot(contains('retained')));
+    }
   });
 }

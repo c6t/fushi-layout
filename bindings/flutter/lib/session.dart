@@ -128,6 +128,7 @@ final class FlSession {
   int? _document;
   ({int document, String key, int units, String mode})? _chapter;
   int? _generation;
+  double? _originDpr;
   int _bytes = 0;
 
   void _clear() {
@@ -140,6 +141,7 @@ final class FlSession {
     _scrollable = null;
     _bytes = 0;
     _generation = null;
+    _originDpr = null;
     _document = null;
   }
 
@@ -199,6 +201,7 @@ final class FlSession {
     _generation = generation;
     _document = document;
     void drop(Object key) {
+      if (key == ui.Offset.zero) _originDpr = null;
       final ui.Image? old = _frames.remove(key);
       if (old != null) {
         _bytes -= old.width * old.height * 4;
@@ -279,29 +282,37 @@ final class FlSession {
           h != (dy == 0 ? height : dy.abs())) {
         throw const FormatException('视口补片越界');
       }
-      final ui.Image stripe = await _decode(data['png']);
-      try {
-        if (stripe.width != w || stripe.height != h)
-          throw const FormatException('补片尺寸不符');
-        final ui.PictureRecorder recorder = ui.PictureRecorder();
-        final ui.Canvas canvas = ui.Canvas(recorder);
-        final ui.Paint copy = ui.Paint()
-          ..blendMode = ui.BlendMode.src
-          ..filterQuality = ui.FilterQuality.none;
-        canvas.drawImage(
-            previous, ui.Offset(dx.toDouble(), dy.toDouble()), copy);
-        canvas.drawImage(stripe, ui.Offset(x.toDouble(), y.toDouble()), copy);
-        final ui.Picture picture = recorder.endRecording();
-        try {
-          return await picture.toImage(width, height);
-        } finally {
-          picture.dispose();
-        }
-      } finally {
-        stripe.dispose();
-      }
+      return _replacePixels(previous, ui.Offset(dx.toDouble(), dy.toDouble()),
+          ui.Offset(x.toDouble(), y.toDouble()), w, h, data['png']);
     }
     throw const FormatException('无法解析视口复用指令');
+  }
+
+  // 补片按设备像素原样覆盖，透明像素也要替换。两个来源都不能被重新采样。
+  static Future<ui.Image> _replacePixels(ui.Image base, ui.Offset shift,
+      ui.Offset at, num width, num height, Object? encoded) async {
+    final stripe = await _decode(encoded);
+    try {
+      if (stripe.width != width || stripe.height != height) {
+        throw const FormatException('补片尺寸不符');
+      }
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      final copy = ui.Paint()
+        ..blendMode = ui.BlendMode.src
+        ..isAntiAlias = false
+        ..filterQuality = ui.FilterQuality.none;
+      canvas.drawImage(base, shift, copy);
+      canvas.drawImage(stripe, at, copy);
+      final picture = recorder.endRecording();
+      try {
+        return await picture.toImage(base.width, base.height);
+      } finally {
+        picture.dispose();
+      }
+    } finally {
+      stripe.dispose();
+    }
   }
 
   Future<FlRaster> _render(Map<String, dynamic> request,
@@ -333,6 +344,12 @@ final class FlSession {
           _remember(page.offset, image, page.version.document,
               data['generation'] as int?,
               dpr: page.dpr, full: full);
+          if (page.offset == ui.Offset.zero &&
+              data['page_origin'] == true &&
+              data['reuse'] == null &&
+              _frames.containsKey(ui.Offset.zero)) {
+            _originDpr = page.dpr;
+          }
           _scrollable = data['preview_scroll'] == true ? page.version : null;
           if (_chapter?.document != page.version.document) _chapter = null;
           if (request['op'] == 'load_chapter') {
@@ -543,6 +560,25 @@ final class FlSession {
     }
   }
 
+  static Future<ui.Image> _fromOrigin(
+      ui.Image? origin, Object? patch, Object? encoded) async {
+    if (patch case [int x, int y, int w, int h] when origin != null) {
+      if (x == 0 && y == 0 && w == 0 && h == 0 && encoded == null) {
+        return origin.clone();
+      }
+      if (x >= 0 &&
+          y >= 0 &&
+          w > 0 &&
+          h > 0 &&
+          x <= origin.width - w &&
+          y <= origin.height - h) {
+        return _replacePixels(origin, ui.Offset.zero,
+            ui.Offset(x.toDouble(), y.toDouble()), w, h, encoded);
+      }
+    }
+    throw const FormatException('分页补片越界或来源无效');
+  }
+
   Future<FlNativePage> _nativePage(
           FlVersion version, Map<String, dynamic> target,
           {int reserve = 0, Set<int> visible = const {}}) =>
@@ -550,17 +586,20 @@ final class FlSession {
         final c = _chapter;
         if (c == null || c.document != version.document)
           throw StateError('分页需要当前静态章节');
-        // 只有新端点返回过 page_generation，才会保留页并发出复用提示。
+        // 两项能力分别协商，旧端点不接收新增字段。只许引用原点的完整帧。
         final held = _frames.keys.whereType<int>().toList();
+        final origin = _originDpr == null ? null : _frames[ui.Offset.zero];
         final data = await _send({
           'op': 'native_page',
           'version': _version(version),
           'target': target,
-          if (held.isNotEmpty && _document == version.document)
+          if ((held.isNotEmpty || origin != null) &&
+              _document == version.document)
             'retained': {
               'document': _document,
               'generation': _generation,
-              'pages': held
+              'pages': held,
+              if (origin != null) 'origin': true
             },
         });
         final generation = data['page_generation'];
@@ -568,6 +607,7 @@ final class FlSession {
           throw const FormatException('分页缓存代号无效');
         }
         final reused = data['reused_page'];
+        final patch = data['origin_patch'];
         FlNativePage publish(ui.Image image) {
           final page = FlNativePage._read(_owner, version, image, data, target);
           // 命名页可以比当前页大。预取不能挤掉当前对开或替换别代缓存。
@@ -582,33 +622,40 @@ final class FlSession {
           return page;
         }
 
+        final current = _readVersion(data) == version &&
+            data['chapter'] == c.key &&
+            data['total'] == c.units;
+        if ((reused != null || patch != null) &&
+            (!current ||
+                version.document != _document ||
+                generation == null ||
+                generation != _generation ||
+                data['reuse'] != null)) {
+          throw const FormatException('分页复用来源无效');
+        }
+        if (!current) throw StateError('分页版本或章节不一致');
+        final ui.Image image;
         if (reused != null) {
           if (reused is! int ||
-              _readVersion(data) != version ||
-              data['chapter'] != c.key ||
-              data['total'] != c.units ||
               reused != data['page'] ||
               data['png'] != null ||
-              !held.contains(reused) ||
-              version.document != _document ||
-              generation == null ||
-              generation != _generation) {
+              patch != null ||
+              !held.contains(reused)) {
             throw const FormatException('分页复用来源无效');
           }
-          final image = _frames[reused]!.clone();
-          try {
-            return publish(image);
-          } catch (_) {
-            image.dispose();
-            rethrow;
+          image = _frames[reused]!.clone();
+        } else if (patch != null) {
+          if (data['dpr'] != _originDpr) {
+            throw const FormatException('分页补片比例不符');
           }
+          image = await _fromOrigin(origin, patch, data['png']);
+        } else {
+          image = await _decode(data['png']);
         }
-        if (_readVersion(data) != version ||
-            data['chapter'] != c.key ||
-            data['total'] != c.units) throw StateError('分页版本或章节不一致');
-        final image = await _decode(data['png']);
         try {
-          return publish(image);
+          final page = publish(image);
+          _originDpr = null;
+          return page;
         } catch (_) {
           image.dispose();
           rethrow;

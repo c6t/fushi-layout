@@ -5,6 +5,9 @@ use fl_host::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[path = "chapter/page_origin.rs"]
+mod page_origin;
+
 struct Pack;
 impl ResourceProvider for Pack {
     fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {

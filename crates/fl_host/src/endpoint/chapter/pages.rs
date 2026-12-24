@@ -25,14 +25,13 @@ pub(crate) struct RetainedPages {
     document: u64,
     generation: u64,
     pages: Vec<usize>,
+    #[serde(default)]
+    origin: bool,
 }
 
 impl RetainedPages {
-    fn contains(&self, version: Version, generation: u64, page: usize) -> bool {
-        self.document == version.document
-            && self.generation == generation
-            && self.pages.len() <= 8
-            && self.pages.contains(&page)
+    fn matches(&self, version: Version, generation: u64) -> bool {
+        self.document == version.document && self.generation == generation && self.pages.len() <= 8
     }
 }
 
@@ -504,7 +503,8 @@ impl Endpoint {
             hit.write_media(&mut metadata);
         }
         // 书签和片段可能落在同一页的不同位置。仅复用像素，选择、落点及语义仍从本次请求取得。
-        if retained.is_some_and(|r| r.contains(version, generation, n)) {
+        let held = retained.filter(|r| r.matches(version, generation));
+        if held.as_ref().is_some_and(|r| r.pages.contains(&n)) {
             metadata["reused_page"] = json!(n);
             return Ok(Reply {
                 metadata,
@@ -512,13 +512,13 @@ impl Endpoint {
             });
         }
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
-        let png = doc
+        let pixels = doc
             .snapshot
             .rasters
             .rasterize(frame, fonts)
-            .map_err(Error::Render)?
-            .encode_png()
-            .map_err(|e| Error::Render(e.to_string()))?;
-        Ok(Reply { metadata, png })
+            .map_err(Error::Render)?;
+        doc.snapshot
+            .page_origin
+            .page(held.is_some_and(|r| r.origin), metadata, pixels)
     }
 }

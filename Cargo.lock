@@ -383,6 +383,7 @@ dependencies = [
  "icu_properties",
  "serde",
  "serde_json",
+ "tiny-skia",
  "unicode-segmentation",
 ]
 
