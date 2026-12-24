@@ -1078,7 +1078,7 @@ export function isEngineError(r) {
  * @returns {string}
  */
 export function bookDirectory(out, runId, bookId) {
-  if (!/^run-[a-z0-9]{6}$/i.test(runId) || !/^b[0-9]{2,}$/.test(bookId)) {
+  if (!/^run-[a-z0-9]{6}$/i.test(runId) || !/^b\d{2,}$/.test(bookId)) {
     throw new Error('书籍批次或编号无效');
   }
   const expected = join(realpathSync(out), runId, 'books', bookId);

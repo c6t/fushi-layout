@@ -165,6 +165,8 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
 #[derive(Debug, Clone)]
 pub struct ScrollPlan {
     canvas: usize,
+    pub(crate) base_scroll: [f64; 2],
+    pub(crate) viewport: [u32; 2],
     // 未生成盒的节点（例如 head）必须保留原来的零矩形。
     stationary: std::collections::HashSet<String>,
     fixed_ids: std::collections::HashSet<NodeId>,
@@ -182,17 +184,23 @@ impl ScrollPlan {
         if layout.script_geometry.viewport_scroll_range == [[0.; 2]; 2]
             || !frame.images.is_empty()
             || !styles.values().all(|s| s.follows_viewport_scroll())
-            || !frame.commands.iter().all(|c| {
-                matches!(
-                    c,
-                    Command::GlyphRun { .. }
-                        | Command::GlyphStroke { .. }
-                        | Command::Box {
-                            transformed: false,
-                            bleed: None,
-                            ..
-                        }
-                )
+            || !frame.commands.iter().all(|c| match c {
+                // 非整数平移使 transformed 为真。滚动仍需通过像素相位校验。
+                // 背景内缩与裁切只依赖盒的相对尺寸和后续命令数。
+                Command::Box { .. }
+                | Command::GlyphRun { .. }
+                | Command::GlyphStroke { .. }
+                | Command::Pop => true,
+                // 局部原点已由矩阵移动过。其平移与视口平移可交换，移动图元即可。
+                Command::PushTransform {
+                    matrix: m,
+                    layer: false,
+                } => {
+                    *m == [1., 0., m[2], 0., 1., m[5], 0., 0., 1.]
+                        && m[2].is_finite()
+                        && m[5].is_finite()
+                }
+                _ => false,
             })
         {
             return None;
@@ -216,6 +224,8 @@ impl ScrollPlan {
             .collect();
         Some(Self {
             canvas,
+            base_scroll: layout.script_geometry.viewport_scroll,
+            viewport: frame.viewport.map(|x| (x * frame.dpr).round() as u32),
             stationary,
             fixed_ids,
         })
@@ -225,6 +235,7 @@ impl ScrollPlan {
         use crate::frame::Command;
         for command in frame.commands.iter_mut().skip(self.canvas) {
             match command {
+                Command::PushTransform { .. } | Command::Pop => {}
                 Command::Box { rect, .. } => {
                     rect.x += dx;
                     rect.y += dy;

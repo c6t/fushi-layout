@@ -7,6 +7,7 @@ struct Patch {
     index: usize,
     delta: [f64; 2],
     strip: [f64; 4],
+    position: [f64; 2],
 }
 
 impl Patch {
@@ -31,6 +32,7 @@ impl Patch {
             index,
             delta: [dx, dy],
             strip,
+            position: [to[0] + strip[0], to[1] + strip[1]],
         })
     }
 
@@ -51,8 +53,7 @@ impl Patch {
             let Some(part) = plan.strip(frame, self.strip) else {
                 return Ok(None);
             };
-            s.rasters
-                .rasterize(&part, &s.fonts)
+            plan.rasterize(&part, &s.fonts, self.position)
                 .map_err(Error::Render)?
                 .encode_png()
                 .map_err(|e| Error::Render(e.to_string()))?

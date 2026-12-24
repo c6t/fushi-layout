@@ -169,6 +169,25 @@ fn orthogonal_items_convert_the_ratio_between_logical_axes() {
     size(&dump, "1/2/0", (60., 30.));
 }
 
+/// 顺序分别为双 auto、仅起侧 auto、仅末侧 auto 和两侧确定。
+fn expected_margins(inline: f64, dir: &str) -> [f64; 4] {
+    let free = 200. - inline;
+    if free < 0. {
+        if dir == "ltr" {
+            [0., 0., 6., 6.]
+        } else {
+            [free, free - 12., free, free - 12.]
+        }
+    } else {
+        [
+            free / 2.,
+            free - 12.,
+            6.,
+            if dir == "ltr" { 6. } else { free - 12. },
+        ]
+    }
+}
+
 /// CSS 2.2 §10.3.4：先按替换尺寸及 min/max 确定边框盒，再分配行内轴的外边距。
 /// 四种外边距按物理起止给定，方向只影响过约束的情形。数据与 Chrome 实测分别核对。
 #[test]
@@ -191,21 +210,7 @@ fn block_replaced_auto_margins_use_the_final_inline_size() {
                 ("height:40px", 86., 46.),
             ] {
                 let inline = if horizontal { w } else { h };
-                let free = 200. - inline;
-                let positions = if free < 0. {
-                    if dir == "ltr" {
-                        [0., 0., 6., 6.]
-                    } else {
-                        [free, free - 12., free, free - 12.]
-                    }
-                } else {
-                    [
-                        free / 2.,
-                        free - 12.,
-                        6.,
-                        if dir == "ltr" { 6. } else { free - 12. },
-                    ]
-                };
+                let positions = expected_margins(inline, dir);
                 for ((start, end), pos) in [
                     ("auto", "auto"),
                     ("auto", "12px"),

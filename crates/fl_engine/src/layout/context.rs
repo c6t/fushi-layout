@@ -42,6 +42,7 @@ impl<'a> LayoutContext<'a> {
             ),
             rotated: BTreeMap::new(),
             general: BTreeMap::new(),
+            transform_scroll: [0.; 2],
             split_inlines: BTreeSet::new(),
             atomic_boxes: BTreeMap::new(),
             width_override: BTreeMap::new(),

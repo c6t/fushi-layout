@@ -495,30 +495,12 @@ final class FlSession {
               'pages': held
             },
         });
-        if (_readVersion(data) != version ||
-            data['chapter'] != c.key ||
-            data['total'] != c.units) throw StateError('分页版本或章节不一致');
         final generation = data['page_generation'];
         if (generation != null && (generation is! int || generation < 0)) {
           throw const FormatException('分页缓存代号无效');
         }
         final reused = data['reused_page'];
-        final ui.Image image;
-        if (reused == null) {
-          image = await _decode(data['png']);
-        } else {
-          if (reused is! int ||
-              reused != data['page'] ||
-              data['png'] != null ||
-              !held.contains(reused) ||
-              version.document != _document ||
-              generation == null ||
-              generation != _generation) {
-            throw const FormatException('分页复用来源无效');
-          }
-          image = _frames[reused]!.clone();
-        }
-        try {
+        FlNativePage publish(ui.Image image) {
           final page = FlNativePage._read(_owner, version, image, data, target);
           // 命名页可以比当前页大。预取不能挤掉当前对开或替换别代缓存。
           if (generation is int &&
@@ -530,6 +512,35 @@ final class FlSession {
                 visible: visible);
           }
           return page;
+        }
+
+        if (reused != null) {
+          if (reused is! int ||
+              _readVersion(data) != version ||
+              data['chapter'] != c.key ||
+              data['total'] != c.units ||
+              reused != data['page'] ||
+              data['png'] != null ||
+              !held.contains(reused) ||
+              version.document != _document ||
+              generation == null ||
+              generation != _generation) {
+            throw const FormatException('分页复用来源无效');
+          }
+          final image = _frames[reused]!.clone();
+          try {
+            return publish(image);
+          } catch (_) {
+            image.dispose();
+            rethrow;
+          }
+        }
+        if (_readVersion(data) != version ||
+            data['chapter'] != c.key ||
+            data['total'] != c.units) throw StateError('分页版本或章节不一致');
+        final image = await _decode(data['png']);
+        try {
+          return publish(image);
         } catch (_) {
           image.dispose();
           rethrow;

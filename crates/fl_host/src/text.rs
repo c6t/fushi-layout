@@ -279,10 +279,7 @@ impl Model {
             }
         }
         self.pieces.clone_from(&base.pieces);
-        self.pieces.translate(dx, dy);
-        for (entry, original) in self.semantics.iter_mut().zip(&base.semantics) {
-            shift(&mut entry.bounds, &original.bounds);
-        }
+        self.pieces.translate(dx, dy, &mut self.semantics);
     }
 
     pub(crate) fn build(

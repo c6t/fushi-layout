@@ -175,7 +175,10 @@ impl PackageFonts {
     fn acquire(&self, path: &Path, bytes: Vec<u8>) -> Result<SharedFile, String> {
         // 字体校验、解压和宿主读取均在锁外完成。文件路径只用来找到待比较的对象。
         let bytes = decode_checked(bytes)?;
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = entries.get(path) {
             if let (Some(data), Some(caches)) = (previous.data.upgrade(), previous.caches.upgrade())
             {

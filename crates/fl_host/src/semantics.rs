@@ -138,9 +138,25 @@ pub(crate) struct Pieces {
 }
 
 impl Pieces {
-    pub(crate) fn translate(&mut self, dx: f64, dy: f64) {
+    /// 百分比变换可能把片段放在非布局单位的位置。沿用初次排版的合并顺序，
+    /// 从原始片段求朗读框，避免直接平移旧外框导致尺寸与本帧的字素范围不一致。
+    pub(crate) fn translate(&mut self, dx: f64, dy: f64, entries: &mut [Entry]) {
         self.shift[0] += dx;
         self.shift[1] += dy;
+        let [tx, ty] = self.shift;
+        for (entry, group) in entries.iter_mut().zip(self.groups.iter()) {
+            let shifted = |p: &Piece| Rect {
+                x: p.rect.x + tx,
+                y: p.rect.y + ty,
+                ..p.rect
+            };
+            if let Some(first) = group.first() {
+                entry.bounds = shifted(first);
+                for r in group.iter().map(shifted) {
+                    union(&mut entry.bounds, r);
+                }
+            }
+        }
     }
 
     pub(crate) fn finish(&mut self, entries: &mut Vec<Entry>) {

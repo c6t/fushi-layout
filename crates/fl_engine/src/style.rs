@@ -1223,8 +1223,11 @@ impl ComputedStyle {
     pub(crate) fn follows_viewport_scroll(&self) -> bool {
         !matches!(self.position, Position::Fixed | Position::Sticky)
             && self.overflow_ext.content_visibility != overflow_style::ContentVisibility::Auto
-            && self.transforms.is_empty()
-            && self.transform3d.is_none()
+            // CSS Transforms 1 §4：纯平移与视口平移可交换。百分比的参照盒不随滚动改变，
+            // 已应用到片段和图元的位移应保留，不能二次施加。
+            && self.transforms.iter().all(|op| matches!(op, TransformOp::Translate(_, _)))
+            && self.rotated_surface.is_none()
+            && self.transform3d().is_none_or(transform_style::Transform3d::translation_only)
             && self
                 .generated
                 .iter()

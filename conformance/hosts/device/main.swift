@@ -13,7 +13,7 @@ let metrics = Measurements(scene)
 let controller = FlutterViewController()
 let channel = FlutterMethodChannel(
   name: "measure", binaryMessenger: controller.engine.binaryMessenger)
-let host = Host(scene.font)
+let host = Host(scene.font, scripts: scene.scripts)
 var browser: Browser?
 channel.setMethodCallHandler { call, result in
   switch call.method {

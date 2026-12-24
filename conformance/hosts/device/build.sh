@@ -3,15 +3,19 @@
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 : "${FLUTTER_ROOT:?}" "${CARGO_HOME:?}" "${FL_COMPARE_NODE:?}"
-root="$(cd "$(dirname "$0")/../../../.." && pwd -P)"
-source_dir="$root/conformance/hosts/reader/device"
+root="$(cd "$(dirname "$0")/../../.." && pwd -P)"
+source_dir="$root/conformance/hosts/device"
+case "$2" in
+    reader|corpus) suite="$root/conformance/hosts/$2/device" ;;
+    *) exit 2 ;;
+esac
 export CI=true FLUTTER_SUPPRESS_ANALYTICS=true
 cd "$root"
 target="$root/target"
 "$CARGO_HOME/bin/cargo" build -p fl_ffi --release --locked --target-dir "$target"
 cd "$1"
 mkdir lib
-cp "$source_dir/main.dart" lib/main.dart
+cp "$source_dir/bridge.dart" "$suite"/*.dart lib/
 # 生成路径依赖时按 JSON 转义本机路径，文件不写回仓库。
 "$FL_COMPARE_NODE" - "$root" >pubspec.yaml <<'NODE'
 const path = require('node:path');
@@ -40,6 +44,6 @@ install_name_tool -id '@rpath/libfl_ffi.dylib' "$fw/libfl_ffi.dylib"
 codesign --force --sign - "$fw/libfl_ffi.dylib"
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -F "$fw" -framework FlutterMacOS \
   -L "$fw" -lfl_ffi -import-objc-header "$root/crates/fl_ffi/include/fushi_layout_ffi.h" \
-  "$source_dir"/*.swift -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
+  "$source_dir"/*.swift "$suite"/*.swift -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
   -o "$out/MacOS/FlCompare"
 codesign --force --sign - "$app"

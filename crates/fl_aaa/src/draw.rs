@@ -171,6 +171,7 @@ pub struct RasterClip {
     mask: Option<Vec<u8>>,
     bounds: IRect,
     bw: bool,
+    grid: Option<[u32; 2]>,
 }
 
 impl RasterClip {
@@ -196,7 +197,14 @@ impl RasterClip {
             mask: None,
             bounds: IRect { l: ox, t: oy, r, b },
             bw: true,
+            grid: None,
         }
+    }
+
+    /// 可分片绘制的矩形和闭合路径以首帧视口为扫描网格。补片只裁切输出。
+    pub fn crop_coverage(mut self, viewport: [u32; 2]) -> Self {
+        self.grid = (!viewport.contains(&0)).then_some(viewport);
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,6 +219,17 @@ impl RasterClip {
     /// 当前裁剪的设备整数紧包围盒。
     pub fn bounds(&self) -> IRect {
         self.bounds
+    }
+
+    /// 紧包围盒相对缓冲区首像素的坐标。掩码和图层按这个偏移对齐。
+    pub fn buffer_bounds(&self) -> IRect {
+        let b = self.bounds;
+        IRect {
+            l: b.l - self.ox,
+            r: b.r - self.ox,
+            t: b.t - self.oy,
+            b: b.b - self.oy,
+        }
     }
 
     /// 紧包围盒 `bounds()` 内的逐像素覆盖率切片（行优先，行宽 `bounds.width()`）；
@@ -493,7 +512,7 @@ impl RasterClip {
         };
         let mut cov = blit::Coverage::new(ibounds);
         if aa {
-            anti_fill_path(&raw, ibounds, &mut cov, true);
+            self.fill_aa(&raw, ibounds, &mut cov, true);
         } else {
             scan::fill_path(&raw, ibounds, &mut cov);
         }
@@ -810,6 +829,59 @@ impl Paint {
     }
 }
 
+impl RasterClip {
+    fn fill_aa(&self, raw: &RawPath, device: IRect, sink: &mut dyn Sink, rle: bool) {
+        self.scan_tiles(device, sink, |tile, output| {
+            anti_fill_path(raw, tile, output, rle)
+        });
+    }
+
+    /// 矩形和曲线共用同一片区。先裁几何会改变单列覆盖率或曲线分割点。
+    fn scan_tiles(
+        &self,
+        device: IRect,
+        sink: &mut dyn Sink,
+        mut scan: impl FnMut(IRect, &mut dyn Sink),
+    ) {
+        let Some([width, height]) = self.grid else {
+            return scan(device, sink);
+        };
+        // 用整帧的设备空间确定裁剪边，不能用当前补片或可见部分的包围盒
+        // 平移曲线。反向路径同样按瓦片裁剪，包围盒外的像素只混合一次。
+        // 设备和掩码本身已限制写入范围。只有显式的整数裁剪还要截短扫描线。
+        // 多套一层矩形裁剪会改走通用混色，破坏 Skia 的双像素混合舍入。
+        let mut crop;
+        let output = if device != self.device_rect() && self.mask.is_none() {
+            crop = blit::RectClip {
+                inner: sink,
+                clip: device,
+            };
+            &mut crop as &mut dyn Sink
+        } else {
+            sink
+        };
+        for (t, b) in tiles(device.t, device.b, height) {
+            for (l, r) in tiles(device.l, device.r, width) {
+                scan(IRect { l, t, r, b }, output);
+            }
+        }
+    }
+}
+
+/// 负向滚动从前一格开始。用 i64 求边界，避免首尾瓦片越过设备坐标范围。
+fn tiles(lo: i32, hi: i32, extent: u32) -> impl Iterator<Item = (i32, i32)> {
+    let span = i64::from(extent);
+    let start = i64::from(lo).div_euclid(span) * span;
+    (start..i64::from(hi))
+        .step_by(extent as usize)
+        .map(move |a| {
+            (
+                a.max(i64::from(i32::MIN)) as i32,
+                (a + span).min(i64::from(i32::MAX)) as i32,
+            )
+        })
+}
+
 /// `skcpu::Draw::drawPath`（无遮罩滤镜、抗锯齿）。
 fn draw_path_impl(
     pixmap: &mut [u8],
@@ -898,9 +970,7 @@ fn draw_path_pre(
     let (w, h) = (clip.w, clip.h);
     let mut argb = blit::Argb::new_at(pixmap, clip.ox, clip.oy, w, h, color);
     if do_fill {
-        with_clip(clip, &mut argb, |c, s, rle| {
-            anti_fill_path(&raw, *c, s, rle)
-        });
+        with_clip(clip, &mut argb, |c, s, rle| clip.fill_aa(&raw, *c, s, rle));
     } else {
         let cap = match stroke.map(|s| s.cap).unwrap_or(Cap::Butt) {
             Cap::Butt => hair::HairCap::Butt,
@@ -1021,10 +1091,16 @@ fn draw_rect_impl(
     let (w, h) = (clip.w, clip.h);
     let mut argb = blit::Argb::new_at(pixmap, clip.ox, clip.oy, w, h, paint.color);
     match rtype {
-        RectType::Fill => with_clip(clip, &mut argb, |c, s, _| blit::anti_fill_rect(dev, c, s)),
+        RectType::Fill => with_clip(clip, &mut argb, |c, s, _| {
+            clip.scan_tiles(*c, s, |tile, output| {
+                blit::anti_fill_rect(dev, &tile, output)
+            })
+        }),
         RectType::Stroke(ss) => {
             with_clip(clip, &mut argb, |c, s, _| {
-                blit::anti_frame_rect(dev, ss, c, s)
+                clip.scan_tiles(*c, s, |tile, output| {
+                    blit::anti_frame_rect(dev, ss, &tile, output)
+                })
             });
         }
         RectType::Hair => anti_hair_lines(clip, &mut argb, &hair::rect_polyline(dev)),
@@ -1692,6 +1768,100 @@ mod tests {
                     &full.data()[fi..fi + 4],
                     "pixel ({fx}, {fy}) mismatch"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn retained_half_pixel_edges_keep_the_original_rectangle_width() {
+        // 先按补片切窄会把宽矩形误判为单列，覆盖率从 128 变成 127。
+        let draw = |x, width| {
+            let clip = RasterClip::device_at(x, 0, width, 8).crop_coverage([16, 8]);
+            let mut pixels = vec![0; width as usize * 8 * 4];
+            draw_rect(
+                &mut pixels,
+                &clip,
+                [3.5, 0.25, 11.5, 7.5],
+                &Paint::solid([21, 18, 44, 255], None),
+                Transform::identity(),
+            )
+            .unwrap();
+            pixels
+        };
+        let frame = draw(0, 16);
+        for x in [3, 11] {
+            let column = draw(x, 1);
+            for y in 0..8 {
+                let i = (y * 16 + x as usize) * 4;
+                assert_eq!(&frame[i..i + 4], &column[y * 4..y * 4 + 4], "{x}, {y}");
+            }
+        }
+    }
+
+    fn rounded_tile(
+        ox: i32,
+        oy: i32,
+        width: u32,
+        height: u32,
+        inverse: bool,
+        mask: bool,
+    ) -> Vec<u8> {
+        let mut clip = RasterClip::device_at(ox, oy, width, height).crop_coverage([1024, 64]);
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        let rr = RRect::new([2.25, 3.5, 17021.75, 65.25], [[23.75, 21.]; 4]);
+        let mut path = Path::new();
+        path.add_rrect(&rr, 6);
+        let ts = Transform::identity();
+        if mask {
+            clip.clip_rrect(&rr, ts, ClipOp::Intersect, true);
+        }
+        let fill = FillType {
+            even_odd: false,
+            inverse,
+        };
+        draw_path(
+            &mut pixels,
+            &clip,
+            &path,
+            fill,
+            &Paint::solid([12, 34, 56, 187], None),
+            ts,
+        )
+        .unwrap();
+        pixels
+    }
+
+    #[test]
+    fn translated_crop_preserves_coverage_across_devices_and_scan_tiles() {
+        // 超过定点扫描的范围，含左右越界、瓦片接缝和仅能看到反向填充的区域。
+        let width = 17044;
+        let height = 84;
+        for (inverse, mask) in [(false, false), (true, false), (false, true)] {
+            let full = rounded_tile(-8, -8, width, height, inverse, mask);
+            let alpha = |x: usize, y: usize| full[4 * ((y + 8) * width as usize + x + 8) + 3];
+            for x in [128, 1025, 1026, 1027, 8192, 16384, 16990] {
+                assert_eq!(alpha(x, 30), if inverse { 0 } else { 187 });
+                assert_eq!(alpha(x, 68), if inverse { 187 } else { 0 });
+            }
+            for (x, y, w, h) in [
+                (-8, -8, 35, 24),
+                (1, 12, 20, 48),
+                (1017, 1, 27, 75),
+                (16371, 4, 44, 58),
+                (16990, 53, 34, 20),
+                (17023, 1, 10, 24),
+                (16, 66, 20, 10),
+            ] {
+                let part = rounded_tile(x, y, w, h, inverse, mask);
+                for (i, row) in part.chunks_exact(4 * w as usize).enumerate() {
+                    let start =
+                        4 * ((y + 8 + i as i32) as usize * width as usize + (x + 8) as usize);
+                    assert_eq!(
+                        row,
+                        &full[start..start + row.len()],
+                        "{x} {y} 行 {i} inverse={inverse} mask={mask}"
+                    );
+                }
             }
         }
     }

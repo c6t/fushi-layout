@@ -26,14 +26,18 @@ final class Host {
   private let queue = DispatchQueue(label: "local.fushi.session")
   private var session: UInt32 = 0
   private let font: Data
-  init(_ font: Data) { self.font = font }
+  private let scripts: Bool
+  init(_ font: Data, scripts: Bool) {
+    self.font = font
+    self.scripts = scripts
+  }
 
   private func open() {
     let data = Unmanaged.passRetained(Resources(font))
     var callbacks = FlResourceCallbacks(
       user_data: data.toOpaque(), read: readFont,
       drop_data: { if let p = $0 { Unmanaged<Resources>.fromOpaque(p).release() } })
-    let status = fl_session_open(1, 0, 0, &callbacks, &session)
+    let status = fl_session_open(1, 0, scripts ? 1 : 0, &callbacks, &session)
     if status != FL_OK { data.release() }
     check(status, "open")
   }

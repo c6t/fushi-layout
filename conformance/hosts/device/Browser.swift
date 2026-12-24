@@ -99,39 +99,7 @@ final class Browser: NSObject, WKNavigationDelegate {
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail("网页内容进程已退出") }
 
   private func perform(_ op: String, value: Int) {
-    let js = """
-      const root = document.documentElement, body = document.body;
-      if (innerWidth !== w || innerHeight !== h || devicePixelRatio !== dpr ||
-          getComputedStyle(root).writingMode !== mode) throw Error('网页视口或书写方向不匹配');
-      const vertical = mode === 'vertical-rl';
-      if (op === 'load') {
-        root.style.fontSize = '16px';
-        if (!(await document.fonts.load('16px T', '風')).length) throw Error('锁定字体未加载');
-        await document.fonts.ready;
-      } else if (op === 'reflow') {
-        root.style.fontSize = value + 'px';
-        if (parseFloat(getComputedStyle(body).fontSize) !== value) throw Error('改字号未生效');
-      } else if (op === 'scroll') {
-        scrollTo(vertical ? -value : 0, vertical ? 0 : value);
-        if ((vertical ? -scrollX : scrollY) !== value) throw Error('滚动越界');
-      } else if (op === 'page') {
-        if (!body.style.columnWidth) {
-          scrollTo(0, 0);
-          root.style.overflow = 'hidden';
-          Object.assign(body.style, {
-            width:w+'px', height:h+'px', columnGap:'0px', columnFill:'auto',
-            columnWidth:(vertical ? h : w)+'px', overflow:'hidden'
-          });
-        }
-        const step = vertical ? h : w;
-        body.scrollTo(vertical ? 0 : value*step, vertical ? value*step : 0);
-        if ((vertical ? body.scrollTop : body.scrollLeft) !== value*step ||
-            (vertical ? body.scrollHeight : body.scrollWidth) < 3*step) {
-          throw Error('分页越界 '+[body.scrollWidth, body.scrollHeight, body.scrollLeft, body.scrollTop]);
-        }
-      } else throw Error('未知操作');
-      return body.getBoundingClientRect().width;
-      """
+    let js = scene.operation
     view.callAsyncJavaScript(
       js,
       arguments: [
@@ -140,7 +108,11 @@ final class Browser: NSObject, WKNavigationDelegate {
       ], in: nil, in: .page
     ) { result in
       switch result {
-      case .success: self.snapshot()
+      case .success(let response):
+        guard self.scene.verifyWeb(op, value: value, result: response) else {
+          fail("网页操作没有得到预期的文档状态")
+        }
+        self.snapshot()
       case .failure(let error): fail("网页操作 \(op) 失败 \((error as NSError).userInfo)")
       }
     }

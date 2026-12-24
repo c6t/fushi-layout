@@ -195,8 +195,17 @@ impl Matrix4 {
         *self = other.mul(self);
     }
 
+    pub(crate) fn planar_translation(&self) -> Option<[f64; 2]> {
+        let (x, y) = (self.m[0][3], self.m[1][3]);
+        (x.is_finite() && y.is_finite() && *self == Self::translation(x, y, 0.)).then_some([x, y])
+    }
+
     /// 围绕 `origin` 施加 `inner`：`T(origin) · inner · T(-origin)`。
     pub fn about(inner: &Self, origin: [f64; 3]) -> Self {
+        // 平移不依赖变换原点。先加再减位于远处的原点会丢失小数位。
+        if inner.planar_translation().is_some() {
+            return *inner;
+        }
         let [x, y, z] = origin;
         Self::translation(x, y, z)
             .mul(inner)
@@ -311,6 +320,17 @@ impl Matrix4 {
             m[1][0] * x + m[1][1] * y + m[1][3],
             m[3][0] * x + m[3][1] * y + m[3][3],
         ]
+    }
+
+    /// 纯平移时从文档坐标投到视口，盒尺寸不受浮点减法的精度损失影响。
+    pub(crate) fn map_client_rect(&self, mut r: Rect, [sx, sy]: [f64; 2]) -> Option<Rect> {
+        if let Some([dx, dy]) = self.planar_translation() {
+            r.x = ((r.x + sx) + dx) - sx;
+            r.y = ((r.y + sy) + dy) - sy;
+            Some(r)
+        } else {
+            self.map_rect_bounds(r)
+        }
     }
 
     /// 矩形四角映射后的包围盒（getBoundingClientRect 语义）。
@@ -529,8 +549,16 @@ impl HitMap {
         self.region_at([x, y]).map(|(region, _)| region.node)
     }
 
-    fn region_at(&self, [x, y]: [f64; 2]) -> Option<(&HitRegion, [f64; 2])> {
-        self.regions.iter().rev().find_map(|region| {
+    fn region_at(&self, point: [f64; 2]) -> Option<(&HitRegion, [f64; 2])> {
+        self.regions_at(point).next()
+    }
+
+    /// 宿主点击和 CSSOM View 使用相同的绘制顺序、局部逆变换和祖先裁剪。
+    pub(crate) fn regions_at(
+        &self,
+        [x, y]: [f64; 2],
+    ) -> impl Iterator<Item = (&HitRegion, [f64; 2])> {
+        self.regions.iter().rev().filter_map(move |region| {
             let local = unproject(&region.inverse, x, y)?;
             if !contains(&region.rect, local) {
                 return None;

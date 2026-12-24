@@ -101,11 +101,23 @@ impl LayoutContext<'_> {
         style: &ComputedStyle,
         border: Rect,
     ) -> bool {
-        let Some(spec) = style.transform3d().filter(|t| t.is_general()) else {
+        let Some(spec) = style
+            .transform3d()
+            .filter(|t| t.is_general() || t.has_transform() && t.translation_only())
+        else {
             return false;
         };
         let content = crate::inline_svg::content_box(border, style);
         let mut geometry = spec.matrix(&style.transform_origin, border, content);
+        // 非布局单位的平移在视口改变时不能摊入每一个局部坐标。
+        // 保留原始矩阵，避免分页或滚动后对片段边界和字形位置重复舍入。
+        if !spec.is_general()
+            && geometry
+                .planar_translation()
+                .is_some_and(|v| v.iter().all(|&x| super::snap_layout_unit(x) == x))
+        {
+            return false;
+        }
         // 容器尚未被外层变换改写（后序遍历），它的边框盒仍是同一局部坐标。
         if let Some(container) = self.transform_container(id) {
             let perspective = self.styles[&container].transform3d().and_then(|t| {
@@ -121,12 +133,7 @@ impl LayoutContext<'_> {
         // 内容在取整后的位置绘制，变换原点随之移动。
         let dx = (border.x + 0.5).floor() - border.x;
         let dy = (border.y + 0.5).floor() - border.y;
-        let shift = Matrix4::translation(dx, dy, 0.);
-        // 盒的背景与文字在绘制时已经对齐到 CSS 像素，只需把变换原点移到取整后的盒上：
-        // T(d)·M·T(-d)。
-        let paint = shift
-            .mul(&geometry)
-            .mul(&Matrix4::translation(-dx, -dy, 0.));
+        let paint = Matrix4::about(&geometry, [dx, dy, 0.]);
         self.general.insert(
             id,
             General {
@@ -300,6 +307,28 @@ impl LayoutContext<'_> {
         map
     }
 
+    /// 纯平移不改变片段的宽高。与整帧滚动一样，先在文档坐标里求包围盒，
+    /// 再减去视口偏移，避免两个大坐标相减导致同一盒在滚动时伸缩。
+    fn map_translated_box(&mut self, id: NodeId, delta: [f64; 2]) {
+        let [sx, sy] = self.transform_scroll;
+        self.map_client_box(id, |mut r| {
+            r.x = (r.x + sx) + delta[0];
+            r.y = (r.y + sy) + delta[1];
+            Some(r)
+        });
+        if [sx, sy] != [0.; 2] {
+            for r in self
+                .box_rects
+                .get_mut(&id)
+                .into_iter()
+                .chain(self.tracks.fragments.get_mut(&id).into_iter().flatten())
+            {
+                r.x -= sx;
+                r.y -= sy;
+            }
+        }
+    }
+
     fn walk_geometry(
         &mut self,
         id: NodeId,
@@ -345,7 +374,11 @@ impl LayoutContext<'_> {
             };
             regions.insert(id, (region.0, region.1, clips.clone()));
             if !identity {
-                self.map_client_box(id, |rect| acc.map_rect_bounds(rect));
+                if let Some(delta) = acc.planar_translation() {
+                    self.map_translated_box(id, delta);
+                } else {
+                    self.map_client_box(id, |rect| acc.map_rect_bounds(rect));
+                }
             }
             let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
             if cx || cy {
@@ -380,7 +413,8 @@ impl LayoutContext<'_> {
                     if let Some(tc) = self.text_clusters.get_mut(&c) {
                         for list in &mut tc.rects {
                             for r in list {
-                                if let Some(mapped) = acc.map_rect_bounds(*r) {
+                                if let Some(mapped) = acc.map_client_rect(*r, self.transform_scroll)
+                                {
                                     *r = mapped;
                                 }
                             }

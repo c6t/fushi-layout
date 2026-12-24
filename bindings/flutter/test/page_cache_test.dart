@@ -169,6 +169,10 @@ void main() {
     for (final bad in <Map<String, Object?>>[
       {'page_generation': 1},
       {'reused_page': 1},
+      {'revision': 9},
+      {'document': 12},
+      {'chapter': 'other'},
+      {'total': 2},
       {'png': book.png},
       {'page_generation': null},
       {'page': 1},

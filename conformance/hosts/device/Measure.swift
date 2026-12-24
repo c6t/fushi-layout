@@ -2,24 +2,26 @@ import Cocoa
 import FlutterMacOS
 
 // 同时采主体和该 WKWebView 的内容进程。各自的生存期峰值不可相加。
-func memory(_ pid: pid_t) -> [String: UInt64]? {
+func memory(_ pid: pid_t) -> [String: UInt64] {
   // 内核分次读取进程统计量，申请内存时可能读到先前的峰值。
   // 重读整对数值，不截掉先前观测到的占用，不把无效读数计入结果。
   var observed: UInt64 = 0
-  for _ in 0..<4 {
+  for attempt in 0..<8 {
+    // 首次读数矛盾时给内核更新统计量的机会，采样发生在帧计时之外。
+    if attempt > 0 { usleep(250) }
     var info = rusage_info_v4()
     let status = withUnsafeMutablePointer(to: &info) { ptr in
       ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
         proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
       }
     }
-    guard status == 0 else { return nil }
+    guard status == 0 else { fail("进程内存读取失败，状态 \(status)") }
     observed = max(observed, info.ri_phys_footprint)
     if info.ri_lifetime_max_phys_footprint >= observed, info.ri_phys_footprint > 0 {
       return ["current": info.ri_phys_footprint, "peak": info.ri_lifetime_max_phys_footprint]
     }
   }
-  return nil
+  fail("进程峰值未能覆盖当前占用 \(observed)")
 }
 
 final class Measurements {
@@ -57,7 +59,7 @@ final class Measurements {
       fail("\(stage) 无正文或主题异常，纸色 \(light)，墨色 \(dark)")
     }
     let sum = digest(bytes)
-    if ["reflow", "scroll", "turn"].contains(stage) && sum == last {
+    if scene.changes.contains(stage) && sum == last {
       fail("\(stage) \(value) 画面未更新")
     }
     let key = stage + String(value)
@@ -70,9 +72,9 @@ final class Measurements {
   func accept(_ values: [String: Any], content: pid_t?) {
     guard let stage = values["stage"] as? String, let index = values["index"] as? Int,
       let us = values["us"] as? Int, us > 0, let value = values["value"] as? Int,
-      let image = values["rgba"] as? FlutterStandardTypedData,
-      let host = memory(getpid())
+      let image = values["rgba"] as? FlutterStandardTypedData
     else { fail("采样数据无效") }
+    let host = memory(getpid())
     var row: [String: Any] = [
       "backend": scene.web ? "webkit" : "flutter", "theme": scene.theme,
       "mode": scene.mode, "width": scene.width, "height": scene.height, "dpr": scene.dpr,
@@ -80,8 +82,10 @@ final class Measurements {
       "value": value, "host": host, "units": scene.units,
     ]
     row["phases"] = values["phases"]
-    if let content {
-      if let data = memory(content) { row["content"] = data }
+    if let item = scene.item { row["item"] = item }
+    if scene.web {
+      guard let content else { fail("未取得本帧的 WebKit 内容进程") }
+      row["content"] = memory(content)
       row["contentPid"] = content
     }
     row["check"] = verify(image.data, stage, value)
@@ -94,7 +98,7 @@ final class Measurements {
   }
 
   func finish() {
-    guard samples == 4 * scene.count + 2 else { fail("样本不完整") }
+    guard samples == scene.samples else { fail("样本不完整") }
     exit(0)
   }
 }

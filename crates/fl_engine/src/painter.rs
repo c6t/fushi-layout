@@ -207,6 +207,7 @@ fn composite_in_space(
             render(
                 local,
                 &transform_raster::Target {
+                    grid: None,
                     cache: target.cache,
                     images: target.images,
                     faces: target.faces,
@@ -782,7 +783,7 @@ fn draw_raster_pipeline(
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
-    draw_on(frame, fonts, Some(Color::WHITE), None)
+    draw_on(frame, fonts, Some(Color::WHITE), None, None)
 }
 
 pub(crate) fn draw_cached(
@@ -790,7 +791,34 @@ pub(crate) fn draw_cached(
     fonts: &FontRegistry,
     cache: &crate::RasterCache,
 ) -> Result<Pixmap, String> {
-    draw_on(frame, fonts, Some(Color::WHITE), Some(cache))
+    draw_on(frame, fonts, Some(Color::WHITE), Some(cache), None)
+}
+
+impl crate::ScrollPlan {
+    /// 用同一套坐标和裁剪规则绘制滚动帧及其补片。仅静态、无图像且能整体平移的
+    /// 命令流可创建该计划。独立帧、动画和原生分页仍按整帧的设备坐标绘制。
+    /// position 是整帧的滚动位置，补片再加上片内起点，单位 CSS px。
+    pub fn rasterize(
+        &self,
+        frame: &Frame,
+        fonts: &FontRegistry,
+        position: [f64; 2],
+    ) -> Result<Pixmap, String> {
+        let offset: [f64; 2] = std::array::from_fn(|i| position[i] - self.base_scroll[i]);
+        if offset
+            .iter()
+            .any(|v| v.fract() != 0. || (*v * frame.dpr).fract() != 0.)
+        {
+            return Err("滚动位置与原视口的像素相位不一致".into());
+        }
+        // 相位只限制复用的两帧。网格必须锚定文档，同一滚动位置重新排版时也要
+        // 选中相同的格子，与第一次加载的位置无关。CSS 像素的小数部分留在盒内。
+        let grid = layers::ScrollGrid {
+            offset: position.map(f64::floor),
+            viewport: self.viewport,
+        };
+        draw_on(frame, fonts, Some(Color::WHITE), None, Some(grid))
+    }
 }
 
 /// 帧入口的结构校验（两个绘制端共用）：`bleed.clip_layer` 的命令数是帧里的不可信输入，
@@ -816,6 +844,7 @@ fn draw_on(
     fonts: &FontRegistry,
     background: Option<Color>,
     cache: Option<&crate::RasterCache>,
+    grid: Option<layers::ScrollGrid>,
 ) -> Result<Pixmap, String> {
     if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
@@ -833,6 +862,7 @@ fn draw_on(
         .collect::<Result<Vec<_>, _>>()?;
     let target = transform_raster::Target {
         cache,
+        grid,
         images: &frame.images,
         faces: &faces,
         keys: &frame.fonts,
@@ -959,6 +989,7 @@ pub(crate) fn render(
             } = map(folded)
             {
                 let opts = layers::BoxPaint {
+                    grid: target.grid,
                     fold_alpha: Some(opacity as f32),
                     bleed: Bleed::None,
                     xf,
@@ -1218,6 +1249,7 @@ pub(crate) fn render(
                 // 渗色规避由 frame 端按 ComputeBleedAvoidance 写进 `bleed`（轴对齐映射已缩放内缩
                 // 宽度），这里只读字段。
                 let opts = layers::BoxPaint {
+                    grid: target.grid,
                     xf,
                     transformed: *transformed,
                     origin,
@@ -2354,6 +2386,7 @@ mod tests {
             })
             .unwrap();
         let target = transform_raster::Target {
+            grid: None,
             cache: None,
             images: &[],
             faces: &faces,

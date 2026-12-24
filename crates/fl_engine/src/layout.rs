@@ -379,6 +379,8 @@ struct LayoutContext<'a> {
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
     /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
     general: BTreeMap<NodeId, transform_layout::General>,
+    /// 整页平移时保留文档原点。一般变换的行内片段先在同一坐标系求并集，再投到视口。
+    transform_scroll: [f64; 2],
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
     atomic_boxes: BTreeMap<NodeId, AtomicBox>,
@@ -1091,6 +1093,9 @@ fn layout_run(
         .filter(|(id, _)| **id < env.source_len)
         .map(|(id, r)| (*id, *r))
         .collect();
+    if scroll.viewport_offset != [0.; 2] && styles.values().all(|s| s.follows_viewport_scroll()) {
+        ctx.transform_scroll = scroll.viewport_offset;
+    }
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
     ctx.resolve_culled_inline_fragments();

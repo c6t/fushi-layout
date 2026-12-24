@@ -294,8 +294,15 @@ impl Snapshot {
     }
 
     pub fn png(&self) -> Result<Vec<u8>, Error> {
-        self.rasters
-            .rasterize(&self.frame, &self.fonts)
+        let pixels = match &self.scroll_plan {
+            Some(plan) => plan.rasterize(
+                &self.frame,
+                &self.fonts,
+                self.layout.script_geometry.viewport_scroll,
+            ),
+            None => self.rasters.rasterize(&self.frame, &self.fonts),
+        };
+        pixels
             .map_err(Error::Render)?
             .encode_png()
             .map_err(|e| Error::Render(e.to_string()))

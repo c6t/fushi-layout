@@ -79,6 +79,21 @@ impl Transform3d {
             || self.scale.is_some()
     }
 
+    /// 仅含平面平移的两套写法（函数和独立属性），不进入 3D 合成。
+    pub(crate) fn translation_only(&self) -> bool {
+        self.translate.as_ref().is_none_or(|(_, _, z)| *z == 0.)
+            && self.rotate.is_none()
+            && self.scale.is_none()
+            && self.perspective.is_none()
+            && !self.preserve_3d
+            && !self.backface_hidden
+            && self.functions.iter().all(|f| match f {
+                TransformFn::Translate(_, _, z) => *z == 0.,
+                TransformFn::Matrix(m) => m.planar_translation().is_some(),
+                _ => false,
+            })
+    }
+
     fn uses_border_box(&self) -> bool {
         // CSS Transforms 1 §6.1：带 CSS 布局盒的元素上，fill-box 按 content-box，
         // stroke-box 与 view-box 按 border-box。
