@@ -119,6 +119,16 @@ impl Endpoint {
 }
 
 impl crate::Session {
+    pub(super) fn discard_stale_record(&mut self) {
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|f| self.current(f.version).is_err())
+        {
+            self.recorded = None;
+        }
+    }
+
     fn republish(&mut self, next: Version) -> Result<Reply, Error> {
         let frame = self.recorded.as_mut().ok_or(Error::Empty)?;
         let doc = self.document.as_mut().ok_or(Error::Empty)?;

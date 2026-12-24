@@ -265,6 +265,33 @@ fn equal_length_image_substitution_and_denial_change_the_pixels() {
 }
 
 #[test]
+fn retained_scroll_disposes_only_the_record_of_a_replaced_view() {
+    let mut r = request(false);
+    r["html"] = json!(
+        "<!doctype html><body style='margin:0'><div style='height:85px;background:green'></div><div style='height:600px;background:blue'></div>"
+    );
+    let mut host = Endpoint::package(Book::fixture());
+    let first = run(&mut host, &r).unwrap();
+    let v = version(&first);
+    assert_eq!(first.metadata["generation"], v.revision);
+    let at = |revision: u64, y: u64| {
+        json!({"op":"scroll","version":{"document":v.document,"revision":revision},
+        "x":0,"y":y,"retained":{"generation":first.metadata["generation"],"offsets":[[0,0]]}})
+    };
+    assert!(matches!(run(&mut host, &at(1, 30)), Err(Error::Stale)));
+    assert!(host.session.recorded.is_some());
+    let kept = run(&mut host, &at(0, 0)).unwrap();
+    assert!(kept.png.is_empty());
+    assert_eq!(version(&kept), v);
+    assert!(host.session.recorded.is_some());
+    let moved = run(&mut host, &at(0, 30)).unwrap();
+    assert_eq!(moved.metadata["reuse"]["index"], 0);
+    assert_eq!(version(&moved).revision, v.revision + 1);
+    assert!(host.session.recorded.is_none());
+    eq_reply(&first, &run(&mut host, &r).unwrap());
+}
+
+#[test]
 fn changing_view_or_scroll_invalidates_the_initial_state() {
     let mut r = request(false);
     r["html"] = json!(concat!(

@@ -528,17 +528,11 @@ impl Endpoint {
                 })
             }
         }?;
-        if self
-            .session
-            .recorded
-            .as_ref()
-            .is_some_and(|f| self.session.current(f.version).is_err())
-        {
-            self.session.recorded = None;
-        }
         if !reply.png.is_empty() {
             self.scripts.annotate(&mut reply);
         }
+        // 缓存生命周期跟随成功发布的版本。零字节的整图复用和只含补片的回复同样要核对。
+        self.session.discard_stale_record();
         Ok(reply)
     }
 
