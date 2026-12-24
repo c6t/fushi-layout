@@ -374,7 +374,7 @@ impl LayoutContext<'_> {
     fn bounds(&self, group: &Group, flow: Flow) -> Bounds {
         let style = self.style(group.id);
         let edges = group.before + group.after;
-        let auto = flow.block_size_auto(style);
+        let auto = flow.block_size_auto(style) && !self.sized_column_line(group.id);
         let max = if auto {
             let limit = if flow == Flow::Down {
                 style.max_height
@@ -534,7 +534,11 @@ impl LayoutContext<'_> {
     ) -> Pass {
         let layout = rows.placed(&initial);
         let minimum = if layout.len() == 1 {
-            self.minimum_row(g.id, cols.wm)
+            self.minimum_row(g.id, cols.wm).max(self.line_edge_minimum(
+                g.id,
+                cols.wm,
+                g.content_start,
+            ))
         } else {
             0.
         };

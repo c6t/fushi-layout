@@ -632,6 +632,33 @@ fn hanging_punctuation(hp: HangingPunctuation) -> String {
     }
 }
 
+fn column_styles(s: &ComputedStyle, put: &mut impl FnMut(&str, String)) {
+    let (width, count, fill) = s.columns.computed();
+    let w = width.map(px);
+    let n = count.map(|x| x.to_string());
+    let shorthand = match (&w, &n) {
+        (None, None) => "auto".to_owned(),
+        (Some(one), None) | (None, Some(one)) => one.clone(),
+        (Some(w), Some(n)) => format!("{w} {n}"),
+    };
+    let span = if s.column_span_all { "all" } else { "none" };
+    let gap = s
+        .columns
+        .gap_value()
+        .map_or_else(|| "normal".to_owned(), length_percentage);
+    for (name, value) in [
+        ("columns", shorthand),
+        ("column-width", w.unwrap_or_else(|| "auto".to_owned())),
+        ("column-count", n.unwrap_or_else(|| "auto".to_owned())),
+        ("column-span", span.to_owned()),
+        ("column-gap", gap),
+    ] {
+        put(name, value.clone());
+        put(&format!("-webkit-{name}"), value);
+    }
+    put("column-fill", fill.to_owned());
+}
+
 /// `getComputedStyle` 的已解析值，全部取自引擎的真实级联（含继承、`var()` 代入、`!important`
 /// 与层叠层）。只列本引擎能精确给出计算值的属性；引擎不保存、或保存的是使用值而不能还原计算值的
 /// 属性（见 docs/script-engine.md「计算样式来源」）由 `fl_script` 的简化级联补。
@@ -845,13 +872,11 @@ fn resolved_style(
         "flex-wrap",
         if s.flex_wrap { "wrap" } else { "nowrap" }.to_owned(),
     );
-    // 间距 0 与 normal 在引擎里不可区分：只给非零值，其余由简化级联（初始 normal）给出。
+    // 行间距的初始值由简化级联给出。列间距保留声明中的百分比、显式零与 normal。
     if s.row_gap > 0.0 {
         put("row-gap", px(s.row_gap));
     }
-    if s.gap > 0.0 {
-        put("column-gap", px(s.gap));
-    }
+    column_styles(s, &mut put);
     put(
         "list-style-type",
         match &s.list_style_type {

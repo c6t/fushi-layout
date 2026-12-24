@@ -120,6 +120,15 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 - 试排复用只在一次分页请求内有效。按多栏元素、提前断点、实际查询的各排空间和页边界核对。命名页、强制影响上层栏序的换页、定高约束和续排前导区独立求解，正式放置始终重建几何。试排记录的容量只影响是否需要重新计算。
 - `paged_multicol.rs` 覆盖横竖排、首尾传播、不同页宽、跨页逐簇定位和长章回退。`multicol_pages.rs` 经宿主协议验证每个学习单位都有页内位置。
 
+## 跨栏元素
+
+按 [CSS Multi-column Layout 1 §6](https://www.w3.org/TR/css-multicol-1/#column-span)，`column-span: all` 的流内块级盒即使在单栏模式下也建立独立格式化上下文。在最近的多栏容器中，它使用整个内容区的行内尺寸。中间的独立格式化上下文或固定定位包含块阻止跨栏，`display: contents` 本身不生成屏障。
+
+- `column_span.rs` 把跨栏盒前后的内容分成独立的多栏行。跨栏前平衡栏高，末排沿用作者的填充模式。确定块向尺寸要先减去先前各排和跨栏盒的占用，横排与竖排沿各自块轴计算。
+- 穿过跨栏盒的祖先保留首末片段及各自的装饰。空首片的外边距、边框、内边距照常占位。只有不产生栏盒的空白和脱流对象夹在两个跨栏盒之间时，两者仍可折叠外边距。不可拆块以实际高度参与栏高试排，空间不足时仍遵守碎片化规则。
+- 同一栏中行内内容与块混排时，`page_anon.rs` 按盒序包裹行内段，保留透明祖先两侧的同一行。分页接续沿用块或行的起点，换到不同宽度的页面时重算栏宽。源 DOM 的文字、片段、脚本几何与命中不暴露匿名栏组。检查 `getClientRects()` 可区分真实跨栏盒和在两栏中分片的普通块。
+- `column_spanners.rs` 和 `script_scroll_style.rs` 覆盖跨栏前后平衡与顺序填充、同轴嵌套、正反向竖排、保留空白、大小页交替、强制分页、动态样式与命中。
+
 ## 跨页元素
 
 跨碎片容器的盒按 `box-decoration-break` 绘制（§5.4）：
@@ -258,6 +267,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 | 断点吸引力与提前断点（兄弟间 avoid、孤行寡行、已分段兄弟的末行回退） | 本次 | `column_layout.rs::Pass`、`settle` |
 | 碎片化种类参数（分栏 / 分页共用规则） | 已有 | `FragmentationKind` |
 | 分页中的多栏、末排平衡与内层续排 | 已有 | `column_pages.rs`、`column_trials.rs` |
+| 流内块跨栏和同源片段 | 已有 | `column_span.rs`、`page_anon.rs` |
 | 竖排分栏 | 本次 | `column_layout.rs::Flow`、`layout.rs::layout_vertical_block` |
 | 列平衡（`column-fill: balance`、无约束块向尺寸） | 本次 | `column_layout.rs::balance_columns` |
 | `box-decoration-break`（slice / clone）、跨段边框与背景 | 本次（块盒） | `columns.rs`、`column_layout.rs::fragment_block`、`layout.rs::paint_block_fragments` |

@@ -97,6 +97,7 @@ impl<'a> LayoutContext<'a> {
         self.register_text_strokes(&mut runs);
         self.paint_node(root, canvas, &mut runs, &mut scene, None, false, false);
         runs.restore_visual_order(&mut scene);
+        self.join_column_parts();
         scene
     }
 

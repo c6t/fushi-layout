@@ -385,17 +385,22 @@ impl<'a> LayoutContext<'a> {
     /// 块级子盒是否自成独立格式化上下文（弹性 / 网格 / 表格 / 多列 / 滚动容器 /
     /// `flow-root` / 替换元素 / 正交书写模式）。其内部行盒的注解空白不外泄给兄弟。
     pub(super) fn establishes_independent_fc(&self, id: NodeId) -> bool {
-        let style = self.style(id);
         let parent_wm = self
-            .dom
-            .node(id)
-            .parent
+            .box_parent(id)
             .and_then(|p| self.styles.get(&p))
-            .map_or(style.writing_mode, |p| p.writing_mode);
+            .map_or_else(|| self.style(id).writing_mode, |p| p.writing_mode);
+        self.independent_fc_in(id, parent_wm)
+    }
+
+    /// CSS Writing Modes 4 §8。根盒可采用 body 传播的书写模式，按父盒的实际流向
+    /// 判定正交关系，不能将传播源误作一层隔断外边距折叠的正交容器。
+    pub(super) fn independent_fc_in(&self, id: NodeId, parent_wm: WritingMode) -> bool {
+        let style = self.style(id);
         matches!(style.display, Display::Flex | Display::InlineFlex)
             || style.grid.active
             || style.table.role == crate::style::TableRole::Table
             || style.columns.active()
+            || style.span_context()
             || style.flow_root
             || style.overflow_scroll_or_clip
             || style.writing_mode != parent_wm

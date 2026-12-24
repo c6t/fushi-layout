@@ -81,6 +81,8 @@ use crate::ruby::{
 };
 #[path = "annotation_overflow.rs"]
 mod annotation_overflow;
+#[path = "column_span.rs"]
+mod column_span;
 #[path = "emphasis.rs"]
 mod emphasis;
 #[path = "flex_layout.rs"]
@@ -901,7 +903,11 @@ fn layout_scene_pass(
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
-    let mixed = page.and_then(|_| page_anon::expand(dom, styles));
+    let spanning = column_span::expand(dom, styles);
+    let (dom, styles) = spanning.as_ref().map_or((dom, styles), |(d, s)| (d, s));
+    let mixed = (page.is_some() || styles.values().any(|s| s.columns.active()))
+        .then(|| page_anon::expand(dom, styles, page.is_some()))
+        .flatten();
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
         boxes: &context::BoxRelations::new(dom, styles),
@@ -1088,11 +1094,12 @@ fn layout_run(
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed)?;
     // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。
+    let continued = ctx.column_layout_rects(env.source_len);
     let layout_rects: BTreeMap<NodeId, Rect> = ctx
         .box_rects
         .iter()
         .filter(|(id, _)| **id < env.source_len)
-        .map(|(id, r)| (*id, *r))
+        .map(|(id, r)| (*id, continued.get(id).copied().unwrap_or(*r)))
         .collect();
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。

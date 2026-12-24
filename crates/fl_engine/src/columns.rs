@@ -10,6 +10,10 @@ use crate::text::floor_layout_unit;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Columns {
+    /// 跨栏盒划出的匿名栏组。末组接收容器尚未消耗的确定块尺寸。
+    line: Option<bool>,
+    /// 跨栏断开后续片段对应的源元素。
+    pub(crate) continuation: Option<crate::dom::NodeId>,
     count: Option<u32>,
     fill: Fill,
     /// `break-inside`（含 `page-break-inside`、`-webkit-column-break-inside`）。不继承。
@@ -183,7 +187,58 @@ impl BreakInside {
     }
 }
 
+impl ComputedStyle {
+    /// CSS Multi-column 1 §6。流内块级盒只要指定 all 就建立独立格式化上下文，
+    /// 即使媒体查询关掉外层多栏、或中途遇到另一个包含块也一样。
+    pub(crate) fn span_context(&self) -> bool {
+        self.column_span_all
+            && self.float == super::FloatSide::None
+            && !self.position.out_of_flow()
+            && matches!(
+                self.display,
+                super::Display::Block | super::Display::ListItem | super::Display::Flex
+            )
+    }
+}
+
 impl Columns {
+    /// CSSOM 读取层叠后的值，不能用剩余空间算出的实际栏数和栏宽代替。
+    pub(crate) fn computed(&self) -> (Option<f64>, Option<u32>, &'static str) {
+        let fill = match self.fill {
+            Fill::Auto => "auto",
+            Fill::Balance => "balance",
+            Fill::BalanceAll => "balance-all",
+        };
+        (self.width, self.count, fill)
+    }
+
+    pub(crate) fn line(&self, last: bool) -> Self {
+        Self {
+            count: self.count,
+            width: self.width,
+            gap: self.gap.clone(),
+            fill: if last || self.fill == Fill::BalanceAll {
+                self.fill
+            } else {
+                Fill::Balance
+            },
+            line: Some(last),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn take_lines(&mut self) {
+        self.count = None;
+        self.width = None;
+    }
+
+    pub(crate) fn is_line(&self) -> bool {
+        self.line.is_some()
+    }
+    pub(crate) fn last_line(&self) -> bool {
+        self.line == Some(true)
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.count.is_some() || self.width.is_some()
     }

@@ -403,7 +403,7 @@ impl<'a> LayoutContext<'a> {
             // 顺序填充、定高的分栏：交给块流 / 行内排版当前栏的高度（不可拆分浮动断在栏前）。
             let column_height = (style.columns.sequential()
                 && style.writing_mode == WritingMode::HorizontalTb
-                && !matches!(style.height, LengthOrAuto::Auto))
+                && (!matches!(style.height, LengthOrAuto::Auto) || self.sized_column_line(id)))
             .then_some(explicit_height)
             .flatten()
             .filter(|h| *h > 0.);

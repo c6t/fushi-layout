@@ -55,6 +55,8 @@ pub(super) struct Tracks {
     /// 行前的浮动避让不属于上一行。分栏要保留它跨过栏界后剩下的距离。
     pub float_gaps: BTreeMap<NodeId, Vec<f64>>,
     pub fragments: BTreeMap<NodeId, Vec<Rect>>,
+    /// 绘制后需要按源节点接回的栏组和祖先片段。
+    pub column_parts: Vec<(NodeId, Option<NodeId>)>,
     /// 块中断行内盒时，匿名块占位段参与 CSSOM 几何，但不绘制行内装饰。
     pub block_slots: BTreeMap<NodeId, BTreeSet<usize>>,
     /// 平衡后的栏高（碎片容器的块向尺寸）。排版阶段写入，碎片化阶段按它切栏。
@@ -920,7 +922,11 @@ impl LayoutContext<'_> {
             let content = flow.size(r) - edge(flow.start_side()) - edge(flow.end_side());
             let height = match self.tracks.balanced.get(&id) {
                 Some(&h) => h,
-                None if style.columns.sequential() && !block_auto => content,
+                None if style.columns.sequential()
+                    && (!block_auto || self.sized_column_line(id)) =>
+                {
+                    content
+                }
                 None => continue,
             };
             if inline_size <= 0. || height <= 0. {
@@ -1013,7 +1019,8 @@ impl LayoutContext<'_> {
         // 2. 隐式断点分给最高的内容段；栏高至少容下最高的不可分片段。
         let guess = libm::fmax(
             distribute_implicit_breaks(&runs, count),
-            self.tallest_unbreakable(root, wm),
+            self.tallest_unbreakable(root, wm)
+                .max(self.line_edge_minimum(id, wm, top)),
         );
         let mut height = libm::fmax(libm::fmin(ceil_layout_unit(guess), cap), 0.);
         // 3. 放不进给定栏数时按最小空间缺口加高，直到放下或不能再加高
@@ -1256,7 +1263,15 @@ impl LayoutContext<'_> {
                 NodeKind::Element { .. } if self.is_float(child) => {}
                 NodeKind::Element { .. } if self.is_block_level(child) => blocks.push(child),
                 NodeKind::Element { .. } => inline = true,
-                NodeKind::Text(t) if !t.trim().is_empty() => inline = true,
+                NodeKind::Text(t)
+                    if super::page_anon::significant(
+                        t,
+                        self.style(self.dom.node(child).parent.unwrap_or(id))
+                            .white_space,
+                    ) =>
+                {
+                    inline = true
+                }
                 _ => {}
             }
         }
@@ -1584,7 +1599,14 @@ impl LayoutContext<'_> {
             .box_rects
             .get(&id)
             .map_or(0., |&r| Flow::of(wm).size(r));
-        if self.is_monolithic(id, wm) || self.is_float(id) {
+        if self.is_monolithic(id, wm)
+            || self.is_float(id)
+            || self
+                .style(id)
+                .columns
+                .inside
+                .avoids(FragmentationKind::Column)
+        {
             return size;
         }
         let floats = self
@@ -1602,6 +1624,70 @@ impl LayoutContext<'_> {
             Some(_) => self.tallest_line(id).unwrap_or(0.),
         };
         libm::fmax(own, floats)
+    }
+
+    /// 跨栏处即使没有正文，祖先的首片仍须容纳起始外边距、边框和内边距。
+    /// 末片也不能把末行后的装饰算成可自由均分的空白。按实际子盒起止位置
+    /// 递归到首末断点，已折叠的外边距只计一次。显式尺寸的空块自身仍可断开。
+    fn line_edge_minimum(&self, id: NodeId, wm: WritingMode, top: f64) -> f64 {
+        if !self.style(id).columns.is_line() {
+            return 0.;
+        }
+        // 连续布局中，试算发生在本栏组写入 box_rects 之前。外层末尾的
+        // 空白可以折到断点外，故只取末子盒自己的不可分尺寸。
+        let Some(blocks) = self.column_blocks(id) else {
+            return 0.;
+        };
+        let (Some(&first), Some(&last)) = (blocks.first(), blocks.last()) else {
+            return 0.;
+        };
+        let offset = self
+            .box_rects
+            .get(&first)
+            .map_or(0., |&r| Flow::of(wm).start(r) - top);
+        (offset + self.edge_extent(first, wm, true)).max(self.edge_extent(last, wm, false))
+    }
+
+    fn edge_extent(&self, id: NodeId, wm: WritingMode, first: bool) -> f64 {
+        let flow = Flow::of(wm);
+        let s = self.style(id);
+        let Some(&r) = self.box_rects.get(&id) else {
+            return 0.;
+        };
+        if self.is_monolithic(id, wm) || s.columns.inside.avoids(FragmentationKind::Column) {
+            return flow.size(r);
+        }
+        let endpoint = |r: Rect| {
+            if first {
+                flow.start(r)
+            } else {
+                -flow.start(r) - flow.size(r)
+            }
+        };
+        if let Some(blocks) = self.column_blocks(id) {
+            let child = if first { blocks.first() } else { blocks.last() };
+            if let Some(&child) = child {
+                if let Some(&cr) = self.box_rects.get(&child) {
+                    return endpoint(cr) - endpoint(r) + self.edge_extent(child, wm, first);
+                }
+            }
+        }
+        let edge = if first {
+            self.box_start_inset(flow, id)
+        } else {
+            self.box_end_inset(flow, id)
+        };
+        let lines = self.tracks.lines.get(&id);
+        edge + lines
+            .and_then(|v| {
+                let mut pairs = v.windows(2);
+                if first {
+                    pairs.next()
+                } else {
+                    pairs.next_back()
+                }
+            })
+            .map_or(0., |p| p[1].0 - p[0].0)
     }
 
     fn tallest_line(&self, id: NodeId) -> Option<f64> {
@@ -1787,7 +1873,8 @@ impl LayoutContext<'_> {
                 if !early {
                     // 首段放不下：这是在本盒之前的自然断点。
                     let shortage = self.first_overflow(id, y, cols, pos.column).or_else(|| {
-                        (cols.rows.is_some() && avoid).then(|| y + size - cols.end_at(pos.column))
+                        // 没有行盒的 avoid 块也要为平衡试排上报缺口。
+                        avoid.then(|| y + size - cols.end_at(pos.column))
                     });
                     if pass.natural_break(entry, pos.column, shortage) {
                         return;

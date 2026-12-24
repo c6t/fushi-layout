@@ -313,6 +313,16 @@ impl<'a> LayoutContext<'a> {
                 self.reflow_prepare(&entry);
                 let checkpoint = self.flow_checkpoint();
                 let floats_before = self.exclusions.len();
+                // 跨栏后的最后一条多栏行只占容器剩余的确定块尺寸。按流内游标扣除
+                // 前面的栏组、跨栏盒及已折叠的外边距，避免后半段重新从整栏高度计。
+                if let FlowEntry::Block(child) = &entry {
+                    if self.style(*child).columns.last_line() {
+                        if let Some(height) = self.containing_block_definite_height(*child) {
+                            self.height_override
+                                .insert(*child, (height - cursor - strut.value()).max(0.));
+                        }
+                    }
+                }
                 let (mut res, mut actual_top) = self.layout_flow_entry(
                     container_id,
                     &entry,
