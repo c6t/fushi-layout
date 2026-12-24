@@ -36,6 +36,10 @@ node conformance/hosts/reader/device.mjs report conformance/out/reader-mac-01
 
 整帧与滚动补片按同一文档原点分格。圆角路径先在所属格的局部坐标内计算覆盖率，再按输出范围裁剪。这样，长章末尾的坐标不会在转换成单精度后丢失小数，也不会因补片只剩一列像素而改变边缘取整。普通静态绘制和独立分页保留原有视口。首帧、往返滚动和停在同一位置时的完整重排均有逐字节断言。
 
+Flutter 在相同文档与排版代号下保留有限的视口位图。达到字节上限或八帧上限时，先释放未显示的预取帧。等大的连续视口若在同一轴、同一 CSS 与设备像素相位上，且一帧的前后邻居起点相距不超过一屏，这两帧能覆盖它的全部区域。此时优先释放最旧的这类中间帧，保留有独占像素的起点和远端。其他情况仍按最近使用顺序处理。可见帧受保护，原生页与滚动帧共用原容量。是否复用和补片范围仍以当前宿主回复为准。
+
+用 `flutter test test/scroll_cache_test.dart` 复核横排与负向竖排的回跳、错轴、不同像素相位、换代和单幅预算。
+
 ```sh
 cargo test --release --locked -p fl_aaa --lib
 cargo test --release --locked -p fl_engine --lib distant_scroll_cells

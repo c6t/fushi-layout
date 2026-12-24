@@ -131,8 +131,51 @@ final class FlSession {
     _document = null;
   }
 
+  // 同轴连续滚动时，最早一帧往往保留了唯一的起始区域。若某帧的全部像素
+  // 已被前后两帧覆盖，先淘汰其中最旧的一帧，给回滚保留更大的文档范围。
+  // 只作淘汰决策，位图能否用于当前版本仍由宿主核对。
+  ui.Offset? _coveredOffset(
+      Object incoming, ui.Image image, double? dpr, Set<Object> visible) {
+    if (incoming is! ui.Offset || dpr == null || _frames.length < 2) {
+      return null;
+    }
+    final points = <ui.Offset>[incoming];
+    for (final entry in _frames.entries) {
+      final point = entry.key;
+      if (point is! ui.Offset ||
+          entry.value.width != image.width ||
+          entry.value.height != image.height) return null;
+      points.add(point);
+    }
+    for (final point in points.skip(1)) {
+      if (visible.contains(point)) continue;
+      if (_coveredAlong(points, point, dpr, image.height, true) ||
+          _coveredAlong(points, point, dpr, image.width, false)) return point;
+    }
+    return null;
+  }
+
+  static bool _coveredAlong(List<ui.Offset> points, ui.Offset center,
+      double dpr, int pixels, bool vertical) {
+    double before = double.infinity;
+    double after = double.infinity;
+    for (final point in points) {
+      if (vertical ? point.dx != center.dx : point.dy != center.dy) continue;
+      final distance = vertical ? point.dy - center.dy : point.dx - center.dx;
+      final shift = distance * dpr;
+      // 与补片的坐标相位约束相同。两侧最近的起点相距至多一屏时没有缺口。
+      if (!shift.isFinite ||
+          shift == 0 ||
+          shift != shift.roundToDouble() ||
+          distance != distance.roundToDouble()) continue;
+      if (shift < 0 && -shift < before) before = -shift;
+      if (shift > 0 && shift < after) after = shift;
+    }
+    return before + after <= pixels;
+  }
+
   void _remember(Object key, ui.Image image, int document, int? generation,
-      {Set<Object> visible = const {}}) {
+      {Set<Object> visible = const {}, double? dpr}) {
     if (generation == null ||
         generation != _generation ||
         document != _document) _clear();
@@ -154,7 +197,9 @@ final class FlSession {
     while (_frames.isNotEmpty &&
         (_bytes + cost > retainedBytes || _frames.length >= 8)) {
       final Object oldest = _prepared.firstWhere((k) => !visible.contains(k),
-          orElse: () => _frames.keys.firstWhere((k) => !visible.contains(k)));
+          orElse: () =>
+              _coveredOffset(key, image, dpr, visible) ??
+              _frames.keys.firstWhere((k) => !visible.contains(k)));
       if (_prepared.remove(oldest) && oldest is int) {
         _unused.add(oldest);
         if (_unused.length > 8) _unused.remove(_unused.first);
@@ -264,7 +309,8 @@ final class FlSession {
               FlRaster.fromFrame(_readVersion(data), image, data);
           validate?.call(page, data);
           _remember(page.offset, image, page.version.document,
-              data['generation'] as int?);
+              data['generation'] as int?,
+              dpr: page.dpr);
           _scrollable = data['preview_scroll'] == true ? page.version : null;
           if (_chapter?.document != page.version.document) _chapter = null;
           if (request['op'] == 'load_chapter') {
@@ -1122,7 +1168,7 @@ final class FlSession {
         final image = await _compose(data, [from]);
         try {
           _remember(to, image, current.version.document, _generation,
-              visible: {from});
+              visible: {from}, dpr: current.dpr);
           return true;
         } finally {
           image.dispose();
