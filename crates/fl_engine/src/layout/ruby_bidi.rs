@@ -1,6 +1,9 @@
 //! CSS Ruby 1 §3.5。基文与各注音轨独立执行 UAX #9，隔离外侧文本。
 //! 视觉顺序只用于分段整形、分配空隙和摆放。断点与 DOM 偏移始终按逻辑顺序。
-use super::*;
+use super::{
+    ceil_layout_unit, client_rects, record_inline_bound, BTreeMap, Direction, Display, InlineItem,
+    InlinePayload, LayoutContext, LineVisualOrder, NodeId, Rect, RubyRun, StyledFontSubrun,
+};
 
 pub(super) struct VisualTrack {
     pub(super) order: LineVisualOrder,
