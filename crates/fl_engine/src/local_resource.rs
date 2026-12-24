@@ -22,6 +22,7 @@ use crate::style::unsupported::{denied, resource_error};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Arc;
 
 /// 单个子框架文档或样式表的字节上限。
 pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -53,8 +54,14 @@ pub trait ResourceProvider: Send + Sync {
 /// 同一次绘制的文档树共用字体原始字节。只有宿主明确返回的正向结果可以复用。
 #[derive(Default)]
 struct FontBytes {
-    entries: std::collections::BTreeMap<String, Vec<u8>>,
+    entries: std::collections::BTreeMap<String, Arc<Vec<u8>>>,
     used: usize,
+}
+
+// 历史和缓存均按内容长度计费。不能长期持有宿主读取过程中预留的额外容量。
+// 用尽容量的 Vec 直接移交原分配，不再复制字体。
+fn retained_bytes(data: Vec<u8>) -> Arc<Vec<u8>> {
+    Arc::new(data.into_boxed_slice().into_vec())
 }
 
 struct TreeProvider {
@@ -73,6 +80,34 @@ impl TreeProvider {
             active: std::sync::Mutex::new(true),
         }
     }
+
+    // 限时脚本可能在宿主放弃等待后才结束。关掉本次回调前先等已发出的读取返回。
+    fn access(&self) -> Option<std::sync::MutexGuard<'_, bool>> {
+        let active = self.active.lock().ok()?;
+        (*active).then_some(active)
+    }
+
+    /// 授权只在本次命令内成立。读取记录与命令缓存都只读，不必各复制一份字体。
+    fn font(&self, key: &str, max: u64) -> Option<Arc<Vec<u8>>> {
+        let _active = self.access()?;
+        if let Some(data) = self.fonts.lock().ok()?.entries.get(key) {
+            return (data.len() as u64 <= max).then(|| Arc::clone(data));
+        }
+        // 调用包提供方时不持有字体缓存锁。容量只限制缓存，超出时仍按原规则读取。
+        let data = self.source.read(ResourceKind::Font, key, max)?;
+        let mut fonts = self.fonts.lock().ok()?;
+        if data.is_empty()
+            || data.len() as u64 > max
+            || fonts.entries.len() >= 64
+            || data.len() > 32 * 1024 * 1024 - fonts.used
+        {
+            return Some(Arc::new(data));
+        }
+        let data = retained_bytes(data);
+        fonts.used += data.len();
+        fonts.entries.insert(key.to_owned(), Arc::clone(&data));
+        Some(data)
+    }
 }
 
 impl ResourceProvider for TreeProvider {
@@ -81,30 +116,11 @@ impl ResourceProvider for TreeProvider {
     }
 
     fn read(&self, kind: ResourceKind, key: &str, max: u64) -> Option<Vec<u8>> {
-        // 限时脚本可能在宿主放弃等待后才结束。关掉本次回调前先等已发出的读取返回。
-        let active = self.active.lock().ok()?;
-        if !*active {
-            return None;
+        if kind == ResourceKind::Font {
+            return self.font(key, max).map(Arc::unwrap_or_clone);
         }
-        if kind != ResourceKind::Font {
-            return self.source.read(kind, key, max);
-        }
-        if let Some(data) = self.fonts.lock().ok()?.entries.get(key) {
-            return (data.len() as u64 <= max).then(|| data.clone());
-        }
-        // 调用包提供方时不持有字体缓存锁。容量只限制缓存，超出时仍按原规则读取。
-        let data = self.source.read(kind, key, max)?;
-        let mut fonts = self.fonts.lock().ok()?;
-        if !data.is_empty()
-            && data.len() as u64 <= max
-            && fonts.entries.len() < 64
-            && data.len() <= 32 * 1024 * 1024 - fonts.used
-            && !fonts.entries.contains_key(key)
-        {
-            fonts.used += data.len();
-            fonts.entries.insert(key.to_owned(), data.clone());
-        }
-        Some(data)
+        let _active = self.access()?;
+        self.source.read(kind, key, max)
     }
 }
 
