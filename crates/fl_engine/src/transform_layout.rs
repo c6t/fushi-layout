@@ -88,6 +88,19 @@ struct ClipStack {
 
 type GeometryRegions = BTreeMap<NodeId, (HitShape, Projective, Vec<(Projective, Rect)>)>;
 
+// 标记没有独立 DOM 盒，按列表项的平面定位朗读区域。只遍历有朗读内容的元素，
+// 在消费命中区域之前完成映射，避免 pointer-events 过滤影响朗读位置。
+fn map_spoken_markers(
+    speech: &mut crate::style::generated::speech::Map,
+    regions: &GeometryRegions,
+) {
+    for (id, label) in speech {
+        if let Some((_, matrix, _)) = regions.get(id) {
+            label.transform_marker(matrix);
+        }
+    }
+}
+
 impl LayoutContext<'_> {
     /// 最近的非 `display: contents` 祖先元素。容器 `perspective` 由它提供。
     fn transform_container(&self, id: NodeId) -> Option<NodeId> {
@@ -292,14 +305,8 @@ impl LayoutContext<'_> {
             &mut regions,
             &mut map,
         );
+        map_spoken_markers(speech, &regions);
         for id in paint_order {
-            // 标记没有独立 DOM 盒。先用列表项的平面定位朗读区域，
-            // 后续的 pointer-events 过滤只决定交互目标。
-            if let Some(label) = speech.get_mut(id) {
-                if let Some((_, matrix, _)) = regions.get(id) {
-                    label.transform_marker(matrix);
-                }
-            }
             // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
             let style = self.style(*id);
             if !style.pointer_events || !style.visibility.paints() {
