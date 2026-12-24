@@ -1205,6 +1205,11 @@ fushi-layout 本身（fl_engine、fl_script、fl_tree 等 workspace crate）以 
       Copyright 1991 by the Massachusetts Institute of Technology
       Copyright (c) 1997-date Stuart Langridge
 
+--- crates/fl_engine/data/emoji
+    许可证全文：[T27]（crates/fl_engine/data/emoji/LICENSE 原文）
+    版权：
+      Copyright © 1991-2026 Unicode, Inc.
+
 --- crates/fl_engine/data/hyphenation/LICENSE.de-1996
     许可证全文：[T40]（crates/fl_engine/data/hyphenation/LICENSE.de-1996 原文）
     版权：
@@ -3071,7 +3076,7 @@ notice may not be copied, modified, or distributed except
 according to those terms.
 
 [T27] Unicode-3.0
-适用于：unicode-properties 0.1.5、unicode-ident 1.0.27
+适用于：unicode-properties 0.1.5、unicode-ident 1.0.27、crates/fl_engine/data/emoji
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3
 

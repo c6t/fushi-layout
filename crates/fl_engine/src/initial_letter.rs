@@ -255,12 +255,11 @@ impl LayoutContext<'_> {
         let mut glyph_style = style.clone();
         glyph_style.font_size = f64::from(size);
         let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let Some(font) = super::pick_font_for_cluster(self.fonts, &glyph_style.font_family, text)
-        else {
+        let Some(font) = glyph_style.pick_cluster(self.fonts, text, Some(&self.face_pool)) else {
             return false;
         };
         let lang = self.dom.effective_lang(id);
-        let run = super::shape_run(
+        let run = glyph_style.font_emoji.shape(
             text,
             font,
             ShapeOptions {

@@ -349,7 +349,7 @@ impl<'a> LayoutContext<'a> {
             );
             // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
             let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
-            let mut shaped = crate::text::shape_context_run_within_with_pool(
+            let mut shaped = style.font_emoji.shape_context(
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -369,9 +369,7 @@ impl<'a> LayoutContext<'a> {
                     extra_features: start_feature.as_slice(),
                     font: self.font_context_for_style(style),
                 },
-                None,
-                &before,
-                &after,
+                (None, &before, &after),
                 Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
@@ -1109,7 +1107,13 @@ impl<'a> LayoutContext<'a> {
             Vec::with_capacity(children.len());
         for ch in children {
             let f = (!ch.shaped_text.is_empty())
-                .then(|| pick_font_for_cluster(self.fonts, &style.font_family, &ch.shaped_text))
+                .then(|| {
+                    self.style(ch.owner_elem).pick_cluster(
+                        self.fonts,
+                        &ch.shaped_text,
+                        Some(&self.face_pool),
+                    )
+                })
                 .flatten();
             child_fonts.push(f);
         }
@@ -1120,7 +1124,10 @@ impl<'a> LayoutContext<'a> {
             .iter()
             .copied()
             .flatten()
-            .all(|f| f.family == first_font.family);
+            .all(|f| std::ptr::eq(f, first_font))
+            && children
+                .iter()
+                .all(|ch| self.style(ch.owner_elem).font_emoji == style.font_emoji);
 
         let (segments, cluster_widths, total_width, scale_x, primary_font) = if single_font {
             let mut combined_text = String::new();
@@ -1131,16 +1138,18 @@ impl<'a> LayoutContext<'a> {
                 let e = combined_text.len();
                 ranges.push((s, e));
             }
-            let font = pick_font_for_cluster(self.fonts, &style.font_family, &combined_text)
-                .unwrap_or(first_font);
+            let font = first_font;
             let (comb, scale_x) = shape_combined_glyphs(
                 &combined_text,
                 &ranges,
                 font,
-                em,
-                style.font_weight,
-                lang.as_deref(),
-                limit,
+                crate::ruby::CombinedStyle {
+                    font_size: em,
+                    font_weight: style.font_weight,
+                    lang: lang.as_deref(),
+                    limit,
+                    emoji: style.font_emoji,
+                },
             );
             (
                 vec![crate::ruby::CombinedFontSegment {
@@ -1154,6 +1163,7 @@ impl<'a> LayoutContext<'a> {
             )
         } else {
             struct GroupedRun<'b> {
+                emoji: crate::font_features::css::EmojiPreference,
                 font: &'b crate::fonts::LoadedFont,
                 text: String,
                 ranges: Vec<(usize, usize, usize)>,
@@ -1164,9 +1174,10 @@ impl<'a> LayoutContext<'a> {
                     continue;
                 }
                 let font = font_opt.unwrap_or(first_font);
+                let emoji = self.style(ch.owner_elem).font_emoji;
                 let merge = grouped
                     .last()
-                    .is_some_and(|last| last.font.family == font.family);
+                    .is_some_and(|last| std::ptr::eq(last.font, font) && last.emoji == emoji);
                 if merge {
                     let last = grouped.last_mut().expect("非空分段");
                     let s = last.text.len();
@@ -1176,6 +1187,7 @@ impl<'a> LayoutContext<'a> {
                     let text = ch.shaped_text.clone();
                     let len = text.len();
                     grouped.push(GroupedRun {
+                        emoji,
                         font,
                         text,
                         ranges: vec![(idx, 0, len)],
@@ -1185,6 +1197,7 @@ impl<'a> LayoutContext<'a> {
             let borrowed: Vec<crate::ruby::CombinedFontInput<'_>> = grouped
                 .iter()
                 .map(|g| crate::ruby::CombinedFontInput {
+                    emoji: g.emoji,
                     font: g.font,
                     text: g.text.as_str(),
                     ranges: &g.ranges,
@@ -1320,16 +1333,12 @@ impl<'a> LayoutContext<'a> {
             inline_elem_bounds,
         );
         let style = self.style(item.owner_elem).clone();
-        let Some(font) = crate::text::pick_font_for_cluster_with_pool(
-            self.fonts,
-            &style.font_family,
-            &item.shaped_text,
-            Some(&self.face_pool),
-        ) else {
+        let Some(font) = style.pick_cluster(self.fonts, &item.shaped_text, Some(&self.face_pool))
+        else {
             return;
         };
         let lang = self.dom.effective_lang(item.owner_elem);
-        let shaped = crate::text::shape_run_with_pool(
+        let shaped = style.font_emoji.shape_pooled(
             &item.shaped_text,
             font,
             ShapeOptions {

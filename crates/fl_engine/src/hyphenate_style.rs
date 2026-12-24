@@ -15,12 +15,7 @@
 //! - `ComputedStyle::GetHyphenationWithLimits` → `Hyphenation::SetLimits`：见
 //!   [`crate::hyphenation::HyphenLimits::from_css`]。
 
-use std::ops::Range;
-
-use unicode_segmentation::UnicodeSegmentation;
-
 use super::ComputedStyle;
-use crate::fonts::LoadedFont;
 use crate::hyphenation::HyphenLimits;
 
 /// CSS Text 4 §6.4 `hyphenate-limit-last`（继承属性）：限制片段末行断字。
@@ -62,38 +57,6 @@ impl Hyphenate {
         let [word, before, after] = self.limit_chars;
         HyphenLimits::from_css(u32::from(word), u32::from(before), u32::from(after))
     }
-}
-
-/// 连字符串的字体分段：`primary` 覆盖整串时整串一段；否则逐个字素簇按首字符沿回退栈取字体，
-/// 相邻同字体的簇合并。找不到任何字体的簇丢弃（与正文缺字时一样不出字形）。
-pub(crate) fn font_segments<'f>(
-    text: &str,
-    primary: Option<&'f LoadedFont>,
-    resolve: impl Fn(char) -> Option<&'f LoadedFont>,
-) -> Vec<(Range<usize>, &'f LoadedFont)> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    if let Some(p) = primary {
-        if text.chars().all(|c| p.has_glyph(c)) {
-            return vec![(0..text.len(), p)];
-        }
-    }
-    let mut out: Vec<(Range<usize>, &'f LoadedFont)> = Vec::new();
-    for (start, cluster) in text.grapheme_indices(true) {
-        let Some(first) = cluster.chars().next() else {
-            continue;
-        };
-        let Some(font) = resolve(first).or(primary) else {
-            continue;
-        };
-        let end = start + cluster.len();
-        match out.last_mut() {
-            Some((range, f)) if std::ptr::eq(*f, font) && range.end == start => range.end = end,
-            _ => out.push((start..end, font)),
-        }
-    }
-    out
 }
 
 /// 处理本模块的属性，返回 `key` 是否属于本类。无效值保持原值（整条声明丢弃）。

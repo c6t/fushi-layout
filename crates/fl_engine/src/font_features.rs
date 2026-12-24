@@ -20,6 +20,7 @@
 //! `kern`。`chws` / `vchw` 同理按书写模式选择。
 
 pub(crate) mod css;
+mod emoji;
 
 use std::collections::BTreeMap;
 use std::ops::Range;

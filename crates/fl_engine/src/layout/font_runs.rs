@@ -68,6 +68,7 @@ impl<'a> LayoutContext<'a> {
             && a.writing_mode == b.writing_mode
             // 字体特性不同（FontDescription 不同）的行内边界必须分开整形。
             && a.font_variant == b.font_variant
+            && a.font_emoji==b.font_emoji
             && a.padding[end] == 0.0
             && a.border_width[end] == 0.0
             && a.margin[end] == 0.0
@@ -118,7 +119,9 @@ impl<'a> LayoutContext<'a> {
                     }
                 };
                 let mut picked: Option<&'a LoadedFont> = None;
-                if let Some(first) = fast_first {
+                if let Some(first) = fast_first.filter(|_| {
+                    style.font_emoji == crate::font_features::css::EmojiPreference::Normal
+                }) {
                     let mut chars = it.shaped_text.chars();
                     if let (Some(ch), None) = (chars.next(), chars.next()) {
                         if first.has_glyph(ch) {
@@ -128,12 +131,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 picked
                     .or_else(|| {
-                        crate::text::pick_font_for_cluster_with_pool(
-                            self.fonts,
-                            &style.font_family,
-                            &it.shaped_text,
-                            Some(&self.face_pool),
-                        )
+                        style.pick_cluster(self.fonts, &it.shaped_text, Some(&self.face_pool))
                     })
                     .map_or("", |f| f.family.as_str())
             };

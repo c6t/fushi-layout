@@ -1,8 +1,8 @@
 //! CSS Text Decoration 3 §3：着重号按字素簇单独整形。装饰不产生 DOM 文本或选择范围。
 
 use super::{
-    horizontal_rt_vertical_span, pick_font_for_cluster, shape_run, snap_layout_unit, DisplayItem,
-    InlineItem, LayoutContext, PositionedGlyph, Rect, ShapeOptions,
+    horizontal_rt_vertical_span, snap_layout_unit, DisplayItem, InlineItem, LayoutContext,
+    PositionedGlyph, Rect, ShapeOptions,
 };
 use crate::ruby::vertical_rl_rt_horizontal_span;
 
@@ -63,7 +63,7 @@ impl LayoutContext<'_> {
         {
             return;
         }
-        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, mark) else {
+        let Some(font) = style.pick_cluster(self.fonts, mark, Some(&self.face_pool)) else {
             return;
         };
         // 遵循 W3C CSS Text Decoration 3 §3 与 JLREQ §3.3.8：着重号默认字号精确取基文字号的 0.5 倍，
@@ -73,7 +73,7 @@ impl LayoutContext<'_> {
             return;
         }
         let lang = self.dom.effective_lang(item.owner_elem);
-        let shaped = shape_run(
+        let shaped = style.font_emoji.shape(
             mark,
             font,
             ShapeOptions {

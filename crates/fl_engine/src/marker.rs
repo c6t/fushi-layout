@@ -6,10 +6,9 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    ceil_layout_unit, floor_layout_unit, pick_font_for_cluster, shape_run, ComputedStyle,
-    Direction, Display, DisplayItem, LayoutContext, LineHeight, ListStylePosition, ListStyleType,
-    LoadedFont, NodeId, PaintRuns, PositionedGlyph, Rect, Scene, ShapeOptions, VExtent,
-    WritingMode, IDENTITY,
+    ceil_layout_unit, floor_layout_unit, ComputedStyle, Direction, Display, DisplayItem,
+    LayoutContext, LineHeight, ListStylePosition, ListStyleType, LoadedFont, NodeId, PaintRuns,
+    PositionedGlyph, Rect, Scene, ShapeOptions, VExtent, WritingMode, IDENTITY,
 };
 use super::{vertical_line_box::ColumnExtent, InlineItem, InlinePayload};
 use crate::text::ShapedRun;
@@ -123,7 +122,7 @@ impl LayoutContext<'_> {
     ) -> Vec<Segment<'_>> {
         let mut out: Vec<Segment<'_>> = Vec::new();
         for (at, cluster) in text[bytes.clone()].grapheme_indices(true) {
-            let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, cluster) else {
+            let Some(font) = style.pick_cluster(self.fonts, cluster, Some(&self.face_pool)) else {
                 continue;
             };
             let upright = cluster
@@ -168,7 +167,7 @@ impl LayoutContext<'_> {
         {
             for segment in self.marker_segments(style, &text, start..end) {
                 for (range, level) in split_by_level(segment.range, &levels) {
-                    let run = shape_run(
+                    let run = style.font_emoji.shape(
                         &text[range.clone()],
                         segment.font,
                         ShapeOptions {

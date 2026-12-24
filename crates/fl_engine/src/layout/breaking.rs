@@ -2080,7 +2080,7 @@ impl<'a> LayoutContext<'a> {
             .sum()
     }
 
-    /// Blink `HyphenResult::Shape`：按元素字体整形连字符串。主字体能覆盖整串时只用主字体
+    /// Blink `HyphenResult::Shape`：按元素字体整形连字符串。相邻字素簇命中同一字体时合并
     /// （默认的 U+2010 / U+002D 走这条）；否则按字素簇沿 font-family 回退栈分段整形，
     /// 对应 HarfBuzzShaper 的逐段字体回退。空串（`hyphenate-character: ""`）返回空。
     pub(super) fn shaped_hyphen(&self, owner: NodeId) -> Vec<crate::text::ShapedRun> {
@@ -2101,13 +2101,13 @@ impl<'a> LayoutContext<'a> {
             extra_features: &[],
             font: crate::font_features::FontContext::new(style, self.fonts),
         };
-        let segments = crate::style::hyphenate_style::font_segments(text, primary, |ch| {
-            self.fonts.resolve_for_char(&style.font_family, ch)
-        });
+        let segments = style.cluster_fonts(self.fonts, text, Some(&self.face_pool), primary);
         segments
             .into_iter()
             .map(|(range, font)| {
-                crate::text::shape_run_with_pool(&text[range], font, opts, &self.face_pool)
+                style
+                    .font_emoji
+                    .shape_pooled(&text[range], font, opts, &self.face_pool)
             })
             .collect()
     }

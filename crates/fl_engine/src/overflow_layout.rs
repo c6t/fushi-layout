@@ -30,7 +30,7 @@ use super::{
 };
 use crate::style::overflow_style::{ClipBox, ContentVisibility, ScrollbarWidth, TextOverflow};
 use crate::style::{ComputedStyle, Direction, LengthOrAuto, Overflow, WritingMode};
-use crate::text::{ceil_layout_unit, is_vertical_upright, shape_run, ShapeOptions};
+use crate::text::{ceil_layout_unit, is_vertical_upright, ShapeOptions};
 
 /// 滚动条主题。决定真实滚动条是否占位，以及 `scrollbar-gutter` 的预留厚度。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -974,7 +974,10 @@ impl LayoutContext<'_> {
                     .find(|c| !c.is_control())
                     .is_some_and(is_vertical_upright));
         let lang = self.dom.effective_lang(line.container_id);
-        let run = shape_run(
+        let font = style
+            .pick_cluster(self.fonts, &text, Some(&self.face_pool))
+            .unwrap_or(font);
+        let run = style.font_emoji.shape(
             &text,
             font,
             ShapeOptions {

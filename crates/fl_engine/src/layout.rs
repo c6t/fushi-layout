@@ -148,7 +148,7 @@ use crate::text::cjk_spacing::{should_trim_adjacent, should_trim_end};
 use crate::text::{
     bidi_visual_runs, capitalize_boundaries, capitalize_cluster, ceil_layout_unit,
     floor_layout_unit, is_vertical_upright, line_break_opportunities_with_white_space,
-    pick_font_for_cluster, segment_graphemes, shape_run, snap_layout_unit, ShapeOptions,
+    segment_graphemes, snap_layout_unit, ShapeOptions,
 };
 use text_wrap::BreakProbe;
 

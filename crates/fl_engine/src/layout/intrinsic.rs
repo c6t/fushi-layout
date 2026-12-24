@@ -306,12 +306,9 @@ impl<'a> LayoutContext<'a> {
                         continue;
                     }
                     let primary = self.fonts.primary_font(&style.font_family);
-                    if let Some(f) = crate::text::pick_font_for_cluster_with_pool(
-                        self.fonts,
-                        &style.font_family,
-                        &it.shaped_text,
-                        Some(&self.face_pool),
-                    ) {
+                    if let Some(f) =
+                        style.pick_cluster(self.fonts, &it.shaped_text, Some(&self.face_pool))
+                    {
                         let is_primary = primary.is_some_and(|p| p.family == f.family);
                         if !is_primary && used.insert((it.owner_elem, f.family.clone())) {
                             let eff_size = self.subrun_effective_font_size(style, &f.family);
@@ -387,12 +384,8 @@ impl<'a> LayoutContext<'a> {
                 idx += 1;
                 continue;
             }
-            let Some(font) = crate::text::pick_font_for_cluster_with_pool(
-                self.fonts,
-                &style.font_family,
-                &it.shaped_text,
-                Some(&self.face_pool),
-            ) else {
+            let Some(font) = style.pick_cluster(self.fonts, &it.shaped_text, Some(&self.face_pool))
+            else {
                 idx += 1;
                 continue;
             };
@@ -413,12 +406,9 @@ impl<'a> LayoutContext<'a> {
                 {
                     break;
                 }
-                let Some(cur_font) = crate::text::pick_font_for_cluster_with_pool(
-                    self.fonts,
-                    &style.font_family,
-                    &cur.shaped_text,
-                    Some(&self.face_pool),
-                ) else {
+                let Some(cur_font) =
+                    style.pick_cluster(self.fonts, &cur.shaped_text, Some(&self.face_pool))
+                else {
                     break;
                 };
                 if cur_font.family != font.family {
@@ -445,7 +435,7 @@ impl<'a> LayoutContext<'a> {
             let lang = self.dom.effective_lang(owner);
             let rtl = style.direction == Direction::Rtl || is_rtl_complex_word(&word);
             let eff_size = self.subrun_effective_font_size(style, &font.family);
-            let shaped = crate::text::shape_run_with_pool(
+            let shaped = style.font_emoji.shape_pooled(
                 &word,
                 font,
                 ShapeOptions {

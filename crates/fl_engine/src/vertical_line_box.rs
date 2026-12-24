@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::collections::BTreeMap;
 
 use super::{
-    pick_font_for_cluster, record_inline_bound, InlineEdge, InlineItem, InlinePayload,
-    LayoutContext, LineHeight, LineVisualOrder, NodeId, Rect,
+    record_inline_bound, InlineEdge, InlineItem, InlinePayload, LayoutContext, LineHeight,
+    LineVisualOrder, NodeId, Rect,
 };
 use crate::style::ComputedStyle;
 use crate::text::snap_layout_unit;
@@ -279,7 +279,7 @@ impl LayoutContext<'_> {
                         continue;
                     }
                     let Some(font) =
-                        pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
+                        style.pick_cluster(self.fonts, &it.shaped_text, Some(&self.face_pool))
                     else {
                         continue;
                     };

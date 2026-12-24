@@ -23,6 +23,14 @@
 - **`mongolian`（MLREQ）**：`writing-mode: vertical-lr` 竖排中脊线（Nirugu）对齐、`U+202F (NNBS)` 格助词粘连与 `U+180E (MVS)` 变形。
 - **`armenian`、`georgian`、`ethiopic`、`emoji`**：各文字断行、连字符、ZWJ 序列、变体选择符与彩色字形度量。
 
+### 表情呈现与变体选择符
+
+[CSS Fonts 4 §9.3](https://www.w3.org/TR/css-fonts-4/#font-variant-emoji-prop) 只允许对 [Unicode 表情变体序列](https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-variation-sequences.txt) 列出的基字设置默认呈现。`normal` 保留字体栈的原有选择。`text` 与 `emoji` 分别按 VS15 和 VS16 选择，`unicode` 使用 [Emoji_Presentation](https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt) 的默认值。作者写出的 VS15 和 VS16 逐基字优先。没有符合呈现要求的字体时仍选用能绘制该簇的字体。
+
+- 字体回退和 OpenType 整形均考虑呈现选择。优先接受 cmap format 14 明确支持的变体，否则按字体的彩色表判断。动态样式、分行、分页、竖排、纵中横、注音、控件和列表标记使用相同的选择。临时插入的选择符不进入 DOM，局部特性边界和整形簇索引按原文换算。
+- `tools/emoji_presentation.py` 校验两份 Unicode 17.0 文件的 SHA-256，从 371 个基字生成区间，其中 152 个默认表情呈现。下载这两份文件到同一目录，在仓库根目录执行 `python3 tools/emoji_presentation.py <目录> --check` 可核对区间表。许可在 `crates/fl_engine/data/emoji/LICENSE`。
+- `tools/emoji_test_font.py` 生成原创的三档字宽测试字体。运行 `cargo test -p fl_engine --test emoji_presentation` 可离线检查，取得锁定字体后追加 `-- --include-ignored` 验证 Noto 两种字体的回退顺序。
+
 ## 认领
 
 在 `scripts.toml` 里给文字加 `owners = ["你的账号"]`，并在 `.github/CODEOWNERS` 加对应语料目录，随 PR 提交。

@@ -204,7 +204,7 @@ impl<'a> LayoutContext<'a> {
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, false, &mut feature);
             let (before, after) = line_shape_context(line_items, first_li, last_li + 1, para);
-            let mut shaped = crate::text::shape_context_run_within_with_pool(
+            let mut shaped = style.font_emoji.shape_context(
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -221,9 +221,7 @@ impl<'a> LayoutContext<'a> {
                     extra_features: feature.as_slice(),
                     font: self.font_context_for_style(style),
                 },
-                self.script_context(&line_items[first_li]),
-                &before,
-                &after,
+                (self.script_context(&line_items[first_li]), &before, &after),
                 Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
@@ -1733,7 +1731,7 @@ impl<'a> LayoutContext<'a> {
             .get(font_family)
             .filter(|font| font.has_glyph('\u{0640}'))
             .and_then(|font| {
-                let shaped = crate::text::shape_run_with_pool(
+                let shaped = style.font_emoji.shape_pooled(
                     "\u{0640}",
                     font,
                     ShapeOptions {

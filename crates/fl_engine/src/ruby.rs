@@ -8,9 +8,10 @@
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::Feature;
 
+use crate::font_features::css::EmojiPreference;
 use crate::fonts::{FontMetrics, LoadedFont};
 use crate::style::RubyAlign;
-use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph, ShapedRun};
+use crate::text::{is_cjk_expansion_char, ShapeOptions, ShapedGlyph, ShapedRun};
 
 /// 词间空格之后或中日韩文字的两侧可以分配额外间距。
 pub(crate) fn ruby_expansion_gap(left: &str, right: &str) -> bool {
@@ -400,12 +401,25 @@ pub fn shape_text_combine(
         text,
         cluster_ranges,
         font,
-        font_size,
-        font_weight,
-        lang,
-        font_size * 1.1,
+        CombinedStyle {
+            font_size,
+            font_weight,
+            lang,
+            limit: font_size * 1.1,
+            emoji: EmojiPreference::Normal,
+        },
     )
     .0
+}
+
+/// 纵中横各次宽度试排与最终绘制共用的参数。
+#[derive(Clone, Copy)]
+pub(crate) struct CombinedStyle<'a> {
+    pub font_size: f64,
+    pub font_weight: u16,
+    pub lang: Option<&'a str>,
+    pub limit: f64,
+    pub emoji: EmojiPreference,
 }
 
 /// 同 [`fit_text_combine`]，但字形坐标、前进量与簇宽已按横向缩放率压缩；同时返回该比例，
@@ -414,20 +428,10 @@ pub(crate) fn shape_combined_glyphs(
     text: &str,
     cluster_ranges: &[(usize, usize)],
     font: &LoadedFont,
-    font_size: f64,
-    font_weight: u16,
-    lang: Option<&str>,
-    limit: f64,
+    style: CombinedStyle<'_>,
 ) -> (CombinedRun, f64) {
-    let (mut run, scale) = fit_text_combine(
-        text,
-        cluster_ranges,
-        font,
-        font_size,
-        font_weight,
-        lang,
-        limit,
-    );
+    let limit = style.limit;
+    let (mut run, scale) = fit_text_combine(text, cluster_ranges, font, style);
     if scale < 1.0 {
         // 压缩后总宽恰为上限，避免乘法舍入误差影响居中。
         run.total_width = limit;
@@ -443,17 +447,20 @@ pub(crate) fn shape_combined_glyphs(
 }
 
 /// 返回局部坐标中的整形结果和横向缩放率。布局端须先求每个簇的局部矩形，再变换到行内。
-pub(crate) fn fit_text_combine(
+fn fit_text_combine(
     text: &str,
     cluster_ranges: &[(usize, usize)],
     font: &LoadedFont,
-    font_size: f64,
-    font_weight: u16,
-    lang: Option<&str>,
-    limit: f64,
+    CombinedStyle {
+        font_size,
+        font_weight,
+        lang,
+        limit,
+        emoji,
+    }: CombinedStyle<'_>,
 ) -> (CombinedRun, f64) {
     let shape = |features: &[Feature]| {
-        shape_run(
+        emoji.shape(
             text,
             font,
             ShapeOptions {
@@ -516,6 +523,7 @@ fn select_combine_width(
 
 /// 多字体纵中横输入段：绑定字体、分段文本与各簇 `(子项下标, 起始字节, 结束字节)`。
 pub(crate) struct CombinedFontInput<'a> {
+    pub emoji: EmojiPreference,
     pub font: &'a LoadedFont,
     pub text: &'a str,
     pub ranges: &'a [(usize, usize, usize)],
@@ -541,7 +549,7 @@ pub(crate) fn shape_combined_multi_font(
         let mut runs = Vec::with_capacity(segments.len());
         let mut total = 0.0;
         for seg in segments {
-            let run = shape_run(
+            let run = seg.emoji.shape(
                 seg.text,
                 seg.font,
                 ShapeOptions {

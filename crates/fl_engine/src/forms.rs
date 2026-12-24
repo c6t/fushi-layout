@@ -1023,25 +1023,27 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
     let Some(font) = fonts.primary_font(&style.font_family) else {
         return (style.font_size * 0.5, None);
     };
-    let zero = crate::text::shape_run(
-        "0",
-        font,
-        crate::text::ShapeOptions {
-            font_size: style.font_size,
-            font_weight: style.font_weight,
-            rtl: false,
-            vertical: false,
-            lang: None,
-            letter_spacing: 0.,
-            word_spacing: 0.,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &[],
-            font: crate::font_features::FontContext::new(style, fonts),
-        },
-    )
-    .total_advance;
+    let zero = style
+        .font_emoji
+        .shape(
+            "0",
+            style.pick_cluster(fonts, "0", None).unwrap_or(font),
+            crate::text::ShapeOptions {
+                font_size: style.font_size,
+                font_weight: style.font_weight,
+                rtl: false,
+                vertical: false,
+                lang: None,
+                letter_spacing: 0.,
+                word_spacing: 0.,
+                han_kerning: false,
+                prev_char: None,
+                next_char: None,
+                extra_features: &[],
+                font: crate::font_features::FontContext::new(style, fonts),
+            },
+        )
+        .total_advance;
     let Ok(face) = ttf_parser::Face::parse(&font.data, font.face_index) else {
         return (zero, None);
     };
@@ -1071,31 +1073,33 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
     (f64::from(avg), Some(f64::from(max)))
 }
 
-/// `ComputeTextWidth`：以 `style` 的主字体排出 `text` 的前进宽度（应用 text-transform 与字距）。
+/// 控件固有宽度按变换后的文本、实际回退字体和呈现样式测量，保持跨簇字偶距。
 fn text_width(fonts: &FontRegistry, style: &ComputedStyle, text: &str) -> f64 {
-    let Some(font) = fonts.primary_font(&style.font_family) else {
-        return 0.;
-    };
     let text = crate::text::apply_text_transform(text, style.text_transform, None);
-    crate::text::shape_run(
-        &text,
-        font,
-        crate::text::ShapeOptions {
-            font_size: style.font_size,
-            font_weight: style.font_weight,
-            rtl: false,
-            vertical: false,
-            lang: None,
-            letter_spacing: style.letter_spacing,
-            word_spacing: style.word_spacing,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &[],
-            font: crate::font_features::FontContext::new(style, fonts),
-        },
-    )
-    .total_advance
+    let opts = crate::text::ShapeOptions {
+        font_size: style.font_size,
+        font_weight: style.font_weight,
+        rtl: false,
+        vertical: false,
+        lang: None,
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
+        han_kerning: false,
+        prev_char: None,
+        next_char: None,
+        extra_features: &[],
+        font: crate::font_features::FontContext::new(style, fonts),
+    };
+    style
+        .cluster_fonts(fonts, &text, None, fonts.primary_font(&style.font_family))
+        .into_iter()
+        .map(|(range, font)| {
+            style
+                .font_emoji
+                .shape(&text[range], font, opts)
+                .total_advance
+        })
+        .sum()
 }
 
 /// 内容区的默认行向尺寸（`LayoutBox::DefaultIntrinsicContentInlineSize`）。
@@ -1163,37 +1167,9 @@ pub(crate) fn intrinsic_inline(
             Some(f64::from((avg as f32 * cols as f32).ceil()) + scrollbar)
         }
         Kind::Select => {
-            let font = fonts.primary_font(&style.font_family);
             let widest = options(dom, id)
                 .into_iter()
-                .map(|o| {
-                    let text = crate::text::apply_text_transform(
-                        &option_label(dom, o),
-                        style.text_transform,
-                        None,
-                    );
-                    font.map_or(0., |f| {
-                        crate::text::shape_run(
-                            &text,
-                            f,
-                            crate::text::ShapeOptions {
-                                font_size: style.font_size,
-                                font_weight: style.font_weight,
-                                rtl: false,
-                                vertical: false,
-                                lang: None,
-                                letter_spacing: style.letter_spacing,
-                                word_spacing: style.word_spacing,
-                                han_kerning: false,
-                                prev_char: None,
-                                next_char: None,
-                                extra_features: &[],
-                                font: crate::font_features::FontContext::new(style, fonts),
-                            },
-                        )
-                        .total_advance
-                    })
-                })
+                .map(|o| text_width(fonts, style, &option_label(dom, o)))
                 .fold(0., f64::max);
             let paddings = if control.appearance { 4. + 16. } else { 0. };
             Some(widest.ceil() + paddings)

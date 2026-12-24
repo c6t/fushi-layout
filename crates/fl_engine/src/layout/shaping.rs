@@ -297,12 +297,7 @@ impl<'a> LayoutContext<'a> {
         {
             return None;
         }
-        let font = crate::text::pick_font_for_cluster_with_pool(
-            self.fonts,
-            &style.font_family,
-            &last.shaped_text,
-            Some(&self.face_pool),
-        )?;
+        let font = style.pick_cluster(self.fonts, &last.shaped_text, Some(&self.face_pool))?;
         let lang = self.dom.effective_lang(last.owner_elem);
         let axis_vertical = vertical && is_vertical_upright(ch);
         let effective_font_size = self.subrun_effective_font_size(style, &font.family);
@@ -328,16 +323,18 @@ impl<'a> LayoutContext<'a> {
             1,
             ..,
         )];
-        let compressed = crate::text::shape_run_with_pool(
-            &last.shaped_text,
-            font,
-            ShapeOptions {
-                extra_features: &features,
-                ..opts
-            },
-            &self.face_pool,
-        )
-        .total_advance as f32;
+        let compressed = style
+            .font_emoji
+            .shape_pooled(
+                &last.shaped_text,
+                font,
+                ShapeOptions {
+                    extra_features: &features,
+                    ..opts
+                },
+                &self.face_pool,
+            )
+            .total_advance as f32;
         Some(compressed)
     }
 
@@ -482,7 +479,7 @@ impl<'a> LayoutContext<'a> {
             } else {
                 base_features
             };
-            let mut shaped = crate::text::shape_context_run_within_with_pool(
+            let mut shaped = style.font_emoji.shape_context(
                 text,
                 font,
                 ShapeOptions {
@@ -500,9 +497,7 @@ impl<'a> LayoutContext<'a> {
                     extra_features: features,
                     font: self.font_context_for_style(style),
                 },
-                script,
-                before,
-                after,
+                (script, before, after),
                 Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
@@ -670,7 +665,7 @@ impl<'a> LayoutContext<'a> {
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
             let shape_rtl = rtl && !shape_vert;
-            let mut shaped = crate::text::shape_run_with_pool(
+            let mut shaped = style.font_emoji.shape_pooled(
                 &sub.text,
                 font,
                 ShapeOptions {
