@@ -92,7 +92,8 @@ function buildApple([sdk, arch, suffix]) {
   const obj = join(output, 'binding.o');
   const library = join(output, 'libfl_dart.a');
   run('xcrun', [...clang, '-c', '-o', obj]);
-  run('xcrun', ['--sdk', sdk, 'libtool', '-static', '-o', library, obj, archive]);
+  // 固定归档成员的时间、所有者和权限，避免把构建机器的身份写进发布库。
+  run('xcrun', ['--sdk', sdk, 'libtool', '-static', '-D', '-o', library, obj, archive]);
   return library;
 }
 

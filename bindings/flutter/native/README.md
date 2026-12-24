@@ -68,6 +68,8 @@ node bindings/flutter/native/build.mjs aarch64-apple-ios-sim
 node bindings/flutter/native/build.mjs x86_64-apple-ios
 ```
 
+静态库用 `libtool -D` 固定归档成员的时间、所有者和权限。验证时可在相同工具链、路径和输入下连续构建两次，用 `cmp` 比较两份归档。
+
 将所需目标的 `<目标>/libfl_dart.a` 按目录原样复制到工程的 `ios/FlDart/`，再把以下设置纳入每个应用构建配置。保留工程已有的链接选项。真机和模拟器的 arm64 由不同的 SDK 构建，不可混用。默认最低版本为 iOS 13，可在构建静态库前设置 `IPHONEOS_DEPLOYMENT_TARGET`。
 
 ```xcconfig
