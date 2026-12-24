@@ -3435,6 +3435,9 @@ fn unequal_three_track_ruby_balances_more_than_64_lines_without_dropping_a_tail(
     }
 }
 
+#[path = "typography_specs/korean.rs"]
+mod korean;
+
 #[test]
 fn korean_stacked_particles_keep_a_stem_syllable_in_both_writing_modes() {
     let Some(fonts) = conformance_fonts_dir() else {

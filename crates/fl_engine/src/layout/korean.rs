@@ -1,5 +1,7 @@
 //! KLREQ 语节内的断行优先级。只对已有合法断点计价，不额外开放字间断点。
-use super::{BTreeMap, InlineItem, LayoutContext};
+mod punctuation;
+
+use super::{BTreeMap, InlineItem, LayoutContext, NodeId};
 use crate::style::{LineBreak, WordBreak};
 use icu_properties::{maps, Script};
 
@@ -111,6 +113,14 @@ fn attached_start(word: &[char]) -> usize {
 }
 
 impl LayoutContext<'_> {
+    fn korean_language(&self, owner: NodeId) -> bool {
+        self.dom.effective_lang(owner).is_some_and(|lang| {
+            lang.split(['-', '_'])
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ko"))
+        })
+    }
+
     pub(super) fn eojeol_penalties(&self, items: &[InlineItem]) -> BTreeMap<usize, (usize, usize)> {
         let mut penalties = BTreeMap::new();
         let mut word = Vec::new();
@@ -118,14 +128,7 @@ impl LayoutContext<'_> {
         for at in 0..=items.len() {
             let key = items.get(at).and_then(|it| {
                 let c = syllable(it)?;
-                self.dom
-                    .effective_lang(it.owner_elem)
-                    .is_some_and(|lang| {
-                        lang.split(['-', '_'])
-                            .next()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("ko"))
-                    })
-                    .then_some(c)
+                self.korean_language(it.owner_elem).then_some(c)
             });
             if let Some(c) = key {
                 word.push(c);

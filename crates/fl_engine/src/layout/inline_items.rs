@@ -114,6 +114,7 @@ impl<'a> LayoutContext<'a> {
         if vertical {
             self.combine_vertical_digits(items);
         }
+        self.korean_punctuation(items, vertical, Some(buf));
     }
 
     fn collect_inline_children_raw(
@@ -1733,7 +1734,10 @@ impl<'a> LayoutContext<'a> {
         flush_group(group, &mut raw_cols);
 
         let col_total = raw_cols.len();
-        for (ci, col) in raw_cols.into_iter().enumerate() {
+        for (ci, mut col) in raw_cols.into_iter().enumerate() {
+            self.korean_punctuation(&mut col.base_items, vertical, None);
+            self.korean_punctuation(&mut col.rt_items, vertical, None);
+            self.korean_punctuation(&mut col.rtc_items, vertical, None);
             let base_text: String = col
                 .base_items
                 .iter()
