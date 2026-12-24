@@ -354,6 +354,28 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 只允许在同一绘制段内延展两个独立字形簇的连接。RTL 的相邻字母
+    /// 在从左到右的字形数组里按逻辑下标倒序出现。每行只遍历一次字形。
+    fn kashida_joins(pieces: &[VisualPiece], count: usize) -> Vec<bool> {
+        let mut joins = vec![false; count];
+        for (_, _, p) in pieces {
+            let PieceKind::Text {
+                glyph_items,
+                clusters,
+                ..
+            } = &p.kind
+            else {
+                continue;
+            };
+            for (pair, ids) in glyph_items.windows(2).zip(clusters.windows(2)) {
+                if pair[0] == pair[1] + 1 && ids[0] != ids[1] {
+                    joins[pair[0]] = true;
+                }
+            }
+        }
+        joins
+    }
+
     fn kashida_targets(
         &self,
         line_items: &[InlineItem],
@@ -361,65 +383,42 @@ impl<'a> LayoutContext<'a> {
         body_start: usize,
         body_end: usize,
     ) -> Vec<(usize, f64)> {
-        // 确认在视觉从左到右字形流中 `after_li` 紧贴于 `target_li` 左侧（RTL 连写接缝），
-        // 避开跨字体/样式边界与合字内部。
-        let has_rtl_seam = |after_li: usize, target_li: usize| -> bool {
-            pieces.iter().any(|(_, _, p)| match &p.kind {
-                PieceKind::Text { glyph_items, .. } => glyph_items
-                    .windows(2)
-                    .any(|w| w[0] == after_li && w[1] == target_li),
-                _ => false,
-            })
-        };
-        let is_word_item = |it: &InlineItem| {
-            it.is_plain_text()
-                && !it.is_space()
-                && !it.shaped_text.is_empty()
-                && !it
-                    .shaped_text
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == '\u{00A0}')
-        };
-        let mut kashida_targets: Vec<(usize, f64)> = Vec::new();
-        let mut idx = body_start;
-        while idx < body_end {
-            if !is_word_item(&line_items[idx]) {
-                idx += 1;
+        use unicode_segmentation::UnicodeSegmentation;
+
+        // 采用 ALREQ §7.2.5 所述的每词至多一处偏好。行内标签不产生词界；按 UAX #29
+        // 对逻辑文本分词，保留标点、不可见连接控制及字母上的附标。
+        let joins = Self::kashida_joins(pieces, line_items.len());
+        let mut text = String::new();
+        let mut places = Vec::new();
+        for i in body_start..body_end {
+            let item = &line_items[i];
+            if !item.is_plain_text() {
+                text.push('\u{fffc}');
                 continue;
             }
-            let owner = line_items[idx].owner_elem;
-            let w_start = idx;
-            let mut word_str = String::new();
-            let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-            while idx < body_end
-                && line_items[idx].owner_elem == owner
-                && is_word_item(&line_items[idx])
-            {
-                let bs = word_str.len();
-                word_str.push_str(&line_items[idx].shaped_text);
-                let be = word_str.len();
-                ranges.push((idx, bs, be));
-                idx += 1;
+            if i > body_start && joins[i] && !item.shaped_text.is_empty() {
+                places.push((text.len(), i - 1));
             }
-            if idx - w_start < 2
-                || !word_str
-                    .chars()
-                    .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
-            {
-                continue;
-            }
-            let Some(opp) = crate::akshara::find_arabic_kashida_opportunity(&word_str) else {
-                continue;
-            };
-            let Some(pair) = ranges.windows(2).find(|pair| pair[1].1 == opp.byte_offset) else {
-                continue;
-            };
-            if has_rtl_seam(pair[1].0, pair[0].0) {
-                kashida_targets.push((pair[0].0, self.style(owner).font_size));
-            }
+            text.push_str(&item.shaped_text);
         }
-        kashida_targets
+        let at = |byte: usize| {
+            places
+                .binary_search_by_key(&byte, |&(offset, _)| offset)
+                .ok()
+                .map(|j| places[j].1)
+        };
+        text.unicode_word_indices()
+            .filter(|(_, word)| word.chars().any(crate::akshara::is_arabic_letter))
+            .filter_map(|(start, word)| {
+                let chosen =
+                    crate::akshara::arabic_kashida_where(word, |byte| at(start + byte).is_some())?;
+                let target = at(start + chosen.byte_offset)?;
+                let owner = line_items[target].owner_elem;
+                Some((target, self.style(owner).font_size))
+            })
+            .collect()
     }
+
     fn spread_kashida(
         kashida_targets: &[(usize, f64)],
         container_style: &ComputedStyle,
@@ -751,10 +750,7 @@ impl<'a> LayoutContext<'a> {
             let has_arabic_rtl = has_rtl
                 && line_items[body_start..body_end].iter().any(|it| {
                     it.is_plain_text()
-                        && it
-                            .shaped_text
-                            .chars()
-                            .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
+                        && it.shaped_text.chars().any(crate::akshara::is_arabic_letter)
                 });
             let enable_kashida = container_style.text_justify == crate::style::TextJustify::Kashida
                 || (container_style.text_justify == crate::style::TextJustify::Auto
@@ -932,6 +928,9 @@ impl<'a> LayoutContext<'a> {
             hyphen_owner,
         );
         self.last_line_hung_inline = hung;
+        // 仅有实际延展时才分配。按行内下标记录已移位的簇，避免每次插入都
+        // 重新扫描本片段内已经绘制的全部连接。
+        let mut shifted_joins = None;
         let line_items = relocated.as_deref().unwrap_or(line_items);
         // CLREQ §2.2.3 专名号 / 书名号防粘连断口预扫描（仅 `Exact` 模式生效）：
         // 记录同行视觉顺序上各文本片段的盒边、首尾空白与装饰层，避免相邻同级行内装饰线粘连。
@@ -1197,8 +1196,8 @@ impl<'a> LayoutContext<'a> {
                 });
             // 行内截断以 HarfBuzz 簇为单位：记录每个字形的笔位、前进量与所属簇。
             let mut unit_pens: Vec<(f64, f64, usize)> = Vec::with_capacity(glyphs.len());
-            // 本片段中需补绘的阿拉伯语 Kashida 接缝 `(target_li, seam_x, kashida_w)`。
-            let mut kashida_seams: Vec<(usize, f64, f64)> = Vec::new();
+            // 本片段中需补绘的阿拉伯语 Kashida 接缝 `(seam_x, kashida_w)`。
+            let mut kashida_seams: Vec<(f64, f64)> = Vec::new();
             for (k, ((glyph, ch), &cluster)) in glyphs.iter().zip(&clusters).enumerate() {
                 let mut g = glyph.clone();
                 let space = *ch == ' ';
@@ -1213,12 +1212,18 @@ impl<'a> LayoutContext<'a> {
                 // RTL 视觉从左到右扫描时，在首次进入目标右侧字母字素簇之前插入 Kashida 接缝，
                 // 使该簇的全部基字形与附标整体右移 `kashida_w`、左侧后继字母留在原位。
                 if kashida_before[li] > 0.0
-                    && (k == 0 || glyph_items[k - 1] != li)
-                    && !kashida_seams.iter().any(|&(used_li, _, _)| used_li == li)
+                    && k > 0
+                    && glyph_items[k - 1] == li + 1
+                    && clusters[k - 1] != cluster
                 {
-                    let kw = kashida_before[li];
-                    kashida_seams.push((li, gx, kw));
-                    gx += kw;
+                    let shifted =
+                        shifted_joins.get_or_insert_with(|| vec![false; line_items.len()]);
+                    if !shifted[li] {
+                        shifted[li] = true;
+                        let kw = kashida_before[li];
+                        kashida_seams.push((gx, kw));
+                        gx += kw;
+                    }
                 }
                 if glyph_items.get(k + 1) != Some(&li) {
                     let (before, after) = justify_space[li];
@@ -1712,7 +1717,7 @@ impl<'a> LayoutContext<'a> {
         font_weight: u16,
         color: [u8; 4],
         baseline_y: f64,
-        seams: &[(usize, f64, f64)],
+        seams: &[(f64, f64)],
     ) {
         if seams.is_empty() || font_size <= 0.0 {
             return;
@@ -1791,7 +1796,7 @@ impl<'a> LayoutContext<'a> {
         } else {
             0.0
         };
-        for &(_, seam_x, kashida_w) in seams {
+        for &(seam_x, kashida_w) in seams {
             if !kashida_w.is_finite() || kashida_w <= 0.0 {
                 continue;
             }

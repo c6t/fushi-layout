@@ -10,7 +10,7 @@
 //!   保护不换行隔点 `tsheg bstar`（`༌` `U+0F0C`）、垂线标点 `shad`（`།`/`༎`/`༔`）及叠字音节内部；
 //! - **传统蒙古文竖排连接规范（W3C MLREQ）**：识别 `NNBS`（`U+202F`）、`MVS`（`U+180E`）与
 //!   自由变体选择符 `FVS1–FVS4`（`U+180B..=U+180D`、`U+180F`），防止格后缀断行或词间拉伸；
-//! - **阿拉伯 / 波斯 / 乌尔都书法 Kashida 选点算法（W3C ALREQ）**：按 Naskh 书法优先级
+//! - **阿拉伯 / 波斯 / 乌尔都书法 Kashida 选点算法**：参照 ALREQ §7.2.5，按本项目的 Naskh 延展优先级
 //!   在单个连写词内选取至多 1 处合法基线拉伸连接点，严格规避仅右连字母与 `Lam-Alef` 合字。
 
 use icu_properties::{maps, GeneralCategory, IndicSyllabicCategory, JoiningType, Script};
@@ -774,13 +774,13 @@ pub fn mongolian_forbids_break_or_spacing(prev: char, next: char) -> bool {
 pub struct KashidaOpportunity {
     /// 目标词内的 UTF-8 字节偏移（优先位置 1 指向显式 `ـ` U+0640 本身；其余位置指向待延展连接处后字母起始字节）。
     pub byte_offset: usize,
-    /// ALREQ Naskh 书法优先级（`1..=5`，数值越小越优先）。
+    /// Naskh 书法延展优先级（`1..=5`，数值越小越优先）。
     pub priority: u8,
 }
 
 /// 判断字符是否为阿拉伯/波斯/乌尔都正字字母（排除 Tatweel `ـ`、标点、数字与附加音符）。
 #[inline]
-fn is_arabic_letter(ch: char) -> bool {
+pub(crate) fn is_arabic_letter(ch: char) -> bool {
     ch != '\u{0640}'
         && maps::script().get(ch) == Script::Arabic
         && maps::general_category().get(ch) == GeneralCategory::OtherLetter
@@ -805,9 +805,9 @@ fn is_arabic_alef(ch: char) -> bool {
     )
 }
 
-/// 判断字符是否属于 ALREQ 优先级 3 的词尾目标字母（紧接在其之前的双连位置优先延展）。
+/// 判断字符是否属于本项目优先级 3 的词尾目标字母（紧接在其之前的双连位置优先延展）。
 #[inline]
-fn is_alreq_priority3_final(ch: char) -> bool {
+fn is_priority3_final(ch: char) -> bool {
     matches!(
         ch,
         // Taa Marbuta / Haa (含乌尔都 Heh Goal) / Dal / Thal
@@ -828,126 +828,100 @@ fn is_alreq_priority3_final(ch: char) -> bool {
 ///   但 `ZWNJ`（`U+200C`，`JoiningType::NonJoining`）作为连写屏障阻断两侧延展；
 /// - 仅允许在双侧连写字母（`DualJoining`）与可右连字母（`DualJoining` / `RightJoining`）之间延展，
 ///   严格避开 `Alef/Dal/Thal/Reh/Zain/Waw` 等仅右连字母之后以及 `Lam + Alef` 强制合字内部；
-/// - 优先级 `1..=5`（数值越小越优先，同优先级靠词尾连接处优先）：
+/// - 本项目的优先级 `1..=5`（数值越小越优先，同优先级靠词尾连接处优先）：
 ///   1. 词内用户已显式键入的有效 `Tatweel`（`ـ` `U+0640`）；
 ///   2. `س ش ص ض` 之后；
 ///   3. 词尾 `ة ه ہ د ذ`、`ى ي ی ے` 或 `ب ت ث پ ٹ ك ک گ` 之前；
 ///   4. `ط ظ ع غ ف ق` 之后；
 ///   5. 其他合法的 `DualJoining → DualJoining/RightJoining` 基线连接处。
 pub fn find_arabic_kashida_opportunity(word: &str) -> Option<KashidaOpportunity> {
-    struct Token {
-        byte_start: usize,
-        ch: char,
-        jt: JoiningType,
-        is_letter: bool,
+    arabic_kashida_where(word, |_| true)
+}
+
+struct JoiningLetter {
+    byte: usize,
+    ch: char,
+    kind: JoiningType,
+    arabic: bool,
+}
+
+impl JoiningLetter {
+    fn explicit_join(letters: &[Self], index: usize) -> bool {
+        index > 0
+            && index + 1 < letters.len()
+            && matches!(
+                letters[index - 1].kind,
+                JoiningType::DualJoining | JoiningType::LeftJoining | JoiningType::JoinCausing
+            )
+            && matches!(
+                letters[index + 1].kind,
+                JoiningType::DualJoining | JoiningType::RightJoining | JoiningType::JoinCausing
+            )
     }
 
-    let jt_map = maps::joining_type();
-    let mut tokens: Vec<Token> = Vec::with_capacity(word.chars().count());
-    let mut arabic_letter_count = 0usize;
-
-    for (byte_start, ch) in word.char_indices() {
-        let jt = jt_map.get(ch);
-        if jt == JoiningType::Transparent {
-            // 透明音符（Fatha / Kasra / Damma / Shadda 等）附着在前一基字母上，不参与连写阻断。
-            continue;
-        }
-        let is_letter = is_arabic_letter(ch);
-        if is_letter {
-            arabic_letter_count += 1;
-        }
-        tokens.push(Token {
-            byte_start,
-            ch,
-            jt,
-            is_letter,
-        });
-    }
-
-    if arabic_letter_count < 2 {
-        return None;
-    }
-
-    let last_letter_idx = tokens.iter().rposition(|t| t.is_letter)?;
-    let mut best: Option<KashidaOpportunity> = None;
-
-    fn update_best(best: &mut Option<KashidaOpportunity>, byte_offset: usize, priority: u8) {
-        let better = match *best {
-            None => true,
-            Some(cur) => {
-                priority < cur.priority
-                    || (priority == cur.priority && byte_offset > cur.byte_offset)
-            }
-        };
-        if better {
-            *best = Some(KashidaOpportunity {
-                byte_offset,
-                priority,
-            });
-        }
-    }
-
-    for (idx, cur) in tokens.iter().enumerate() {
-        // 优先级 1：用户已显式包含的 Tatweel（`ـ` U+0640），需处于可连写上下文中。
-        if cur.ch == '\u{0640}' {
-            let left_joins = idx > 0
-                && matches!(
-                    tokens[idx - 1].jt,
-                    JoiningType::DualJoining | JoiningType::LeftJoining | JoiningType::JoinCausing
-                );
-            let right_joins = idx + 1 < tokens.len()
-                && matches!(
-                    tokens[idx + 1].jt,
-                    JoiningType::DualJoining | JoiningType::RightJoining | JoiningType::JoinCausing
-                );
-            if left_joins && right_joins {
-                update_best(&mut best, cur.byte_start, 1);
-            }
-            continue;
-        }
-
-        if idx + 1 >= tokens.len() {
-            break;
-        }
-        let next = &tokens[idx + 1];
-        if !cur.is_letter || !next.is_letter {
-            continue;
-        }
-        // 前字必须是双侧连写（DualJoining），后字必须能向右连写（DualJoining / RightJoining）。
-        if cur.jt != JoiningType::DualJoining
-            || !matches!(
-                next.jt,
+    fn joins_next(&self, next: &Self) -> bool {
+        self.arabic
+            && next.arabic
+            && self.kind == JoiningType::DualJoining
+            && matches!(
+                next.kind,
                 JoiningType::DualJoining | JoiningType::RightJoining
             )
-        {
-            continue;
-        }
-        // 严禁在强制 Lam-Alef 合字内部插入 Kashida。
-        if is_arabic_lam(cur.ch) && is_arabic_alef(next.ch) {
-            continue;
-        }
-
-        let priority = if matches!(cur.ch, '\u{0633}'..='\u{0636}') {
-            // 优先级 2：Seen / Sheen / Sad / Dad 之后。
-            2
-        } else if idx + 1 == last_letter_idx && is_alreq_priority3_final(next.ch) {
-            // 优先级 3：词尾 Taa Marbuta / Haa / Dal / Thal / Yeh / Baa / Kaf / Gaf 等之前。
-            3
-        } else if matches!(
-            cur.ch,
-            '\u{0637}' | '\u{0638}' | '\u{0639}' | '\u{063A}' | '\u{0641}' | '\u{0642}'
-        ) {
-            // 优先级 4：Tah / Zah / Ain / Ghain / Feh / Qaf 之后。
-            4
-        } else {
-            // 优先级 5：其余合法双连基线连接处。
-            5
-        };
-
-        update_best(&mut best, next.byte_start, priority);
+            && !(is_arabic_lam(self.ch) && is_arabic_alef(next.ch))
     }
 
-    best
+    fn priority(&self, next: &Self, final_letter: bool) -> u8 {
+        match self.ch {
+            '\u{0633}'..='\u{0636}' => 2,
+            _ if final_letter && is_priority3_final(next.ch) => 3,
+            '\u{0637}'..='\u{063A}' | '\u{0641}' | '\u{0642}' => 4,
+            _ => 5,
+        }
+    }
+
+    fn candidate(letters: &[Self], i: usize, last: usize) -> Option<KashidaOpportunity> {
+        let current = &letters[i];
+        if current.ch == '\u{0640}' {
+            return Self::explicit_join(letters, i).then_some(KashidaOpportunity {
+                byte_offset: current.byte,
+                priority: 1,
+            });
+        }
+        let next = letters.get(i + 1)?;
+        current.joins_next(next).then(|| KashidaOpportunity {
+            byte_offset: next.byte,
+            priority: current.priority(next, i + 1 == last),
+        })
+    }
+}
+
+/// 透明附标不改变连写资格，ZWNJ 保留为屏障。先排除落在合字内部、
+/// 不同绘制段等不能延展的接缝，再从同一词剩余连接点中选择，不能先选后弃。
+pub(crate) fn arabic_kashida_where(
+    word: &str,
+    eligible: impl Fn(usize) -> bool,
+) -> Option<KashidaOpportunity> {
+    let kinds = maps::joining_type();
+    let letters: Vec<_> = word
+        .char_indices()
+        .filter_map(|(byte, ch)| {
+            let kind = kinds.get(ch);
+            (kind != JoiningType::Transparent).then(|| JoiningLetter {
+                byte,
+                ch,
+                kind,
+                arabic: is_arabic_letter(ch),
+            })
+        })
+        .collect();
+    let last = letters.iter().rposition(|c| c.arabic)?;
+    if !letters[..last].iter().any(|c| c.arabic) {
+        return None;
+    }
+    (0..letters.len())
+        .filter_map(|i| JoiningLetter::candidate(&letters, i, last))
+        .filter(|opp| eligible(opp.byte_offset))
+        .min_by_key(|opp| (opp.priority, std::cmp::Reverse(opp.byte_offset)))
 }
 
 #[cfg(test)]
@@ -1105,6 +1079,31 @@ mod tests {
         // 非蒙古文邻接 NNBS（如法文标点）不误判。
         assert!(!mongolian_forbids_break_or_spacing('«', '\u{202F}'));
         assert!(!mongolian_forbids_break_or_spacing('a', 'b'));
+    }
+
+    #[test]
+    fn eligible_joins_are_ranked_in_word_byte_coordinates() {
+        // 附标不打断连接。若首选接缝不可绘制，仍能用靠后的词尾或普通接缝。
+        let word = "سَكَتب";
+        let a = "سَ".len();
+        let b = "سَكَ".len();
+        let c = "سَكَت".len();
+        for (allowed, expected) in [
+            (&[a, b, c][..], Some((a, 2))),
+            (&[b, c], Some((c, 3))),
+            (&[b], Some((b, 5))),
+            (&[], None),
+        ] {
+            assert_eq!(
+                arabic_kashida_where(word, |byte| allowed.contains(&byte))
+                    .map(|op| (op.byte_offset, op.priority)),
+                expected
+            );
+        }
+        // 空间上相邻也不能在 Lam-Alef 合字或 ZWNJ 两侧延展。
+        for blocked in ["لَا", "ت\u{200c}ت"] {
+            assert_eq!(arabic_kashida_where(blocked, |_| true), None);
+        }
     }
 
     #[test]

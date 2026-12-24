@@ -70,7 +70,7 @@
 | §3.1 西文断字 | `hyphenation.rs` 读取词典与字符限制，求解器保留连续断字状态。横竖排均可插入自动或软连字符。`always` 在段尾判断，`column`、`page`、`spread` 在实际分栏或分页时降低相应断字边界的优先级，保留硬分页及孤行约束。 |
 | §3.1 光学边缘、轮廓、大小写 | 引号与连字符有几何断言。`decoration_paint.rs` 和 `vertical_decoration.rs` 通过轮廓边投影与非零绕数得到分离的避墨区间。贝塞尔曲线经过分段近似。`case_map.rs` 和 `text.rs` 处理希腊、荷兰、土耳其和立陶宛语映射。 |
 | §3.2 韩文 | `layout/korean.rs` 先保留空格语节，超长语节在音节块边界切开。从语节尾部反向匹配格助词及可叠加的辅助词，对词干与助词间、助词内部和孤立末音节施加额外代价。预组与分解韩文使用同一比较键，保留 DOM 偏移，跨行内标签连续识别。该规则依赖字类及后缀，不能对任意同形词作词性消歧。汉谚标点沿用 CJK 横竖排路径。 |
-| §3.3 连写、附标与高亮 | `akshara.rs::find_arabic_kashida_opportunity` 每词选一个延展点，`horizontal_line.rs` 补绘连接。`layout/intrinsic.rs` 保护附标墨迹。`fl_host/src/overlay.rs` 的 `Session::ink_highlighted_frame` 在原变换下裁剪并重放已有字形与描边，保留连写。原矩形覆盖 API 保留。 |
+| §3.3 连写、附标与高亮 | `horizontal_line.rs` 跨行内标签重建本行逻辑文本，按 [UAX #29 §4](https://www.unicode.org/reports/tr29/#Word_Boundaries) 识别词界。阿拉伯逗号可分隔两词，附标和换色不切词。仅考虑同一绘制段内相邻且分属不同整形簇的连接，保留 ZWNJ 屏障并排除 Lam-Alef 合字。按 [CSS Text 4 §7.5.4](https://www.w3.org/TR/css-text-4/) 在视觉接缝补绘连接。采用 [ALREQ §7.2.5](https://www.w3.org/TR/alreq/) 所述的每词至多一处偏好，`akshara.rs` 的五档排序与同档靠词尾规则由项目选定。[回归用例](../crates/fl_engine/tests/typography_specs/arabic.rs) 核对阿拉伯文、波斯文和乌尔都文对齐前后的字素矩形。`layout/intrinsic.rs` 保护附标墨迹。`fl_host/src/overlay.rs` 的 `Session::ink_highlighted_frame` 在原变换下裁剪并重放已有字形与描边，保留连写。原矩形覆盖 API 保留。 |
 | §4 东南亚 | `text/dictbe.rs` 处理泰、老挝、高棉、缅甸词典。`akshara.rs` 保护前置元音与叠辅音。对齐以音节机会分担空白，未独立评估四种语言的词典召回率。 |
 | §4 南亚 | 六种文字的音节规则用于断行、字距、首字、扩展与圈点。宿主 `fl_host/src/text.rs` 跨相邻节点按段落合并正字法音节，命中、搜索、光标与选区保留原 DOM 路径和 UTF-16 偏移。 |
 | §4 藏文 | `tibetan_allows_line_break_at` 检查 tsek、NB-tsek、shad 和音节边界。应急断行也共享禁则。叠字高度使用复杂附标墨迹路径。 |
