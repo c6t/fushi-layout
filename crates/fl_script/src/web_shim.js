@@ -1240,6 +1240,8 @@ function installWebApis(api) {
     const key = asciiLower(s);
     if (sSlice(key, 0, 8) === '-webkit-') {
       const rest = sSlice(key, 8);
+      // CSSOM 中别名、优先级、删除与枚举都使用同一个长属性槽位。
+      if (rest === 'appearance' || rest === 'text-size-adjust') return rest;
       if (rest === 'transition' || (isTransitionField(rest) && rest !== 'transition-behavior')) return rest;
     }
     return key;
@@ -1396,7 +1398,9 @@ function installWebApis(api) {
         putDeclared(decls, parts[i][0], parts[i][1], important, fromText, pending);
       }
     } else {
-      putDeclared(decls, name, native.specifiedValue(name, value), important, fromText, false);
+      const specified = native.specifiedValue(name, value);
+      if (specified === '') return false;
+      putDeclared(decls, name, specified, important, fromText, false);
     }
     return true;
   }

@@ -214,6 +214,9 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
         "hanging-punctuation" => super::HangingPunctuation::parse(raw).is_some(),
         "line-grid" => super::LineGrid::parse(raw).is_some(),
         "line-snap" => matches!(lower, "none" | "baseline" | "contain"),
+        "appearance" | "-webkit-appearance" | "text-size-adjust" | "-webkit-text-size-adjust" => {
+            return super::presentation::supports(name, lower)
+        }
         "font-size-adjust" => super::FontSizeAdjust::parse(raw).is_some(),
         "-fl-font-harmonize" => matches!(lower, "none" | "auto"),
         "-fl-punctuation-style" => matches!(lower, "normal" | "kaiming" | "fullwidth"),

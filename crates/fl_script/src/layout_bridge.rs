@@ -179,6 +179,12 @@ pub trait LayoutProvider: Send + Sync + Debug {
     /// 样式级联用的是同一份。
     fn match_media(&self, query: &str) -> bool;
 
+    /// 行内声明先用引擎的属性语法校验并序列化。返回 None 表示无效，保留原声明。
+    /// 未接入具体语法的宿主沿用脚本层的 CSSOM 序列化，不需要发起排版。
+    fn specified_style_value(&self, name: &str, value: &str) -> Option<String> {
+        Some(crate::shorthand::specified_value(name, value))
+    }
+
     /// 对 @supports 使用与布局相同的能力判断。未提供判断的宿主不激活条件块。
     fn supports_condition(&self, _query: &str) -> bool {
         false

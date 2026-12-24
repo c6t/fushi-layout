@@ -524,13 +524,19 @@ fn native_transition_text<'js>(
 /// `rgba()`，见 [`crate::shorthand::specified_value`]）。
 fn native_specified_value<'js>(
     ctx: &Ctx<'js>,
-    _sh: &Shared,
+    sh: &Shared,
     _cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let name = arg_str(ctx, args, 0)?;
     let value = arg_str(ctx, args, 1)?;
-    js_string(ctx, &crate::shorthand::specified_value(&name, &value))
+    let provider = with_inner(ctx, sh, |inner| inner.config.layout_provider.clone())?;
+    let specified = match provider {
+        Some(layout) => layout.specified_style_value(&name, &value),
+        None => Some(crate::shorthand::specified_value(&name, &value)),
+    };
+    // 空值在调用前已按 removeProperty 处理；空串用来表示语法拒绝。
+    js_string(ctx, specified.as_deref().unwrap_or_default())
 }
 
 /// `templateContent(handle)`：`<template>` 的模板内容片段句柄（独立的 `DocumentFragment`，

@@ -57,7 +57,6 @@ impl Button {
         let dark = style.dark_scheme;
         let disabled = disabled(dom, id);
         let mut native = true;
-        let mut appearance = true;
         let mut outset = true;
         let mut focus = autofocus(dom, id);
         for (key, value) in author {
@@ -74,9 +73,6 @@ impl Button {
                 outset = false;
             }
             match key {
-                "appearance" | "-webkit-appearance" => {
-                    appearance = !value.eq_ignore_ascii_case("none")
-                }
                 "outline" | "outline-style" if matches!(value.trim(), "0" | "none") => {
                     focus = false
                 }
@@ -94,7 +90,7 @@ impl Button {
             dark,
             disabled,
             focus,
-            native: native && appearance,
+            native: native && style.appearance != "none",
             outset,
         };
         style.button = Some(button);

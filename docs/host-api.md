@@ -206,6 +206,15 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 
 命中和光标仍返回原文路径、`node_index` 和节点内 UTF-16 偏移。空文本没有可见矩形，但会影响后续文本的节点编号。快照是进程内的排版输入，不适合跨进程传递或长期存档。
 
+### 表单外观与触屏字号
+
+`appearance` 与 `-webkit-appearance` 共享级联顺序。[CSS UI 4](https://www.w3.org/TR/css-ui-4/#appearance-switching) 的 `none` 使原生主题让位给 CSS；控件类型、值和事件不变。普通元素初始为 `none`，可主题化的表单控件默认用 `auto`。兼容关键字按实际控件类型绘制，`textfield` 隐藏数字输入框的微调按钮，`menulist-button` 保留下拉箭头。自定义选择器弹层和 `base-select` 没有在此实现，仍会报告不支持。
+
+[CSS Mobile Text Size Adjustment §3](https://drafts.csswg.org/css-size-adjust-1/#adjustment-control) 未指定“小设备”的精确判据。宿主将仅有粗指针且所有设备都不支持悬停的视口视作直接触屏环境。鼠标、触屏与精细设备混用、未传指针列表时，只回读属性，不放大文字。更换输入设备后重排会重算此条件。
+
+- `text-size-adjust` 及别名 `-webkit-text-size-adjust` 继承，`none` 与 `100%` 等效。宿主按实际 CSS 视口宽度排版，不先排宽页面再缩放，所以 `auto` 保留原字号。
+- 触屏环境中的显式百分比作用于每个元素排版所用的字号。百分比字号和 `em`、`rem` 布局长度仍按调整前的基准计算。固定长度行高在声明处调整一次，单位为数字的行高按各自字号求值。无效字面值不参加级联，变量代入后才失效的声明按 `unset` 处理。
+
 ### 输入设备与媒体查询
 
 协议 1 的 view 新增可选数组 `pointers`。值按主设备优先排序，允许 `fine`、`fine_hover`、`coarse`、`coarse_hover`。前半部分表示精度，带 hover 后缀表示支持悬停。只提交能力，不传设备标识、位置或按键。Rust 端可用 `Pointers::new(&[Pointer::Coarse, Pointer::FineHover])` 表示以触控为主、另接鼠标。此时 pointer 为 coarse，hover 为 none，any-pointer 同时匹配 coarse 与 fine，any-hover 为 hover。

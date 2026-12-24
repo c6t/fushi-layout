@@ -396,3 +396,86 @@ fn fieldset_border_breaks_at_the_legend() {
     );
     assert!(matches!(frame.commands[border_at + 1], Command::Pop));
 }
+
+#[test]
+fn invalid_appearance_never_reactivates_native_paint() {
+    use fl_engine::style::unsupported;
+    for body in [
+        "<input type=checkbox checked>",
+        "<input type=radio checked>",
+        "<button>ok</button>",
+        "<input type=range>",
+        "<select><option>x</select>",
+    ] {
+        let (_, plain) = render("body>*{appearance:none}", body);
+        let (_, widget) = render("body>*{appearance:auto}", body);
+        let ((_, frame), diagnostics) = unsupported::collect(|| {
+            render(
+                "body>*{-webkit-appearance:none;appearance:bogus;text-size-adjust:100%;-webkit-text-size-adjust:-1%}",
+                body,
+            )
+        });
+        assert_eq!(plain.commands, frame.commands, "{body}");
+        assert_ne!(widget.commands, frame.commands, "{body}");
+        assert!(diagnostics.unknown_properties.is_empty());
+        assert_eq!(diagnostics.unsupported_values.len(), 2);
+        for name in ["appearance", "-webkit-text-size-adjust"] {
+            assert_eq!(diagnostics.unsupported_values.get(name), Some(&1), "{body}");
+        }
+    }
+}
+
+#[test]
+fn select_and_number_keep_only_the_requested_decorations() {
+    let select = "<select><option>abc</option></select>";
+    let (native, skin) = render("", select);
+    let (custom, styled) = render("select{appearance:menulist-button}", select);
+    let (plain, none) = render("select{appearance:none}", select);
+    let width = |root| rects(root, "select")[0].width;
+    assert_eq!(width(&native), width(&custom));
+    // 下拉箭头占 16px，另一侧留白 4px。
+    assert_eq!(width(&native) - width(&plain), 20.);
+    assert_ne!(skin.commands, styled.commands);
+    assert_ne!(none.commands, styled.commands);
+    let number = "<input type=number min=0 max=1000 autofocus value=12>";
+    let (with_spin, spin) = render("", number);
+    let (without_spin, text) = render("input{appearance:textfield}", number);
+    assert_eq!(rects(&with_spin, "input"), rects(&without_spin, "input"));
+    assert_ne!(spin.commands, text.commands);
+    // UA 影子树不进入公共几何转储。直接核对 15px 宽的底板与两个箭头。
+    let decorations = |frame: &Frame| {
+        frame
+            .commands
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd,
+                    Command::Image { rect, .. } if rect.width == 15.
+                )
+            })
+            .count()
+    };
+    assert_eq!(decorations(&spin), 3);
+    assert_eq!(decorations(&text), 0);
+}
+
+#[test]
+fn adjusted_glyphs_and_line_boxes_preserve_the_authors_length_units() {
+    use fl_engine::style::{Pointer, Pointers};
+    let css = "div{font-size:20px;line-height:1.5;width:5em;text-size-adjust:200%}
+        p{font-size:50%;margin:0;text-size-adjust:100%;width:1em}";
+    let body = "<div>ab<p>c</p></div>";
+    let (tree, frame) = Pointers::new(&[Pointer::Coarse]).with_file_input(|| render(css, body));
+    let outer = rects(&tree, "div")[0];
+    let inner = rects(&tree, "p")[0];
+    assert_eq!((outer.width, outer.height), (100., 75.));
+    assert_eq!((inner.width, inner.height, inner.y), (10., 15., 60.));
+    let sizes: Vec<_> = frame
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::GlyphRun { font_size, .. } => Some(*font_size),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [40., 10.]);
+}

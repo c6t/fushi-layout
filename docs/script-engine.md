@@ -239,4 +239,6 @@ Promise 成功只表示请求进入宿主队列。当前没有媒体解码、进
 - [CSS Transitions 1 §3](https://www.w3.org/TR/css-transitions-1/#starting) 要求比较变更前后的样式。属性中途改向时，使用当前窗口报告的实际进度，经[同一缓动函数](https://www.w3.org/TR/css-easing-2/#easing-functions)取值。回到原目标时累计反转缩短因子，并同步缩短负延迟。移除某个匹配项只取消它负责的过渡。按 [Level 2 §2.5](https://www.w3.org/TR/css-transitions-2/#transition-behavior-property) 处理显式的 `allow-discrete`，未注册的自定义属性需要按名称列出。
 - 静态文档仍按静止状态输出。脚本侧比较的是当前文档的样式块和行内声明，不能据此推断外部导入样式表、伪元素、注册自定义属性或 `@starting-style` 的动画已通过全量浏览器验收。
 
+行内外观和触屏字号的标准名、别名、优先级与删除共用一个槽位。语法由布局提供者同步检查，拒绝无效更新，不为此触发排版。别名判断和写入前检查增加了垫片的常驻字节码。P14 的五组弱引用回收点、最终回调排队位置和六类分配的首次失败次数均以精确值断言，内存上限与异常类型不变。
+
 用 `cargo test --locked -p fl_script --test transitions` 复验列表、CSSOM 和中断行为，用 `cargo test --locked -p fl_engine --test script_scroll_style -- sheet::` 核对条件、禁用和视口变化。内建桥增加常驻函数后，两个 P14 测试仍分别锁定每个回收点和每次触顶的异常类型。

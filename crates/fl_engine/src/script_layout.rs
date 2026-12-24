@@ -327,6 +327,13 @@ impl LayoutProvider for EngineLayout {
         crate::style::animation::transition_value(property, from, to, progress, color)
     }
 
+    fn specified_style_value(&self, name: &str, value: &str) -> Option<String> {
+        if crate::style::presentation::canonical(name).is_some() {
+            return crate::style::presentation::specified(name, value);
+        }
+        Some(fl_script::shorthand::specified_value(name, value))
+    }
+
     /// `matchMedia`：与样式级联同一份媒体查询实现（`style::media`）与同一个环境
     /// （[`crate::pipeline::script_media_env`]）。
     fn supports_condition(&self, query: &str) -> bool {
@@ -846,6 +853,12 @@ fn resolved_style(
     put("color", css_color(s.color));
     put("background-color", css_color(s.background_color));
     put("font-size", px(s.font_size));
+    let adjust = s
+        .text_size_adjust
+        .percent()
+        .map_or_else(|| "auto".to_owned(), |p| format!("{}%", css_number(p)));
+    put("appearance", s.appearance.to_owned());
+    put("text-size-adjust", adjust);
     put("font-weight", s.font_weight.to_string());
     put("font-style", s.font_style_keyword().serialize(css_number));
     put("clear", format!("{:?}", s.clear).to_ascii_lowercase());

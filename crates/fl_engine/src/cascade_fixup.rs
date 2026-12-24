@@ -110,9 +110,11 @@ pub(super) fn finalize<'a, K: Copy>(
             if k.starts_with("--") || super::first_var(v).is_none() {
                 Subst::Same
             } else {
-                match substitute_property(v, props, registry) {
-                    Some(s) => Subst::Changed(s),
-                    None => Subst::Invalid,
+                let value = substitute_property(v, props, registry);
+                if super::presentation::invalid_substitution(k, value.as_deref()) {
+                    Subst::Changed("unset".to_owned())
+                } else {
+                    value.map_or(Subst::Invalid, Subst::Changed)
                 }
             }
         })

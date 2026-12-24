@@ -69,6 +69,11 @@ pub fn is_shorthand(name: &str) -> bool {
 
 /// 按层叠顺序落一条声明：简写展开为长属性，其余原样写入。
 pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    let name = match name {
+        "-webkit-appearance" => "appearance",
+        "-webkit-text-size-adjust" => "text-size-adjust",
+        other => other,
+    };
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
     // CSS 全局关键字：`initial` / `unset` / `revert` 把整组长属性复位到初始值；`inherit`
