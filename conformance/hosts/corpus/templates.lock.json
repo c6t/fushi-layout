@@ -1,0 +1,23 @@
+{
+  "revision": "cdde696a517cb88933ac9ab876da95ddab850d6d",
+  "files": {
+    "dict-media.js": "b88871f2ff8c970b45391cd5066715fc1ad858da1a0881e4f057febd406e7964",
+    "lyrics-horizontal.html": "c055b3a9a928b3ba5a2f0c4a11b978d8d6c112b202629789143da4d38335a855",
+    "lyrics-vertical.html": "2c3679cddcd7d896914d2bd901146641f3b651b6ce8fa143883892364ae140ae",
+    "manga-horizontal.html": "cd844d7fdd9fc573fc2b4fc8248d6881d031772136d1acf604a21e5dac5f807a",
+    "manga-touch-horizontal.html": "ad2c697cee1a80cbfa1cf4d1cb7721a26a94b4080b5dd4cb42140a467f205c04",
+    "manga-touch-vertical.html": "6e30a86603a57719c03dfd1bb7775449468b246be4b10e61bfb744cac98ac855",
+    "manga-vertical.html": "2ba83a835043a496698ea31b23370e35c2d3631ffcfe3402323d16781ae22e6b",
+    "popup.css": "e3add58491faa93e217f4284242726a1415902b2dd3f8e6dbbba71023f087d4b",
+    "popup.html": "08ba0e4fe3f0c4dc5d3655b15c446bc81f639fe60fd76eac2222bfaf3f0f5cbb",
+    "popup.js": "33ac8cca62d3ed58067215a96f8aaa8a78edc7f3e47d56c1ee4226dc15ff087a",
+    "selection.js": "d3e9e5e8315722b3c5a0f6c9909f7ddd640e6cce5aa086e416ee1f3917dcc29b",
+    "srs-answer.html": "39be12717033f14298456b24dc649616eb694034435ce17ab9cd2229fc238b36",
+    "srs-answer.js": "905508236ead645a25d59493ef474c3ce0fa8dd4bbd81284b3a3706b978364ee",
+    "srs-lookup.js": "660d810d61e0932ab73930d44a89d19d1de3be85ef209dc217487a91ebb764a2",
+    "srs-question.html": "1ed73a2ed94cf0685a43f3e796b787d8c3695ae897f766dafa205c853a5630b4",
+    "srs-question.js": "bf396b0d26f57db60d21a51216a75511bfa3191fed55c35114c0b3c878cb078f",
+    "tools.html": "20e320ccb7c2552a8e7c7812e7b101b651f4f5e20ddfe1d65f11e45bc12198d5",
+    "vertical-punctuation.woff2": "ea417e9678301f67affcf5d5807761636f183ca0ac329af35fd434bdad9586bc"
+  }
+}
