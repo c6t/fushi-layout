@@ -56,6 +56,9 @@ pub(crate) fn canonical(key: &str) -> Option<&'static str> {
     match key {
         "appearance" | "-webkit-appearance" => Some("appearance"),
         "text-size-adjust" | "-webkit-text-size-adjust" => Some("text-size-adjust"),
+        "scrollbar-color" => Some("scrollbar-color"),
+        "scrollbar-width" => Some("scrollbar-width"),
+        "scrollbar-gutter" => Some("scrollbar-gutter"),
         _ => None,
     }
 }
@@ -67,7 +70,8 @@ fn appearance(value: &str) -> Option<&'static str> {
 pub(super) fn supports(key: &str, value: &str) -> Option<bool> {
     Some(match canonical(key)? {
         "appearance" => appearance(value).is_some(),
-        _ => SizeAdjustment::parse(value).is_some(),
+        "text-size-adjust" => SizeAdjustment::parse(value).is_some(),
+        prop => super::scrollbar_style::supports(prop, value),
     })
 }
 
@@ -83,6 +87,9 @@ pub(crate) fn specified(key: &str, value: &str) -> Option<String> {
     }
     if !valid(key, &lower) {
         return None;
+    }
+    if key.starts_with("scrollbar-") {
+        return Some(super::scrollbar_style::specified(key, &lower));
     }
     if let Some(n) = lower.strip_suffix('%') {
         return Some(format!("{}%", n.parse::<f64>().ok()?));
@@ -110,7 +117,7 @@ pub(super) fn prepare(declarations: &mut Vec<(DeclKey, &str, &str)>) {
     });
 }
 
-// CSS Variables §3.1。计算期无效的值取 unset，不能回到较低的 UA 外观。
+// CSS Variables §3.1。计算期无效的值取 unset，不能回到较低的声明。
 pub(super) fn invalid_substitution(key: &str, value: Option<&str>) -> bool {
     canonical(key).is_some() && value.is_none_or(|v| !valid(key, v))
 }

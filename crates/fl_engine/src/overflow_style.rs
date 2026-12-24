@@ -444,6 +444,7 @@ pub(super) fn apply(
             | "-webkit-box-align"
             | "contain"
             | "content-visibility"
+            | "scrollbar-color"
             | "scrollbar-gutter"
             | "scrollbar-width"
             | "overflow-clip-margin"
@@ -637,32 +638,8 @@ pub(super) fn apply(
                 x.contain_intrinsic[axis] = v;
             }
         }
-        "scrollbar-gutter" => {
-            let tokens: Vec<String> = split_top_level_ws(&lower)
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let t: Vec<&str> = tokens.iter().map(String::as_str).collect();
-            let parsed = match t.as_slice() {
-                ["auto"] | ["initial"] | ["unset"] => Some((false, false)),
-                ["inherit"] => Some((p.scrollbar_gutter_stable, p.scrollbar_gutter_both)),
-                ["stable"] => Some((true, false)),
-                ["stable", "both-edges"] | ["both-edges", "stable"] => Some((true, true)),
-                _ => None,
-            };
-            if let Some((stable, both)) = parsed {
-                x.scrollbar_gutter_stable = stable;
-                x.scrollbar_gutter_both = both;
-            }
-        }
-        "scrollbar-width" => {
-            x.scrollbar_width = match lower.as_str() {
-                "auto" | "initial" | "unset" => ScrollbarWidth::Auto,
-                "thin" => ScrollbarWidth::Thin,
-                "none" => ScrollbarWidth::None,
-                "inherit" => p.scrollbar_width,
-                _ => x.scrollbar_width,
-            };
+        "scrollbar-gutter" | "scrollbar-color" | "scrollbar-width" => {
+            super::scrollbar_style::apply(style, parent, key, &lower);
         }
         "overflow-clip-margin" => {
             if inherit {

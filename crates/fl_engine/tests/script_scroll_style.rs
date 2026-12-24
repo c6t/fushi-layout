@@ -11,6 +11,8 @@ use fl_script::{LayoutProvider, LayoutSnapshot, ScriptConfig, ScriptSession};
 
 #[path = "script/presentation.rs"]
 mod presentation;
+#[path = "script/scrollbar.rs"]
+mod scrollbar;
 
 fn options() -> RenderOptions {
     RenderOptions {

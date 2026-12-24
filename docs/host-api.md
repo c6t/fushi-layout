@@ -135,6 +135,14 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 
 兼容原版仅传位置的请求。可复用的快照另给 generation，即最近一次真实重排的修订号。版本中的 revision 每次移动仍递增，过期请求仍拒绝。客户端在 scroll 中通过 retained 传回同一文档与 generation 的 offsets 数组，按最近使用顺序排列。回复中的 reuse.index 指向该次请求的数组，delta 为旧图在新视口中的设备像素位移，strip 给出新图补片的左、上、宽、高。完全重合时不再传 PNG。未提供 reuse 时必须按整图处理。客户端应校验索引、范围、版本和物理尺寸。参见 [Flutter 实现](../bindings/flutter/README.md)。
 
+## 滚动条的颜色、位置和宽度
+
+[CSS Scrollbars 1](https://www.w3.org/TR/css-scrollbars-1/) 的 `scrollbar-color` 一次接受滑块与轨道两个颜色，或单独的 `auto`。颜色对整体继承，`currentColor` 在各滚动容器上求值。`scrollbar-width` 和 [CSS Overflow 3](https://www.w3.org/TR/css-overflow-3/#scrollbar-gutter-property) 的 `scrollbar-gutter` 各自级联，不随颜色继承。
+
+连续宿主帧把作者指定的颜色绘制在滚动区域内。默认厚度沿用主题的 15 CSS 像素，`thin` 为 10，`none` 隐藏。滑块长度取轨道长度乘以客户区占可滚动区的比例，最小为 1 CSS 像素且不超过轨道。负滚动范围按实际区间处理。覆盖绘制不额外扣减客户区，已有稳定槽仍参与布局。轨道和滑块随元素的可见性、透明度、圆角裁剪和变换绘制。颜色为 `auto` 时保留宿主默认行为。
+
+根元素的颜色和宽度应用于视口。HTML 的 `body` 只按溢出规则传播对应的轴，不把滚动条配色传回视口。视口滑块不能随正文平移，使用自定义配色时重新出帧。分页和隐藏滚动条的参考模式不绘制滚动条。绘制命令不产生 DOM 节点，程序滚动和脚本滚动仍共用原有偏移及边界。
+
 ## 文档级后备字体（H8 原型）
 
 设备字面由宿主用 `LoadedFont::device_face` 从共享 SFNT 字节和从零开始的索引构造。非集合只允许索引 0。每个字面独立缓存覆盖信息和整形数据，避免同一个 TTC 中不同语言的结果相互覆盖。桌面 [Flutter 预览](../bindings/flutter/README.md#本机字体h8) 可为包会话显式开启 `--device-fonts`。启动时按小端 u32 写入字面数量，再依次写入索引、文件字节数和原始字节。宿主校验完整列表后回复协议版本与字面数量，随后沿用原有命令。启动失败直接结束进程，不能把未消费的字体字节解释成命令。未启用时标准流格式不变。

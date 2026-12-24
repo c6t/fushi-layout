@@ -186,6 +186,8 @@ impl ScrollPlan {
     ) -> Option<Self> {
         use crate::frame::Command;
         if layout.script_geometry.viewport_scroll_range == [[0.; 2]; 2]
+            // 视口滑块随滚动更新位置，不能把它当成正文一起平移。
+            || dom.document_element().and_then(|id| styles.get(&id)).is_some_and(|s| s.scrollbar_colors.is_some())
             || !frame.images.is_empty()
             || !styles.values().all(|s| s.follows_viewport_scroll())
             || !frame.commands.iter().all(|c| {

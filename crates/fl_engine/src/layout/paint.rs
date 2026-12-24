@@ -1025,6 +1025,7 @@ impl<'a> LayoutContext<'a> {
             stacking::pop_clip(scene);
         }
         self.paint_layers(&layers[first_normal..], id, canvas, runs, scene, scale);
+        self.paint_bars(id, scene, scale);
         if filter_layer.is_some() {
             scene.commands.push(Command::Pop);
         }

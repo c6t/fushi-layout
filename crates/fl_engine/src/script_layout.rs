@@ -981,6 +981,7 @@ fn resolved_style(
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());
     put("overflow-y", oy.to_owned());
+    s.scrollbar_cssom(css_color, &mut put);
     crate::style::scroll_style::write_cssom(s, &mut put);
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
     const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];

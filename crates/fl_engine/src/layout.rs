@@ -51,6 +51,8 @@ mod fieldset_layout;
 mod form_layout;
 #[path = "overflow_layout.rs"]
 mod overflow_layout;
+#[path = "scrollbar_paint.rs"]
+mod scrollbar_paint;
 #[path = "vertical_line_box.rs"]
 mod vertical_line_box;
 use vertical_line_box::vertical_pass_sides;
@@ -771,6 +773,7 @@ pub(crate) type FrameSizes<'a> = BTreeMap<NodeId, &'a std::cell::Cell<[f64; 2]>>
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImageResources<'a> {
+    pub host_bars: bool,
     pub frame_sizes: &'a FrameSizes<'a>,
     pub root: &'a crate::local_resource::ResourceRoot,
     pub dir: &'a std::path::Path,
@@ -1084,6 +1087,14 @@ fn layout_run(
     // CSSOM View：脚本写入的元素滚动偏移（scroll_offset.rs）。在视觉变换之前平移被滚动的内容，
     // 与 Blink 的 ScrollTranslation 位于容器 transform 之内、后代 paint offset 之上一致。
     let scroll = ctx.apply_scroll_offsets(root_id, root_wm, viewport);
+    if fragments.is_none() {
+        ctx.prepare_bars(
+            root_id,
+            root_wm,
+            &scroll,
+            env.resources.is_some_and(|r| r.host_bars),
+        );
+    }
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images =
         crate::inline_svg::layout(dom, styles, &ctx.image_sources, &mut ctx.box_rects);
@@ -1116,6 +1127,7 @@ fn layout_run(
         content_visibility: ctx.content_visibility_observations(),
     };
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, env.dpr, env.mode);
+    ctx.paint_viewport_bars(&mut scene);
     // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
     let hit_map = ctx.map_general_geometry(
         root_id,

@@ -68,6 +68,8 @@ mod quirks_sheet;
 pub(crate) mod quotes;
 #[path = "scroll_style.rs"]
 pub(crate) mod scroll_style;
+#[path = "scrollbar_style.rs"]
+mod scrollbar_style;
 #[path = "visibility.rs"]
 mod visibility;
 pub use visibility::{UserSelect, Visibility};
@@ -1058,6 +1060,8 @@ pub struct ComputedStyle {
     pub(crate) transform3d: Option<Box<transform_style::Transform3d>>,
     /// 其余会建立层叠上下文的属性（非继承）。
     pub(crate) stacking: stacking_style::Triggers,
+    /// 继承的滑块色与轨道色；未指定时由宿主主题选择。
+    pub(crate) scrollbar_colors: Option<scrollbar_style::Colors>,
     /// 溢出、包含与旧式弹性盒等不继承的计算值（见 `overflow_style`）。
     pub(crate) overflow_ext: overflow_style::Extras,
     pub custom_props: std::sync::Arc<BTreeMap<String, String>>,
@@ -1222,6 +1226,7 @@ impl ComputedStyle {
             rotated_surface: None,
             transform3d: None,
             stacking: stacking_style::Triggers::default(),
+            scrollbar_colors: None,
             overflow_ext: Default::default(),
             custom_props: std::sync::Arc::default(),
         }
@@ -1409,6 +1414,7 @@ impl ComputedStyle {
             rotated_surface: None,
             transform3d: None,
             stacking: stacking_style::Triggers::default(),
+            scrollbar_colors: parent.scrollbar_colors.clone(),
             overflow_ext: Default::default(),
             custom_props: parent.custom_props.clone(),
         }

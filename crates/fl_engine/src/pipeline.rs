@@ -252,6 +252,7 @@ pub fn render_host_tree_with_pointers(
     };
     let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
     env.keep_local_frames = true;
+    env.host_bars = true;
     env.pointers = pointers;
     let frames = match children {
         Some(list) => Frames::Given(list),
@@ -455,6 +456,8 @@ struct FrameEnv<'a> {
     hyphenation: HyphenationRegistry,
     /// 仅宿主还要在帧展示后定位包内的嵌套文档。普通对照转储不保留这份几何。
     keep_local_frames: bool,
+    // 交互宿主显示作者配色的覆盖式滚动条。参考端与分页仍隐藏滚动条。
+    host_bars: bool,
     /// 还能加载的子框架数（[`crate::subframe::MAX_FRAMES`]）。
     frames_left: Cell<usize>,
     /// 同步排版只读取 iframe 的内容盒，既不加载子文档，也不占用加载预算。
@@ -749,6 +752,7 @@ impl<'a> FrameEnv<'a> {
             hyphenation,
             pointers: crate::style::Pointers::file_input(),
             keep_local_frames: false,
+            host_bars: false,
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
             frame_sizes: Default::default(),
             script_hits: None,
@@ -914,6 +918,7 @@ impl<'a> FrameEnv<'a> {
                 &mut |_| Ok(None),
                 styled.page_model.as_ref(),
                 Some(crate::layout::ImageResources {
+                    host_bars: self.host_bars,
                     frame_sizes: &self.frame_sizes,
                     root: &self.root,
                     dir: base_dir,
@@ -985,6 +990,7 @@ impl<'a> FrameEnv<'a> {
                 &mut embed,
                 page_model.as_ref(),
                 Some(crate::layout::ImageResources {
+                    host_bars: self.host_bars,
                     frame_sizes: &self.frame_sizes,
                     root: &self.root,
                     dir: base_dir,

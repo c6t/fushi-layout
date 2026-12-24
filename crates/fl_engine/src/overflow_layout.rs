@@ -133,6 +133,8 @@ fn unit_fits(start: f64, end: f64, limit: f64, rtl: bool) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct OverflowState {
     pub(super) theme: ScrollbarTheme,
+    pub(super) bars: BTreeMap<NodeId, super::scrollbar_paint::Bars>,
+    pub(super) viewport_bars: Option<super::scrollbar_paint::Bars>,
     clamp: Option<Clamp>,
     /// 被 `text-overflow` / line-clamp 省略号隐藏的原子行内盒（Blink `SetIsTruncated`）。
     pub(super) truncated: BTreeSet<NodeId>,
