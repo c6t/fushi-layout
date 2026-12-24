@@ -184,9 +184,11 @@ pub(super) fn margin_rules(nested: Vec<(String, String)>) -> Vec<(MarginSlot, Ve
         .collect()
 }
 
+/// 页规则的每一项保留原始声明，资源相对路径由声明所在的样式表决定。
+type PageDecl<'a> = (PageDeclKey, &'a Declaration);
+
 /// 层叠排序键：(来源与重要性分带, 层序, 特指度, 出现顺序, 声明序号)。
 type PageDeclKey = (u8, u32, u32, usize, usize);
-type PageDecl<'a> = (PageDeclKey, &'a Declaration);
 
 impl StyleEngine {
     /// 页面上下文 `key` 的声明（`slot` 为 `None`）或某个页边距盒的声明，按层叠优先级从低到高排列，
