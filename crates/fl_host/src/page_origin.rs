@@ -1,6 +1,7 @@
-//! 将静态章原点的实际位图留到首次分页。页内排版和绘制已完成后才比较，
-//! 不从断点、字数或命令位置推测哪些像素会变。
+//! 将静态章原点的实际位图留到首次分页。核对字形蒙版或重绘整页后，
+//! 以实际像素确定补片。
 use crate::{endpoint::Reply, Error};
+use fl_engine::TextUpdate;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use tiny_skia::{IntRect, Pixmap};
@@ -22,41 +23,96 @@ impl Origin {
         self.0.get().is_some_and(Option::is_some)
     }
 
-    pub(super) fn page(
-        &mut self,
-        held: bool,
-        mut metadata: Value,
-        page: Pixmap,
-    ) -> Result<Reply, Error> {
-        let base = self.0.get_mut().and_then(Option::take);
-        let delta = base
-            .as_ref()
-            .filter(|_| held)
-            .and_then(|old| difference(old, &page));
-        match delta {
-            Some(Delta::Same) => {
-                metadata["origin_patch"] = json!([0, 0, 0, 0]);
-                return Ok(Reply {
-                    metadata,
-                    png: Vec::new(),
-                });
-            }
-            Some(Delta::Rect(rect)) => {
-                if let Some(region) = page.clone_rect(rect) {
-                    metadata["origin_patch"] =
-                        json!([rect.x(), rect.y(), rect.width(), rect.height()]);
-                    return Ok(Reply {
-                        metadata,
-                        png: crate::patch_png::encode(&region)?,
-                    });
+    fn take(&mut self) -> Option<Pixmap> {
+        self.0.get_mut().and_then(Option::take)
+    }
+
+    fn page(&mut self, held: bool, metadata: Value, page: Pixmap) -> Result<Reply, Error> {
+        if let Some(base) = self.take().filter(|_| held) {
+            match difference(&base, &page) {
+                Some(Delta::Same) => return reply_patch(metadata, TextUpdate::Same),
+                Some(Delta::Rect(rect)) => {
+                    if let Some(pixels) = page.clone_rect(rect) {
+                        return reply_patch(metadata, TextUpdate::Patch(rect, pixels));
+                    }
                 }
+                None => {}
             }
-            None => {}
         }
         let png = page
             .encode_png()
             .map_err(|e| Error::Render(e.to_string()))?;
         Ok(Reply { metadata, png })
+    }
+}
+
+fn reply_patch(mut metadata: Value, change: TextUpdate) -> Result<Reply, Error> {
+    let png = match change {
+        TextUpdate::Same => {
+            metadata["origin_patch"] = json!([0, 0, 0, 0]);
+            Vec::new()
+        }
+        TextUpdate::Patch(rect, pixels) => {
+            metadata["origin_patch"] = json!([rect.x(), rect.y(), rect.width(), rect.height()]);
+            crate::patch_png::encode(&pixels)?
+        }
+    };
+    Ok(Reply { metadata, png })
+}
+
+impl crate::Snapshot {
+    /// 只在同一排版代的静态滚动原点成立。原点帧与位图不匹配时，
+    /// 沿用整幅绘制路径，仍由两张实际位图决定是否发补片。
+    pub(super) fn paint_page(
+        &mut self,
+        base: Option<&crate::ScrollBase>,
+        frame: &fl_engine::frame::Frame,
+        fonts: &fl_engine::fonts::FontRegistry,
+        held: bool,
+        metadata: Value,
+    ) -> Result<Reply, Error> {
+        let origin = base.filter(|b| held && b.layout.script_geometry.viewport_scroll == [0., 0.]);
+        let patch = origin.and_then(|b| {
+            let saved = self.page_origin.0.get()?.as_ref()?;
+            let size = b.frame.viewport.map(|v| (v * b.frame.dpr).round() as u32);
+            if size != [saved.width(), saved.height()] {
+                return None;
+            }
+            let change = TextUpdate::between(&b.frame, &self.fonts, frame, fonts)?;
+            crop(saved, change)
+        });
+        if let Some(change) = patch {
+            self.page_origin.take();
+            return reply_patch(metadata, change);
+        }
+        let pixels = self
+            .rasters
+            .rasterize(frame, fonts)
+            .map_err(Error::Render)?;
+        self.page_origin.page(held, metadata, pixels)
+    }
+}
+
+// 先重绘蒙版覆盖区域，再按实际 RGBA 像素收紧范围。即使差异占满
+// 整张局部图，是否发送整页也要与整张原点图的面积比较。
+fn crop(base: &Pixmap, change: TextUpdate) -> Option<TextUpdate> {
+    let TextUpdate::Patch(tile, pixels) = change else {
+        return Some(TextUpdate::Same);
+    };
+    let offset = [tile.x().try_into().ok()?, tile.y().try_into().ok()?];
+    match difference_at(base, &pixels, offset)? {
+        Delta::Same => Some(TextUpdate::Same),
+        Delta::Rect(region) => {
+            let part = if region.width() == pixels.width() && region.height() == pixels.height() {
+                pixels
+            } else {
+                pixels.clone_rect(region)?
+            };
+            Some(TextUpdate::Patch(
+                region.translate(tile.x(), tile.y())?,
+                part,
+            ))
+        }
     }
 }
 
@@ -70,10 +126,28 @@ fn difference(base: &Pixmap, page: &Pixmap) -> Option<Delta> {
     if (base.width(), base.height()) != (page.width(), page.height()) {
         return None;
     }
+    difference_at(base, page, [0, 0])
+}
+
+fn difference_at(
+    base: &Pixmap,
+    page: &Pixmap,
+    [left_offset, top_offset]: [usize; 2],
+) -> Option<Delta> {
     let width = page.width() as usize;
     let height = page.height() as usize;
     let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
-    let old = base.data().chunks_exact(width * 4);
+    let stride = base.width() as usize;
+    if left_offset.checked_add(width)? > stride
+        || top_offset.checked_add(height)? > base.height() as usize
+    {
+        return None;
+    }
+    let old = base
+        .data()
+        .chunks_exact(stride * 4)
+        .skip(top_offset)
+        .map(|row| &row[left_offset * 4..(left_offset + width) * 4]);
     let new = page.data().chunks_exact(width * 4);
     for (y, (a, b)) in old.zip(new).enumerate() {
         if a == b {
@@ -94,7 +168,7 @@ fn difference(base: &Pixmap, page: &Pixmap) -> Option<Delta> {
                     .position(|(a, b)| a != b)?;
         }
         // 包围盒只会增大。接近整帧时直接编码整页。
-        if (right - left) * (bottom - top) > width * height / 2 {
+        if (right - left) * (bottom - top) > base.data().len() / 8 {
             return None;
         }
     }
@@ -114,8 +188,21 @@ fn difference(base: &Pixmap, page: &Pixmap) -> Option<Delta> {
 mod tests {
     use super::{difference, Delta, Origin};
     use serde_json::json;
-    use tiny_skia::{Color, Pixmap};
+    use tiny_skia::{Color, IntRect, Pixmap};
 
+    #[test]
+    fn full_patch_of_a_small_tile_is_not_an_empty_update() {
+        let base = Pixmap::new(40, 64).unwrap();
+        let rect = IntRect::from_xywh(7, 20, 5, 2).unwrap();
+        let mut tile = Pixmap::new(5, 2).unwrap();
+        tile.fill(Color::BLACK);
+        let change = fl_engine::TextUpdate::Patch(rect, tile.clone());
+        let Some(fl_engine::TextUpdate::Patch(area, pixels)) = super::crop(&base, change) else {
+            panic!("整块变化不可当作空图")
+        };
+        assert_eq!(area, rect);
+        assert_eq!(pixels.data(), tile.data());
+    }
     #[test]
     fn every_subset_of_a_small_image_has_the_exact_changed_rectangle() {
         let base = Pixmap::new(4, 3).unwrap();

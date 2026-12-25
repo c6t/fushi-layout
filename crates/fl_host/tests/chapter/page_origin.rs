@@ -175,3 +175,29 @@ fn scroll_strips_match_the_same_pixels_of_the_full_frame() {
         }
     }
 }
+
+#[test]
+fn first_page_matches_full_paint_for_translucent_text_and_nonuniform_backgrounds() {
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
+        for scale in [1.25, 1.5, 2.5] {
+            for css in [
+                "p{color:rgba(61,12,37,.45);line-height:31.75px}",
+                "body{background:#f4ecca}p{color:#302817;background:#f4ecca}",
+                "p:nth-child(2n){padding:2px;background:#cddfea;border-radius:4px}",
+                "@page{margin:3px 1px}p{color:rgba(192,70,80,.75)}",
+            ] {
+                let (mut host, first) = load(mode, css, 18, scale);
+                let delta = page(&mut host, &first, retained(&first));
+                let full = page(&mut host, &first, Value::Null);
+                assert!(full.metadata.get("origin_patch").is_none());
+                assert!(!full.png.is_empty());
+                if delta.metadata.get("origin_patch").is_some() {
+                    verify(&first, delta, &full);
+                } else {
+                    assert_eq!(delta.metadata, full.metadata);
+                    assert!(delta.png == full.png, "{mode} {css} {scale}");
+                }
+            }
+        }
+    }
+}

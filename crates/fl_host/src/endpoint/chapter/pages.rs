@@ -512,13 +512,12 @@ impl Endpoint {
             });
         }
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
-        let pixels = doc
-            .snapshot
-            .rasters
-            .rasterize(frame, fonts)
-            .map_err(Error::Render)?;
-        doc.snapshot
-            .page_origin
-            .page(held.is_some_and(|r| r.origin), metadata, pixels)
+        doc.snapshot.paint_page(
+            doc.base.as_ref(),
+            frame,
+            fonts,
+            held.is_some_and(|r| r.origin),
+            metadata,
+        )
     }
 }
