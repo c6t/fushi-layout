@@ -1,8 +1,9 @@
 //! CSS Sizing 3 §3.2、§4.2 与 §5。只缓存固有尺寸，按每次布局实际可用的空间解析关键字。
 //! 父布局在决定拉伸、收缩包裹或覆盖尺寸前也要经过相同的换算。
 
-use super::*;
-use crate::style::IntrinsicSize;
+use super::LayoutContext;
+use crate::dom::NodeId;
+use crate::style::{BoxSizing, ComputedStyle, IntrinsicSize, LengthOrAuto, MaxSize, MinSize};
 
 impl LayoutContext<'_> {
     pub(super) fn fit_inline_size((min, max): (f64, f64), available: Option<f64>) -> f64 {
