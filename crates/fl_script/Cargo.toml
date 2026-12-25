@@ -10,6 +10,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Sandboxed JavaScript engine (QuickJS via rquickjs) and dictionary DOM subset for fushi-layout"
 
+[features]
+# 独立选型基准复用同一套垫片及 DOM 操作。产品和宿主均不启用。
+script-engine-bench = []
+
 [dependencies]
 # QuickJS-ng（MIT）随 rquickjs-sys 以源码形式内置并用 cc 编译，需要各端 C 编译器；
 # 0.11 是 MSRV 1.85（与本仓 rust-version 一致）的最新版本，0.12+ 需要更新的 rustc。
