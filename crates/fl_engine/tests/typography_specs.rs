@@ -1385,6 +1385,9 @@ fn alreq_arabic_kashida_stretches_cursive_words_and_stacked_harakat_do_not_clip(
 }
 
 // ---------------------------------------------------------------------------
+#[path = "typography_specs/first_unit.rs"]
+mod first_unit;
+
 // Tier C：印度婆罗米音节（ILREQ）、东南亚（SEALREQ）、藏文（TLREQ）、传统蒙古文（MLREQ）
 // ---------------------------------------------------------------------------
 

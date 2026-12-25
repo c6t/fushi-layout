@@ -67,7 +67,7 @@ fn is_greek(lang: Option<&str>) -> bool {
 }
 
 /// 生效语言的主子标签是否为荷兰语 `nl`（`nl`、`nl-NL`、`nl-BE` 等）。
-fn is_dutch(lang: Option<&str>) -> bool {
+pub(crate) fn is_dutch(lang: Option<&str>) -> bool {
     lang.and_then(|tag| tag.split(['-', '_']).next())
         .is_some_and(|primary| primary.eq_ignore_ascii_case("nl"))
 }
@@ -86,6 +86,11 @@ fn is_latin_letter_cluster(cluster: &str, lower: char, upper: char) -> bool {
         })
 }
 
+/// 词首大小写转换与首字选择共用同一个二合字母定义，包括附标。
+pub(crate) fn is_ij_pair(first: &str, second: &str) -> bool {
+    is_latin_letter_cluster(first, 'i', 'I') && is_latin_letter_cluster(second, 'j', 'J')
+}
+
 /// 荷兰语（`lang` 主子标签为 `nl`）`text-transform: capitalize` 词首二合字母 `IJ` 判定：
 /// 当前字素簇紧跟在词首 `i`/`I` 之后、同属一词且为 `j`/`J` 时返回 `true`，需一并大写为 `J`。
 pub(crate) fn is_dutch_ij_second(
@@ -102,9 +107,7 @@ pub(crate) fn is_dutch_ij_second(
         return false;
     }
     let prev = &slices[cluster_idx - 1];
-    starts.contains(&prev.byte_start)
-        && is_latin_letter_cluster(&prev.text, 'i', 'I')
-        && is_latin_letter_cluster(&curr.text, 'j', 'J')
+    starts.contains(&prev.byte_start) && is_ij_pair(&prev.text, &curr.text)
 }
 
 /// 对整个文本节点按词界集合执行 `text-transform: capitalize`，含荷兰语词首 `IJ` 与立陶宛语去上点规则。

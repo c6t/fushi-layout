@@ -302,3 +302,65 @@ fn optional_break_keeps_search_and_dom_offsets_contiguous() {
         );
     }
 }
+
+#[test]
+fn first_letter_maps_a_single_glyph_back_to_all_source_nodes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut session = Session::default();
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for style in [
+            "font-size:40px",
+            "initial-letter:2",
+            "float:left;font-size:40px",
+        ] {
+            let html = format!(
+                r#"<!doctype html><html lang="hi"><link rel="stylesheet" href="fonts.css"><style>body{{writing-mode:{mode};margin:0;font:20px/2 var(--fl-font-devanagari)}}p{{margin:0}}p::first-letter{{{style};color:red}}</style><p>क<span>्</span><span>षत</span></p>"#
+            );
+            let v = session.load(&html, &root, View::default()).unwrap();
+            let text = &session.snapshot(v).unwrap().text.body;
+            let case = format!("{mode} {style}");
+            assert_eq!(text.value, "क्षत", "{case}");
+            assert_eq!(text.find_ranges("क्ष"), vec![0..3], "{case}");
+            assert!(text.find_ranges("ष").is_empty());
+            assert_eq!(text.spans.len(), 4, "{case}");
+            let spans = &text.spans;
+            assert_ne!(spans[0].source.path, spans[1].source.path);
+            assert_ne!(spans[1].source.path, spans[2].source.path);
+            assert_eq!(spans[2].source.path, spans[3].source.path);
+            for (i, span) in spans.iter().enumerate() {
+                assert_eq!(span.range, i..i + 1);
+                assert_eq!(span.source.offset, u32::from(i == 3), "{case}");
+                assert!(!span.rects.is_empty(), "{case}");
+            }
+            for i in 1..3 {
+                assert!(text.position(i).is_none());
+                assert!(text.rects(0..i).is_none());
+            }
+            let rects = text.rects(0..3).unwrap();
+            let live: Vec<_> = rects
+                .iter()
+                .filter(|r| r.width > 0. && r.height > 0.)
+                .collect();
+            assert_eq!(live.len(), 1, "{case} {rects:?}");
+            let r = live[0];
+            for f in [0.25, 0.75] {
+                let (u, w) = if mode == "horizontal-tb" {
+                    (f, 0.5)
+                } else {
+                    (0.5, f)
+                };
+                let hit = session
+                    .hit(v, r.x + r.width * u, r.y + r.height * w)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.position, Some(&spans[0].source), "{case} {f}");
+                let expected = if f < 0.5 {
+                    &spans[0].source
+                } else {
+                    &spans[3].source
+                };
+                assert_eq!(hit.caret.as_ref(), Some(expected), "{case} {f}");
+            }
+        }
+    }
+}

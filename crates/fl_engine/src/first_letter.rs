@@ -1,21 +1,22 @@
-//! CSS Pseudo 4 §2.3 `::first-letter`。
+//! CSS Pseudo 4 §2.2 `::first-letter`。
 //!
-//! 首字母的组成按规范（前置标点、一个字素簇、后随标点；标点类别与可夹的空格见下面各判定函数）；
+//! 首字母的组成按规范（前置标点、一个排印字符单元、后随标点；标点类别与可夹的空格见下面各判定函数）；
 //! 规范没有规定的部分按 Chrome 158 的可观察行为（对照用例与实测）：
 //! - 找首字母的容器：跳过浮动、绝对定位与列表标记，进入首个流内块级子盒；遇到不能有首行的块
 //!   （弹性、网格、表格、按钮、替换元素）或自身另有 `::first-letter` 的块即放弃（只采用最内层
 //!   容器的规则）。
 //! - 找文本：从首个行内后代按先序遍历，遇到 `<br>`、原子行内盒即放弃；只有前置标点的文本节点
 //!   把进度带到下一个文本节点，首字母片段从最先出现标点的那个文本节点开始。
-//! - 拆分：选中文本按全新进度重算长度，拆成首字母片段与剩余片段；求不出字母而父盒是行内盒时
-//!   整段文本都归首字母。开头的可折叠空白随首字母片段拆出。
+//! - 拆分：按同一行内格式化上下文的连续文字确定首字边界。首个排印单元
+//!   在行内元素之间不可切断。对于分属不同元素的独立标点，按 §2.2.3 选择
+//!   起始元素，与 Chrome 158 一致。开头可折叠的空白仍随首字母拆出。
 //!
 //! 排版树里的拆分方式：剩余文字保留原文本节点编号，
 //! 首字母放进新建的 `::first-letter` 元素。排版结束后把两段的字素簇矩形并回源文本节点，
 //! `fl-tree` 导出仍按原始文本逐簇对应。
 use super::{ComputedStyle, Display, DomTree, FloatSide, NodeId, NodeKind, WhiteSpace};
 use crate::dom::DomNode;
-use crate::fragments::TextNodeClusters;
+use crate::fragments::{Rect, TextNodeClusters};
 use icu_properties::{maps, GeneralCategory as Gc};
 use std::collections::BTreeMap;
 
@@ -106,12 +107,37 @@ fn is_space_for_first_letter(c: char, preserve_breaks: bool) -> bool {
     is_space_or_newline(c)
 }
 
-/// 在一个文本节点里求 `::first-letter` 的长度（UTF-8 字节），按 CSS Pseudo 4 §2.3：
+/// 在一个文本节点里求 `::first-letter` 的长度（UTF-8 字节），按 CSS Pseudo 4 §2.2.1：
 /// 前置标点（其间可夹空格）、一个正字法音节簇（Akshara，见 [`crate::akshara::first_akshara_len`]）
 /// 与后随标点（其间可夹空格）。`scan` 在文本节点之间传递：
 /// 文本只含前置标点时整段计入并停在 [`Scan::Punctuation`]，由下一个文本节点接着找字母。
 /// 返回 0 表示这里没有首字母。开头会被折叠掉的空白算进返回长度（随首字母片段拆出），但不当作字母。
-pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut Scan) -> usize {
+fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut Scan) -> usize {
+    // 定位阶段只关心起点和是否遇到字母。语言定制不改变这两项。
+    range_len(
+        text,
+        scan,
+        Rules {
+            preserve_breaks,
+            dutch: false,
+        },
+        text.len(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Rules {
+    preserve_breaks: bool,
+    dutch: bool,
+}
+
+/// 依据起始元素确定哪些单元参加首字。只限制单元的起点，必须完整
+/// 读取最后一个单元及其后文，不能把 DOM 边界当成字素或音节边界。
+fn range_len(text: &str, scan: &mut Scan, rules: Rules, scope: usize) -> usize {
+    let Rules {
+        preserve_breaks,
+        dutch,
+    } = rules;
     if text.is_empty() {
         return 0;
     }
@@ -128,7 +154,7 @@ pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut 
         }
     }
     // 前置标点；见过标点之后，标点之间的空格也一并计入。
-    while let Some(c) = char_at(pos) {
+    while let Some(c) = char_at(pos).filter(|_| pos < scope) {
         let in_punctuation = *scan == Scan::Punctuation;
         if !(is_preceding_punctuation(c) || (in_punctuation && is_preceding_space(c))) {
             break;
@@ -136,7 +162,7 @@ pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut 
         pos += unit_len(pos);
         *scan = Scan::Punctuation;
     }
-    if pos == text.len() && *scan == Scan::Punctuation {
+    if pos >= scope && *scan == Scan::Punctuation {
         return pos;
     }
     *scan = Scan::Settled;
@@ -148,9 +174,16 @@ pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut 
         return 0;
     }
     let mut end = pos + unit_len(pos);
+    // CSS Pseudo 4 §2.2.1 明确举例：包含块为荷兰语时，词首 ij 算一个字母。
+    if dutch && matches!(letter, 'i' | 'I') && end < text.len() {
+        let next = end + unit_len(end);
+        if crate::case_map::is_ij_pair(&text[pos..end], &text[end..next]) {
+            end = next;
+        }
+    }
     // 后随标点：空格只有在其后还有标点时才计入。
     let mut probe = end;
-    while let Some(c) = char_at(probe) {
+    while let Some(c) = char_at(probe).filter(|_| probe < scope) {
         let is_punct = is_following_punctuation(c);
         if !is_punct && !is_following_space(c) {
             break;
@@ -280,11 +313,11 @@ fn visit<T: Tree>(
                 }
             }
             Item::Elem { style, tag, .. } => {
-                if matches!(tag, Some("br" | "wbr")) {
-                    return Step::Fail;
-                }
                 if style.display == Display::None || out_of_line(style) {
                     continue;
+                }
+                if matches!(tag, Some("br" | "wbr")) {
+                    return Step::Fail;
                 }
                 let inline_box = matches!(
                     style.display,
@@ -485,76 +518,319 @@ impl Tree for Cascade<'_> {
     }
 }
 
-/// 一次首字母拆分：`source` 保留剩余文字，`letter` 是新建的首字母文本节点。
-#[derive(Debug, Clone)]
-pub(crate) struct Split {
-    pub(crate) source: NodeId,
-    pub(crate) letter: NodeId,
-    /// 拆分前的完整文本。
-    pub(crate) text: String,
-    /// 首字母片段的字节长度。
-    pub(crate) letter_len: usize,
+/// 按同一个行内格式化上下文的文档顺序取后续文字。不能按标签截断字素或
+/// 音节，也不能把另一行、原子行内盒或另一条注音轨的文字借来组成首字。
+enum Next<'a> {
+    Skip,
+    Text(&'a str),
+    Descend,
+    Stop,
 }
 
-/// 在排版树中为 `block` 拆出首字母；找不到合格文字时不改动树。
+impl Layout<'_> {
+    fn next(&self, id: NodeId) -> Next<'_> {
+        match self.item(id) {
+            Item::Skip => Next::Skip,
+            Item::Text(text) => Next::Text(text),
+            Item::Elem { style, .. } if style.display == Display::None || out_of_line(style) => {
+                Next::Skip
+            }
+            Item::Elem {
+                tag: Some("br" | "wbr" | "input" | "textarea" | "select" | "button"),
+                ..
+            } => Next::Stop,
+            Item::Elem { style, tag, .. }
+                if matches!(style.display, Display::Inline | Display::Contents)
+                    && !crate::images::is_replaced(tag) =>
+            {
+                Next::Descend
+            }
+            Item::Elem { .. } => Next::Stop,
+        }
+    }
+
+    // 从已找到的文本开始，先访问同级后缀，再回到各祖先后的兄弟。
+    fn following(&self, mut id: NodeId, block: NodeId) -> Vec<&[NodeId]> {
+        let mut levels = Vec::new();
+        while id != block {
+            let Some(parent) = self.tree.node(id).parent else {
+                break;
+            };
+            let children = &self.tree.node(parent).children;
+            let Some(pos) = children.iter().position(|&n| n == id) else {
+                break;
+            };
+            if pos + 1 < children.len() {
+                levels.push(&children[pos + 1..]);
+            }
+            if !matches!(self.next(parent), Next::Descend) {
+                break;
+            }
+            id = parent;
+        }
+        levels.reverse();
+        levels
+    }
+
+    fn contiguous(&self, id: NodeId, block: NodeId) -> impl Iterator<Item = (NodeId, &str)> {
+        let mut levels = self.following(id, block);
+        std::iter::from_fn(move || loop {
+            let nodes = levels.pop()?;
+            let Some((&node, rest)) = nodes.split_first() else {
+                continue;
+            };
+            if !rest.is_empty() {
+                levels.push(rest);
+            }
+            match self.next(node) {
+                Next::Skip => (),
+                Next::Stop => return None,
+                Next::Descend => levels.push(&self.tree.node(node).children),
+                Next::Text("") => (),
+                Next::Text(text) => return Some((node, text)),
+            }
+        })
+        .fuse()
+    }
+
+    fn parts(&self, id: NodeId, block: NodeId, preserve: bool) -> Vec<(NodeId, usize)> {
+        let Item::Text(first) = self.item(id) else {
+            return Vec::new();
+        };
+        // 通常首字与足够的后文都在首节点，无须遍历同级节点或复制整段。
+        let dutch = crate::case_map::is_dutch(self.tree.effective_lang(block).as_deref());
+        let rules = Rules {
+            preserve_breaks: preserve,
+            dutch,
+        };
+        if let Some(len) = settled_prefix(first, rules, first.len()) {
+            return vec![(id, len)];
+        }
+        let parent = self.tree.node(id).parent;
+        let following = self
+            .contiguous(id, block)
+            .map(|(node, text)| (node, text, self.tree.node(node).parent == parent));
+        split_prefix(id, first, following, rules)
+    }
+}
+
+/// 决定是否跨簇合并时，缅甸文和泰米尔文还要检查下一字素之后的首字符。
+/// 还在收取后随标点之间的空格时，也不能过早确定终点。
+fn settled_prefix(text: &str, rules: Rules, scope: usize) -> Option<usize> {
+    let mut scan = Scan::Fresh;
+    let end = range_len(text, &mut scan, rules, scope);
+    if (scan != Scan::Settled && scope == text.len()) || end == 0 {
+        return None;
+    }
+    let mut rest = &text[end..];
+    while is_following_space(rest.chars().next()?) {
+        rest = &rest[crate::akshara::first_akshara_len(rest)..];
+    }
+    (crate::grapheme::first_grapheme_len(rest) < rest.len()).then_some(end)
+}
+
+/// 只收集可能影响首字的前缀。加倍读取并重新检查，既不限制节点数或音节长度，
+/// 也不因每个标点或组合符被单独包裹而反复扫描同一长串。
+fn split_prefix<'a>(
+    id: NodeId,
+    first: &str,
+    following: impl Iterator<Item = (NodeId, &'a str, bool)>,
+    rules: Rules,
+) -> Vec<(NodeId, usize)> {
+    let mut parts = vec![(id, first.len())];
+    let mut text = std::borrow::Cow::Borrowed(first);
+    let mut target = first.len().saturating_mul(2).max(16);
+    let mut end = None;
+    let mut boundary = None;
+    'outer: for (node, mut piece, same_parent) in following {
+        if !same_parent {
+            boundary.get_or_insert(text.len());
+        }
+        parts.push((node, piece.len()));
+        while !piece.is_empty() {
+            let mut n = (target - text.len()).min(piece.len());
+            while !piece.is_char_boundary(n) {
+                n += 1;
+            }
+            text.to_mut().push_str(&piece[..n]);
+            piece = &piece[n..];
+            if text.len() >= target {
+                end = settled_prefix(&text, rules, boundary.unwrap_or(text.len()));
+                if end.is_some() {
+                    break 'outer;
+                }
+                target = text.len().saturating_mul(2);
+            }
+        }
+    }
+    let mut left = end.unwrap_or_else(|| {
+        range_len(
+            &text,
+            &mut Scan::Fresh,
+            rules,
+            boundary.unwrap_or(text.len()),
+        )
+    });
+    parts.retain_mut(|(_, n)| {
+        *n = left.min(*n);
+        left -= *n;
+        *n != 0
+    });
+    parts
+}
+
+/// 把首字盒和正文中的几何还原到各自的 DOM 文本。字节位置先在整个首字
+/// 中取值，再转为节点内的字素坐标。生成内容也要占用它实际参与整形的字节。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Split {
+    letter: NodeId,
+    sources: Vec<Source>,
+    vertical: bool,
+    rtl: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Source {
+    id: NodeId,
+    text: String,
+    start: usize,
+    len: usize,
+}
+
+impl Source {
+    fn take(tree: &mut DomTree, id: NodeId, len: usize, combined: &mut String) -> Self {
+        let NodeKind::Text(content) = &mut tree.nodes[id].kind else {
+            unreachable!("首字段只能取自文本")
+        };
+        let text = std::mem::take(content);
+        let start = combined.len();
+        combined.push_str(&text[..len]);
+        *content = text[len..].to_owned();
+        Self {
+            id,
+            text,
+            start,
+            len,
+        }
+    }
+}
+
+impl Split {
+    // 一个字素横跨多个文本节点时，前进量属于首段。后续节点仍保留原文字素
+    // 与落在同一行末端的插入位置，宿主不能因缺少矩形而跳过它的 UTF-16 范围。
+    fn trailing_edge(&self, mut rect: Rect) -> Rect {
+        if self.vertical {
+            if !self.rtl {
+                rect.y += rect.height;
+            }
+            rect.height = 0.;
+        } else {
+            if !self.rtl {
+                rect.x += rect.width;
+            }
+            rect.width = 0.;
+        }
+        rect
+    }
+
+    fn restore_source(
+        &self,
+        source: &Source,
+        letter: Option<&TextNodeClusters>,
+        rest: Option<TextNodeClusters>,
+    ) -> TextNodeClusters {
+        let slices = crate::text::segment_graphemes(&source.text);
+        let mut rects = vec![Vec::new(); slices.len()];
+        let index = |at: usize| {
+            slices
+                .partition_point(|s| s.byte_start <= at)
+                .saturating_sub(1)
+        };
+        if let Some(first) = letter {
+            let begin = first
+                .slices
+                .partition_point(|s| s.byte_start < source.start);
+            let end = first
+                .slices
+                .partition_point(|s| s.byte_start < source.start + source.len);
+            if begin > 0
+                && first
+                    .slices
+                    .get(begin)
+                    .is_none_or(|s| s.byte_start != source.start)
+            {
+                rects[0].extend(
+                    first.rects[begin - 1]
+                        .iter()
+                        .map(|&r| self.trailing_edge(r)),
+                );
+            }
+            for i in begin..end {
+                let at = first.slices[i].byte_start - source.start;
+                rects[index(at)].extend_from_slice(&first.rects[i]);
+            }
+        }
+        if let Some(rest) = rest {
+            for (slice, r) in rest.slices.iter().zip(rest.rects) {
+                rects[index(source.len + slice.byte_start)].extend(r);
+            }
+        }
+        TextNodeClusters { slices, rects }
+    }
+}
+
+/// 跨节点的首字只生成一个文本片段。分段生成会分别吸附到布局网格，
+/// 使泰语前置元音和后面的辅音即使选中了相同字形，也额外偏移一段距离。
 pub(crate) fn split(
     tree: &mut DomTree,
     styles: &mut BTreeMap<NodeId, ComputedStyle>,
     block: NodeId,
     letter_style: &ComputedStyle,
 ) -> Option<Split> {
-    let (text_id, parent) = locate(
-        &Layout {
-            tree: &*tree,
-            styles: &*styles,
-        },
-        block,
-    )?;
-    let NodeKind::Text(full) = &tree.node(text_id).kind else {
-        return None;
-    };
-    let full = full.clone();
-    let parent_style = styles.get(&parent)?;
-    let preserve = preserves_breaks(parent_style.white_space);
-    let mut state = Scan::Fresh;
-    let mut len = first_letter_length(&full, preserve, &mut state);
-    // 选中的文本重新求不出字母（只有标点）而父盒是行内盒时，Chrome 把整段文本当作首字母。
-    if len == 0 && parent != block && parent_style.display == Display::Inline {
-        len = full.len();
-    }
-    if len == 0 {
-        return None;
-    }
+    let layout = Layout { tree, styles };
+    let (start, owner) = locate(&layout, block)?;
+    let preserve = preserves_breaks(styles.get(&owner)?.white_space);
+    let parts = layout.parts(start, block, preserve);
+    let &(first, _) = parts.first()?;
+    // display:contents 的排版父盒和实际 DOM 父节点可以不同。
+    let parent = tree.node(first).parent?;
+    let at = tree
+        .node(parent)
+        .children
+        .iter()
+        .position(|&c| c == first)?;
+    let mut combined = String::new();
+    let sources = parts
+        .into_iter()
+        .map(|(id, len)| Source::take(tree, id, len, &mut combined))
+        .collect();
     let elem = tree.nodes.len();
+    let letter = elem + 1;
     tree.nodes.push(DomNode {
         id: elem,
         parent: Some(parent),
-        children: vec![elem + 1],
+        children: vec![letter],
         kind: NodeKind::Element {
             tag: "::first-letter".into(),
             attrs: BTreeMap::new(),
         },
     });
     tree.nodes.push(DomNode {
-        id: elem + 1,
+        id: letter,
         parent: Some(elem),
         children: Vec::new(),
-        kind: NodeKind::Text(full[..len].to_owned()),
+        kind: NodeKind::Text(combined),
     });
-    let siblings = &mut tree.nodes[parent].children;
-    let at = siblings.iter().position(|&c| c == text_id)?;
-    siblings.insert(at, elem);
-    tree.nodes[text_id].kind = NodeKind::Text(full[len..].to_owned());
+    tree.nodes[parent].children.insert(at, elem);
     styles.insert(elem, letter_style.clone());
     Some(Split {
-        source: text_id,
-        letter: elem + 1,
-        text: full,
-        letter_len: len,
+        letter,
+        sources,
+        vertical: letter_style.writing_mode.is_vertical(),
+        rtl: letter_style.direction == super::Direction::Rtl,
     })
 }
 
-/// 把首字母片段与剩余片段的字素簇矩形并回源文本节点（只处理源 DOM 里的文本）。
 pub(crate) fn merge_clusters(
     clusters: &mut BTreeMap<NodeId, TextNodeClusters>,
     splits: &[Split],
@@ -562,28 +838,13 @@ pub(crate) fn merge_clusters(
 ) {
     for split in splits {
         let letter = clusters.remove(&split.letter);
-        if split.source >= source_len {
-            continue;
-        }
-        let rest = clusters.remove(&split.source);
-        let slices = crate::text::segment_graphemes(&split.text);
-        if slices.is_empty() {
-            continue;
-        }
-        let mut rects = vec![Vec::new(); slices.len()];
-        for (base, part) in [(0, letter), (split.letter_len, rest)] {
-            let Some(part) = part else {
-                continue;
-            };
-            for (slice, r) in part.slices.iter().zip(part.rects) {
-                let at = base + slice.byte_start;
-                let index = slices
-                    .partition_point(|s| s.byte_start <= at)
-                    .saturating_sub(1);
-                rects[index].extend(r);
+        for source in &split.sources {
+            if source.id < source_len {
+                let rest = clusters.remove(&source.id);
+                let geometry = split.restore_source(source, letter.as_ref(), rest);
+                clusters.insert(source.id, geometry);
             }
         }
-        clusters.insert(split.source, TextNodeClusters { slices, rects });
     }
 }
 
@@ -653,5 +914,70 @@ mod tests {
         assert_eq!(len("เมืองไทย"), "เมื".len());
         // 藏文音节 `བོད་` 保持完整首音节。
         assert_eq!(len("བོད་སྐད་"), "བོད་".len());
+    }
+
+    #[test]
+    fn markup_split_at_every_scalar_does_not_change_the_unit() {
+        for text in [
+            "क्षत्रिय",
+            "ক্ষ্মীবাংলা",
+            "উৎসব",
+            "ஸ்ரீராம்",
+            "ස්\u{200d}රීලංකා",
+            "ស្ត្រី ក្រុម",
+            "လိပ်ပြာ",
+            "င်္ဂလိပ်",
+            "เมืองไทย",
+            "ເມືອງ",
+            "བོད་སྐད་",
+            "e\u{301}t",
+            "ب\u{650}ت",
+            "🇪🇸ES",
+            "👩\u{200d}🔬AB",
+            "“\u{2009}ij.\u{2009}” ok",
+        ] {
+            let rules = Rules {
+                preserve_breaks: false,
+                dutch: true,
+            };
+            let expected = range_len(text, &mut Scan::Fresh, rules, text.len());
+            for first in text.char_indices().map(|(i, c)| i + c.len_utf8()) {
+                let pieces = text[first..].char_indices().enumerate().map(|(k, (i, c))| {
+                    let slice = &text[first + i..first + i + c.len_utf8()];
+                    (k + 1, slice, true)
+                });
+                let parts = split_prefix(0, &text[..first], pieces, rules);
+                assert_eq!(
+                    parts.iter().map(|p| p.1).sum::<usize>(),
+                    expected,
+                    "{text} {first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lookahead_handles_unbounded_marks_without_reading_the_paragraph_tail() {
+        let rules = Rules {
+            preserve_breaks: false,
+            dutch: false,
+        };
+        let pieces = (1..=4096).map(|k| (k, "\u{301}", false));
+        let mut visited = 0;
+        let result = split_prefix(
+            0,
+            "e",
+            pieces
+                .chain((4097..10000).map(|k| (k, "abcdefghijklmnopqrstuvwxyz", false)))
+                .inspect(|_| visited += 1),
+            rules,
+        );
+        assert_eq!(result.len(), 4097);
+        assert_eq!(result[0], (0, 1));
+        assert_eq!(result[4096], (4096, 2));
+        assert!(
+            visited < 5000,
+            "已经读完首字后的长正文，访问了 {visited} 个节点"
+        );
     }
 }
