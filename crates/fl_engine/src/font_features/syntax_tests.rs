@@ -1,6 +1,11 @@
 //! CSS Fonts 4 §6.8、§6.9、§6.12、§6.13、§8.2。逐项核对解析、级联、整形与 CSSOM。
-use super::*;
+use super::{
+    css, parse_alternates, parse_feature_settings, parse_feature_values_rule,
+    parse_language_override, Alternates, FeatureValues, FeatureValuesMap, FontContext,
+    FontVariantStyle,
+};
 use crate::fonts::font_match::parse_variation_settings;
+use std::collections::BTreeMap;
 
 fn tags(alt: &Alternates, values: &FeatureValues) -> Vec<([u8; 4], u32)> {
     alt.resolve(Some(values))
