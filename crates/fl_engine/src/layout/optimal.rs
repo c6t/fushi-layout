@@ -1075,14 +1075,23 @@ impl LayoutContext<'_> {
         let style = self.style(container);
         let ctx = ParagraphContext::around(items, start, fit).with_tab_origin(origin);
         let measure = || {
-            prefix_width
-                .or_else(|| {
-                    if from.is_some() || until.is_some() {
-                        return None;
-                    }
-                    positions.as_ref()?.candidate_width(start, fit, vertical)
-                })
-                .unwrap_or_else(|| self.measure_line_inline_size_at(slice, vertical, ctx, trim))
+            // 柱内断点图提供的是可达集合的容量。这里核对整形测量，
+            // 不把容量与回溯前任意一个注音断点的实际宽度相混。
+            if let Some(capacity) = prefix_width {
+                return capacity;
+            }
+            let quick = positions.filter(|_| original).and_then(|data| {
+                data.candidate_width(start, fit, vertical)
+                    .or_else(|| data.with_ruby_width(self, start, slice, vertical, ctx.after))
+            });
+            #[cfg(test)]
+            width_tests::observe(
+                quick,
+                || self.measure_line_inline_size_at(slice, vertical, ctx, trim),
+                start,
+                fit,
+            );
+            quick.unwrap_or_else(|| self.measure_line_inline_size_at(slice, vertical, ctx, trim))
         };
         let natural = if shared && prefix_width.is_none() {
             *cache
@@ -1135,20 +1144,22 @@ impl LayoutContext<'_> {
             .positions?
             .simple_advances(start, start + slice.len())?;
         let owner = self.style(slice[0].owner_elem);
-        if owner.white_space != WhiteSpace::Normal
-            || owner.direction != Direction::Ltr
-            || !slice.iter().all(|it| {
-                it.is_plain_text() && it.shaped_text.is_ascii() && !it.shaped_text.is_empty()
-            })
-        {
+        if owner.white_space != WhiteSpace::Normal || owner.direction != Direction::Ltr {
             return None;
         }
-        if !slice.iter().any(InlineItem::is_space)
-            || !slice
-                .iter()
-                .any(|it| it.shaped_text.bytes().any(|b| b.is_ascii_alphabetic()))
-        {
+        if !Self::has_word_gap_candidates(slice) {
             return Some(Vec::new());
+        }
+        // 即使父元素相同，跨文本节点的视觉片段也会独立取整。
+        // 其余双向、组合、制表符及整形边界由 simple_advances 检查。
+        let node = slice[0].paint_owner();
+        if !slice.iter().all(|it| {
+            it.is_plain_text()
+                && it.paint_owner() == node
+                && !it.shaped_text.is_empty()
+                && !it.is_soft_hyphen()
+        }) {
+            return None;
         }
         let slots = self.justification_slots(slice, false);
         let spread = cjk_spacing_layout::spread_justification(
@@ -1225,7 +1236,11 @@ impl LayoutContext<'_> {
                         && std::ptr::eq(slice.as_ptr(), para.items[node.start..].as_ptr())
                     {
                         self.simple_word_gaps(para, node.start, slice, origin, slack)
-                            .inspect(|row| debug_assert_eq!(*row, visual()))
+                            .inspect(|row| {
+                                if cfg!(any(test, debug_assertions)) {
+                                    assert_eq!(*row, visual());
+                                }
+                            })
                             .unwrap_or_else(visual)
                     } else {
                         visual()
@@ -1607,6 +1622,19 @@ impl LayoutContext<'_> {
             })
     }
 
+    fn has_word_gap_candidates(slice: &[InlineItem]) -> bool {
+        use icu_properties::{maps, Script};
+        slice.iter().any(InlineItem::is_space)
+            && slice.iter().any(|it| {
+                it.shaped_text.chars().any(|c| {
+                    matches!(
+                        maps::script().get(c),
+                        Script::Latin | Script::Greek | Script::Cyrillic
+                    )
+                })
+            })
+    }
+
     fn expanded_word_gaps(&self, para: Paragraph<'_>, measured: Measured<'_>) -> Vec<(f64, f64)> {
         let Measured {
             row,
@@ -1632,17 +1660,7 @@ impl LayoutContext<'_> {
         let slack = (avail - used).max(0.);
         let ctx =
             ParagraphContext::around(para.items, edge.start, edge.fit).with_tab_origin(origin);
-        use icu_properties::{maps, Script};
-        if !slice.iter().any(InlineItem::is_space)
-            || !slice.iter().any(|it| {
-                it.shaped_text.chars().any(|c| {
-                    matches!(
-                        maps::script().get(c),
-                        Script::Latin | Script::Greek | Script::Cyrillic
-                    )
-                })
-            })
-        {
+        if !Self::has_word_gap_candidates(slice) {
             return Vec::new();
         }
         let mut gaps = if !vertical
@@ -2307,6 +2325,9 @@ pub(super) fn resume_ruby(
         ruby_slice(item, Some(index), None),
     ))
 }
+
+#[cfg(test)]
+mod width_tests;
 
 #[cfg(test)]
 mod tests {

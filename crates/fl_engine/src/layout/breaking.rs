@@ -1074,10 +1074,7 @@ impl<'a> LayoutContext<'a> {
         items: &[InlineItem],
         vertical: bool,
     ) -> ParagraphShapeData {
-        let mut safe_before = vec![true; items.len()];
-        let mut unsafe_items = vec![false; items.len()];
-        let mut autospace_after = vec![0.0_f64; items.len()];
-        let mut item_adv = vec![0.0_f64; items.len()];
+        let mut widths = WidthMeasurements::new(items.len(), vertical);
         let mut cluster_advances = Vec::new();
         let mut has_negative = false;
         let mut has_tab = false;
@@ -1103,7 +1100,7 @@ impl<'a> LayoutContext<'a> {
             }
             if !items[i].is_plain_text() {
                 flush_positions(&mut open, &mut runs);
-                (item_adv[i], unsafe_items[i]) = self.measure_shape_object(
+                (widths.item_adv[i], widths.unsafe_items[i]) = self.measure_shape_object(
                     items,
                     i,
                     vertical,
@@ -1142,16 +1139,7 @@ impl<'a> LayoutContext<'a> {
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
                 has_rtl_or_complex |= is_rtl;
 
-                let joined = mark_safe_boundaries(&sub, &shaped, &mut safe_before);
-                has_negative |= self.record_advances(
-                    &sub,
-                    &mut shaped,
-                    items,
-                    vertical,
-                    is_rtl,
-                    &mut autospace_after,
-                    &mut item_adv,
-                );
+                let joined = widths.record(self, &sub, &mut shaped, items, is_rtl);
                 if vertical || is_rtl {
                     flush_positions(&mut open, &mut runs);
                     continue;
@@ -1169,37 +1157,50 @@ impl<'a> LayoutContext<'a> {
                             .iter()
                             .copied()
                             .zip(advances)
-                            .filter(|&(i, advance)| item_adv[i] != advance),
+                            .filter(|&(i, advance)| widths.item_adv[i] != advance),
                     );
                 }
                 has_rtl_or_complex |= !record_positions(items, &sub, &shaped, &mut open, &mut runs);
             }
         }
         flush_positions(&mut open, &mut runs);
+        let WidthMeasurements {
+            safe_before,
+            unsafe_items,
+            mut boundaries,
+            autospace_after,
+            mut item_adv,
+            vertical_groups,
+            mut negative_advance,
+        } = widths;
         let ShapePrefixes {
             advances: prefix_adv,
             owners: owner_change_prefix,
-            unsafe_prefix,
+            objects,
             fractional,
             negative,
-        } = shape_prefixes(items, &item_adv, &unsafe_items, vertical);
+        } = shape_prefixes(items, &item_adv, &unsafe_items, &mut boundaries);
         // 断行用原始字形的前缀和。词距位置则与绘制一样逐簇相加，
         // 包括 fi、ffi 等连字的各个分量，避免加法次序改变词距交集。
         for (i, advance) in cluster_advances {
             item_adv[i] = advance;
         }
-        has_negative |= negative;
+        negative_advance |= negative;
         ParagraphShapeData {
             compression: std::cell::OnceCell::new(),
             item_adv,
-            unsafe_prefix,
+            vertical_groups,
+            objects,
+            boundaries,
             fractional,
             safe_before,
             autospace_after,
             runs,
             prefix_adv,
             owner_change_prefix,
-            has_negative,
+            owners: std::cell::OnceCell::new(),
+            has_negative: has_negative || negative_advance,
+            negative_advance,
             has_tab,
             has_rtl_or_complex,
             max_font_size,
@@ -1207,64 +1208,6 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_advances(
-        &self,
-        sub: &StyledFontSubrun,
-        shaped: &mut crate::text::ShapedRun,
-        items: &[InlineItem],
-        vertical: bool,
-        is_rtl: bool,
-        autospace_after: &mut [f64],
-        item_adv: &mut [f64],
-    ) -> bool {
-        let mut has_negative = false;
-        let axis_vert = vertical && sub.upright;
-        let end = sub.item_indices.last().expect("子段非空") + 1;
-        let track_autospace = !vertical
-            && !is_rtl
-            && self.style(sub.owner_elem).text_autospace == crate::style::TextAutospace::Normal;
-        let before_autospace: Vec<(f64, f64)> = if track_autospace {
-            shaped
-                .glyphs
-                .iter()
-                .map(|g| (g.x_advance, g.x_offset))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.apply_text_autospace(shaped, sub, items, end, axis_vert, is_rtl);
-        if track_autospace {
-            for (g, &(old_adv, old_off)) in shaped.glyphs.iter().zip(before_autospace.iter()) {
-                let delta = g.x_advance - old_adv;
-                if delta > 0.0 && (g.x_offset - old_off).abs() < 1e-6 {
-                    let local = sub
-                        .local_ranges
-                        .partition_point(|&(_, hi)| hi <= g.cluster_byte);
-                    if let Some(&li) = sub.item_indices.get(local) {
-                        autospace_after[li] += delta;
-                    }
-                }
-            }
-        }
-        // 逐字形归属前进量，构建整段前缀和（横竖排、LTR/RTL 共用）。
-        for g in &shaped.glyphs {
-            let adv = g.inline_advance(axis_vert);
-            if adv < 0.0 {
-                has_negative = true;
-            }
-            let local = sub
-                .local_ranges
-                .partition_point(|&(_, hi)| hi <= g.cluster_byte);
-            let li = sub
-                .item_indices
-                .get(local)
-                .copied()
-                .unwrap_or(sub.item_indices[0]);
-            item_adv[li] += adv;
-        }
-        has_negative
-    }
     /// 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行首短路路径：
     /// 折行后的行首若不在安全断行点（`first_safe > line_start`），Blink 会先重整形
     /// `line_start..first_safe`，按前后宽度差修正可用宽度，再在整段字符位置表上取
@@ -1375,7 +1318,9 @@ pub(super) struct ParagraphShapeData {
     /// 首次试排超宽时才提取压缩机会，后续起止点与正式段落图共用。
     compression: std::cell::OnceCell<CompressionIndex>,
     item_adv: Vec<f64>,
-    unsafe_prefix: Vec<usize>,
+    vertical_groups: Option<Vec<Option<VerticalGroup>>>,
+    objects: Vec<usize>,
+    boundaries: Vec<WidthBoundary>,
     fractional: Vec<usize>,
     /// 每一行内项起点处是否可安全断行（`ShapeResultCharacterData::safe_to_break_before`）。
     safe_before: Vec<bool>,
@@ -1387,8 +1332,12 @@ pub(super) struct ParagraphShapeData {
     prefix_adv: Vec<f64>,
     /// 元素归属切换次数的累计前缀和（用于界定 `ceil_layout_unit` 累计误差上界）。
     owner_change_prefix: Vec<usize>,
+    /// 仅在横排候选行跨元素且存在非整数布局单位时建立。
+    owners: std::cell::OnceCell<Vec<OwnerPrefix>>,
     /// 是否存在负字距、负词距、负盒边或负字形前进。
     has_negative: bool,
+    /// 小于零的 CSS 字距不一定产生负前进量。实际前进量单调时仍可逐元素取整。
+    negative_advance: bool,
     /// 横排是否包含保留制表符。
     has_tab: bool,
     /// 是否包含 RTL 或非单调重排文本段。
@@ -1412,12 +1361,14 @@ impl ParagraphShapeData {
         Some(&self.item_adv[start..end])
     }
 
-    /// 只复用当前行内安全项。跨元素时除非每项已经落在布局单位上，否则必须逐段取整。
+    /// 同一行内的前进量既要在整形边界上安全，也要与逐元素取整的次序一致。
     pub(super) fn candidate_width(&self, start: usize, end: usize, vertical: bool) -> Option<f64> {
         if start == end {
             return Some(0.);
         }
-        if self.unsafe_prefix[end] != self.unsafe_prefix[start]
+        if self.boundaries[end].blocked != self.boundaries[start].blocked
+            || self.boundaries[start].reshape_start
+            || self.boundaries[end].reshape_end
             || self.has_rtl_or_complex
             || !self.safe_before[start]
             || !self.safe_before.get(end).copied().unwrap_or(true)
@@ -1428,20 +1379,132 @@ impl ParagraphShapeData {
             && self.owner_change_prefix[end] != self.owner_change_prefix[start + 1]
             && self.fractional[end] != self.fractional[start]
         {
-            return None;
+            return self.width_across_owners(start, end);
         }
         let w = self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1];
-        if vertical {
-            Some(w)
-        } else {
-            self.round_width(start, end, w)
+        if !vertical {
+            return self.round_width(start, end, w);
         }
+        if self.fractional[end] == 0 {
+            return Some(w);
+        }
+        self.vertical_width(start, end)
+    }
+
+    /// 注音的借宽取决于本行左右邻字。只重算有上下文的柱，
+    /// 正文继续取各自的安全前缀差，逐项加法与正式测量保持一致。
+    pub(super) fn with_ruby_width(
+        &self,
+        ctx: &LayoutContext<'_>,
+        start: usize,
+        line: &[InlineItem],
+        vertical: bool,
+        after: &[InlineItem],
+    ) -> Option<f64> {
+        let end = start + line.len();
+        let objects = &self.objects[self.boundaries[start].objects..self.boundaries[end].objects];
+        if objects.is_empty() || objects.len() == line.len() {
+            return None;
+        }
+        let mut total = 0.;
+        let mut text_start = start;
+        for &pos in objects {
+            let index = pos - start;
+            let item = &line[index];
+            if !matches!(item.payload, InlinePayload::RubyColumn { .. }) || !item.edges.is_empty() {
+                return None;
+            }
+            total += self.candidate_width(text_start, pos, vertical)?;
+            total += ctx
+                .measure_ruby_column(line, index, vertical, after)
+                .advance;
+            text_start = pos + 1;
+        }
+        Some(total + self.candidate_width(text_start, end, vertical)?)
+    }
+
+    /// 竖排不做 LayoutUnit 上取整。小数前进量直接相减会改变尾数，
+    /// 按整形时的字形、文字系统、字体子段三级顺序累加，保留每一位。
+    fn vertical_width(&self, start: usize, end: usize) -> Option<f64> {
+        let groups = self.vertical_groups.as_ref()?;
+        let (mut width, mut run, mut part) = (0., 0., 0.);
+        let mut script = None;
+        for (i, &group) in groups.iter().enumerate().take(end).skip(start) {
+            let item = group?;
+            if self.autospace_after[i] != 0. {
+                return None;
+            }
+            if item.new_run {
+                width += run + part;
+                run = 0.;
+                part = 0.;
+                script = None;
+            }
+            if let Some(sc) = item.script {
+                if script.is_some_and(|old| old != sc) {
+                    run += part;
+                    part = 0.;
+                }
+                script = Some(sc);
+            }
+            part += self.item_adv[i];
+        }
+        Some(width + (run + part))
+    }
+
+    /// 逐元素向上取整后保存前缀和。完整的中间元素可以相减，
+    /// 行首和行尾各自只取候选行覆盖的部分。没有字形的元素不构成
+    /// 绘制分界，遇到它或无法证明取整方向时按原始字形重新测量。
+    fn width_across_owners(&self, start: usize, end: usize) -> Option<f64> {
+        if self.boundaries[end].objects != self.boundaries[start].objects {
+            return None;
+        }
+        let runs = self.owners.get_or_init(|| self.owner_prefixes());
+        let a = &runs[self.owner_change_prefix[start + 1] + 1];
+        let b = &runs[self.owner_change_prefix[end]];
+        if a.uncertain != b.uncertain {
+            return None;
+        }
+        let first = self.prefix_adv[a.start] - self.prefix_adv[start];
+        let last = self.prefix_adv[end] - self.prefix_adv[b.start] - self.autospace_after[end - 1];
+        Some(
+            self.round_width(start, a.start, first)?
+                + (b.width - a.width)
+                + self.round_width(b.start, end, last)?,
+        )
+    }
+
+    fn owner_prefixes(&self) -> Vec<OwnerPrefix> {
+        let mut runs = vec![OwnerPrefix::default()];
+        let mut prev = 0;
+        let mut width = 0.;
+        let mut uncertain = 0;
+        for i in 1..self.item_adv.len() {
+            if self.owner_change_prefix[i + 1] == self.owner_change_prefix[i] {
+                continue;
+            }
+            let advance = self.prefix_adv[i] - self.prefix_adv[prev];
+            match self.round_width(prev, i, advance) {
+                Some(w) if w > 0. => width += w,
+                _ => uncertain += 1,
+            }
+            runs.push(OwnerPrefix {
+                start: i,
+                width,
+                uncertain,
+            });
+            prev = i;
+        }
+        runs
     }
 
     /// 前缀相减可能把恰好落在布局单位上的行推进下一格。若累加和
     /// 与逐行重算的舍入区间可能跨格，交回原始字形和片段测量。
     fn round_width(&self, start: usize, end: usize, w: f64) -> Option<f64> {
         if self.fractional[end] != 0 {
+            if self.negative_advance {
+                return None;
+            }
             let magnitude = self.prefix_adv[end].abs() + self.prefix_adv[start].abs() + w.abs();
             let radius = (end + 2) as f64 * f64::EPSILON * magnitude;
             if (w - snap_layout_unit(w)).abs() <= radius {
@@ -1459,16 +1522,10 @@ impl ParagraphShapeData {
         if start == end {
             return Some(0.);
         }
-        if self.has_tab
-            || self.has_rtl_or_complex
-            || !self.safe_before[start]
-            || !self.safe_before.get(end).copied().unwrap_or(true)
-            || self.owner_change_prefix[end] != self.owner_change_prefix[start + 1]
-        {
+        if self.has_tab || self.owner_change_prefix[end] != self.owner_change_prefix[start + 1] {
             return None;
         }
-        let w = self.prefix_adv[end] - self.prefix_adv[start] - self.autospace_after[end - 1];
-        self.round_width(start, end, w)
+        self.candidate_width(start, end, false)
     }
 
     fn run_containing(&self, item_idx: usize) -> Option<&TextNodePositions> {
@@ -1636,10 +1693,244 @@ fn store_positions(
         cur.total_advance = total;
     }
 }
+/// 逐子段保存可复用的前进量和边界依据。快路径和逐行重算都使用
+/// 同一组字形；这里不更改整形器本身的安全断行标记。
+struct WidthMeasurements {
+    safe_before: Vec<bool>,
+    unsafe_items: Vec<bool>,
+    boundaries: Vec<WidthBoundary>,
+    autospace_after: Vec<f64>,
+    item_adv: Vec<f64>,
+    vertical_groups: Option<Vec<Option<VerticalGroup>>>,
+    negative_advance: bool,
+}
+
+impl WidthMeasurements {
+    fn new(len: usize, vertical: bool) -> Self {
+        Self {
+            safe_before: vec![true; len],
+            unsafe_items: vec![false; len],
+            boundaries: vec![WidthBoundary::default(); len + 1],
+            autospace_after: vec![0.; len],
+            item_adv: vec![0.; len],
+            vertical_groups: vertical.then(|| vec![None; len]),
+            negative_advance: false,
+        }
+    }
+
+    fn record(
+        &mut self,
+        ctx: &LayoutContext<'_>,
+        sub: &StyledFontSubrun,
+        shaped: &mut crate::text::ShapedRun,
+        items: &[InlineItem],
+        is_rtl: bool,
+    ) -> bool {
+        let style = ctx.style(sub.owner_elem);
+        let vertical = self.vertical_groups.is_some();
+        // 侧转段用横排字形，只有纯 LTR 且方向不变时才可沿逻辑次序计算。
+        if vertical
+            && !sub.upright
+            && (style.direction != Direction::Ltr || !crate::text::is_pure_ltr_text(&sub.text))
+        {
+            for &k in &sub.item_indices {
+                self.unsafe_items[k] = true;
+            }
+        }
+        let inherit_script =
+            !vertical && style.font_variant.caps == crate::font_features::Caps::Normal;
+        record_script_edges(&mut self.boundaries, items, sub, inherit_script);
+        let joined = mark_safe_boundaries(sub, shaped, &mut self.safe_before);
+        let axis_vert = vertical && sub.upright;
+        let end = sub.item_indices.last().expect("子段非空") + 1;
+        // 直立竖排的间距在纵轴，侧转和横排在横轴。候选行末
+        // 没有后一项，必须去掉段内按后一项分配的自动间距。
+        let advance_offset = |g: &crate::text::ShapedGlyph| {
+            (
+                g.inline_advance(axis_vert),
+                if axis_vert { g.y_offset } else { g.x_offset },
+            )
+        };
+        let track_autospace =
+            !is_rtl && style.text_autospace == crate::style::TextAutospace::Normal;
+        let before_autospace: Vec<(f64, f64)> = if track_autospace {
+            shaped.glyphs.iter().map(advance_offset).collect()
+        } else {
+            Vec::new()
+        };
+        ctx.apply_text_autospace(shaped, sub, items, end, axis_vert, is_rtl);
+        if let Some(groups) = &mut self.vertical_groups {
+            record_vertical_groups(groups, sub, shaped, style);
+        }
+        for (index, g) in shaped.glyphs.iter().enumerate() {
+            let (advance, offset) = advance_offset(g);
+            self.negative_advance |= advance < 0.;
+            let local = sub
+                .local_ranges
+                .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+            let item = sub
+                .item_indices
+                .get(local)
+                .copied()
+                .unwrap_or(sub.item_indices[0]);
+            self.item_adv[item] += advance;
+            if let Some(&(old_adv, old_off)) = before_autospace.get(index) {
+                self.record_autospace(item, advance - old_adv, offset == old_off);
+            }
+        }
+        joined
+    }
+
+    fn record_autospace(&mut self, item: usize, delta: f64, at_end: bool) {
+        if delta <= 0. {
+            return;
+        }
+        if at_end {
+            self.autospace_after[item] += delta;
+        } else {
+            // 跨绘制节点分配到字首的间距依赖该行更早的边界。
+            self.unsafe_items[item] = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VerticalGroup {
+    new_run: bool,
+    script: Option<icu_properties::Script>,
+}
+
+/// 簇严格递增、每项只有一个标量时，字形次序与项次序相同。
+/// 连字只在首项记录前进量，内部边界仍由 safe_before 保护。
+fn record_vertical_groups(
+    groups: &mut [Option<VerticalGroup>],
+    sub: &StyledFontSubrun,
+    shaped: &crate::text::ShapedRun,
+    style: &ComputedStyle,
+) {
+    if shaped
+        .glyphs
+        .windows(2)
+        .any(|pair| pair[0].cluster_byte >= pair[1].cluster_byte)
+        || style.font_variant != crate::font_features::FontVariantStyle::NORMAL
+        || style.punctuation_style == crate::style::PunctuationStyle::Kaiming
+    {
+        return;
+    }
+    for (&i, &(lo, hi)) in sub.item_indices.iter().zip(&sub.local_ranges) {
+        let mut chars = sub.text[lo..hi].chars();
+        let Some(ch) = chars.next() else { continue };
+        if chars.next().is_some() {
+            continue;
+        }
+        groups[i] = Some(VerticalGroup {
+            new_run: lo == 0,
+            script: strong_script(ch),
+        });
+    }
+}
+
+#[derive(Default)]
+struct OwnerPrefix {
+    start: usize,
+    width: f64,
+    uncertain: usize,
+}
+
+/// 整形器给出的安全边界不包含由排版器在断行后补上的开标点挤压。
+/// 区分影响区间内部的内容（盒边、制表位等）和只需在首尾重算的标点。
+#[derive(Default, Clone)]
+struct WidthBoundary {
+    blocked: usize,
+    objects: usize,
+    reshape_start: bool,
+    reshape_end: bool,
+}
+
+/// 横排行首可回溯同一文本节点的强字符，竖排则从当前子段重新判定。
+/// 小型大写会按大小写分段，后续子段的弱字符也可能重新选择文字系统。
+/// 跨节点借用的文字系统在截断后不一定相同。只禁止从相关的弱字符
+/// 开始复用，段首还没有强字符时也不能截走其后的文字系统依据。
+fn record_script_edges(
+    edges: &mut [WidthBoundary],
+    items: &[InlineItem],
+    sub: &StyledFontSubrun,
+    inherit_script: bool,
+) {
+    let mut node_strong = None;
+    let mut has_strong = false;
+    let first = sub.item_indices[0];
+    for &i in &sub.item_indices {
+        let item = &items[i];
+        if i != first {
+            edges[i].reshape_end |= !has_strong;
+            edges[i].reshape_start |= (!inherit_script || node_strong != Some(item.paint_owner()))
+                && item
+                    .shaped_text
+                    .chars()
+                    .next()
+                    .and_then(strong_script)
+                    .is_none();
+        }
+        if item
+            .shaped_text
+            .chars()
+            .any(|ch| strong_script(ch).is_some())
+        {
+            has_strong = true;
+            node_strong = Some(item.paint_owner());
+        }
+    }
+}
+
+fn strong_script(ch: char) -> Option<icu_properties::Script> {
+    use icu_properties::{maps, Script};
+    let sc = maps::script().get(ch);
+    (!matches!(sc, Script::Common | Script::Inherited | Script::Unknown)).then_some(sc)
+}
+
+/// 句读、冒号和分号可由字体判作闭标点，与后字一起挤压。
+/// 它们虽不能主动压缩行末，截去后字仍可能使全宽恢复。
+fn han_end_depends_on_next(last: char, next: Option<char>) -> bool {
+    use crate::text::cjk_spacing::{han_kerning_char_type as kind, HanKerningCharType as P};
+    if crate::text::maybe_han_kerning_close(last) {
+        return true;
+    }
+    matches!(kind(last), P::Dot | P::Colon | P::Semicolon)
+        && matches!(
+            next.map(kind),
+            Some(
+                P::Middle
+                    | P::Close
+                    | P::CloseNarrow
+                    | P::CloseQuote
+                    | P::Dot
+                    | P::Colon
+                    | P::Semicolon
+            )
+        )
+}
+
+fn simple_width(text: &str) -> bool {
+    use icu_properties::{maps, GeneralCategory, GeneralCategoryGroup as Group};
+    if text.is_ascii() {
+        return !text.bytes().any(|b| b.is_ascii_control());
+    }
+    (crate::text::is_pure_ltr_text(text) || matches!(text, "\u{202f}" | "\u{2009}"))
+        && text.chars().all(|c| {
+            let kind = maps::general_category().get(c);
+            Group::Letter.contains(kind)
+                || Group::Mark.contains(kind)
+                || Group::Punctuation.contains(kind)
+                || Group::Number.contains(kind)
+                || kind == GeneralCategory::SpaceSeparator
+        })
+}
+
 struct ShapePrefixes {
     advances: Vec<f64>,
     owners: Vec<usize>,
-    unsafe_prefix: Vec<usize>,
+    objects: Vec<usize>,
     fractional: Vec<usize>,
     negative: bool,
 }
@@ -1647,7 +1938,7 @@ fn shape_prefixes(
     items: &[InlineItem],
     item_adv: &[f64],
     unsafe_items: &[bool],
-    vertical: bool,
+    boundaries: &mut [WidthBoundary],
 ) -> ShapePrefixes {
     let mut has_negative = false;
     let mut prefix_adv = Vec::with_capacity(items.len() + 1);
@@ -1674,22 +1965,32 @@ fn shape_prefixes(
         }
         owner_change_prefix.push(changes);
     }
-    let mut unsafe_prefix = vec![0usize];
+    let mut objects = Vec::new();
     let mut fractional = vec![0usize];
     for (k, it) in items.iter().enumerate() {
-        let safe_text = it.is_plain_text() && it.shaped_text.chars().all(|ch| {
-                (ch.is_ascii() && !ch.is_ascii_control() && !vertical)
-                || matches!(ch, '一'..='鿿' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '가'..='힣' | '、' | '。' | '，' | '．')
-            });
+        let safe_text = it.is_plain_text() && !unsafe_items[k] && simple_width(&it.shaped_text);
         let safe_ruby = matches!(it.payload, InlinePayload::RubyColumn { .. }) && !unsafe_items[k];
         let unsafe_item = !it.edges.is_empty() || !(safe_text || safe_ruby);
-        unsafe_prefix.push(unsafe_prefix[k] + usize::from(unsafe_item));
+        let text = it.shaped_text.as_str();
+        boundaries[k].reshape_start |= text
+            .chars()
+            .next()
+            .is_some_and(crate::text::maybe_han_kerning_open);
+        if !it.is_plain_text() {
+            objects.push(k);
+        }
+        boundaries[k + 1].objects = objects.len();
+        boundaries[k + 1].blocked = boundaries[k].blocked + usize::from(unsafe_item);
+        boundaries[k + 1].reshape_end |= text
+            .chars()
+            .next_back()
+            .is_some_and(|last| han_end_depends_on_next(last, next_line_char(items, k + 1)));
         fractional.push(fractional[k] + usize::from((item_adv[k] * 64.).fract() != 0.));
     }
     ShapePrefixes {
         advances: prefix_adv,
         owners: owner_change_prefix,
-        unsafe_prefix,
+        objects,
         fractional,
         negative: has_negative,
     }
