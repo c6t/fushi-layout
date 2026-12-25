@@ -2160,6 +2160,25 @@ impl SerializedDocument {
         self.html
     }
 
+    /// 从两份完整快照核对平移。空偏移的快照可能没有属性，两个属性都存在时
+    /// 按各自的真实写入位置核对前后两段。页面源码里的同名字符串不参与剔除。
+    pub fn is_scroll_of_snapshot(&self, previous: &Self, to: [f64; 2]) -> bool {
+        if self.offset != to {
+            return false;
+        }
+        match (&self.viewport, &previous.viewport) {
+            (_, None) => self.is_scroll_of(&previous.html, to),
+            (None, Some(old)) => {
+                self.html.strip_prefix(&previous.html[..old.start])
+                    == Some(&previous.html[old.end..])
+            }
+            (Some(new), Some(old)) => {
+                self.html[..new.start] == previous.html[..old.start]
+                    && self.html[new.end..] == previous.html[old.end..]
+            }
+        }
+    }
+
     pub fn is_scroll_of(&self, previous: &str, to: [f64; 2]) -> bool {
         if self.offset != to {
             return false;
@@ -2666,6 +2685,33 @@ impl TreeSink for ArenaSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_generated_viewport_attribute_can_differ_across_scroll_snapshots() {
+        let html = r#"<!doctype html><body><script>let decoy='data-fl-viewport-scroll="0 10"';</script>正文"#;
+        let mut dom = ScriptDom::parse_document(html);
+        let initial = dom.serialize_snapshot(None);
+        assert!(initial.viewport.is_none());
+        dom.set_viewport_scroll([0., 10.]);
+        let a = dom.serialize_snapshot(None);
+        dom.set_viewport_scroll([0., 123.]);
+        let b = dom.serialize_snapshot(None);
+        assert!(initial.is_scroll_of_snapshot(&initial, [0.; 2]));
+        assert!(initial.is_scroll_of_snapshot(&a, [0.; 2]));
+        assert!(a.is_scroll_of_snapshot(&initial, [0., 10.]));
+        assert!(b.is_scroll_of_snapshot(&a, [0., 123.]));
+        assert!(!b.is_scroll_of_snapshot(&a, [0., 10.]));
+        let marker = dom.serialize_snapshot(Some("<meta name=test>"));
+        assert!(!marker.is_scroll_of_snapshot(&a, [0., 123.]));
+        for text in [html.replace("0 10", "0 11"), html.replace("正文", "本文")] {
+            let mut other = ScriptDom::parse_document(&text);
+            other.set_viewport_scroll([0., 123.]);
+            let moved = other.serialize_snapshot(None);
+            assert!(!moved.is_scroll_of_snapshot(&initial, [0., 123.]));
+            assert!(!moved.is_scroll_of_snapshot(&a, [0., 123.]));
+            assert!(!initial.is_scroll_of_snapshot(&moved, [0.; 2]));
+        }
+    }
 
     #[test]
     fn declaration_priority_respects_multibyte_values() {

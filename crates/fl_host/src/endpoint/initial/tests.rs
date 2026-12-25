@@ -517,6 +517,60 @@ fn tap(host: &mut Endpoint, page: &Reply, index: u64) -> Reply {
     changed
 }
 
+fn tree(host: &Endpoint, page: &Reply) -> *const fl_engine::dom::DomNode {
+    host.session
+        .current(version(page))
+        .unwrap()
+        .parsed
+        .dom
+        .nodes
+        .as_ptr()
+}
+
+#[test]
+fn revisiting_a_script_result_moves_the_original_tree_and_still_renews_documents() {
+    let book = Book::fixture();
+    let mut host = Endpoint::interactive(book.clone());
+    let req = scripted_request();
+    let front = run(&mut host, &req).unwrap();
+    let base = geometry(&host, &front);
+    let original = tree(&host, &front);
+    let back = tap(&mut host, &front, 1);
+    let reverse = tree(&host, &back);
+    assert_ne!(reverse, original);
+    let mut last = back;
+    for step in 2..=6 {
+        last = tap(&mut host, &last, step);
+        assert_eq!(
+            tree(&host, &last),
+            if step % 2 == 0 { original } else { reverse }
+        );
+    }
+    let loaded = run(&mut host, &req).unwrap();
+    assert_ne!(version(&loaded).document, version(&last).document);
+    assert_ne!(tree(&host, &loaded), original);
+    assert_eq!(geometry(&host, &loaded), base);
+    eq_reply(&front, &loaded);
+}
+
+#[test]
+fn long_markup_with_a_small_tree_still_renders_without_retaining_script_results() {
+    let mut host = Endpoint::interactive(Book::fixture());
+    let mut req = scripted_request();
+    let html = req["html"].as_str().unwrap();
+    let build =
+        "<script>document.body.appendChild(document.createComment('x'.repeat(1048576)))</script>";
+    req["html"] = json!(format!("{html}{build}"));
+    let first = run(&mut host, &req).unwrap();
+    assert!(host.session.recorded.is_none());
+    let second = tap(&mut host, &first, 1);
+    assert_ne!(first.png, second.png);
+    assert!(host.session.recorded.is_none());
+    let third = tap(&mut host, &second, 2);
+    assert_eq!(first.png, third.png);
+    assert!(host.session.recorded.is_none());
+}
+
 #[test]
 fn identical_script_results_keep_layout_but_each_click_and_load_really_executes() {
     let book = Book::fixture();
@@ -603,7 +657,9 @@ fn unchanged_pixels_do_not_hide_new_actions_or_accessibility_labels() {
     );
     let first = run(&mut host, &req).unwrap();
     let original = geometry(&host, &first);
+    let old_tree = tree(&host, &first);
     let mut last = tap(&mut host, &first, 1);
+    assert_eq!(tree(&host, &last), old_tree);
     for i in 2..=4 {
         assert_eq!(first.png, last.png);
         let current = tap(&mut host, &last, i);
@@ -611,9 +667,11 @@ fn unchanged_pixels_do_not_hide_new_actions_or_accessibility_labels() {
         let label = if i < 3 { "old label" } else { "new label" };
         assert!(current.metadata["semantics"].to_string().contains(label));
         if i == 2 {
+            assert_eq!(tree(&host, &current), old_tree);
             assert_eq!(geometry(&host, &current), original);
         }
         if i == 3 {
+            assert_ne!(tree(&host, &current), old_tree);
             assert_ne!(geometry(&host, &current), original);
         }
         last = current;

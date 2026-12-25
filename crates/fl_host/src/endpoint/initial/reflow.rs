@@ -1,7 +1,7 @@
 //! 同一文档最多保留一个刚离开的版面。静态文档在原点切换视图，
 //! 交互文档还需核对脚本执行后的完整输入。再次进入前按原顺序重读资源。
 use super::{Endpoint, Error, Recorded, Reply, StaticLoad, StaticRecording, Version, PNG_LIMIT};
-use crate::{Document, ScrollBase, Session, Snapshot, View};
+use crate::{endpoint::frames::ScriptInput, Document, ScrollBase, Session, Snapshot, View};
 use fl_engine::dom::ParsedDocument;
 use fl_engine::local_resource::ReadHistory;
 use std::{io, mem};
@@ -12,7 +12,7 @@ pub(super) struct Contents {
     /// 最近一次实际交付这张完整位图的文档与修订号，随版面一同离开或恢复。
     pub(super) delivered: Option<Version>,
     fits: Option<bool>,
-    pub(super) script: Option<Box<ParsedDocument>>,
+    pub(super) script: Option<ScriptInput>,
 }
 
 impl Contents {
@@ -28,6 +28,8 @@ impl Contents {
 }
 
 pub(super) struct Previous {
+    // 静态文档只改变视图，共用当前树。交互页面随版面移动已有解析树。
+    parsed: Option<ParsedDocument>,
     contents: Contents,
     snapshot: Snapshot,
     base: Option<ScrollBase>,
@@ -72,12 +74,15 @@ impl Previous {
         mut contents: Contents,
         next: Snapshot,
         base: Option<ScrollBase>,
+        parsed: Option<ParsedDocument>,
     ) -> Option<Box<Self>> {
+        let parsed = parsed.map(|tree| mem::replace(&mut doc.parsed, tree));
         let snapshot = mem::replace(&mut doc.snapshot, next);
         let base = mem::replace(&mut doc.base, base);
         let keep = *contents.fits.get_or_insert_with(|| fits(&snapshot));
         keep.then(|| {
             Box::new(Self {
+                parsed,
                 contents,
                 snapshot,
                 base,
@@ -85,10 +90,7 @@ impl Previous {
         })
     }
 
-    fn restore(
-        mut self: Box<Self>,
-        next: Version,
-    ) -> (Snapshot, Option<ScrollBase>, Contents, Reply) {
+    fn restore(mut self: Box<Self>, session: &mut Session, next: Version) -> Result<Reply, Error> {
         self.snapshot.version = next;
         self.snapshot.layout_revision = next.revision;
         let reply = Reply {
@@ -99,15 +101,17 @@ impl Previous {
             snapshot,
             base,
             contents,
+            parsed,
         } = *self;
-        (snapshot, base, contents, reply)
+        session.commit_view(snapshot, base, Some(contents), parsed)?;
+        Ok(reply)
     }
 }
 
 impl Recorded {
-    fn candidate(&self, view: &View, input: Option<&ParsedDocument>) -> Option<&Contents> {
+    fn candidate(&self, view: &View, input: Option<&ScriptInput>) -> Option<&Contents> {
         let old = self.previous.as_ref()?;
-        (old.snapshot.view == *view && old.contents.script.as_deref() == input)
+        (old.snapshot.view == *view && old.contents.script.as_ref() == input)
             .then_some(&old.contents)
     }
 }
@@ -116,7 +120,7 @@ impl Session {
     pub(super) fn previous_layout(
         &self,
         view: &View,
-        input: Option<&ParsedDocument>,
+        input: Option<&ScriptInput>,
     ) -> Option<&ReadHistory> {
         let record = self.recorded.as_ref()?;
         self.current(record.version).ok()?;
@@ -124,14 +128,17 @@ impl Session {
     }
 
     pub(super) fn restore_view(&mut self, next: Version) -> Result<Reply, Error> {
-        let saved = self
-            .recorded
-            .as_mut()
-            .and_then(|r| r.previous.take())
-            .ok_or(Error::Empty)?;
-        let (snapshot, base, contents, reply) = saved.restore(next);
-        self.commit_view(snapshot, base, Some(contents))?;
-        Ok(reply)
+        let record = self.recorded.as_mut().ok_or(Error::Empty)?;
+        let saved = record.previous.as_mut().ok_or(Error::Empty)?;
+        // 首次加载的树还保留着序列化时的偏移，事件发布后改由实时快照提供。
+        if let Some(input) = &mut saved.parsed {
+            input.set_viewport_scroll([0.; 2]).map_err(Error::Render)?;
+        }
+        record
+            .previous
+            .take()
+            .ok_or(Error::Empty)?
+            .restore(self, next)
     }
 
     pub(super) fn commit_view(
@@ -139,6 +146,7 @@ impl Session {
         snapshot: Snapshot,
         base: Option<ScrollBase>,
         contents: Option<Contents>,
+        parsed: Option<ParsedDocument>,
     ) -> Result<(), Error> {
         let doc = self.document.as_mut().ok_or(Error::Empty)?;
         let old = self.recorded.take();
@@ -147,8 +155,11 @@ impl Session {
             state.version == doc.snapshot.version && state.version.document == version.document
         });
         let previous = if let (Some(frame), Some(_)) = (prior, contents.as_ref()) {
-            Previous::leave(doc, frame.current, snapshot, base)
+            Previous::leave(doc, frame.current, snapshot, base, parsed)
         } else {
+            if let Some(input) = parsed {
+                doc.parsed = input;
+            }
             doc.snapshot = snapshot;
             doc.base = base;
             None
@@ -218,7 +229,7 @@ impl Endpoint {
             .finish()
             .filter(|_| reply.png.len() <= PNG_LIMIT)
             .map(|resources| Contents::new(resources, &reply.png));
-        self.session.commit_view(snapshot, base, contents)?;
+        self.session.commit_view(snapshot, base, contents, None)?;
         Ok(reply)
     }
 }

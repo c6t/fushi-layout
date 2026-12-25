@@ -1,14 +1,10 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
 use super::{
-    frames::{Page, ScriptBudget},
+    frames::{Page, ScriptBudget, ScriptInput},
     Endpoint, Reply, Retained,
 };
 use crate::{Error, Session, Version, View};
-use fl_engine::{
-    dom::{DomTree, ParsedDocument},
-    local_resource::ScriptReads,
-    style::unsupported,
-};
+use fl_engine::{dom::DomTree, local_resource::ScriptReads, style::unsupported};
 use fl_script::{HostAction, ScriptConfig};
 use serde_json::json;
 
@@ -117,9 +113,9 @@ impl Endpoint {
         frames: Option<String>,
     ) -> Result<Reply, Error> {
         let mut root = self.root.clone();
-        let (parsed, scripts, reads) =
+        let (input, scripts, reads) =
             self.prepare_interactive(html, &view, realtime, preloads, frames, &mut root)?;
-        let reply = self.load_result(parsed, root, view, &reads)?;
+        let reply = self.load_result(input, root, view, &reads)?;
         self.scripts = scripts;
         Ok(reply)
     }
@@ -154,12 +150,12 @@ impl Endpoint {
         let (result, report) = unsupported::collect(|| {
             if scripts {
                 match self.prepare_interactive(html, &view, false, preloads, frames, &mut root) {
-                    Ok((parsed, mut running, reads)) => {
+                    Ok((input, mut running, reads)) => {
                         if let (true, Scripts::Running(page, _)) = (report_console, &mut running) {
                             console_errors = Some(page.take_console_errors()?);
                         }
                         let reply = self.session.load_parsed(
-                            parsed,
+                            input.parse(),
                             root,
                             None,
                             Some(&reads),
@@ -203,7 +199,7 @@ impl Endpoint {
         preloads: &[String],
         frames: Option<String>,
         root: &mut crate::Resources,
-    ) -> Result<(ParsedDocument, Scripts, ScriptReads), Error> {
+    ) -> Result<(ScriptInput, Scripts, ScriptReads), Error> {
         if self.session.closed {
             return Err(Error::Closed);
         }
@@ -245,8 +241,8 @@ impl Endpoint {
         } else {
             None
         };
-        let parsed = page.capture()?.snapshot(root)?;
-        Ok((parsed, Scripts::Running(Box::new(page), timeline), reads))
+        let input = page.capture()?.freeze(root)?;
+        Ok((input, Scripts::Running(Box::new(page), timeline), reads))
     }
 
     pub(super) fn reflow_interactive(
@@ -521,12 +517,11 @@ fn publish(
         frames: None,
         frame_access: Default::default(),
     };
-    let mut parsed = page.snapshot(&mut root)?;
+    let input = page.freeze(&mut root)?;
     let view = target.unwrap_or_else(|| doc.snapshot.view.clone());
-    let reply = session.publish_result(next, &mut parsed, &root, view, reads)?;
+    let reply = session.publish_result(next, input, &root, view, reads)?;
     let current = session.document.as_mut().ok_or(Error::Empty)?;
     current.root = root;
-    current.parsed = parsed;
     Ok(reply)
 }
 

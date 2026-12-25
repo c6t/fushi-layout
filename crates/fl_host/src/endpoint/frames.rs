@@ -96,12 +96,33 @@ pub(super) struct Page {
     dpr: f64,
     enabled: bool,
     // 仅单窗口比较，快照仍受 MAX_BYTES 限制。页面各窗口可独立导航，不能只比较父 DOM。
-    published_content: Option<String>,
+    published_content: Option<ScriptInput>,
     realtime: bool,
     remaining: usize,
     attempts: usize,
     budget: ScriptBudget,
     layout: Option<std::sync::Arc<EngineLayout>>,
+}
+
+/// 完整 HTML 是带脚本选项的解析器的唯一输入。平移校验和当前版面共用
+/// 同一份冻结快照，只有平移校验能排除视口属性。
+#[derive(Clone)]
+pub(super) struct ScriptInput(std::sync::Arc<fl_script::dom::SerializedDocument>);
+
+impl ScriptInput {
+    pub(super) fn parse(&self) -> ParsedDocument {
+        DomTree::parse_document_scripting(self.0.html(), true)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.html().len()
+    }
+}
+
+impl PartialEq for ScriptInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.html() == other.0.html()
+    }
 }
 
 /// 借用本次脚本会话直至提交，不允许在检查滚动和解析之间再次派发事件。
@@ -115,11 +136,11 @@ impl Publication<'_> {
     pub(super) fn matches_scroll(&self, to: [f64; 2]) -> bool {
         self.page
             .published_content
-            .as_deref()
-            .is_some_and(|old| self.source.is_scroll_of(old, to))
+            .as_ref()
+            .is_some_and(|old| self.source.is_scroll_of_snapshot(&old.0, to))
     }
 
-    pub(super) fn snapshot(self, root: &mut Resources) -> Result<ParsedDocument, Error> {
+    pub(super) fn freeze(self, root: &mut Resources) -> Result<ScriptInput, Error> {
         let Self {
             page,
             source,
@@ -131,9 +152,9 @@ impl Publication<'_> {
             None
         };
         root.frame_access = page.access(0);
-        let parsed = DomTree::parse_document_scripting(source.html(), true);
-        page.published_content = (!page.enabled).then(|| source.into_content());
-        Ok(parsed)
+        let input = ScriptInput(std::sync::Arc::new(source));
+        page.published_content = (!page.enabled).then(|| input.clone());
+        Ok(input)
     }
 }
 

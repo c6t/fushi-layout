@@ -4,15 +4,19 @@ use super::{
     reflow::Contents, Endpoint, Error, Recorded, Reply, StaticLoad, StaticRecording, Version,
     PNG_LIMIT,
 };
-use crate::{Resources, Session, View};
+use crate::{endpoint::frames::ScriptInput, Resources, Session, View};
 use fl_engine::{
     dom::{NodeKind, ParsedDocument},
     local_resource::{ReadHistory, ScriptReads},
 };
 
-fn eligible(input: &ParsedDocument, root: &Resources) -> bool {
+fn single_window(root: &Resources, source: &ScriptInput) -> bool {
+    root.dir.as_os_str().is_empty() && root.frames.is_none() && source.len() <= 1024 * 1024
+}
+
+fn eligible(input: &ParsedDocument) -> bool {
     let dom = &input.dom;
-    if !root.dir.as_os_str().is_empty() || root.frames.is_some() || dom.nodes.len() > 4096 {
+    if dom.nodes.len() > 4096 {
         return false;
     }
     let mut bytes = 0usize;
@@ -37,20 +41,20 @@ fn eligible(input: &ParsedDocument, root: &Resources) -> bool {
     true
 }
 
-fn capture(recording: StaticRecording, input: &ParsedDocument, reply: &Reply) -> Option<Contents> {
+fn capture(recording: StaticRecording, source: ScriptInput, reply: &Reply) -> Option<Contents> {
     if reply.png.len() > PNG_LIMIT {
         return None;
     }
     let mut result = Contents::new(recording.finish()?, &reply.png);
-    result.script = Some(Box::new(input.clone()));
+    result.script = Some(source);
     Some(result)
 }
 
 impl Session {
-    fn matches_script(&self, input: &ParsedDocument, view: &View) -> Option<&ReadHistory> {
+    fn matches_script(&self, source: &ScriptInput, view: &View) -> Option<&ReadHistory> {
         let frame = self.recorded.as_ref()?;
         let doc = self.current(frame.version).ok()?;
-        (doc.snapshot.view == *view && frame.current.script.as_deref() == Some(input))
+        (doc.snapshot.view == *view && frame.current.script.as_ref() == Some(source))
             .then_some(&frame.current.resources)
     }
 }
@@ -58,13 +62,15 @@ impl Session {
 impl Endpoint {
     pub(in crate::endpoint) fn load_result(
         &mut self,
-        input: ParsedDocument,
+        source: ScriptInput,
         mut root: Resources,
         view: View,
         reads: &ScriptReads,
     ) -> Result<Reply, Error> {
-        let plan = if eligible(&input, &root) {
-            reads.check_result(self.session.matches_script(&input, &view))
+        // 新文档总是建立独立的解析树，不继承上次会话清零后的视口属性。
+        let input = source.parse();
+        let plan = if single_window(&root, &source) && eligible(&input) {
+            reads.check_result(self.session.matches_script(&source, &view))
         } else {
             StaticLoad::Untracked
         };
@@ -82,15 +88,15 @@ impl Endpoint {
                 Ok(reply)
             }
             StaticLoad::Render(recording) => {
-                let source = std::mem::replace(&mut root.source, recording.root().clone());
+                let provider = std::mem::replace(&mut root.source, recording.root().clone());
                 let reply = self
                     .session
                     .load_parsed(input, root, None, None, view, Self::frame)?;
                 let doc = self.session.document.as_mut().ok_or(Error::Empty)?;
-                doc.root.source = source;
+                doc.root.source = provider;
                 let version = doc.snapshot.version;
                 self.session.recorded =
-                    capture(recording, &doc.parsed, &reply).map(|current| Recorded {
+                    capture(recording, source, &reply).map(|current| Recorded {
                         loaded: None,
                         version,
                         current,
@@ -107,31 +113,44 @@ impl Session {
     pub(in crate::endpoint) fn publish_result(
         &mut self,
         next: Version,
-        input: &mut ParsedDocument,
+        source: ScriptInput,
         root: &Resources,
         view: View,
         reads: &ScriptReads,
     ) -> Result<Reply, Error> {
-        let current = self.matches_script(input, &view);
-        let plan = if eligible(input, root) {
-            let prior = current.or_else(|| self.previous_layout(&view, Some(input)));
-            reads.check_result(prior)
-        } else {
-            StaticLoad::Untracked
-        };
-        if matches!(plan, StaticLoad::Unchanged) {
-            input.set_viewport_scroll([0.; 2]).map_err(Error::Render)?;
-            return if current.is_some() {
-                self.republish(next)
-            } else {
-                self.restore_view(next)
-            };
+        // 已留存的树在首次解析时通过了节点、字节和子文档检查。相同解析输入
+        // 必然满足相同限制，但必须重新检查窗口权限、显示参数和本次资源。
+        let single = single_window(root, &source);
+        let current = self.matches_script(&source, &view);
+        let prior = current.or_else(|| self.previous_layout(&view, Some(&source)));
+        let checked = prior
+            .filter(|_| single)
+            .map(|old| reads.check_result(Some(old)));
+        if matches!(checked, Some(StaticLoad::Unchanged)) {
+            if current.is_none() {
+                return self.restore_view(next);
+            }
+            let doc = self.document.as_mut().ok_or(Error::Empty)?;
+            doc.parsed
+                .set_viewport_scroll([0.; 2])
+                .map_err(Error::Render)?;
+            return self.republish(next);
         }
-        let (snapshot, history, reply) = self.draw_result(next, input, root, view, reads, plan)?;
-        // 保存前清零脚本序列化的滚动值，后续重排使用快照上的实时偏移。
+        let mut input = source.parse();
+        // 有资源发生变化时，必须使用检查阶段留下的已读前缀，不能再次发起同一读取。
+        let plan = checked.unwrap_or_else(|| {
+            if single && eligible(&input) {
+                reads.check_result(None)
+            } else {
+                StaticLoad::Untracked
+            }
+        });
+        let (snapshot, recording, reply) =
+            self.draw_result(next, &input, root, view, reads, plan)?;
+        let history = recording.and_then(|record| capture(record, source, &reply));
         input.set_viewport_scroll([0.; 2]).map_err(Error::Render)?;
         let base = snapshot.scroll_base();
-        self.commit_view(snapshot, base, history)?;
+        self.commit_view(snapshot, base, history, Some(input))?;
         Ok(reply)
     }
 
@@ -143,7 +162,7 @@ impl Session {
         view: View,
         reads: &ScriptReads,
         plan: StaticLoad,
-    ) -> Result<(crate::Snapshot, Option<Contents>, Reply), Error> {
+    ) -> Result<(crate::Snapshot, Option<StaticRecording>, Reply), Error> {
         let cache = self
             .document
             .as_ref()
@@ -162,7 +181,7 @@ impl Session {
         let snapshot = crate::render(input, active, view, next, [0.; 2], cache, original)?;
         let reply = Endpoint::frame(&snapshot)?;
         let history = match plan {
-            StaticLoad::Render(recording) => capture(recording, input, &reply),
+            StaticLoad::Render(recording) => Some(recording),
             _ => None,
         };
         Ok((snapshot, history, reply))
