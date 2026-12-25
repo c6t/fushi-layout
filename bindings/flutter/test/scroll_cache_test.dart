@@ -329,6 +329,138 @@ final class _ViewFrames implements FlTransport {
 void _retainedViews() {
   const settings = FlSettings(size: ui.Size(4, 4));
   const point = ui.Offset(1, 1);
+  const retained = {
+    'retain_view': true,
+    'retain_reading': true,
+    'limits': [
+      [0, 0],
+      [0, 2]
+    ]
+  };
+  Map<String, dynamic> label(String value) => {
+        'label': value,
+        'path': '0/2',
+        'role': 'text',
+        'level': 0,
+        'rect': {'x': 0, 'y': 0, 'width': 2, 'height': 3}
+      };
+
+  test('按文档和交付修订号恢复只读朗读顺序，像素相同也要更新标签', () async {
+    final red = await _color(4, 0xffff0000);
+    final before = label('甲');
+    final source = _ViewFrames({
+      ...retained,
+      'png': red,
+      'semantics': [before]
+    });
+    final session = FlSession(source);
+    addTearDown(session.close);
+    final first = await session.loadInteractive('甲', settings);
+    addTearDown(first.image.dispose);
+    expect(() => first.semantics.clear(), throwsUnsupportedError);
+    before['label'] = '篡改';
+    source.frame = {...retained, 'reuse_view': 0, 'reuse_reading': 0};
+    final repeated = await session.activate(first.version, point);
+    addTearDown(repeated.page.image.dispose);
+    expect(source.offer, {'document': 1, 'latest': 0, 'reading': true});
+    expect(repeated.page.semantics.single, same(first.semantics.single));
+    expect(repeated.page.semantics.single.label, '甲');
+    expect(repeated.action?.target, 'press1');
+    source.frame = {
+      ...retained,
+      'png': red,
+      'semantics': [label('乙')]
+    };
+    final changed = await session.activate(repeated.page.version, point);
+    addTearDown(changed.page.image.dispose);
+    expect(changed.page.image.isCloneOf(first.image), isTrue);
+    expect(changed.page.semantics.single.label, '乙');
+    source.frame = {...retained, 'reuse_view': 2, 'reuse_reading': 2};
+    final again = await session.activate(changed.page.version, point);
+    addTearDown(again.page.image.dispose);
+    expect(again.page.semantics.single.label, '乙');
+    expect(again.action?.target, 'press3');
+  });
+
+  test('拒绝跨修订、重复、缺图和几何不一致的朗读引用，失败后仍能取回原版面', () async {
+    final red = await _color(4, 0xffff0000);
+    final source = _ViewFrames({
+      ...retained,
+      'png': red,
+      'semantics': [label('甲')]
+    });
+    final session = FlSession(source);
+    addTearDown(session.close);
+    final first = await session.loadInteractive('甲', settings);
+    first.image.dispose();
+    final reference = {...retained, 'reuse_view': 0, 'reuse_reading': 0};
+    for (final invalid in <Map<String, dynamic>>[
+      {'reuse_reading': 0.0},
+      {'reuse_reading': null},
+      {'reuse_reading': 1},
+      {'retain_reading': false},
+      {'reuse_view': 1},
+      {'document': 2},
+      {'semantics': []},
+      {'semantics': null},
+      {'png': red},
+      {
+        'dpr': 2,
+        'viewport': [2, 2]
+      },
+      {
+        'scroll': [0, 1]
+      },
+      {
+        'limits': [
+          [0, 0],
+          [0, 1]
+        ]
+      }
+    ]) {
+      source.frame = {...reference, ...invalid};
+      await expectLater(
+          session.activate(first.version, point), throwsFormatException,
+          reason: '$invalid');
+    }
+    source.frame = {...retained, 'png': red, 'reuse_reading': 0};
+    await expectLater(
+        session.activate(first.version, point), throwsFormatException);
+    source.frame = reference;
+    final valid = await session.activate(first.version, point);
+    addTearDown(valid.page.image.dispose);
+    expect(valid.page.semantics.single.label, '甲');
+  });
+
+  test('保留预算先满足图片，未声明朗读能力时不发送也不接受朗读引用', () async {
+    final red = await _color(4, 0xffff0000);
+    final room = red.length + 4 * 4 * 4 * 2;
+    for (final config in [(false, room + 4096), (true, room)]) {
+      final source = _ViewFrames({
+        'retain_view': true,
+        if (config.$1) 'retain_reading': true,
+        'png': red,
+        'semantics': [label('甲')]
+      });
+      final session = FlSession(source, retainedBytes: config.$2);
+      addTearDown(session.close);
+      final first = await session.loadInteractive('甲', settings);
+      first.image.dispose();
+      source.frame = {...retained, 'reuse_view': 0, 'reuse_reading': 0};
+      await expectLater(
+          session.activate(first.version, point), throwsFormatException);
+      expect(source.offer, {'document': 1, 'latest': 0});
+      source.frame = {
+        ...retained,
+        'reuse_view': 0,
+        'semantics': [label('乙')]
+      };
+      final next = await session.activate(first.version, point);
+      addTearDown(next.page.image.dispose);
+      expect(next.page.semantics.single.label, '乙');
+    }
+  });
+
   test('交替原生和标准流回复只复用位图，动作、几何、版本与持有者各自独立', () async {
     final red = await _color(4, 0xffff0000);
     final blue = await _color(4, 0xff0000ff);

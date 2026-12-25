@@ -696,6 +696,85 @@ fn expect_view(page: &Reply, index: u64, source: Option<u64>) {
     assert_eq!(page.png.is_empty(), source.is_some());
 }
 
+fn retaining_reading(page: &Reply, older: Option<u64>) -> Value {
+    let mut req = retaining(page, older);
+    req["retained_views"]["reading"] = json!(true);
+    req
+}
+
+#[test]
+fn restored_reading_tracks_the_snapshot_even_when_the_pixels_are_identical() {
+    let mut host = Endpoint::interactive(Book::fixture());
+    let mut req = scripted_request();
+    req["html"] = json!(
+        r#"<!doctype html><body style="margin:0">
+        <p id="tap" aria-label="甲" style="margin:0;width:88px;height:64px;background:green"></p>
+        <script>
+          let n=0, el=document.getElementById("tap");
+          el.onclick=()=>{n++; el.setAttribute("aria-label",n%2?"乙":"甲");
+                           location.href="entry://press"+n;};
+        </script>"#
+    );
+    let first = run(&mut host, &req).unwrap();
+    assert_eq!(first.metadata["retain_reading"], true);
+    let second = run(&mut host, &retaining_reading(&first, None)).unwrap();
+    expect_view(&second, 1, None);
+    assert_eq!(first.png, second.png);
+    assert_eq!(first.metadata["semantics"][0]["label"], "甲");
+    assert_eq!(second.metadata["semantics"][0]["label"], "乙");
+    let mut last = second;
+    for i in 2..=9 {
+        let held = retaining_reading(&last, Some(i - 2));
+        let current = run(&mut host, &held).unwrap();
+        expect_view(&current, i, Some(i - 2));
+        assert_eq!(current.metadata["retain_reading"], true);
+        assert_eq!(current.metadata["reuse_reading"], i - 2);
+        assert!(current.metadata.get("semantics").is_none());
+        let snap = host.session.snapshot(version(&current)).unwrap();
+        let label = if i % 2 == 0 { "甲" } else { "乙" };
+        assert_eq!(snap.metadata()["semantics"][0]["label"], label);
+        last = current;
+    }
+    let mut legacy = retaining(&last, Some(8));
+    legacy["retained_views"]["reading"] = json!(false);
+    let full = run(&mut host, &legacy).unwrap();
+    expect_view(&full, 10, Some(8));
+    assert_eq!(full.metadata["semantics"], first.metadata["semantics"]);
+    assert!(full.metadata.get("reuse_reading").is_none());
+    let new_doc = run(&mut host, &req).unwrap();
+    assert!(!new_doc.png.is_empty());
+    assert!(new_doc.metadata.get("reuse_reading").is_none());
+    assert_eq!(new_doc.metadata["semantics"], first.metadata["semantics"]);
+}
+
+#[test]
+fn malformed_or_outdated_reading_offers_cannot_suppress_nodes() {
+    let mut host = Endpoint::interactive(Book::fixture());
+    let mut page = run(&mut host, &scripted_request()).unwrap();
+    page = tap(&mut host, &page, 1);
+    let mut invalid = retaining_reading(&page, Some(0));
+    invalid["retained_views"]["reading"] = json!(1);
+    assert!(matches!(
+        run(&mut host, &invalid),
+        Err(Error::InvalidRequest)
+    ));
+    for i in 2..=6 {
+        let mut offer = retaining_reading(&page, Some(i - 2));
+        let views = &mut offer["retained_views"];
+        match i {
+            2 => views["latest"] = json!(0),
+            3 => views["latest"] = json!(u64::MAX),
+            4 => views["document"] = json!(0),
+            5 => views["earlier"] = json!(i),
+            _ => views["earlier"] = Value::Null,
+        }
+        page = run(&mut host, &offer).unwrap();
+        expect_view(&page, i, None);
+        assert!(page.metadata["semantics"].is_array());
+        assert!(page.metadata.get("reuse_reading").is_none());
+    }
+}
+
 #[test]
 fn alternating_views_reuse_only_the_image_and_recheck_every_grant() {
     let book = Book::fixture();
@@ -785,8 +864,39 @@ fn same_layout_replays_actions_and_new_labels_create_new_images() {
 }
 
 #[test]
+fn reused_reading_never_leaks_into_an_unrelated_request() {
+    let mut host = Endpoint::interactive(Book::fixture());
+    let mut req = scripted_request();
+    req["html"] = json!(
+        r#"<!doctype html><body style="margin:0">
+        <p id="tap" aria-label="same" style="margin:0;width:88px;height:64px;background:green"></p>
+        <script>
+          let n=0; document.getElementById("tap").onclick=()=>{location.href="entry://press"+(++n);};
+        </script>"#
+    );
+    let first = run(&mut host, &req).unwrap();
+    let second = run(&mut host, &retaining_reading(&first, None)).unwrap();
+    expect_view(&second, 1, Some(0));
+    assert_eq!(second.metadata["reuse_reading"], 0);
+    assert!(second.metadata.get("semantics").is_none());
+    let v = version(&second);
+    let frame = run(
+        &mut host,
+        &json!({"op":"frame","version":{"document":v.document,"revision":v.revision}}),
+    )
+    .unwrap();
+    let legacy = run(&mut host, &retaining(&second, None)).unwrap();
+    expect_view(&legacy, 2, Some(1));
+    let fresh = run(&mut host, &req).unwrap();
+    for page in [&frame, &legacy, &fresh] {
+        assert_eq!(page.metadata["semantics"], first.metadata["semantics"]);
+        assert!(page.metadata.get("reuse_reading").is_none());
+    }
+}
+
+#[test]
 fn reflow_restores_the_old_bitmap_with_the_new_geometry_revision() {
-    for chapter in [false, true] {
+    for (chapter, reading) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut host = Endpoint::package(Book::fixture());
         let first = run(&mut host, &request(chapter)).unwrap();
         let first_addr = geometry(&host, &first);
@@ -797,15 +907,26 @@ fn reflow_restores_the_old_bitmap_with_the_new_geometry_revision() {
         v.remove("y");
         cmd["op"] = json!("reflow");
         cmd["view"] = request(chapter)["view"].clone();
+        if reading {
+            cmd["retained_views"]["reading"] = json!(true);
+        }
         let restored = run(&mut host, &cmd).unwrap();
         assert!(restored.png.is_empty());
         assert_eq!(restored.metadata["reuse_view"], 0);
+        if reading {
+            assert_eq!(restored.metadata["reuse_reading"], 0);
+            assert!(restored.metadata.get("semantics").is_none());
+        } else {
+            assert!(restored.metadata.get("reuse_reading").is_none());
+            assert_eq!(restored.metadata["semantics"], first.metadata["semantics"]);
+        }
         assert_eq!(restored.metadata["revision"], 2);
         assert_eq!(restored.metadata["viewport"], first.metadata["viewport"]);
         assert_eq!(geometry(&host, &restored), first_addr);
         assert!(matches!(run(&mut host, &cmd), Err(Error::Stale)));
         let legacy = reflow(&mut host, &restored, 241).unwrap();
         assert_eq!(legacy.png, larger.png);
+        assert_eq!(legacy.metadata["semantics"], larger.metadata["semantics"]);
         assert!(legacy.metadata.get("reuse_view").is_none());
     }
 }

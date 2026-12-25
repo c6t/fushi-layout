@@ -199,13 +199,14 @@ final class FlSession {
       {Set<Object> visible = const {},
       double? dpr,
       Uint8List? full,
-      int? delivered}) {
+      int? delivered,
+      FlRaster? reading}) {
     if (generation == null ||
         generation != _generation ||
         document != _document) _clear();
     final int cost = image.width * image.height * 4;
     if (generation == null || cost > retainedBytes) {
-      _decoded.keep(full, image, document, retainedBytes, delivered);
+      _decoded.keep(full, image, document, retainedBytes, delivered, reading);
       return;
     }
     _generation = generation;
@@ -235,7 +236,7 @@ final class FlSession {
     _frames[key] = image.clone();
     _bytes += cost;
     _decoded.keep(_frames.length == 1 ? full : null, image, document,
-        retainedBytes - _bytes, delivered);
+        retainedBytes - _bytes, delivered, reading);
   }
 
   static Future<ui.Image> _decode(Object? encoded) async {
@@ -367,13 +368,20 @@ final class FlSession {
                 ? await _compose(data, sources)
                 : _decoded.find(full) ?? await _decode(full));
         try {
-          final FlRaster page =
-              FlRaster.fromFrame(_readVersion(data), image, data);
+          final reading =
+              data.containsKey('reuse_reading') ? restored?.reading : null;
+          final FlRaster page = FlRaster.fromFrame(_readVersion(data), image,
+              reading == null ? data : {...data, 'semantics': reading.nodes});
+          reading?.check(page);
           validate?.call(page, data);
           _remember(page.offset, image, page.version.document,
               data['generation'] as int?,
               dpr: page.dpr,
               full: full,
+              reading: data['retain_reading'] == true &&
+                      (reading != null || data['semantics'] is List)
+                  ? page
+                  : null,
               delivered:
                   data['retain_view'] == true ? page.version.revision : null);
           if (page.offset == ui.Offset.zero &&

@@ -141,7 +141,7 @@ impl crate::Session {
         self.inputs.clear();
 
         Ok(Reply {
-            metadata: doc.snapshot.metadata(),
+            metadata: doc.snapshot.retained_metadata(),
             png: frame.current.png.clone(),
         })
     }

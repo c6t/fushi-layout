@@ -10,11 +10,15 @@ import 'package:fushi_layout/session.dart';
 final class _Transport implements FlTransport {
   _Transport(this.host);
   final PreviewTransport host;
+  final reading = <int?>[];
   final history = <({bool offered, bool png, int? source})>[];
 
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> message) async {
     final result = await host.send(message);
+    if (message['request']['op'] == 'close') return result;
+    reading.add(result['reuse_reading'] as int?);
+    expect(result.containsKey('semantics'), reading.last == null);
     history.add((
       offered: message['request']['retained_views'] != null,
       png: result.containsKey('png'),
@@ -75,6 +79,13 @@ void main() {
     Future<void> compare(int index) async {
       expect(reads, [index + 1, index + 1]);
       expect(a.version.revision, index);
+      expect(a.semantics.map((n) => n.label).join(),
+          granted ? (index.isEven ? 'A' : 'AAA') : '',
+          reason: '修订号 $index');
+      expect(
+          a.semantics.map((n) => (n.label, n.level, n.role, n.path, n.bounds)),
+          b.semantics.map((n) => (n.label, n.level, n.role, n.path, n.bounds)));
+      expect(control.reading.last, isNull);
       expect(b.version.revision, index);
       final left = await a.image.toByteData();
       final right = await b.image.toByteData();
@@ -100,6 +111,7 @@ void main() {
       expect(c.action, f.action);
       await compare(i);
       final reuse = i >= 2 && granted;
+      expect(wire.reading.last, reuse ? i - 2 : null);
       expect(wire.history.last,
           (offered: true, png: !reuse, source: reuse ? i - 2 : null));
     }

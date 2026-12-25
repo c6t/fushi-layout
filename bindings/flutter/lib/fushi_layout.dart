@@ -119,8 +119,11 @@ final class FlRaster {
             : null;
         final Object? nodes = frame['semantics'] ?? const [];
         if (nodes is! List) throw const FormatException('阅读节点应为数组');
-        semantics =
-            List<FlReadingNode>.unmodifiable(nodes.map(FlReadingNode.fromJson));
+        // 会话可传入此前按同一规则校验过的不可变节点。传输中的 JSON 仍逐项解析。
+        semantics = List<FlReadingNode>.unmodifiable(
+            nodes is List<FlReadingNode>
+                ? nodes
+                : nodes.map(FlReadingNode.fromJson));
         return;
       }
     }

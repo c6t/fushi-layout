@@ -290,11 +290,24 @@ pub struct Reply {
 
 impl Snapshot {
     pub fn metadata(&self) -> Value {
-        let entries = crate::semantics::metadata(&self.text.semantics);
+        self.frame_metadata(self.reading_metadata())
+    }
+
+    fn reading_metadata(&self) -> Value {
+        Value::Array(crate::semantics::metadata(&self.text.semantics))
+    }
+
+    // 已经交付过的版面可以把节点展开推迟到派发出口。空值只在端点内部存在。
+    fn retained_metadata(&self) -> Value {
+        self.frame_metadata(Value::Null)
+    }
+
+    fn frame_metadata(&self, reading: Value) -> Value {
         let mut result = json!({"scroll":self.layout.script_geometry.viewport_scroll,
             "limits":self.layout.script_geometry.viewport_scroll_range,
-            "semantics":entries,"document":self.version.document,"revision":self.version.revision,
+            "document":self.version.document,"revision":self.version.revision,
             "schema":self.frame.schema,"viewport":self.frame.viewport,"dpr":self.frame.dpr});
+        result["semantics"] = reading;
         let layer = self.layout.hit_map.pointer_layer(|route| {
             route
                 .iter()
@@ -615,7 +628,7 @@ impl Endpoint {
         }
         // 缓存生命周期跟随成功发布的版本。零字节的整图复用和只含补片的回复同样要核对。
         self.session.discard_stale_record();
-        delivery.finish(&mut self.session, &mut reply);
+        delivery.finish(&mut self.session, &mut reply)?;
         Ok(reply)
     }
 

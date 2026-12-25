@@ -94,7 +94,7 @@ impl Previous {
         self.snapshot.version = next;
         self.snapshot.layout_revision = next.revision;
         let reply = Reply {
-            metadata: self.snapshot.metadata(),
+            metadata: self.snapshot.retained_metadata(),
             png: self.contents.png.clone(),
         };
         let Self {
