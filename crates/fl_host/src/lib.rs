@@ -321,6 +321,18 @@ impl View {
     }
 }
 
+impl Document {
+    fn reflow_seed(&self) -> Option<fl_engine::layout::ChapterFlow> {
+        self.root.chapter.then(|| {
+            self.snapshot
+                .chapter_flow
+                .as_ref()
+                .map(fl_engine::layout::ChapterFlow::for_reflow)
+                .unwrap_or_default()
+        })
+    }
+}
+
 struct Retained {
     rasters: fl_engine::RasterCache,
     chapter_flow: Option<fl_engine::layout::ChapterFlow>,
@@ -616,7 +628,7 @@ impl Session {
         let chapter_flow = if same_view && keep_flow {
             Some(doc.snapshot.chapter_flow.clone().unwrap_or_default())
         } else {
-            doc.root.chapter.then(Default::default)
+            doc.reflow_seed()
         };
         let retained = Retained {
             rasters: doc.snapshot.rasters.clone(),

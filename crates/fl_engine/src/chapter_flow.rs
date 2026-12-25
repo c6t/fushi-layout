@@ -9,11 +9,15 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+#[path = "chapter_flow/paragraphs.rs"]
+pub(super) mod paragraphs;
+
 /// 配对同一静态章节的连续布局和原生分页。每次加载或重排分配一个独立槽位。
 #[derive(Clone, Default)]
 pub struct ChapterFlow {
     flow: Arc<Mutex<Option<Snapshot>>>,
     pub(crate) initial: crate::style::InitialStyles,
+    blocks: Arc<Mutex<Option<Arc<paragraphs::Book>>>>,
 }
 
 // 这些是缓存的准入预算。超出后仍对整章按原算法完整求解。
@@ -69,17 +73,22 @@ struct Snapshot {
 /// 比较的是分片前整份布局的输入，章节标识或路径相同并不能证明等价。
 struct Inputs {
     viewport: [f64; 2],
-    dpr: f64,
-    mode: crate::document_mode::DocumentMode,
-    raster: crate::frame::RasterMode,
-    metrics: crate::glyph_metrics::GlyphMetricsBackend,
+    measure: Arc<MeasureInputs>,
     theme: ScrollbarTheme,
     unlocked: BTreeSet<NodeId>,
     root: NodeId,
     source_len: usize,
     splits: Vec<crate::style::first_letter::Split>,
-    dictionaries: Vec<(String, &'static [u8])>,
     dom: DomTree,
+}
+
+// 跨段共用的度量输入只保留一份。整章块流被分页取走后，不再保留整份 DOM 与页面坐标。
+struct MeasureInputs {
+    dpr: f64,
+    mode: crate::document_mode::DocumentMode,
+    raster: crate::frame::RasterMode,
+    metrics: crate::glyph_metrics::GlyphMetricsBackend,
+    dictionaries: Vec<(String, &'static [u8])>,
     styles: BTreeMap<NodeId, ComputedStyle>,
     fonts: FontRegistry,
 }
@@ -108,36 +117,44 @@ impl Inputs {
             .collect();
         Some(Self {
             viewport: [ctx.viewport_width, ctx.viewport_height],
-            dpr: env.dpr,
-            mode: env.cfg.mode,
-            raster: env.mode,
-            metrics: crate::glyph_metrics::backend(),
             theme: env.cfg.scrollbar_theme,
             unlocked: env.inputs.cv_unlocked.clone(),
             root: env.root,
             source_len: env.source_len,
             splits: env.letter_splits.to_vec(),
-            dictionaries,
             dom: flow_document(env).into_owned(),
-            styles: env.styles.clone(),
-            fonts: env.fonts.clone(),
+            measure: Arc::new(MeasureInputs {
+                dpr: env.dpr,
+                mode: env.cfg.mode,
+                raster: env.mode,
+                metrics: crate::glyph_metrics::backend(),
+                dictionaries,
+                styles: env.styles.clone(),
+                fonts: env.fonts.clone(),
+            }),
         })
     }
 
     fn matches(&self, env: &RunEnv<'_>, ctx: &LayoutContext<'_>) -> bool {
         self.viewport == [ctx.viewport_width, ctx.viewport_height]
-            && self.dpr == env.dpr
-            && self.mode == env.cfg.mode
-            && self.raster == env.mode
-            && self.metrics == crate::glyph_metrics::backend()
             && self.theme == env.cfg.scrollbar_theme
             && self.unlocked == env.inputs.cv_unlocked
             && self.root == env.root
             && self.source_len == env.source_len
             && self.splits == env.letter_splits
             && &self.dom == flow_document(env).as_ref()
-            && &self.styles == env.styles
-            && self.fonts.same_layout_faces(env.fonts)
+            && &self.measure.styles == env.styles
+            && self.measure.same_settings(env)
+            && self.measure.fonts.same_layout_faces(env.fonts)
+    }
+}
+
+impl MeasureInputs {
+    fn same_settings(&self, env: &RunEnv<'_>) -> bool {
+        self.dpr == env.dpr
+            && self.mode == env.cfg.mode
+            && self.raster == env.mode
+            && self.metrics == crate::glyph_metrics::backend()
             && self.same_dictionaries(env.hyphenation)
     }
 
@@ -209,8 +226,46 @@ flow_fields! {
 }
 
 impl ChapterFlow {
-    pub(super) fn save(&self, env: &RunEnv<'_>, ctx: &LayoutContext<'_>, size: (f64, f64)) {
+    /// 在另一份排版中逐段验证断点。新的整章槽只在本次排版中写入，
+    /// 即使资源读取或绘制失败也不会覆盖仍在显示的版本。
+    pub fn for_reflow(&self) -> Self {
+        let blocks = self.blocks.lock().ok().and_then(|slot| slot.clone());
+        Self {
+            blocks: Arc::new(Mutex::new(blocks)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn begin_paragraphs(&self, env: &RunEnv<'_>, ctx: &mut LayoutContext<'_>) {
+        if ctx.image_sources.is_empty()
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            let prior = self.blocks.lock().ok().and_then(|b| b.clone());
+            ctx.paragraphs = Some(paragraphs::Plans::begin(prior, env));
+        }
+    }
+
+    pub(super) fn save(
+        &self,
+        env: &RunEnv<'_>,
+        ctx: &mut LayoutContext<'_>,
+        size: (f64, f64),
+        restored: bool,
+    ) {
         let next = Snapshot::capture(env, ctx, size);
+        // 只有整章恢复可以沿用旧段落。新一轮未获准记录（例如切换度量后端）
+        // 也要清除继承的段落，防止旧记录越过一次完整重排。
+        if !restored {
+            let book = ctx
+                .paragraphs
+                .take()
+                .and_then(|plans| plans.finish(&next.as_ref()?.inputs));
+            if let Ok(mut slot) = self.blocks.lock() {
+                let previous = std::mem::replace(&mut *slot, book);
+                drop(slot);
+                drop(previous);
+            }
+        }
         if let Ok(mut slot) = self.flow.lock() {
             let previous = std::mem::replace(&mut *slot, next);
             drop(slot);

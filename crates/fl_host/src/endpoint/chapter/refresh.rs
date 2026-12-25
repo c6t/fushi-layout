@@ -79,13 +79,16 @@ fn refresh(
     position: Option<&Position>,
 ) -> Result<(Option<ParsedDocument>, Snapshot), Error> {
     let render = |source: &ParsedDocument, offset| {
-        crate::render(
+        crate::render_retained(
             source,
             &doc.root,
             doc.snapshot.view.clone(),
             version,
             offset,
-            doc.snapshot.rasters.clone(),
+            crate::Retained {
+                rasters: doc.snapshot.rasters.clone(),
+                chapter_flow: doc.reflow_seed(),
+            },
             None,
         )
     };

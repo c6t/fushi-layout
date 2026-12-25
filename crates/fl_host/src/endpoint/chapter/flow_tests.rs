@@ -192,3 +192,97 @@ fn fractional_scroll_preserves_pagination_and_rechecks_chapter_resources() {
         compare(&mut host, version);
     }
 }
+
+// 独立宿主拥有不同文档代号。先逐条校验回执绑定的实际版本，再在同一个代号下比较内容。
+fn same_document(info: &mut Value, version: Version, expected: Version) {
+    assert_ne!(version.document, expected.document);
+    assert_eq!(version.revision, expected.revision);
+    assert_eq!(info["document"], version.document);
+    assert_eq!(info["revision"], version.revision);
+    info["document"] = json!(expected.document);
+}
+
+fn pages_for_document(host: &mut Endpoint, version: Version, expected: Version) -> Vec<Page> {
+    let mut pages = read(host, version);
+    for page in &mut pages {
+        same_document(&mut page.info, version, expected);
+        for hit in page
+            .hits
+            .iter_mut()
+            .chain(page.selections.iter_mut().flatten())
+        {
+            same_document(hit, version, expected);
+        }
+    }
+    pages
+}
+
+#[test]
+fn reflow_after_pagination_publishes_only_a_complete_view() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let css =
+            "p{width:86px;height:auto}@media(min-height:130px){p:nth-child(3){font-size:21px}}";
+        let (mut host, version) = chapter(Arc::default(), mode, "light", css);
+        let original = read(&mut host, version);
+        let mut view = host.session.snapshot(version).unwrap().view.clone();
+        view.height += 24.;
+        let error = || Error::Render("中止换帧".into());
+        let result = host
+            .session
+            .reflow_with(version, view.clone(), |_| Err::<(), _>(error()));
+        assert_eq!(result, Err(error()));
+        assert!(read(&mut host, version) == original);
+
+        let next = host.session.reflow(version, view.clone()).unwrap();
+        assert!(matches!(host.session.snapshot(version), Err(Error::Stale)));
+        let (mut fresh, key) = chapter(Arc::default(), mode, "light", css);
+        fresh
+            .session
+            .document
+            .as_mut()
+            .unwrap()
+            .snapshot
+            .chapter_flow = None;
+        let cold = fresh.session.reflow(key, view).unwrap();
+        assert_eq!(next, version.next().unwrap());
+        assert_eq!(cold, key.next().unwrap());
+        let png = |e: &Endpoint, v| e.session.snapshot(v).unwrap().png().unwrap();
+        assert!(png(&host, next) == png(&fresh, cold));
+        assert!(
+            read(&mut host, next) == pages_for_document(&mut fresh, cold, next),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn refreshing_a_retained_chapter_rechecks_resources_after_its_first_page() {
+    for change_css in [true, false] {
+        let package = Arc::new(Package::default());
+        let css = "p{width:86px}";
+        let (mut host, version) = chapter(package.clone(), "horizontal-tb", "light", css);
+        let before = read(&mut host, version);
+        let reads = package.fonts.load(Ordering::Relaxed);
+        package.changed.store(change_css, Ordering::Relaxed);
+        package.deny_font.store(!change_css, Ordering::Relaxed);
+        let update = host.refresh_chapter(version, None).unwrap();
+        assert!(package.fonts.load(Ordering::Relaxed) > reads);
+        let next = version.next().unwrap();
+        let (mut fresh, key) = chapter(package, "horizontal-tb", "light", css);
+        fresh
+            .session
+            .document
+            .as_mut()
+            .unwrap()
+            .snapshot
+            .chapter_flow = None;
+        let mut cold = fresh.refresh_chapter(key, None).unwrap();
+        let other = key.next().unwrap();
+        same_document(&mut cold.metadata, other, next);
+        assert!(update.png == cold.png);
+        assert_eq!(update.metadata, cold.metadata);
+        let pages = read(&mut host, next);
+        assert!(before[0].image != pages[0].image);
+        assert!(pages == pages_for_document(&mut fresh, other, next));
+    }
+}

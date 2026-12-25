@@ -545,9 +545,14 @@ impl FontRegistry {
     /// 重新授权并完成样式绑定后，按实际匹配顺序比较字面、范围及实例。
     /// 共享的是不可变字节。只用族名或 URI 无法识别包内被替换的字体。
     pub(crate) fn same_layout_faces(&self, other: &Self) -> bool {
+        self.bindings == other.bindings && self.same_resolved_faces(other)
+    }
+
+    /// 级联结束后，字体族已绑定到样式。排版读取注册字面和实例，
+    /// 不读取其他段落是否用某个字号调用过 bind_family 的查询历史。
+    pub(crate) fn same_resolved_faces(&self, other: &Self) -> bool {
         self.fallback == other.fallback
             && self.feature_values == other.feature_values
-            && self.bindings == other.bindings
             && self.faces.len() == other.faces.len()
             && self.faces.iter().zip(&other.faces).all(|((k, a), (l, b))| {
                 k == l && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_layout(b))

@@ -26,18 +26,7 @@ fn book(content: &str) -> String {
 }
 
 fn open(flow: &ChapterFlow, html: &str, opts: &RenderOptions) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
-    let root = ResourceRoot::new(&dir).with_chapter_flow(flow.clone());
-    render_host_tree_with_pointers(
-        DomTree::parse_document_scripting(html, false),
-        &dir,
-        opts,
-        &Axes::default(),
-        root,
-        None,
-        Pointers::file_input(),
-    )
-    .unwrap();
+    frame(flow, html, opts);
     assert!(flow.flow.lock().unwrap().is_some());
 }
 
@@ -214,6 +203,299 @@ fn display_list_and_page_tree_match_for_multicol_text_and_generated_content() {
         assert_eq!(warm.layout.layout_dump, cold.layout.layout_dump, "{css}");
         assert_eq!(warm.layout.display_list, cold.layout.display_list, "{css}");
     }
+}
+
+fn frame(flow: &ChapterFlow, html: &str, opts: &RenderOptions) -> crate::pipeline::HostFrame {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    frame_at(flow, html, opts, &dir)
+}
+
+fn frame_at(
+    flow: &ChapterFlow,
+    html: &str,
+    opts: &RenderOptions,
+    dir: &Path,
+) -> crate::pipeline::HostFrame {
+    let root = ResourceRoot::new(dir).with_chapter_flow(flow.clone());
+    render_host_tree_with_pointers(
+        DomTree::parse_document_scripting(html, false),
+        dir,
+        opts,
+        &Axes::default(),
+        root,
+        None,
+        Pointers::file_input(),
+    )
+    .unwrap()
+}
+
+fn recheck(prior: &ChapterFlow, html: &str, opts: &RenderOptions, expected: usize) -> ChapterFlow {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    recheck_at(prior, html, opts, expected, &dir)
+}
+
+fn recheck_at(
+    prior: &ChapterFlow,
+    html: &str,
+    opts: &RenderOptions,
+    expected: usize,
+    dir: &Path,
+) -> ChapterFlow {
+    let next = prior.for_reflow();
+    super::paragraphs::HITS.set(0);
+    let actual = frame_at(&next, html, opts, dir);
+    let count = super::paragraphs::HITS.get();
+    let fresh = frame_at(&ChapterFlow::default(), html, opts, dir);
+    assert!(actual.frame == fresh.frame, "复用断点改变绘制命令");
+    assert_eq!(actual.layout.layout_dump, fresh.layout.layout_dump);
+    assert_eq!(actual.layout.display_list, fresh.layout.display_list);
+    let paint = |f: &crate::pipeline::HostFrame| crate::rasterize(&f.frame, &f.fonts).unwrap();
+    assert!(
+        paint(&actual).data() == paint(&fresh).data(),
+        "复用断点改变实际像素"
+    );
+    assert_eq!(count, expected, "{html}");
+    next
+}
+
+#[test]
+fn reflow_reuses_only_unchanged_paragraphs_after_pagination() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let mut opts = options();
+        let original = ChapterFlow::default();
+        let html = book(&"<p>abc de fgh ijk lmn opq rst uvw xyz</p>".repeat(4));
+        open(&original, &html, &opts);
+        let pages = pages(&original, &html, &opts, &PageOptions::default(), 1);
+        assert!(pages.paint.pages().len() > 1);
+        assert!(original.flow.lock().unwrap().is_none());
+        opts.viewport_height += 13.;
+        let next = recheck(&original, &html, &opts, 4);
+        let content = html.replacen("abc de", "xy z01", 1);
+        let modified = recheck(&next, &content, &opts, 3);
+        let styled = content.replacen("<p>", "<p style='letter-spacing:2px'>", 1);
+        let styled_flow = recheck(&modified, &styled, &opts, 3);
+        recheck(&styled_flow, &styled, &opts, 4);
+        // 新视图获得自己的槽位。旧视图仍然可以发布，不受另一份重排的影响。
+        recheck(&next, &html, &opts, 4);
+        opts.viewport_width += 1.;
+        recheck(&next, &html, &opts, 0);
+        opts.viewport_width -= 1.;
+        opts.device_pixel_ratio = 2.;
+        recheck(&next, &html, &opts, 0);
+    });
+}
+
+#[test]
+fn paragraph_inputs_include_language_font_and_vertical_measure() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let html = book(&"<p lang=de>abc de fgh ijk lmn opq rst uvw xyz</p>".repeat(3));
+        let opts = options();
+        let flow = ChapterFlow::default();
+        open(&flow, &html, &opts);
+        recheck(&flow, &html.replacen("lang=de", "lang=nl", 1), &opts, 2);
+        let font = html.replace("ahem.woff", "missing.woff");
+        recheck(&flow, &font, &opts, 0);
+        for mode in ["vertical-rl", "vertical-lr"] {
+            let vertical = html.replace("font:14px", &format!("writing-mode:{mode};font:14px"));
+            let v = recheck(&flow, &vertical, &opts, 0);
+            let mut changed = options();
+            changed.viewport_width += 3.;
+            recheck(&v, &vertical, &changed, 3);
+            changed.viewport_height += 3.;
+            recheck(&v, &vertical, &changed, 0);
+        }
+    });
+}
+
+#[test]
+fn first_line_styles_floats_and_ruby_do_not_reuse_plain_breaks() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let flow = ChapterFlow::default();
+        let opts = options();
+        let html = book("<div></div><p>abc de fgh ijk lmn opq rst uvw xyz</p>");
+        open(&flow, &html, &opts);
+        recheck(&flow, &html, &opts, 1);
+        for changed in [
+            html.replace("p{margin:0}", "p{margin:0}p::first-line{font-size:32px}"),
+            html.replace("<div>", "<div style='float:left;width:48px;height:60px'>"),
+            html.replace("abc de", "<ruby>abc<rt>abcdef</rt></ruby> de"),
+            html.replace("fgh", "<span style='font-weight:bold'>fgh</span>"),
+            html.replace("abc", "a&shy;bc"),
+        ] {
+            recheck(&flow, &changed, &opts, 0);
+        }
+    });
+}
+
+#[test]
+fn unchanged_siblings_keep_breaks_through_a_media_query() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let flow = ChapterFlow::default();
+        let html = book(&"<p>abc de fgh ijk lmn opq rst uvw xyz</p>".repeat(5)).replace(
+            "p{margin:0}",
+            "p{margin:0}@media(min-height:120px){p:nth-child(3){font-size:18px}}",
+        );
+        let mut opts = options();
+        open(&flow, &html, &opts);
+        opts.viewport_height = 140.;
+        let moved = recheck(&flow, &html, &opts, 4);
+        let warm = pages(&moved, &html, &opts, &PageOptions::default(), 1);
+        let cold = pages(
+            &ChapterFlow::default(),
+            &html,
+            &opts,
+            &PageOptions::default(),
+            0,
+        );
+        assert_eq!(warm.paint.pages(), cold.paint.pages());
+        assert_eq!(warm.layout.layout_dump, cold.layout.layout_dump);
+        assert_eq!(warm.layout.display_list, cold.layout.display_list);
+    });
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn multilingual_break_plans_match_fresh_shaping_on_each_axis() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+    with_backend(GlyphMetricsBackend::Exact, || {
+        for (lang, font, phrase, vertical) in [
+            ("ja", "NotoSansJP", "この文の行末に、句読点を置く。", true),
+            (
+                "zh-Hans",
+                "NotoSansSC",
+                "窗外的雨停了，路面映着灯光。",
+                true,
+            ),
+            ("zh-HK", "NotoSansHK", "屋簷下的紅燈籠，亮了起來。", true),
+            ("ko", "NotoSansKR", "작은 배가 강을 건너고 있어요. ", true),
+            ("ar", "NotoNaskhArabic", "تشرق الشمس على الطريق. ", false),
+            ("th", "NotoSansThai", "หนังสือเล่มนี้มีหลายภาษา", false),
+            ("lo", "NotoSansLao", "ພາສາລາວມີຕົວໜັງສື", false),
+            ("hi", "NotoSansDevanagari", "नदी के किनारे एक घर है। ", false),
+        ] {
+            for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+                if !vertical && mode != "horizontal-tb" {
+                    continue;
+                }
+                let style =
+                    format!("writing-mode:{mode};text-align:justify;text-wrap-style:pretty");
+                let html = book(&format!(
+                    "<p lang='{lang}' style='{style}'>{}</p>",
+                    phrase.repeat(4)
+                ))
+                .replace("assets/ahem.woff", &format!("{font}.ttf"));
+                let opts = options();
+                let flow = ChapterFlow::default();
+                let initial = frame_at(&flow, &html, &opts, &dir);
+                assert!(!initial.frame.fonts.is_empty(), "{font}");
+                recheck_at(&flow, &html, &opts, 1, &dir);
+            }
+        }
+    });
+}
+
+#[test]
+fn annotated_and_styled_paragraphs_restore_original_cuts_and_collapse_log() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let ruby = format!(
+            "a  <ruby>{}<rt>{}</rt><rtc>{}</rtc></ruby>  b  c ",
+            "ab".repeat(12),
+            "mn".repeat(24),
+            "uv".repeat(24)
+        );
+        for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+            let mut opts = options();
+            opts.viewport_width = 122.;
+            opts.viewport_height = 138.;
+            let html=book(&format!(
+                "<p style='writing-mode:{mode}'>{ruby}</p><p style='writing-mode:{mode}'>abc  <span lang='en' style='padding:0 1px'>de fgh ijk</span> lmn opq rst uvw xyz</p>"));
+            let flow = ChapterFlow::default();
+            open(&flow, &html, &opts);
+            let next = recheck(&flow, &html, &opts, 2);
+            let restyled = html.replace("padding:0 1px", "padding:0 7px");
+            recheck(&next, &restyled, &opts, 1);
+            recheck(&next, &html.replace("lang='en'", "lang='de'"), &opts, 1);
+            recheck(&next, &html.replace("mnmn", "mnmp"), &opts, 1);
+            let altered = html.replace("b  c", "b   c");
+            recheck(&next, &altered, &opts, 1);
+            let warm = pages(&next, &html, &opts, &PageOptions::default(), 1);
+            let cold = pages(
+                &ChapterFlow::default(),
+                &html,
+                &opts,
+                &PageOptions::default(),
+                0,
+            );
+            assert_eq!(warm.paint.pages(), cold.paint.pages());
+            assert_eq!(warm.layout.layout_dump, cold.layout.layout_dump);
+            assert_eq!(warm.layout.display_list, cold.layout.display_list);
+        }
+    });
+}
+
+#[test]
+fn atomic_box_sizes_do_not_travel_with_a_paragraph() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let mut opts = options();
+        let flow = ChapterFlow::default();
+        let html=book("<p>abc <span style='display:inline-block;width:25vh'>def</span> ijk lmn opq rst uvw xyz</p>");
+        open(&flow, &html, &opts);
+        opts.viewport_height += 40.;
+        recheck(&flow, &html, &opts, 0);
+    });
+}
+
+#[test]
+fn archive_backends_do_not_consume_or_publish_exact_breaks() {
+    let opts = options();
+    let html = book("<p>abc de fgh ijk lmn opq rst uvw xyz</p>");
+    let original = ChapterFlow::default();
+    with_backend(GlyphMetricsBackend::Exact, || open(&original, &html, &opts));
+    for backend in [
+        GlyphMetricsBackend::FreeType,
+        GlyphMetricsBackend::DirectWrite,
+    ] {
+        let next = with_backend(backend, || recheck(&original, &html, &opts, 0));
+        with_backend(GlyphMetricsBackend::Exact, || {
+            recheck(&next, &html, &opts, 0);
+            recheck(&original, &html, &opts, 1);
+        });
+    }
+}
+
+#[test]
+fn retention_budget_limits_only_the_number_of_reused_blocks() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let opts = options();
+        let flow = ChapterFlow::default();
+        let paragraph = format!(
+            "<p><span>{}</span></p>",
+            "ab cde fgh ijk lmn opq rst uvw xyz ".repeat(4)
+        );
+        let count = 144;
+        let html = book(&paragraph.repeat(count));
+        open(&flow, &html, &opts);
+        let kept = flow.blocks.lock().unwrap().as_ref().unwrap().retained();
+        assert!(
+            kept > 0 && kept < count,
+            "仅可在预算内保留一部分段落 {kept}"
+        );
+        recheck(&flow, &html, &opts, kept);
+    });
+}
+
+#[test]
+fn inherited_language_and_measure_are_checked_inside_a_fixed_width_block() {
+    with_backend(GlyphMetricsBackend::Exact, || {
+        let mut opts = options();
+        let html = book("<article lang='ja'><p style='width:130px'>ab <em>cd ef</em> gh ij kl mn op qr st</p></article><p>ab cd ef gh ij kl mn op qr st</p>");
+        let flow = ChapterFlow::default();
+        open(&flow, &html, &opts);
+        let changed = html.replace("lang='ja'", "lang='ko'");
+        recheck(&flow, &changed, &opts, 1);
+        opts.viewport_width += 40.;
+        recheck(&flow, &html, &opts, 1);
+    });
 }
 
 // 逐棵树计数，不以机器耗时作为准入断言。

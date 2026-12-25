@@ -172,6 +172,40 @@ impl LayoutContext<'_> {
         collapsed: &mut [CollapsedMark],
         float_band: Option<f64>,
     ) -> Vec<LineInfo> {
+        let paragraph = if float_band.is_none() {
+            super::chapter_flow::paragraphs::Paragraph::new(self, container, text, width, vertical)
+        } else {
+            None
+        };
+        if let Some(lines) = paragraph
+            .as_ref()
+            .and_then(|key| key.lookup(self, items, collapsed))
+        {
+            return lines;
+        }
+        let pending = paragraph
+            .as_ref()
+            .and_then(|key| key.prepare(self, items, collapsed));
+        let lines = self.wrap_fresh(
+            container, items, text, width, vertical, collapsed, float_band,
+        );
+        if let (Some(key), Some(parts)) = (paragraph, pending) {
+            key.save(self, items, collapsed, &lines, parts);
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_fresh(
+        &mut self,
+        container: NodeId,
+        items: &mut Vec<InlineItem>,
+        text: &str,
+        width: f64,
+        vertical: bool,
+        collapsed: &mut [CollapsedMark],
+        float_band: Option<f64>,
+    ) -> Vec<LineInfo> {
         if let Some(token) = self.tracks.forced_line_starts.get(&container) {
             if let Some(offsets) = token.ruby {
                 if let Some(i) = items

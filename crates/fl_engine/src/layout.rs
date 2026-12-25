@@ -506,6 +506,7 @@ struct LayoutContext<'a> {
     reflow: Option<page_reflow::Reflow>,
     /// 首行样式替换、逐行浮动避让与首字下沉（inline_lines.rs）。
     lines: inline_lines::LineState,
+    paragraphs: Option<chapter_flow::paragraphs::Plans>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -702,7 +703,7 @@ struct OofStatic {
 /// 行内收集时没有生成行内项、但 Blink `getClientRects()` 仍给出零宽矩形的对象：
 /// 被折叠的空白字素簇（所在文本节点另有可见字符时）与不含可见内容的行内元素。
 /// 二者都落在其逻辑位置的光标处（前一个可见项的行内末端；没有时取下一个可见项的起点）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CollapsedMark {
     Space {
         text_node: NodeId,
@@ -1089,10 +1090,13 @@ fn layout_run(
     let restored = flow
         .filter(|_| full_page || paged.is_none())
         .and_then(|slot| slot.restore(env, &mut ctx));
+    if let Some(slot) = flow.filter(|_| paged.is_none() && restored.is_none()) {
+        slot.begin_paragraphs(env, &mut ctx);
+    }
     let (doc_width, doc_height) =
         restored.unwrap_or_else(|| layout_flow(&mut ctx, viewport, root_id, root_wm));
     if let Some(slot) = flow.filter(|_| paged.is_none()) {
-        slot.save(env, &ctx, (doc_width, doc_height));
+        slot.save(env, &mut ctx, (doc_width, doc_height), restored.is_some());
     }
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
