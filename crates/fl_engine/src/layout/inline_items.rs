@@ -57,6 +57,25 @@ fn best_ruby_prefix(
     ))
 }
 
+/// 柱一分为二后，原来锚在整柱或其后项目上的折叠空白、空行内盒与脱流盒
+/// 都随右片后移。顺序断行和按页续排在同一个步骤更新项目与锚点。
+pub(super) fn publish_ruby_pair(
+    items: &mut Vec<InlineItem>,
+    index: usize,
+    pair: [InlineItem; 2],
+    collapsed: &mut [CollapsedMark],
+) {
+    items.splice(index..=index, pair);
+    for mark in collapsed {
+        let (CollapsedMark::Space { after_item, .. }
+        | CollapsedMark::EmptyInline { after_item, .. }
+        | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
+        if let Some(after) = after_item.as_mut().filter(|after| **after >= index) {
+            *after += 1;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AnnotationBlanks {
     normal: f64,
@@ -632,17 +651,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             if let Some((index, left, right)) = split {
-                items.splice(index..=index, [left, right]);
-                for mark in &mut *collapsed {
-                    let (CollapsedMark::Space { after_item, .. }
-                    | CollapsedMark::EmptyInline { after_item, .. }
-                    | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
-                    if let Some(after) = after_item {
-                        if *after >= index {
-                            *after += 1;
-                        }
-                    }
-                }
+                publish_ruby_pair(items, index, [left, right], collapsed);
                 lines = layout(items);
             }
             i += 1;

@@ -157,10 +157,26 @@ fn text_content_length(text: &str, items: &[InlineItem]) -> usize {
     text.encode_utf16().count() + ruby
 }
 
+#[derive(Clone, Copy)]
+struct WrapInput<'a> {
+    container: NodeId,
+    text: &'a str,
+    width: f64,
+    vertical: bool,
+    float_band: Option<f64>,
+}
+
+/// 仅供归档后端使用。行、强制分段与候选点均按拆柱后的项目编号。
+struct ArchiveLines {
+    lines: Vec<LineInfo>,
+    paragraphs: Vec<Range<usize>>,
+    probe: BreakProbe,
+}
+
 impl LayoutContext<'_> {
-    /// 行内格式化上下文的断行入口（横排与竖排共用）：贪心断行与 ruby 柱拆分之后，按容器的
-    /// `text-wrap-style` 重排断点。`width` 是行的可用行内尺寸；`float_band` 是被前方浮动收窄时
-    /// 收窄前的宽度。
+    /// 横排和竖排共用的断行入口。命中段落缓存时一并还原注音柱与折叠标记。
+    /// 出版模式在原柱上求解，归档后端在顺序断行后应用浏览器平衡或美化规则。
+    /// width 是可用行内尺寸，float_band 是被浮动收窄前的宽度。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn wrap_inline_lines(
         &mut self,
@@ -186,56 +202,65 @@ impl LayoutContext<'_> {
         let pending = paragraph
             .as_ref()
             .and_then(|key| key.prepare(self, items, collapsed));
-        let lines = self.wrap_fresh(
-            container, items, text, width, vertical, collapsed, float_band,
-        );
+        let input = WrapInput {
+            container,
+            text,
+            width,
+            vertical,
+            float_band,
+        };
+        let lines = self.wrap_fresh(input, items, collapsed);
         if let (Some(key), Some(parts)) = (paragraph, pending) {
             key.save(self, items, collapsed, &lines, parts);
         }
         lines
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn wrap_fresh(
+    /// 续排点位于注音柱内部时，正文与首行样式用同一对偏移拆柱。
+    fn resume_ruby_column(
         &mut self,
         container: NodeId,
         items: &mut Vec<InlineItem>,
-        text: &str,
-        width: f64,
-        vertical: bool,
         collapsed: &mut [CollapsedMark],
-        float_band: Option<f64>,
-    ) -> Vec<LineInfo> {
-        if let Some(token) = self.tracks.forced_line_starts.get(&container) {
-            if let Some(offsets) = token.ruby {
-                if let Some(i) = items
-                    .iter()
-                    .position(|it| it.buf_start < token.byte && token.byte < it.buf_end)
-                {
-                    if let Some((left, right)) = super::optimal::resume_ruby(&items[i], offsets) {
-                        items.splice(i..=i, [left, right]);
-                        if let Some(source) = &mut self.lines.alternate {
-                            let head = std::rc::Rc::make_mut(source);
-                            if let Some((a, b)) =
-                                super::optimal::resume_ruby(&head.items[i], offsets)
-                            {
-                                head.items.splice(i..=i, [a, b]);
-                            }
-                        }
-                        for mark in collapsed.iter_mut() {
-                            let (CollapsedMark::Space { after_item, .. }
-                            | CollapsedMark::EmptyInline { after_item, .. }
-                            | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
-                            if let Some(after) = after_item {
-                                if *after >= i {
-                                    *after += 1;
-                                }
-                            }
-                        }
-                    }
-                }
+    ) {
+        let Some(token) = self.tracks.forced_line_starts.get(&container) else {
+            return;
+        };
+        let Some(offsets) = token.ruby else {
+            return;
+        };
+        let Some(index) = items
+            .iter()
+            .position(|it| it.buf_start < token.byte && token.byte < it.buf_end)
+        else {
+            return;
+        };
+        let Some((left, right)) = super::optimal::resume_ruby(&items[index], offsets) else {
+            return;
+        };
+        super::inline_items::publish_ruby_pair(items, index, [left, right], collapsed);
+        if let Some(source) = &mut self.lines.alternate {
+            let head = std::rc::Rc::make_mut(source);
+            if let Some((a, b)) = super::optimal::resume_ruby(&head.items[index], offsets) {
+                head.items.splice(index..=index, [a, b]);
             }
         }
+    }
+
+    fn wrap_fresh(
+        &mut self,
+        input: WrapInput<'_>,
+        items: &mut Vec<InlineItem>,
+        collapsed: &mut [CollapsedMark],
+    ) -> Vec<LineInfo> {
+        let WrapInput {
+            container,
+            text,
+            width,
+            vertical,
+            ..
+        } = input;
+        self.resume_ruby_column(container, items, collapsed);
         let style = self.style(container);
         let wrap = style.text_wrap_style;
         let exact =
@@ -245,135 +270,227 @@ impl LayoutContext<'_> {
             && width.is_finite()
             && (!matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
                 || exact && self.has_wrappable_child(items));
-        if (!exact || !applies) && self.lines.continuation.is_some() {
+        if exact && applies {
+            return self.wrap_scored_paragraphs(input, items, collapsed);
+        }
+        if self.lines.continuation.is_some() {
             return self.wrap_unscored_first(container, items, text, width, vertical, collapsed);
         }
-        // 二分平衡要在未拆分的 ruby 柱上以不同宽度重新断行，先留一份原始行内项与折叠标记。
-        let original = (!exact && applies && wrap == TextWrapStyle::Balance)
-            .then(|| (items.clone(), collapsed.to_vec()));
-        // 出版模式的注音柱在回溯前必须保持原貌，试排仅用于识别强制区间。
-        let mut probe = BreakProbe::default();
-        let greedy = if exact && applies {
-            self.compute_line_breaks_ext(
-                container,
-                items,
-                text,
-                style,
-                width,
-                width,
-                vertical,
-                false,
-                Some(&mut probe),
-            )
-        } else {
-            self.break_ruby_lines(container, items, text, width, width, vertical, collapsed)
-        };
-        if !applies || greedy.is_empty() {
-            return greedy;
+        if !applies {
+            return self
+                .break_ruby_lines(container, items, text, width, width, vertical, collapsed);
         }
-        // 仅无超宽、无柱内候选的一行可直接证明最优。单行试排
-        // 发生溢出时仍须从完整的断点图选择路径。
-        if greedy.len() == 1
-            && self.lines.alternate.is_none()
-            && (!exact
-                || (!paragraph_overflowed(&probe, &greedy)
-                    && !items.iter().any(|it| {
-                        matches!(&it.payload, InlinePayload::RubyColumn {base_items,rt_items,..}
-                    if base_items.len()>1 && rt_items.len()>1)
-                    })))
-        {
-            return greedy;
-        }
-        let paragraphs = self.paragraph_ranges(container, &greedy, items, exact);
-        if exact {
-            let plan = super::optimal::BreakPlan {
-                width,
-                vertical,
-                lines: &greedy,
-                paragraphs,
-                probe: &probe,
-            };
-            return self.optimal_lines(container, items, text, plan, collapsed);
-        }
+        self.wrap_archived(input, items, collapsed, wrap)
+    }
+
+    fn probe_wrap(
+        &self,
+        input: WrapInput<'_>,
+        items: &[InlineItem],
+        probe: &mut BreakProbe,
+    ) -> Vec<LineInfo> {
+        let WrapInput {
+            container,
+            text,
+            width,
+            vertical,
+            ..
+        } = input;
         self.compute_line_breaks_ext(
             container,
             items,
             text,
-            style,
+            self.style(container),
             width,
             width,
             vertical,
             false,
-            Some(&mut probe),
-        );
-        let score_disabled = self.score_line_break_disabled(style, items);
-        if wrap == TextWrapStyle::Balance {
-            let max_lines_for_balance = MAX_LINES_FOR_BALANCE;
-            // `LineBreakStrategy::Balance`：先在首段试打分平衡（若首段以分页续排点结尾则跳过前导区）。
-            let first = paragraphs[0].clone();
-            let ends_at_resume =
-                self.resumes_line_at(container, items, greedy[first.end - 1].range.end);
-            if !score_disabled
-                && !ends_at_resume
-                && first.len() > 1
-                && first.len() <= max_lines_for_balance
-                && !paragraph_overflowed(&probe, &greedy[first.clone()])
-            {
-                if let Some(balanced) = self.score_line_breaks(
-                    style,
-                    items,
-                    &greedy[first.clone()],
-                    &probe,
-                    width,
-                    float_band,
-                    first.start,
-                    vertical,
-                    true,
-                ) {
-                    let mut lines = greedy;
-                    lines[first].clone_from_slice(&balanced);
-                    return lines;
-                }
-            }
-            // 再试二分：只支持单个布局机会、没有强制断行、分页续排点与溢出的整块内容。
-            let bisect_disabled = float_band.is_some()
-                || !probe.overflow_starts.is_empty()
-                || self.tracks.forced_line_starts.contains_key(&container)
-                || items.iter().any(InlineItem::is_forced_break);
-            if bisect_disabled {
-                return greedy;
-            }
-            let Some((original_items, original_collapsed)) = original else {
-                return greedy;
-            };
-            let Some(balanced_width) = self.bisect_balanced_width(
-                container,
-                style,
-                &original_items,
-                items,
-                &greedy,
-                text,
-                width,
-                vertical,
-                max_lines_for_balance,
-            ) else {
-                return greedy;
-            };
-            // Blink `OverrideAvailableWidth`：整块各行都以平衡宽度断行（含 ruby 柱拆分），
-            // 对齐仍用原可用宽度。
-            *items = original_items;
-            collapsed.copy_from_slice(&original_collapsed);
-            return self.break_ruby_lines(
-                container,
-                items,
-                text,
-                balanced_width,
-                width,
-                vertical,
-                collapsed,
-            );
-        }
+            Some(probe),
+        )
+    }
 
+    fn wrap_scored_paragraphs(
+        &mut self,
+        input: WrapInput<'_>,
+        items: &mut Vec<InlineItem>,
+        collapsed: &mut [CollapsedMark],
+    ) -> Vec<LineInfo> {
+        let WrapInput {
+            container,
+            text,
+            width,
+            vertical,
+            ..
+        } = input;
+        // 出版模式的注音柱在回溯前必须保持原貌，试排仅用于识别强制区间。
+        let mut probe = BreakProbe::default();
+        let lines = self.probe_wrap(input, items, &mut probe);
+        // 只有不溢出、没有首行替代样式与柱内断点的单行可直接证明最优。
+        if lines.is_empty()
+            || (lines.len() == 1
+                && self.lines.alternate.is_none()
+                && !paragraph_overflowed(&probe, &lines)
+                && !items.iter().any(|it| {
+                    matches!(&it.payload, InlinePayload::RubyColumn { base_items, rt_items, .. }
+                    if base_items.len() > 1 && rt_items.len() > 1)
+                }))
+        {
+            return lines;
+        }
+        let paragraphs = self.paragraph_ranges(container, &lines, items, true);
+        let plan = super::optimal::BreakPlan {
+            width,
+            vertical,
+            lines: &lines,
+            paragraphs,
+            probe: &probe,
+        };
+        self.optimal_lines(container, items, text, plan, collapsed)
+    }
+
+    fn wrap_archived(
+        &mut self,
+        input: WrapInput<'_>,
+        items: &mut Vec<InlineItem>,
+        collapsed: &mut [CollapsedMark],
+        wrap: TextWrapStyle,
+    ) -> Vec<LineInfo> {
+        let WrapInput {
+            container,
+            text,
+            width,
+            vertical,
+            ..
+        } = input;
+        // 二分平衡要在未拆分的 ruby 柱上以不同宽度重新断行。
+        let original =
+            (wrap == TextWrapStyle::Balance).then(|| (items.clone(), collapsed.to_vec()));
+        let lines =
+            self.break_ruby_lines(container, items, text, width, width, vertical, collapsed);
+        if lines.is_empty() || (lines.len() == 1 && self.lines.alternate.is_none()) {
+            return lines;
+        }
+        let paragraphs = self.paragraph_ranges(container, &lines, items, false);
+        let mut probe = BreakProbe::default();
+        self.probe_wrap(input, items, &mut probe);
+        let layout = ArchiveLines {
+            lines,
+            paragraphs,
+            probe,
+        };
+        if let Some(original) = original {
+            self.archive_balance(input, items, collapsed, layout, original)
+        } else {
+            self.archive_pretty(input, items, layout)
+        }
+    }
+
+    fn archive_balance(
+        &mut self,
+        input: WrapInput<'_>,
+        items: &mut Vec<InlineItem>,
+        collapsed: &mut [CollapsedMark],
+        layout: ArchiveLines,
+        original: (Vec<InlineItem>, Vec<CollapsedMark>),
+    ) -> Vec<LineInfo> {
+        let WrapInput {
+            container,
+            text,
+            width,
+            vertical,
+            float_band,
+        } = input;
+        let ArchiveLines {
+            lines: greedy,
+            paragraphs,
+            probe,
+        } = layout;
+        let style = self.style(container);
+        let score_disabled = self.score_line_break_disabled(style, items);
+        let max_lines_for_balance = MAX_LINES_FOR_BALANCE;
+        // `LineBreakStrategy::Balance`：先在首段试打分平衡（若首段以分页续排点结尾则跳过前导区）。
+        let first = paragraphs[0].clone();
+        let ends_at_resume =
+            self.resumes_line_at(container, items, greedy[first.end - 1].range.end);
+        if !score_disabled
+            && !ends_at_resume
+            && first.len() > 1
+            && first.len() <= max_lines_for_balance
+            && !paragraph_overflowed(&probe, &greedy[first.clone()])
+        {
+            if let Some(balanced) = self.score_line_breaks(
+                style,
+                items,
+                &greedy[first.clone()],
+                &probe,
+                width,
+                float_band,
+                first.start,
+                vertical,
+                true,
+            ) {
+                let mut lines = greedy;
+                lines[first].clone_from_slice(&balanced);
+                return lines;
+            }
+        }
+        // 再试二分：只支持单个布局机会、没有强制断行、分页续排点与溢出的整块内容。
+        let bisect_disabled = float_band.is_some()
+            || !probe.overflow_starts.is_empty()
+            || self.tracks.forced_line_starts.contains_key(&container)
+            || items.iter().any(InlineItem::is_forced_break);
+        if bisect_disabled {
+            return greedy;
+        }
+        let (original_items, original_collapsed) = original;
+        let Some(balanced_width) = self.bisect_balanced_width(
+            container,
+            style,
+            &original_items,
+            items,
+            &greedy,
+            text,
+            width,
+            vertical,
+            max_lines_for_balance,
+        ) else {
+            return greedy;
+        };
+        // Blink `OverrideAvailableWidth`：整块各行都以平衡宽度断行（含 ruby 柱拆分），
+        // 对齐仍用原可用宽度。
+        *items = original_items;
+        collapsed.copy_from_slice(&original_collapsed);
+        self.break_ruby_lines(
+            container,
+            items,
+            text,
+            balanced_width,
+            width,
+            vertical,
+            collapsed,
+        )
+    }
+
+    fn archive_pretty(
+        &self,
+        input: WrapInput<'_>,
+        items: &[InlineItem],
+        layout: ArchiveLines,
+    ) -> Vec<LineInfo> {
+        let WrapInput {
+            container,
+            width,
+            vertical,
+            float_band,
+            ..
+        } = input;
+        let ArchiveLines {
+            lines: greedy,
+            paragraphs,
+            probe,
+        } = layout;
+        let style = self.style(container);
+        let score_disabled = self.score_line_break_disabled(style, items);
         if score_disabled {
             return greedy;
         }
