@@ -88,6 +88,50 @@ test('内容内存只来自 WebKit，命令行不得混用阅读器的槽位', (
   }
 });
 
+function withScrollPreview() {
+  const rows = frame('popup');
+  for (const [i, row] of rows.entries()) {
+    const done = Number(i >= 62) + Number(i >= 91);
+    Object.assign(row.phases, {previewResponses:done, previewTransportUs:done*5, backgroundBytes:done*84});
+  }
+  // 第一次补片在下一帧返回。竖排右起，480 回到 440 时需要沿反方向准备。
+  Object.assign(rows[61].phases, {previewX:-224,previewY:0,requests:2});
+  Object.assign(rows[91].phases, {previewX:-240,previewY:0,requests:2});
+  return rows;
+}
+
+test('逐帧复核半屏内预取与延迟回执，分开统计预取和内容核验', () => {
+  const item = 'popup';
+  const rows = withScrollPreview();
+  const web = frame(item, 'webkit');
+  const pair = comparePair([rows,rows],[web,web],item);
+  assert.equal(pair.flutter.previewTransportUs,20);
+  assert.equal(pair.flutter.backgroundBytes,336);
+  assert.equal(pair.flutter.metrics.action.transfer.verificationRequests,60);
+  for (const stage of ['scroll','turn']) {
+    assert.equal(pair.flutter.metrics[stage].transfer.verificationRequests,0);
+    assert.equal(pair.flutter.metrics[stage].transfer.backgroundRequests,2);
+  }
+  const old = frame(item);
+  assert.throws(()=>comparePair([old,rows],[web,web],item),/预取记录/);
+  for (const [i, change] of [
+    [61,{previewY:1}],[61,{previewX:-233}],[61,{previewX:-256}],
+    [61,{requests:1}],[62,{previewResponses:0}],[62,{backgroundBytes:0}],
+    [62,{previewTransportUs:0}],[62,{previewResponses:2}],
+    [63,{backgroundBytes:85}],[63,{previewTransportUs:8}],
+    [91,{previewX:-480}],[91,{previewX:-239}],[91,{previewX:-440}],
+    [12,{previewX:0,previewY:0,requests:2}],[33,{previewX:-64,previewY:0}],
+    [34,{previewResponses:null}],[120,{previewResponses:1}],
+  ]) {
+    const broken = withScrollPreview();
+    Object.assign(broken[i].phases,change);
+    assert.throws(()=>checkRun(broken,{...job,item}),/预取|请求数/);
+  }
+  const missing=withScrollPreview();
+  delete missing[61].phases.previewX;
+  assert.throws(()=>checkRun(missing,{...job,item}),/预取/);
+});
+
 test('整图复用必须逐帧证明同文档、旧版交付、本轮申报和真实像素', () => {
   for (const item of ['popup', 'srs', 'tools']) {
     exerciseHistory(frame(item), rows => checkRun(rows, { ...job, item }));
