@@ -1230,6 +1230,31 @@ impl ScriptSession {
         }
     }
 
+    /// 在所属窗口的工作线程上核对已发布的元素身份。宿主在事件前只需要
+    /// 一个存活的句柄，无须复制所有文本、样式、属性和节点状态。
+    /// 选择器和布局路径应同时匹配。属性缺失与值为空分别核对。
+    pub fn verified_element<'a>(
+        &mut self,
+        selector: &str,
+        path: &str,
+        tag: &str,
+        attributes: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Result<Option<NodeHandle>, String> {
+        let target = ElementCheck {
+            selector: selector.to_owned(),
+            path: path.to_owned(),
+            tag: tag.to_owned(),
+            attributes: attributes
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.map(str::to_owned)))
+                .collect(),
+        };
+        match self.call(Request::VerifyElement(Box::new(target)))? {
+            Reply::Element(handle) => Ok(handle),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 取当前 DOM 树快照做只读检查。
     pub fn with_dom<R>(&mut self, f: impl FnOnce(&ScriptDom) -> R) -> Result<R, String> {
         match self.call(Request::Snapshot)? {
@@ -1363,6 +1388,32 @@ impl ScriptSession {
     }
 }
 
+struct ElementCheck {
+    selector: String,
+    path: String,
+    tag: String,
+    attributes: Vec<(String, Option<String>)>,
+}
+
+impl ElementCheck {
+    fn resolve(&self, dom: &ScriptDom) -> Option<NodeHandle> {
+        let id = dom
+            .query_selector(dom.document, &self.selector)
+            .ok()
+            .flatten()?;
+        if dom.tag_name(id) != Some(self.tag.as_str())
+            || self
+                .attributes
+                .iter()
+                .any(|(name, value)| dom.attr(id, name) != value.as_deref())
+            || crate::layout_bridge::element_path(dom, id).as_deref() != Some(self.path.as_str())
+        {
+            return None;
+        }
+        Some(dom.handle_of(id))
+    }
+}
+
 enum Request {
     Eval(String),
     RunDocumentScripts,
@@ -1405,6 +1456,7 @@ enum Request {
     Shutdown,
     Serialize,
     Snapshot,
+    VerifyElement(Box<ElementCheck>),
     HostActions {
         take: bool,
     },
@@ -1438,6 +1490,7 @@ enum Reply {
     StepCount(Result<usize, String>),
     Html(crate::dom::SerializedDocument),
     Dom(Box<ScriptDom>),
+    Element(Option<NodeHandle>),
     Actions(Vec<HostAction>),
     Errors(Vec<String>),
     Console(ConsoleReport),
@@ -2596,6 +2649,9 @@ impl Worker {
                 .pending_external
                 .is_empty()))),
             Request::Serialize => self.serialize_with_animations().map(Reply::Html),
+            Request::VerifyElement(target) => Ok(Reply::Element(
+                target.resolve(&self.shared.state.borrow().dom),
+            )),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
                 let mut inner = self.shared.state.borrow_mut();

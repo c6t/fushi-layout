@@ -19,16 +19,7 @@ impl Endpoint {
         // 也只激活该节点，不能用矩形中心重新命中上方无关元素。
         let context = js.target(&target.route).ok_or(Error::InvalidRequest)?;
         let key = selector(&target.local)?;
-        let verified = js
-            .window(context)
-            .with_dom(|live| {
-                live.query_selector(live.document, &key)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|id| target.matches(live, id))
-            })
-            .map_err(failed)?;
-        if !verified {
+        if !target.verify(js.window(context), &key).map_err(failed)? {
             return Err(Error::InvalidRequest);
         }
         self.event(

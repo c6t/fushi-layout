@@ -54,14 +54,17 @@ impl Button {
     }
 
     // 序列化再解析可能改变元素索引，不能假设展示 DOM 与脚本 DOM 共用节点号。
-    pub(crate) fn matches(&self, live: &fl_script::dom::ScriptDom, id: usize) -> bool {
-        live.tag_name(id) == Some(self.tag.as_str())
-            && IDENTITY
-                .iter()
-                .zip(&self.identity)
-                .all(|(key, expected)| live.attr(id, key) == expected.as_deref())
-            && fl_script::layout_bridge::element_path(live, id).as_deref()
-                == Some(self.local.as_str())
+    pub(crate) fn verify(
+        &self,
+        js: &mut fl_script::ScriptSession,
+        selector: &str,
+    ) -> Result<bool, String> {
+        let attributes = IDENTITY
+            .into_iter()
+            .zip(self.identity.iter().map(Option::as_deref));
+        Ok(js
+            .verified_element(selector, &self.local, &self.tag, attributes)?
+            .is_some())
     }
 
     pub(super) fn nested(&self, ordinal: usize) -> Self {
