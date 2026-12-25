@@ -34,7 +34,9 @@
 
 ### 东亚文字的行首禁则与书写系统
 
-[CSS Text 3 §5.3](https://www.w3.org/TR/css-text-3/#line-break-property) 规定了各断行等级必须区分的边界。[附录 F](https://www.w3.org/TR/css-text-3/#script-tagging) 规定显式文字子标签优先。引擎分别处理作者指定的等级与 `auto` 的语言默认值。
+[CSS Text 3 §5.2](https://www.w3.org/TR/css-text-3/#line-break-property) 规定了各断行等级必须区分的边界。[附录 F](https://www.w3.org/TR/css-text-3/#script-tagging) 规定显式文字子标签优先。精确模式分别处理作者指定的等级与 `auto` 的语言默认值。下表适用于默认的精确模式。
+
+为复核历史断点，显式选择归档的 `DirectWrite` 或 `FreeType` 时继续按主语言选择原来的 ICU 规则表。归档表对小假名、前后缀和连字符的处理仅供历史对照。两类模式共用同一套断行入口，命令行和实际排版按相同的配置取断点。
 
 | 边界 | `normal` | `strict` | `loose` |
 |---|---|---|---|
