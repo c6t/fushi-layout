@@ -366,23 +366,7 @@ impl FontVariantStyle {
         synthesis_small_caps: true,
     };
 
-    /// 保留 Blink 的全局特性顺序。字偶距遵从度量后端，chws / vchw 遵从书写模式。
-    fn run_features(
-        &self,
-        letter_spacing: f64,
-        horizontal: bool,
-        trim_adjacent: bool,
-        kerning: KerningSource<'_>,
-    ) -> Vec<Feature> {
-        let settings = match kerning {
-            KerningSource::Run { .. } => effective_settings(&self.feature_settings),
-            KerningSource::WritingMode => {
-                std::borrow::Cow::Borrowed(self.feature_settings.as_slice())
-            }
-        };
-        let mut out = self.kerning_features(horizontal, kerning, &settings);
-        let mut default_chws = trim_adjacent && !out.iter().any(|f| is_han_exclusive(f.tag));
-
+    fn append_ligatures(&self, out: &mut Vec<Feature>, letter_spacing: f64) {
         let default_is_off = self.text_rendering == TextRendering::OptimizeSpeed;
         // CSS Text 3 §10.2：非零 letter-spacing 关闭可选连字。Blink 用精确比较。
         let spaced = letter_spacing != 0.0;
@@ -403,9 +387,9 @@ impl FontVariantStyle {
         if spaced || off(lig.contextual) {
             out.push(global(*b"calt", 0));
         }
+    }
 
-        // WidthVariant（hwid/twid/qwid）只由 text-combine-upright 的压缩路径设置，这里恒为常规宽度。
-
+    fn append_east_asian(&self, out: &mut Vec<Feature>) {
         let ea = self.east_asian;
         match ea.form {
             EastAsianForm::Normal => {}
@@ -424,7 +408,9 @@ impl FontVariantStyle {
         if ea.ruby {
             out.push(global(*b"ruby", 1));
         }
+    }
 
+    fn append_numeric(&self, out: &mut Vec<Feature>) {
         let num = self.numeric;
         match num.figure {
             NumericFigure::Lining => out.push(global(*b"lnum", 1)),
@@ -447,6 +433,29 @@ impl FontVariantStyle {
         if num.slashed_zero {
             out.push(global(*b"zero", 1));
         }
+    }
+
+    /// 保留 Blink 的全局特性顺序。字偶距遵从度量后端，chws / vchw 遵从书写模式。
+    fn run_features(
+        &self,
+        letter_spacing: f64,
+        horizontal: bool,
+        trim_adjacent: bool,
+        kerning: KerningSource<'_>,
+    ) -> Vec<Feature> {
+        let settings = match kerning {
+            KerningSource::Run { .. } => effective_settings(&self.feature_settings),
+            KerningSource::WritingMode => {
+                std::borrow::Cow::Borrowed(self.feature_settings.as_slice())
+            }
+        };
+        let mut out = self.kerning_features(horizontal, kerning, &settings);
+        let mut default_chws = trim_adjacent && !out.iter().any(|f| is_han_exclusive(f.tag));
+
+        self.append_ligatures(&mut out, letter_spacing);
+        // WidthVariant（hwid/twid/qwid）只由 text-combine-upright 的压缩路径设置，这里恒为常规宽度。
+        self.append_east_asian(&mut out);
+        self.append_numeric(&mut out);
 
         let chws = if horizontal { *b"chws" } else { *b"vchw" };
         let halt = if horizontal { *b"halt" } else { *b"vhal" };
