@@ -472,7 +472,11 @@ fn map_axis(
             }
             let step = size + gap;
             let local = (c - origin).rem_euclid(step);
-            (local < size).then(|| src_start + local * src_len / size)
+            if local < size {
+                Some(src_start + local * src_len / size)
+            } else {
+                None
+            }
         }
     }
 }
@@ -663,6 +667,19 @@ pub fn prepare<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_axis_samples_only_inside_a_nonempty_tile() {
+        let sample = |point, size| map_axis(point, 0., 20., 2., 8., Some((1., size, 2.)));
+        assert_eq!(sample(1., 4.), Some(2.));
+        assert_eq!(sample(3., 4.), Some(6.));
+        assert_eq!(sample(5., 4.), None);
+        assert_eq!(sample(7., 4.), Some(2.));
+        assert_eq!(sample(f64::NAN, 4.), None);
+        for size in [0., -1., f64::NAN] {
+            assert_eq!(sample(1., size), None);
+        }
+    }
 
     #[test]
     fn non_finite_coordinates_tile_in_float_before_rounding() {
