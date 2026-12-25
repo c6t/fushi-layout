@@ -11,6 +11,7 @@ class RecordingTransport implements FlTransport {
   RecordingTransport(this.transport);
   final FlTransport transport;
   int originPatches = 0;
+  bool stalePreview = false;
   int complete = 0, partial = 0, reused = 0, prepared = 0;
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
@@ -18,7 +19,10 @@ class RecordingTransport implements FlTransport {
     if (request['request']['op'] == 'native_page' &&
         data['origin_patch'] != null &&
         data['png'] != null) originPatches++;
-    if (request['request']['op'] == 'preview_scroll') prepared++;
+    if (request['request']['op'] == 'preview_scroll') {
+      prepared++;
+      if (stalePreview) return {...data, 'generation': -1};
+    }
     if (request['request']['op'] == 'scroll') {
       if (data['reuse'] == null) {
         complete++;
@@ -37,6 +41,110 @@ class RecordingTransport implements FlTransport {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('预取范围内的不等距滚动与逐帧出图完全一致，脚本修改后失效', () async {
+    final base = Directory.current.parent.parent.parent.path;
+    final suffix = Platform.isWindows ? '.exe' : '';
+    final font = File('$base/conformance/fonts/files/NotoSansJP.ttf');
+    Future<PreviewTransport> start() => PreviewTransport.start(
+        executable: Platform.environment['FL_TEST_EXE'] ??
+            '$base/target/release/examples/fl_view_host$suffix',
+        interactive: true,
+        read: (kind, key, limit) async {
+          if (kind == 'font' && key == 'jp.ttf' && await font.length() <= limit)
+            return font.readAsBytes();
+          return null;
+        });
+    final record = RecordingTransport(await start());
+    final fast = FlSession(record,
+        prefetchScroll: true, retainedBytes: 220 * 280 * 4 * 4 * 3);
+    final full = FlSession(await start(), retainedBytes: 0);
+    addTearDown(fast.close);
+    addTearDown(full.close);
+    final rows = List.generate(
+            80,
+            (i) =>
+                '<p style="background:rgba(${20 + i},75,${210 - i},.3)">第${i}節　雪の山</p>')
+        .join();
+    final html = '''<!doctype html><html lang="ja" data-fl-flow="neutral">
+    <style>@font-face{font-family:J;src:url(jp.ttf)}body{margin:0;font:18px/31px J}p{margin:0}</style>
+    <body>$rows<script>
+    let n=0; addEventListener('scroll',()=>{ if(++n===6){
+      document.querySelector('p').textContent='春の川';
+      document.body.style.backgroundColor='#eec';
+    }});
+    </script></body></html>''';
+    for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+      for (final ratio in [1.5, 2.0]) {
+        final view =
+            FlSettings(size: const ui.Size(220, 280), dpr: ratio, mode: mode);
+        var a = await fast.loadInteractive(html, view);
+        var b = await full.loadInteractive(html, view);
+        ui.Offset position(double v) => mode == 'horizontal-tb'
+            ? ui.Offset(0, v)
+            : ui.Offset(mode == 'vertical-rl' ? -v : v, 0);
+        final attempts = record.prepared;
+        record.stalePreview = true;
+        expect(await fast.prepareScroll(a, position(-16)), isFalse);
+        expect(record.prepared, attempts + 1);
+        record.stalePreview = false;
+        final prepared = record.prepared;
+        final reused = record.reused;
+        final complete = record.complete;
+        Future<void> advance(double v) async {
+          final to = position(v);
+          a.image.dispose();
+          b.image.dispose();
+          a = await fast.scrollTo(a.version, to);
+          b = await full.scrollTo(b.version, to);
+          expect(a.offset, to, reason: '$mode $ratio $v');
+          expect(a.version, b.version);
+          expect(a.offset, b.offset);
+          expect(a.limits, b.limits);
+          final pa = (await a.image.toByteData())!.buffer.asUint8List();
+          final pb = (await b.image.toByteData())!.buffer.asUint8List();
+          expect(listEquals(pa, pb), isTrue, reason: '$mode $ratio $v');
+        }
+
+        for (final v in [
+          16.0,
+          22.0,
+          40.0,
+          34.0,
+          38.0,
+          52.0,
+          66.0,
+          70.0,
+          108.0,
+          178.0,
+          520.0,
+          0.0
+        ]) {
+          await advance(v);
+          if (v == 52) {
+            expect(record.complete, greaterThan(complete));
+            expect((await fast.search(a.version, '春の川')).matches, 1);
+          }
+        }
+        expect(record.prepared - prepared, inInclusiveRange(1, 8));
+        expect(record.reused - reused, greaterThanOrEqualTo(3));
+
+        // 新一代原点已经交付。即使只能放三帧，拼图也不能挤掉
+        // 回到起点必需的像素，且第一次向前整屏移动不能影响回滚。
+        final extent = mode == 'horizontal-tb' ? 280.0 : 220.0;
+        for (double v = 16; v < extent; v += 16) {
+          await advance(v);
+        }
+        await advance(extent);
+        await advance(2 * extent);
+        final prior = record.reused;
+        await advance(extent);
+        await advance(0);
+        expect(record.reused - prior, 2, reason: '$mode $ratio');
+        a.image.dispose();
+        b.image.dispose();
+      }
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
   test('首次滚动补片、往返复用、跨屏换页和重排后均与整帧逐像素相同', () async {
     final String base = Directory.current.parent.parent.parent.path;
     final String suffix = Platform.isWindows ? '.exe' : '';

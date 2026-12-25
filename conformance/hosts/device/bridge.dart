@@ -17,10 +17,46 @@ final content = ValueNotifier<Widget>(const SizedBox.expand());
 
 /// 会话仅加载内置的测试文档。原生工作线程只提供锁定字体。
 final class NativeSession implements FlTransport {
+  NativeSession(this.ordinary);
+  final bool ordinary;
+  int completed = 0;
+  int previewUs = 0;
+
+  void _sent(Map<String, dynamic> request, bool foreground) {
+    if (!ordinary || request['op'] != 'preview_scroll') return;
+    if (foreground || phases.containsKey('previewX')) {
+      throw StateError('预取未跟随前台滚动');
+    }
+    final x = request['x'] as num;
+    final y = request['y'] as num;
+    if (x != x.round() || y != y.round()) throw StateError('预取坐标未对齐');
+    phases['previewX'] = x.round();
+    phases['previewY'] = y.round();
+  }
+
+  void _received(Map<String, dynamic> request, Map<String, dynamic> data) {
+    if (!ordinary || request['op'] != 'preview_scroll') return;
+    final v = request['version'] as Map;
+    if (data['preview'] != true ||
+        data['document'] != v['document'] ||
+        data['revision'] != v['revision'] ||
+        data['scroll']?[0] != request['x'] ||
+        data['scroll']?[1] != request['y'] ||
+        data['reuse'] == null ||
+        data['png'] is! Uint8List)
+      throw StateError('预取结果与请求不符');
+    completed++;
+  }
+
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> message) async {
     if (message['protocol'] != 1) throw StateError('协议不一致');
     final foreground = requests++ == 0;
+    final request = message['request'] as Map<String, dynamic>;
+    _sent(request, foreground);
+    final pending = ordinary && request['op'] == 'preview_scroll'
+        ? (Stopwatch()..start())
+        : null;
     final response = (await channel.invokeListMethod<Uint8List>(
       'send',
       Uint8List.fromList(utf8.encode(jsonEncode(message['request']))),
@@ -47,6 +83,8 @@ final class NativeSession implements FlTransport {
         }
       }
     } else {
+      _received(request, data);
+      if (pending != null) previewUs += pending.elapsedMicroseconds;
       backgroundBytes += response.last.length;
     }
     return data;
@@ -113,6 +151,7 @@ abstract base class DeviceBenchmark {
       html = config['html'] as String,
       units = config['units'] as int,
       count = config['count'] as int,
+      transport = NativeSession(config.containsKey('item')),
       view = FlSettings(
         size: Size(
           (config['width'] as num).toDouble(),
@@ -127,7 +166,8 @@ abstract base class DeviceBenchmark {
   final String html;
   final int units, count;
   final FlSettings view;
-  final session = FlSession(NativeSession());
+  final NativeSession transport;
+  late final session = FlSession(transport, prefetchScroll: transport.ordinary);
 
   Future<void> run();
   Future<void Function()?> renderNative(String operation, int value);
@@ -180,6 +220,10 @@ abstract base class DeviceBenchmark {
     timer.stop();
     phases['backgroundBytes'] = backgroundBytes;
     phases['requests'] = requests;
+    if (!web && transport.ordinary) {
+      phases['previewResponses'] = transport.completed;
+      phases['previewTransportUs'] = transport.previewUs;
+    }
     await channel.invokeMethod<void>('sample', {
       'stage': stage,
       'index': index,

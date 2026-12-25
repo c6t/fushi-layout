@@ -45,7 +45,7 @@ class _LivePageState extends State<LivePage> {
     final transport = chain.isEmpty
         ? await widget.connect()
         : await widget.connectDevice!(chain);
-    return FlSession(transport);
+    return FlSession(transport, prefetchScroll: true);
   }
 
   Future<void> _chooseFont() async {

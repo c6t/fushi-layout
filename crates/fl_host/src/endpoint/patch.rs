@@ -89,7 +89,9 @@ impl Endpoint {
 
     pub(super) fn preview_scroll(&self, version: Version, to: [f64; 2]) -> Result<Reply, Error> {
         let s = self.session.snapshot(version)?;
-        if matches!(self.scripts, Scripts::Running(..)) {
+        // 只投影最后一次成功提交的画面，不采样动画或运行页面代码。
+        // 正式滚动仍执行脚本，内容发生变化时不会沿用此版面代号。
+        if matches!(&self.scripts, Scripts::Running(page, _) if !page.can_project()) {
             return Err(Error::InvalidRequest);
         }
         let doc = self.session.document.as_ref().ok_or(Error::Empty)?;

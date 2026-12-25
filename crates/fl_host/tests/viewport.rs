@@ -497,6 +497,42 @@ fn move_view(host: &mut Endpoint, old: &Reply, top: f64) -> Reply {
 }
 
 #[test]
+fn preview_of_a_scripted_page_cannot_fire_events_or_bypass_a_mutation() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let first = rolling_page(
+        &mut host,
+        "let n=0;addEventListener('scroll',()=>{if(++n===2) msg.textContent='changed'});",
+    );
+    let view =
+        |page: &Reply, y: i32| json!({"op":"preview_scroll","version":version(page),"x":0,"y":y});
+    let preview = call(&mut host, view(&first, 16)).unwrap();
+    assert_eq!(version(&preview), version(&first));
+    assert_eq!(preview.metadata["generation"], first.metadata["generation"]);
+    let original = call(&mut host, json!({"op":"frame","version":version(&first)})).unwrap();
+    assert_eq!(first.png, original.png);
+    let moved = move_view(&mut host, &first, 16.);
+    assert_eq!(label(&moved), "start");
+    assert_eq!(preview.png, moved.png);
+    assert_eq!(preview.metadata["reuse"], moved.metadata["reuse"]);
+    assert_eq!(call(&mut host, view(&first, 32)).err(), Some(Error::Stale));
+
+    let ahead = call(&mut host, view(&moved, 32)).unwrap();
+    // 即使客户端已拼出目标视口，第二次正式滚动的脚本改变了正文。
+    let changed = call(
+        &mut host,
+        json!({"op":"scroll","version":version(&moved),"x":0,"y":32,
+        "retained":{"generation":ahead.metadata["generation"],"offsets":[[0,32],[0,16]]}}),
+    )
+    .unwrap();
+    assert_eq!(label(&changed), "changed");
+    assert_ne!(changed.metadata["generation"], ahead.metadata["generation"]);
+    assert!(changed.metadata.get("reuse").is_none());
+    assert!(!changed.png.is_empty());
+    let full = call(&mut host, json!({"op":"frame","version":version(&changed)})).unwrap();
+    assert_eq!(changed.png, full.png);
+}
+
+#[test]
 fn scroll_reuses_exact_published_input_without_losing_script_state_or_events() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[derive(Default)]

@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'fushi_layout.dart';
 
 part 'src/decoded_images.dart';
+part 'src/scroll_region.dart';
 
 /// 动作始终只是请求。应用须核对目标是否属于当前包，不能将它交给系统直接打开。
 enum FlActionKind { sound, entry, pycmd }
@@ -83,7 +84,13 @@ final class FlInvalidSelection extends StateError {
 }
 
 final class FlSession {
-  FlSession(this._transport, {this.retainedBytes = 16 * 1024 * 1024});
+  FlSession(this._transport,
+      {this.retainedBytes = 16 * 1024 * 1024, this.prefetchScroll = false});
+
+  /// 普通文档按最近的移动方向预取半屏内的内容。显式开启后，
+  /// 两帧之间的滚动位置可由客户端完整拼出，仍须宿主确认同一版面。
+  /// 章节由阅读器自行安排预取。
+  final bool prefetchScroll;
   final FlTransport _transport;
   // 不同宿主进程的文档代号可能相同。页和选区还需匹配会话身份。
   final Object _owner = Object();
@@ -124,7 +131,7 @@ final class FlSession {
   // 预取未被阅读的页优先淘汰。记住最近放弃的页号，避免短距离往返持续解码。
   final Set<Object> _prepared = {};
   final Set<int> _unused = {};
-  FlVersion? _scrollable;
+  _ScrollViewport? _scrollable;
   int? _document;
   ({int document, String key, int units, String mode})? _chapter;
   int? _generation;
@@ -163,33 +170,13 @@ final class FlSession {
     }
     for (final point in points.skip(1)) {
       if (visible.contains(point)) continue;
-      if (_coveredAlong(points, point, dpr, image.height, true) ||
-          _coveredAlong(points, point, dpr, image.width, false)) return point;
+      if (_ScrollCoverage.find(points, point, dpr, image) != null) return point;
     }
     return null;
   }
 
-  static bool _coveredAlong(List<ui.Offset> points, ui.Offset center,
-      double dpr, int pixels, bool vertical) {
-    double before = double.infinity;
-    double after = double.infinity;
-    for (final point in points) {
-      if (vertical ? point.dx != center.dx : point.dy != center.dy) continue;
-      final distance = vertical ? point.dy - center.dy : point.dx - center.dx;
-      final shift = distance * dpr;
-      // 与补片的坐标相位约束相同。两侧最近的起点相距至多一屏时没有缺口。
-      if (!shift.isFinite ||
-          shift == 0 ||
-          shift != shift.roundToDouble() ||
-          distance != distance.roundToDouble()) continue;
-      if (shift < 0 && -shift < before) before = -shift;
-      if (shift > 0 && shift < after) after = shift;
-    }
-    return before + after <= pixels;
-  }
-
-  // 三帧以上才给首次分页留原点，至少两帧供滚动与预取轮换。先移除已被
-  // 前后帧完整覆盖的位图。跨过一屏后即使没有重叠，原点仍可用于逐像素比较。
+  // 三帧以上才为回滚或首次分页保留原点，至少两帧供滚动与预取轮换。
+  // 普通文档的原点也可直接回滚，但不能据此接受章节分页的原点补片。
   Object _victim(Object key, ui.Image image, double? dpr, Set<Object> visible) {
     for (final candidate in _prepared) {
       if (!visible.contains(candidate)) return candidate;
@@ -197,7 +184,7 @@ final class FlSession {
     final origin = _frames[ui.Offset.zero];
     final keep = key is ui.Offset &&
         dpr != null &&
-        dpr == _originDpr &&
+        (dpr == _originDpr || (prefetchScroll && _chapter == null)) &&
         origin != null &&
         origin.width == image.width &&
         origin.height == image.height &&
@@ -288,11 +275,25 @@ final class FlSession {
       final ui.Image previous = _frames[source]!;
       final double dpr = (data['dpr'] as num).toDouble();
       final List<dynamic> scroll = data['scroll'] as List<dynamic>;
-      if ((source.dx - (scroll[0] as num)) * dpr != dx ||
+      if (!dpr.isFinite ||
+          dpr <= 0 ||
+          (source.dx - (scroll[0] as num)) * dpr != dx ||
           (source.dy - (scroll[1] as num)) * dpr != dy) {
         throw const FormatException('滚动量与复用源不匹配');
       }
-      if (dx == 0 && dy == 0) return previous.clone();
+      if (dx == 0 && dy == 0) {
+        if (data['png'] != null ||
+            x != 0 ||
+            y != 0 ||
+            w < 0 ||
+            h < 0 ||
+            w > previous.width ||
+            h > previous.height ||
+            (w != 0 && h != 0)) {
+          throw const FormatException('原位复用不能夹带补片');
+        }
+        return previous.clone();
+      }
       final int width = previous.width, height = previous.height;
       if (dx.abs() >= width ||
           dy.abs() >= height ||
@@ -342,6 +343,9 @@ final class FlSession {
         if (request['op'] == 'scroll' &&
             request['version']['document'] == _document &&
             _generation != null) {
+          if (prefetchScroll && _chapter == null) {
+            await _cover(request);
+          }
           sources.addAll(_frames.keys.whereType<ui.Offset>().toList().reversed);
           request['retained'] = {
             'generation': _generation,
@@ -378,7 +382,15 @@ final class FlSession {
               _frames.containsKey(ui.Offset.zero)) {
             _originDpr = page.dpr;
           }
-          _scrollable = data['preview_scroll'] == true ? page.version : null;
+          _scrollable = data['preview_scroll'] == true
+              ? (
+                  version: page.version,
+                  at: page.offset,
+                  dpr: page.dpr,
+                  limits: page.limits,
+                  size: page.size
+                )
+              : null;
           if (_chapter?.document != page.version.document) _chapter = null;
           if (request['op'] == 'load_chapter') {
             _chapter = (
@@ -1225,17 +1237,22 @@ final class FlSession {
         }
       });
 
-  /// 按最近一次位移外推一帧，只为可平移的静态内容准备补片。
+  /// 用已提交的可平移画面外推一帧。预取不执行脚本或移动视口。
   /// 版本、命中和语义仍由正式 scrollTo 更新。大幅跳转、跨轴滚动和越界不预取。
-  Future<bool> prepareScroll(FlRaster current, ui.Offset prior) async {
+  Future<bool> prepareScroll(FlRaster current, ui.Offset prior) {
     final from = current.offset;
     final delta = from - prior;
-    final to = from + delta;
+    return _prepareTarget(current, from + delta);
+  }
+
+  Future<bool> _prepareTarget(FlRaster current, ui.Offset to) async {
+    final from = current.offset;
+    final delta = to - from;
     final limits = current.limits;
     final held = _frames[from];
     if (_closed ||
         _pending != 0 ||
-        _scrollable != current.version ||
+        _scrollable?.version != current.version ||
         held == null ||
         !held.isCloneOf(current.image) ||
         held.width * held.height * 8 > retainedBytes ||
@@ -1286,8 +1303,33 @@ final class FlSession {
     }
   }
 
-  Future<FlRaster> scrollTo(FlVersion v, ui.Offset offset) => _render(
-      {'op': 'scroll', 'version': _version(v), 'x': offset.dx, 'y': offset.dy});
+  Future<FlRaster> scrollTo(FlVersion v, ui.Offset offset) {
+    final prior = _scrollable;
+    final generation = _generation;
+    final result = _render({
+      'op': 'scroll',
+      'version': _version(v),
+      'x': offset.dx,
+      'y': offset.dy
+    });
+    if (!prefetchScroll ||
+        prior == null ||
+        prior.version != v ||
+        _chapter != null) return result;
+    return result.then((page) {
+      if (_pending == 0 &&
+          !_closed &&
+          page.version.document == v.document &&
+          page.image.width * page.image.height * 12 <= retainedBytes &&
+          _generation == generation &&
+          _scrollable?.version == page.version) {
+        final target =
+            _advanceTarget(page, prior.at, _frames.keys.whereType<ui.Offset>());
+        if (target != null) unawaited(_prepareTarget(page, target));
+      }
+      return page;
+    });
+  }
 
   Future<FlMark> _mark(FlVersion version, Map<String, dynamic> request) =>
       _serial(() async {
