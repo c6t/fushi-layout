@@ -30,11 +30,29 @@ struct JustifyUnit {
     last: usize,
     owner: Option<NodeId>,
     ch: char,
+    previous: Option<char>,
     method: TextJustify,
     emoji: bool,
 }
 
 impl JustifyUnit {
+    /// 空格自身的扩展方式取其所属元素。仅同一东南亚文字内部的普通短语空格
+    /// 与音节间距同档，保留跨语种词间距及作者指定的逐词对齐。
+    fn priority_to(self, next: char, exact: bool) -> cjk_spacing::JustifyPriority {
+        if exact
+            && self.method == TextJustify::Auto
+            && self.ch == ' '
+            && self
+                .previous
+                .and_then(sea_script)
+                .is_some_and(|sc| sea_script(next) == Some(sc))
+        {
+            cjk_spacing::JustifyPriority::SeaSyllable
+        } else {
+            cjk_spacing::justify_boundary_priority(Some(self.ch), Some(next))
+        }
+    }
+
     fn method_at(self, common: TextJustify) -> TextJustify {
         // 字间机会取两侧的共同祖先。词间分隔符自身的机会由它的父元素决定。
         if !cjk_spacing::treat_as_space(self.ch) || common == TextJustify::InterCharacter {
@@ -791,10 +809,10 @@ impl LayoutContext<'_> {
                 last,
                 owner,
                 ch,
+                previous: ctx.previous_char(),
                 method,
                 emoji: self.justify_emoji(items.get(unit), ch, next, exact),
             };
-            let adjacent = ctx.previous_char();
             let after = ctx.is_after_opportunity();
             let (before, _) = ctx.check(method, ch, current.emoji);
             // 延迟到有右邻时再写入，行末以及纯忽略字符前不会留下多余的机会。
@@ -804,7 +822,7 @@ impl LayoutContext<'_> {
                     slots.push(JustifySlot {
                         unit: if after { left.last } else { current.first },
                         before: !after,
-                        priority: cjk_spacing::justify_boundary_priority(adjacent, Some(ch)),
+                        priority: left.priority_to(ch, exact),
                     });
                 }
             }
