@@ -29,6 +29,26 @@ struct PlacedVisualPiece {
     total_advance: f64,
 }
 
+/// 同一绘制段内经过连接性和行内样式双重筛选的接缝。
+#[derive(Clone, Copy)]
+struct KashidaTarget {
+    unit: usize,
+    /// 自动延展受该处字号限制。显式请求在分配时使用本行剩余宽度。
+    auto_limit: Option<f64>,
+}
+
+impl KashidaTarget {
+    fn at(unit: usize, style: &ComputedStyle) -> Option<Self> {
+        use crate::style::TextJustify;
+        let auto_limit = match style.text_justify {
+            TextJustify::Auto => Some(0.75 * style.font_size),
+            TextJustify::Kashida => None,
+            _ => return None,
+        };
+        Some(Self { unit, auto_limit })
+    }
+}
+
 type VisualPiece = (bool, bool, PlacedVisualPiece);
 
 struct PreparedLine {
@@ -382,7 +402,7 @@ impl<'a> LayoutContext<'a> {
         pieces: &[VisualPiece],
         body_start: usize,
         body_end: usize,
-    ) -> Vec<(usize, f64)> {
+    ) -> Vec<KashidaTarget> {
         use unicode_segmentation::UnicodeSegmentation;
 
         // 采用 ALREQ §7.2.5 所述的每词至多一处偏好。行内标签不产生词界；按 UAX #29
@@ -397,9 +417,17 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             if i > body_start && joins[i] && !item.shaped_text.is_empty() {
-                places.push((text.len(), i - 1));
+                // 真实连接必在同一文字绘制段内，依据这段的样式先排除不允许延展的接缝。
+                // 被排除的文字仍参与整词分割、连接判定和附标定位。
+                let style = self.style(line_items[i - 1].owner_elem);
+                if let Some(target) = KashidaTarget::at(i - 1, style) {
+                    places.push((text.len(), target));
+                }
             }
             text.push_str(&item.shaped_text);
+        }
+        if places.is_empty() {
+            return Vec::new();
         }
         let at = |byte: usize| {
             places
@@ -412,62 +440,57 @@ impl<'a> LayoutContext<'a> {
             .filter_map(|(start, word)| {
                 let chosen =
                     crate::akshara::arabic_kashida_where(word, |byte| at(start + byte).is_some())?;
-                let target = at(start + chosen.byte_offset)?;
-                let owner = line_items[target].owner_elem;
-                Some((target, self.style(owner).font_size))
+                at(start + chosen.byte_offset)
             })
             .collect()
     }
 
     fn spread_kashida(
-        kashida_targets: &[(usize, f64)],
-        container_style: &ComputedStyle,
+        targets: &[KashidaTarget],
         has_slots: bool,
         total_extra: f64,
         kashida_before: &mut [f64],
     ) -> f64 {
-        let mut kashida_total = 0.;
-        if !kashida_targets.is_empty() {
-            let n = kashida_targets.len();
-            if container_style.text_justify == crate::style::TextJustify::Kashida {
-                let budget = if has_slots {
-                    total_extra * 0.85
-                } else {
-                    total_extra
-                };
-                let mut prev = 0.0_f64;
-                for (i, &(target_li, _)) in kashida_targets.iter().enumerate() {
-                    let next = if i + 1 == n {
-                        budget
-                    } else {
-                        budget * ((i + 1) as f64 / n as f64)
-                    };
-                    let w = (next - prev)
-                        .max(0.0)
-                        .min((total_extra - kashida_total).max(0.0));
-                    prev = next;
-                    if w > 0.0 {
-                        kashida_before[target_li] += w;
-                        kashida_total += w;
-                    }
-                }
+        if targets.is_empty() {
+            return 0.;
+        }
+        // 先给自动候选分配原有的按词份额，逐个服从本地字号限制。
+        let share = total_extra * 0.6 / targets.len() as f64;
+        let mut used: f64 = 0.;
+        let mut requested = 0;
+        for target in targets {
+            if let Some(limit) = target.auto_limit {
+                let width = share.min(limit).max(0.).min((total_extra - used).max(0.));
+                kashida_before[target.unit] += width;
+                used += width;
             } else {
-                let budget = total_extra * 0.6;
-                let share = budget / n as f64;
-                for &(target_li, font_size) in kashida_targets {
-                    let cap = 0.75 * font_size;
-                    let w = share
-                        .min(cap)
-                        .max(0.0)
-                        .min((total_extra - kashida_total).max(0.0));
-                    if w > 0.0 {
-                        kashida_before[target_li] += w;
-                        kashida_total += w;
-                    }
-                }
+                requested += 1;
             }
         }
-        kashida_total
+        // 有其他扩展机会时为它们预留 15%。显式延展平分扣除自动延展后的预算。
+        let budget = if has_slots {
+            total_extra * 0.85
+        } else {
+            total_extra
+        };
+        let remaining = (budget - used).max(0.);
+        let mut previous = 0.;
+        for (i, target) in targets
+            .iter()
+            .filter(|t| t.auto_limit.is_none())
+            .enumerate()
+        {
+            let next = if i + 1 == requested {
+                remaining
+            } else {
+                remaining * ((i + 1) as f64 / requested as f64)
+            };
+            let width = (next - previous).max(0.).min((total_extra - used).max(0.));
+            kashida_before[target.unit] += width;
+            used += width;
+            previous = next;
+        }
+        used
     }
 
     fn visual_spacing(
@@ -752,15 +775,11 @@ impl<'a> LayoutContext<'a> {
                     it.is_plain_text()
                         && it.shaped_text.chars().any(crate::akshara::is_arabic_letter)
                 });
-            let enable_kashida = container_style.text_justify == crate::style::TextJustify::Kashida
-                || (container_style.text_justify == crate::style::TextJustify::Auto
-                    && has_arabic_rtl);
-            if enable_kashida {
+            if has_arabic_rtl {
                 let kashida_targets =
                     self.kashida_targets(line_items, &pieces, body_start, body_end);
                 kashida_total = Self::spread_kashida(
                     &kashida_targets,
-                    container_style,
                     !justify_slots.is_empty(),
                     total_extra,
                     &mut kashida_before,
