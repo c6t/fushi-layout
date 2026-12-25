@@ -135,7 +135,7 @@ fn line_widths_reuse_interior_punctuation_without_rounding_drift() {
         (
             "fr",
             "",
-            "« Il faut », dit-elle, « tout faire ! » La forêt est pleine de sons. ",
+            "«\u{202f}Il faut\u{202f}», dit-elle, «\u{202f}tout faire\u{202f}!\u{202f}» La forêt est pleine de sons. ",
             "NotoSerif",
             80,
         ),
