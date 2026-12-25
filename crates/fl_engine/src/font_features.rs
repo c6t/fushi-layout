@@ -14,10 +14,8 @@
 //! - `@font-feature-values`：按字族登记命名值，供 `font-variant-alternates` 的函数值解析
 //!   （Blink `FontVariantAlternates::Resolve`）。
 //!
-//! 竖排规则：HarfBuzz 对 TTB 缓冲区默认启用 `vert` 与 `vkrn`（不启用 `vrt2`，Blink 也不额外
-//! 追加）；对侧转（横向整形）的段启用 `kern`。`font-kerning: none` 按书写模式而非逐段方向
-//! 选择关闭 `kern` 或 `vkrn`（Blink `IsVerticalAnyUpright`），因此竖排里侧转的拉丁文仍保留
-//! `kern`。`chws` / `vchw` 同理按书写模式选择。
+//! 竖排时直立段使用 vkrn，侧转段横向整形，使用 kern。精确度量按段应用 CSS Fonts 4 §6.3。
+//! 浏览器归档保留 Blink 按书写模式关闭字偶距的规则，chws / vchw 的选择也沿用书写模式。
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -291,6 +289,67 @@ impl Default for FontVariantStyle {
     }
 }
 
+/// 横向整形可能位于竖排容器中，例如侧转的拉丁字母和横中横。
+enum KerningSource<'a> {
+    WritingMode,
+    Run {
+        font: &'a LoadedFont,
+        vertical: bool,
+    },
+}
+
+type FeatureSetting = ([u8; 4], u32);
+
+/// CSS Fonts 4 §7.2。同一标签以最后一次声明为准，计算值仍保留原序。
+/// 先消除被覆盖的标签，防止已关闭的比例字宽特性仍然阻止标点挤压。
+fn effective_settings(settings: &[FeatureSetting]) -> std::borrow::Cow<'_, [FeatureSetting]> {
+    if settings.len() < 2 {
+        return std::borrow::Cow::Borrowed(settings);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unique = settings
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&(tag, _)| seen.insert(tag))
+        .collect::<Vec<_>>();
+    unique.reverse();
+    std::borrow::Cow::Owned(unique)
+}
+
+impl FontVariantStyle {
+    /// CSS Fonts 4 §6.3.1、§6.3.2。auto 保留整形器的默认值。
+    fn kerning_features(
+        &self,
+        horizontal: bool,
+        source: KerningSource<'_>,
+        settings: &[FeatureSetting],
+    ) -> Vec<Feature> {
+        let vertical = match source {
+            KerningSource::WritingMode => !horizontal,
+            KerningSource::Run { vertical, .. } => vertical,
+        };
+        let pair = if vertical { *b"vkrn" } else { *b"kern" };
+        if self.kerning == Kerning::None {
+            return vec![global(pair, 0)];
+        }
+        let (Kerning::Normal, KerningSource::Run { font, .. }) = (self.kerning, source) else {
+            return Vec::new();
+        };
+        let supported = font.proportional_kerning(vertical);
+        let width = if vertical { *b"vpal" } else { *b"palt" };
+        let mut features = vec![global(pair, 1)];
+        // §7.2，显式关闭比例字宽时也不能凭隐式比例特性禁用标点间距。
+        if supported.widths && !settings.contains(&(width, 0)) {
+            features.push(global(width, 1));
+            if supported.pairs {
+                features.push(global(if vertical { *b"vapk" } else { *b"apkn" }, 1));
+            }
+        }
+        features
+    }
+}
+
 impl FontVariantStyle {
     /// 全部属性取初始值。
     pub const NORMAL: Self = Self {
@@ -307,21 +366,22 @@ impl FontVariantStyle {
         synthesis_small_caps: true,
     };
 
-    /// 按 Blink `FontFeatureRange::FromFontDescription` 生成全局特性列表。
-    ///
-    /// `horizontal` 是书写模式意义上的横排（`!IsVerticalAnyUpright`），不是当前段的整形方向；
-    /// `trim_adjacent` 对应 `ShouldTrimAdjacent(text-spacing-trim)`。
-    pub(crate) fn blink_features(
+    /// 保留 Blink 的全局特性顺序。字偶距遵从度量后端，chws / vchw 遵从书写模式。
+    fn run_features(
         &self,
         letter_spacing: f64,
         horizontal: bool,
         trim_adjacent: bool,
+        kerning: KerningSource<'_>,
     ) -> Vec<Feature> {
-        let mut out = Vec::new();
-        // kern / vkrn 在 HarfBuzz 里默认开启。
-        if self.kerning == Kerning::None {
-            out.push(global(if horizontal { *b"kern" } else { *b"vkrn" }, 0));
-        }
+        let settings = match kerning {
+            KerningSource::Run { .. } => effective_settings(&self.feature_settings),
+            KerningSource::WritingMode => {
+                std::borrow::Cow::Borrowed(self.feature_settings.as_slice())
+            }
+        };
+        let mut out = self.kerning_features(horizontal, kerning, &settings);
+        let mut default_chws = trim_adjacent && !out.iter().any(|f| is_han_exclusive(f.tag));
 
         let default_is_off = self.text_rendering == TextRendering::OptimizeSpeed;
         // CSS Text 3 §10.2：非零 letter-spacing 关闭可选连字。Blink 用精确比较。
@@ -391,8 +451,7 @@ impl FontVariantStyle {
         let chws = if horizontal { *b"chws" } else { *b"vchw" };
         let halt = if horizontal { *b"halt" } else { *b"vhal" };
         let palt = if horizontal { *b"palt" } else { *b"vpal" };
-        let mut default_chws = trim_adjacent;
-        for &(tag, value) in &self.feature_settings {
+        for &(tag, value) in settings.iter() {
             out.push(global(tag, value));
             // 已有其他字宽类 GPOS 特性时不再追加 chws。
             if default_chws && (tag == chws || (value != 0 && (tag == halt || tag == palt))) {
@@ -518,10 +577,19 @@ impl<'a> FontContext<'a> {
         let mut out = self.variant.alternates.resolve(values);
         let skip = out.len();
         out.extend(caps_overlay(caps));
-        out.extend(
-            self.variant
-                .blink_features(letter_spacing, horizontal, self.trim_adjacent),
-        );
+        let kerning = match crate::glyph_metrics::backend() {
+            crate::glyph_metrics::GlyphMetricsBackend::Exact => KerningSource::Run {
+                font,
+                vertical: shaping_vertical,
+            },
+            _ => KerningSource::WritingMode,
+        };
+        out.extend(self.variant.run_features(
+            letter_spacing,
+            horizontal,
+            self.trim_adjacent,
+            kerning,
+        ));
         let han_allowed = !out[skip..]
             .iter()
             .any(|f| f.value != 0 && is_han_exclusive(f.tag));
@@ -1656,9 +1724,17 @@ mod tests {
     #[test]
     fn default_list_only_enables_chws() {
         let s = FontVariantStyle::NORMAL;
-        assert_eq!(tags(&s.blink_features(0., true, true)), ["chws=1"]);
-        assert_eq!(tags(&s.blink_features(0., false, true)), ["vchw=1"]);
-        assert!(s.blink_features(0., true, false).is_empty());
+        assert_eq!(
+            tags(&s.run_features(0., true, true, KerningSource::WritingMode)),
+            ["chws=1"]
+        );
+        assert_eq!(
+            tags(&s.run_features(0., false, true, KerningSource::WritingMode)),
+            ["vchw=1"]
+        );
+        assert!(s
+            .run_features(0., true, false, KerningSource::WritingMode)
+            .is_empty());
     }
 
     #[test]
@@ -1668,10 +1744,13 @@ mod tests {
             "discretionary-ligatures contextual",
         )]);
         assert_eq!(
-            tags(&s.blink_features(1., true, false)),
+            tags(&s.run_features(1., true, false, KerningSource::WritingMode)),
             ["liga=0", "clig=0", "calt=0"]
         );
-        assert_eq!(tags(&s.blink_features(0., true, false)), ["dlig=1"]);
+        assert_eq!(
+            tags(&s.run_features(0., true, false, KerningSource::WritingMode)),
+            ["dlig=1"]
+        );
     }
 
     #[test]
@@ -1688,7 +1767,7 @@ mod tests {
             ("font-variant-position", "super"),
         ]);
         assert_eq!(
-            tags(&s.blink_features(0., false, true)),
+            tags(&s.run_features(0., false, true, KerningSource::WritingMode)),
             [
                 "vkrn=0", "liga=0", "clig=0", "calt=0", "jp83=1", "fwid=1", "ruby=1", "onum=1",
                 "tnum=1", "frac=1", "ordn=1", "zero=1", "palt=1", "ss02=0", "vchw=1", "sups=1",
@@ -1701,7 +1780,7 @@ mod tests {
         // 竖排时只看 vhal / vpal；横排标签 palt 不抑制 vchw。
         let s = style(&[("font-feature-settings", "\"palt\"")]);
         assert_eq!(
-            tags(&s.blink_features(0., false, true)),
+            tags(&s.run_features(0., false, true, KerningSource::WritingMode)),
             ["palt=1", "vchw=1"]
         );
     }
@@ -1725,6 +1804,15 @@ mod tests {
         // 重复分量使整条声明无效。
         let bad = style(&[("font-variant", "small-caps all-small-caps")]);
         assert_eq!(bad.caps, Caps::Normal);
+    }
+
+    #[test]
+    fn only_final_values_can_suppress_punctuation_spacing() {
+        let declared = [(*b"palt", 1), (*b"kern", 0), (*b"palt", 0), (*b"kern", 1)];
+        assert_eq!(
+            &*effective_settings(&declared),
+            &[(*b"palt", 0), (*b"kern", 1)]
+        );
     }
 
     #[test]

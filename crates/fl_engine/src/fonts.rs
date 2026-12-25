@@ -86,6 +86,45 @@ struct RawFontMetrics {
     typo_d: f64,
 }
 
+/// CSS Fonts 4 §6.3。横向与直立方向各有一组比例字宽和对应的字偶调整特性。
+/// 可变字重共用同一特性目录，只缓存目录中的标签，具体字形和语言由整形器选择。
+#[derive(Debug)]
+struct KerningTables {
+    data: std::sync::Weak<Vec<u8>>,
+    index: u32,
+    axes: [ProportionalKerning; 2],
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ProportionalKerning {
+    pub(crate) widths: bool,
+    pub(crate) pairs: bool,
+}
+
+impl KerningTables {
+    fn read(font: &LoadedFont) -> Self {
+        let face = ttf_parser::Face::parse(&font.data, font.face_index).ok();
+        let gpos = face.as_ref().and_then(|f| f.tables().gpos);
+        let has = |tag| {
+            gpos.as_ref().is_some_and(|table| {
+                table
+                    .features
+                    .find(ttf_parser::Tag::from_bytes(tag))
+                    .is_some()
+            })
+        };
+        let axis = |widths, pairs| ProportionalKerning {
+            widths: has(widths),
+            pairs: has(pairs),
+        };
+        Self {
+            data: Arc::downgrade(&font.data),
+            index: font.face_index,
+            axes: [axis(b"palt", b"apkn"), axis(b"vpal", b"vapk")],
+        }
+    }
+}
+
 /// 一张字体的整形缓存与其占用字节数的估计（按 64 位哈希分桶，命中时零堆分配校验精确相等）。
 #[derive(Debug, Default)]
 struct ShapeCache {
@@ -129,6 +168,7 @@ struct FaceCaches {
     x_height_ratio: OnceLock<Option<f64>>,
     ideographic_em_ratio: OnceLock<Option<f64>>,
     has_color_table: OnceLock<bool>,
+    proportional_kerning: OnceLock<KerningTables>,
     /// BMP 码位（U+0000..=U+FFFF）cmap 覆盖位图（8 KB），无锁 O(1) 查询 `has_glyph`。
     cmap_bmp: OnceLock<Box<[u64; 1024]>>,
     /// 非 BMP 字符的 cmap 缓存。
@@ -812,6 +852,20 @@ impl LoadedFont {
             hash.clone()
         } else {
             digest()
+        }
+    }
+
+    /// 仅显式请求字偶距时查询。公开的字体字节或集合索引被替换后重新读取。
+    pub(crate) fn proportional_kerning(&self, vertical: bool) -> ProportionalKerning {
+        let cached = self
+            .caches
+            .proportional_kerning
+            .get_or_init(|| KerningTables::read(self));
+        let axis = usize::from(vertical);
+        if cached.index == self.face_index && cached.data.ptr_eq(&Arc::downgrade(&self.data)) {
+            cached.axes[axis]
+        } else {
+            KerningTables::read(self).axes[axis]
         }
     }
 
@@ -1641,6 +1695,34 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.caches, &b.caches));
         assert!(LoadedFont::device_face(bytes, 2).is_err());
         assert!(LoadedFont::device_face(Arc::new(b"ttcf".to_vec()), 0).is_err());
+    }
+
+    #[test]
+    fn proportional_kerning_follows_replaced_data_and_face_index() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+        if !dir.exists() {
+            return;
+        }
+        let mut registry = FontRegistry::new();
+        registry
+            .load_file("jp", &dir.join("NotoSansJP.ttf"))
+            .unwrap();
+        registry
+            .load_bytes(
+                "square",
+                include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec(),
+            )
+            .unwrap();
+        let jp = registry.get("jp").unwrap();
+        let mut copy = jp.clone();
+        assert!(jp.proportional_kerning(false).widths);
+        assert!(copy.proportional_kerning(true).widths);
+        copy.face_index = 1;
+        assert!(!copy.proportional_kerning(true).widths);
+        copy.face_index = jp.face_index;
+        copy.data = registry.get("square").unwrap().data.clone();
+        assert!(!copy.proportional_kerning(false).widths);
+        assert!(jp.proportional_kerning(false).widths);
     }
 
     #[test]
