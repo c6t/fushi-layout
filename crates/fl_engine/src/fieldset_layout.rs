@@ -161,12 +161,14 @@ impl LayoutContext<'_> {
         frame: &FieldsetFrame,
         box_y: f64,
     ) -> f64 {
-        let style = self.style(legend).clone();
+        let mut style = self.style(legend).clone();
+        if !style.writing_mode.is_vertical() {
+            self.resolve_inline_keywords(legend, &mut style, Some(frame.content_width));
+        }
         let [_, mr, mb, ml] = style.margin;
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         let avail = frame.content_width;
-        self.prepare_size_keywords(legend);
         let raw = match self.resolve_length_raw(style.width, Some(avail)) {
             Some(v) => Self::to_content_size(v, hp, style.box_sizing),
             None => {

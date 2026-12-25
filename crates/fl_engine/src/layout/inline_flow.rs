@@ -542,7 +542,7 @@ impl<'a> LayoutContext<'a> {
                 )
                 || st.table.role != crate::style::TableRole::Other
                 || inline_size != LengthOrAuto::Auto
-                || (!vertical && st.width_keyword.is_some())
+                || st.inline_keyword().is_some()
             {
                 return false;
             }

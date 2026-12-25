@@ -38,6 +38,12 @@ impl<'a> LayoutContext<'a> {
             .unwrap_or(self.viewport_width);
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
+        let resolved = style.has_inline_keywords().then(|| {
+            let mut copy = style.clone();
+            self.resolve_inline_keywords(id, &mut copy, Some(avail_space));
+            copy
+        });
+        let style = resolved.as_ref().unwrap_or(style);
         let preferred = match self.resolve_length_raw(style.width, Some(avail_space)) {
             Some(w) => Self::to_content_size(w, hp, style.box_sizing),
             // aspect-ratio：正交盒的行内轴（宽度）auto 按 fit-content；块尺寸（高度）确定时取比例
@@ -213,6 +219,10 @@ impl<'a> LayoutContext<'a> {
         }
         let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
         let outer = cs.margin[0] + cs.margin[2] + vp;
+        if cs.writing_mode.is_vertical() && cs.has_inline_keywords() {
+            let (min, max) = self.keyword_contribution(c, &cs, vp);
+            return (min + outer, max + outer);
+        }
         let (mn, mx) = match self.resolve_length_raw(cs.height, None) {
             Some(h) => {
                 let h = Self::to_content_size(h, vp, cs.box_sizing);
@@ -402,6 +412,12 @@ impl<'a> LayoutContext<'a> {
                 last_baseline: None,
             };
         }
+        let resolved = style.has_inline_keywords().then(|| {
+            let mut copy = style.clone();
+            self.resolve_inline_keywords(id, &mut copy, Some(avail_space));
+            copy
+        });
+        let style = resolved.as_ref().unwrap_or(style);
         let resolved_content_h = match self.resolve_length_raw(style.height, definite_cb_h) {
             Some(h) => Self::to_content_size(h, bt + bb + pt + pb, style.box_sizing),
             // aspect-ratio：正交盒的行内轴（高度）auto 按 fit-content；块尺寸（宽度）确定时
@@ -581,6 +597,7 @@ impl<'a> LayoutContext<'a> {
         } else {
             Some(containing_height)
         };
+        self.resolve_inline_keywords(id, &mut style, height_base.or(Some(containing_height)));
         let preferred_h = content_height_override
             .or_else(|| {
                 self.resolve_length_raw(style.height, height_base)
@@ -591,7 +608,6 @@ impl<'a> LayoutContext<'a> {
                 self.aspect_vertical_auto_height(id, &style, height_base, containing_height)
             })
             .unwrap_or(containing_height - mt - mb - vp);
-        self.prepare_size_keywords(id);
         let intrinsic_h = self.size_intrinsic.get(&id).copied();
         // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间（物理
         // 上、右、下、左）。竖排的行内轴是物理竖直方向，稳定槽落在上下两侧
@@ -600,10 +616,12 @@ impl<'a> LayoutContext<'a> {
         let scrollbar = self.scrollbar_strut(id, &style);
         let scrollbar_inline = scrollbar[0] + scrollbar[2];
         let scrollbar_block = scrollbar[1] + scrollbar[3];
-        let avail_content_h =
-            (self.clamp_content_height_with(preferred_h, &style, height_base, vp, intrinsic_h)
-                - scrollbar_inline)
-                .max(0.0);
+        // 定位和弹性布局交付的是已经施加过 min/max 的内容高度。再次按整个包含块
+        // 求约束会丢掉定位偏移等缩小可用空间的因素，同横排的 width_override。
+        let content_h = self.height_override.get(&id).copied().unwrap_or_else(|| {
+            self.clamp_content_height_with(preferred_h, &style, height_base, vp, intrinsic_h)
+        });
+        let avail_content_h = (content_h - scrollbar_inline).max(0.0);
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt + scrollbar[0];
 

@@ -560,6 +560,7 @@ fn min_size(v: MinSize) -> String {
         MinSize::Cqw(p) => format!("{}cqw", css_number(p)),
         MinSize::MinContent => "min-content".to_owned(),
         MinSize::MaxContent => "max-content".to_owned(),
+        MinSize::FitContent => "fit-content".to_owned(),
     }
 }
 

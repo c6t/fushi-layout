@@ -429,34 +429,25 @@ impl LayoutContext<'_> {
         s.resolve_box_percentages(cb_width);
         let [_, mr, _, ml] = s.margin;
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
-        let natural = if let Some(kw) = s.width_keyword {
-            let (min, max) = self.intrinsic_widths(id);
-            match kw {
-                crate::style::IntrinsicSize::MinContent => min,
-                crate::style::IntrinsicSize::MaxContent => max,
-                crate::style::IntrinsicSize::FitContent => {
+        if !s.writing_mode.is_vertical() {
+            self.resolve_inline_keywords(id, &mut s, Some(cb_width));
+        }
+        let natural = match self.resolve_length_raw(s.width, Some(cb_width)) {
+            Some(v) => Self::to_content_size(v, hp, s.box_sizing),
+            // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
+            // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
+            None if self.is_orthogonal_vertical_auto_width(id) => {
+                (self.measure_orthogonal_block(id).width - hp).max(0.0)
+            }
+            // aspect-ratio 由确定的块尺寸换算出行内尺寸，在收缩适应的可用空间里求值。
+            None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(cb_width)) {
+                Some(w) => w,
+                None => {
+                    let (min, max) = self.intrinsic_widths(id);
                     (cb_width - ml - mr - hp).max(min).min(max)
                 }
-            }
-        } else {
-            match self.resolve_length_raw(s.width, Some(cb_width)) {
-                Some(v) => Self::to_content_size(v, hp, s.box_sizing),
-                // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
-                // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
-                None if self.is_orthogonal_vertical_auto_width(id) => {
-                    (self.measure_orthogonal_block(id).width - hp).max(0.0)
-                }
-                // aspect-ratio 由确定的块尺寸换算出行内尺寸，在收缩适应的可用空间里求值。
-                None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(cb_width)) {
-                    Some(w) => w,
-                    None => {
-                        let (min, max) = self.intrinsic_widths(id);
-                        (cb_width - ml - mr - hp).max(min).min(max)
-                    }
-                },
-            }
+            },
         };
-        self.prepare_size_keywords(id);
         let intrinsic = self.size_intrinsic.get(&id).copied();
         let content = self.clamp_content_width_with(natural, &s, cb_width, hp, intrinsic);
         (content, ml + content + hp + mr)

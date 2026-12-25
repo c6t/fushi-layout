@@ -120,7 +120,7 @@ impl<'a> LayoutContext<'a> {
             return BlockResult::empty();
         }
         if style.writing_mode == WritingMode::HorizontalTb {
-            self.prepare_size_keywords(id);
+            self.resolve_inline_keywords(id, &mut style, Some(containing_width));
         }
 
         // 若本块建立了正交竖排流（水平父级中的 vertical-rl / vertical-lr 容器），建立独立竖排 BFC 排版。
@@ -197,37 +197,6 @@ impl<'a> LayoutContext<'a> {
             };
         }
 
-        // 内在宽度使用内容盒度量，边框和内边距只在最终边框盒中加一次。
-        if let Some(kw) = style.width_keyword {
-            let hp = pl + pr + bl + br;
-            let (min_w, max_w) = self.intrinsic_widths(id);
-            let content_w = match kw {
-                crate::style::IntrinsicSize::MinContent => min_w,
-                crate::style::IntrinsicSize::MaxContent => max_w,
-                crate::style::IntrinsicSize::FitContent => {
-                    let ml = if style.margin_auto[3] {
-                        0.0
-                    } else {
-                        style.margin[3]
-                    };
-                    let mr = if style.margin_auto[1] {
-                        0.0
-                    } else {
-                        style.margin[1]
-                    };
-                    let avail = (containing_width - hp - ml - mr).max(0.0);
-                    max_w.min(avail.max(min_w))
-                }
-            };
-            style.width = LengthOrAuto::Px(
-                content_w
-                    + if style.box_sizing == BoxSizing::BorderBox {
-                        hp
-                    } else {
-                        0.
-                    },
-            );
-        }
         // aspect-ratio：width 为 auto 时可由确定高度反推，或被转移的 min/max 约束。
         self.aspect_resolve_block_width(id, &mut style, containing_width);
         let (content_width, eff_ml, eff_mr) =

@@ -427,6 +427,9 @@ impl<'a> LayoutContext<'a> {
         if self.dom.tag_name(parent).is_none() {
             return Some(self.viewport_width);
         }
+        if let Some(&w) = self.grid_area_widths.get(&id) {
+            return Some(w);
+        }
         if let Some(&w) = self.width_override.get(&parent) {
             return Some(w);
         }

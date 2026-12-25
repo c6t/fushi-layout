@@ -1188,7 +1188,7 @@ impl LayoutContext<'_> {
             return (area_w, 0.);
         };
         let rtl = container.direction == Direction::Rtl;
-        let cs = self.style(c).clone();
+        let cs = self.item_sizing_style(c, Some(area_w), None);
         let (m, ma, hp, vp) = self.flex_item_mbp(item);
         let align = self.grid_self_align(container, item, true);
         let inline_auto = self.grid_item_inline_auto(container, item, ma, false);
@@ -1247,6 +1247,7 @@ impl LayoutContext<'_> {
         for it in items {
             if let FlexItemKind::Element(c) = it.kind {
                 self.grid_area_heights.remove(&c);
+                self.grid_area_widths.remove(&c);
                 if self.grid_subgrid_map(style, it).any() {
                     self.grid_subgrid.remove(&c);
                 }
@@ -1529,26 +1530,33 @@ impl LayoutContext<'_> {
             let a0 = row_start.get(r0).copied().unwrap_or(0.);
             let a1 = row_end.get(r1.saturating_sub(1)).copied().unwrap_or(a0);
             let area_h = (a1 - a0).max(0.);
-            // aspect-ratio：区域高度确定后，块轴拉伸让比例决定宽度的项目按新宽度重排。
-            if let Some(block) = self.grid_item_ratio_block(style, item, area_h) {
+            // 正交项目先按最终行轨道确定行内尺寸，再按新的换行结果求块尺寸与对齐。
+            let orthogonal = if let FlexItemKind::Element(c) = item.kind {
+                self.grid_area_heights.insert(c, area_h);
+                self.style(c).writing_mode.is_vertical()
+            } else {
+                false
+            };
+            let block = self.grid_item_ratio_block(style, item, area_h);
+            if orthogonal || block.is_some() {
                 let (c0, c1) = setup.placed.columns[k];
                 let ca0 = col_start.get(c0).copied().unwrap_or(0.);
                 let ca1 = col_end.get(c1.saturating_sub(1)).copied().unwrap_or(ca0);
                 let area_w = (ca1 - ca0).max(0.);
                 let area_left = if rtl { x + available - ca1 } else { x + ca0 };
-                let (cw, left) = self.grid_item_inline(style, item, area_w, Some(block));
+                let (cw, left) = self.grid_item_inline(style, item, area_w, block);
                 let replaced = matches!(item.kind, FlexItemKind::Element(c)
                     if crate::images::is_replaced(self.dom.tag_name(c)));
-                if replaced || (cw - item.target).abs() > 1e-9 {
+                if orthogonal || replaced || (cw - item.target).abs() > 1e-9 {
                     self.display_items.discard(item.paint_range.clone());
                     let ix = snap_layout_unit(area_left + left);
                     let first = self.display_items.len();
                     // 替换元素的块尺寸固定为拉伸值。
-                    let fixed = match item.kind {
-                        FlexItemKind::Element(c) if replaced => {
+                    let fixed = match (&item.kind, block) {
+                        (FlexItemKind::Element(c), Some(block)) if replaced => {
                             let (_, _, _, vp_item) = self.flex_item_mbp(item);
-                            self.height_override.insert(c, (block.1 - vp_item).max(0.));
-                            Some(c)
+                            self.height_override.insert(*c, (block.1 - vp_item).max(0.));
+                            Some(*c)
                         }
                         _ => None,
                     };
@@ -1568,9 +1576,7 @@ impl LayoutContext<'_> {
             let align = aligns[k];
             let single_row = r1 == r0 + 1 && r0 < rows_n;
             if let FlexItemKind::Element(c) = item.kind {
-                // 网格区域现在确定：项目自身与后代的百分比高度以它为基准。
-                self.grid_area_heights.insert(c, area_h);
-                let cs = self.style(c).clone();
+                let cs = self.item_sizing_style(c, None, Some(area_h));
                 let map = self.grid_subgrid_map(style, item);
                 let row_sub = map.rows.is_some();
                 let stretch = !ma[0]
@@ -1581,7 +1587,7 @@ impl LayoutContext<'_> {
                 if row_sub {
                     self.grid_subgrid_set_tracks(style, c, &map, false, &heights[r0..r1]);
                 }
-                let pct = self.grid_percent_height_dependent(c, stretch);
+                let pct = !orthogonal && self.grid_percent_height_dependent(c, stretch);
                 // subgrid 在沿用的轴上总是填满网格区域。拉伸项目的块尺寸就是区域尺寸
                 // （Blink `GridLayoutAlgorithm` 给拉伸项目固定块尺寸，内容放不下时溢出，
                 // 不回退到内容高度），所以区域比内容矮时同样要收缩。
@@ -1594,6 +1600,7 @@ impl LayoutContext<'_> {
                         vp_item,
                     );
                     let needs_relayout = row_sub
+                        || orthogonal
                         || pct
                         || self.dom.tag_name(c) == Some("button")
                         || cs.grid.active
@@ -1716,6 +1723,9 @@ impl LayoutContext<'_> {
         let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
         let margins = cs.margin[0] + cs.margin[2];
         if cs.writing_mode.is_vertical() {
+            if cs.has_inline_keywords() {
+                return self.vertical_outer_intrinsic_contribution(c);
+            }
             let (mut mn, mut mx) = match self.resolve_length_raw(cs.height, None) {
                 Some(v) => {
                     let h = Self::to_content_size(v, vp, cs.box_sizing);
@@ -1873,7 +1883,7 @@ impl LayoutContext<'_> {
             }
             // 网格区域的物理高度在竖排网格里是行内轴，排版前就确定。
             self.grid_area_heights.insert(c, area_h);
-            let cs = self.style(c).clone();
+            let cs = self.item_sizing_style(c, None, Some(area_h));
             let (m, ma, _, vp) = self.flex_item_mbp(item);
             let align = self.grid_self_align(style, item, true);
             let resolved = self.resolve_length_raw(cs.height, Some(area_h));
@@ -2097,7 +2107,8 @@ impl LayoutContext<'_> {
                 }
                 FlexItemKind::Element(c) => *c,
             };
-            let cs = self.style(c).clone();
+            self.grid_area_widths.insert(c, area_w);
+            let cs = self.item_sizing_style(c, Some(area_w), Some(area_hs[k]));
             let (m, ma, hp_item, _) = self.flex_item_mbp(item);
             let map = self.grid_subgrid_map(style, item);
             let row_sub = map.rows.is_some();
@@ -2158,13 +2169,18 @@ impl LayoutContext<'_> {
                     && !ma[3]
                     && matches!(cs.width, LengthOrAuto::Auto)
                     && !crate::images::is_replaced(self.dom.tag_name(c));
-            if row_sub || (stretch && (area_w - m[1] - m[3] - w).abs() > 1e-9) {
-                let target = self.clamp_content_width(
-                    (area_w - m[1] - m[3] - hp_item).max(0.),
-                    &cs,
-                    area_w,
-                    hp_item,
-                );
+            let orthogonal = !cs.writing_mode.is_vertical();
+            if row_sub || orthogonal || (stretch && (area_w - m[1] - m[3] - w).abs() > 1e-9) {
+                let target = if orthogonal && !row_sub && !stretch {
+                    self.resolve_orthogonal_horizontal_content_width(c, &cs)
+                } else {
+                    self.clamp_content_width(
+                        (area_w - m[1] - m[3] - hp_item).max(0.),
+                        &cs,
+                        area_w,
+                        hp_item,
+                    )
+                };
                 self.display_items.discard(item.paint_range.clone());
                 self.width_override.insert(c, target);
                 let first = self.display_items.len();
@@ -2179,6 +2195,17 @@ impl LayoutContext<'_> {
                 );
                 self.width_override.remove(&c);
                 item.paint_range = first..self.display_items.len();
+                if orthogonal && !inline_stretched[k] {
+                    // 试排时块轴的区域宽度未知，重新换行后要按实际高度重算行内轴对齐。
+                    let height = self.box_rects[&c].height;
+                    let free = area_hs[k] - height - m[0] - m[2];
+                    let align = self.grid_self_align(style, item, true);
+                    let top = snap_layout_unit(
+                        area_tops[k] + vertical_inline_offset(ma, align, free, rtl),
+                    );
+                    self.shift_nodes_y(&[c], top - tops[k]);
+                    tops[k] = top;
+                }
             }
             let free = area_w - w - m[1] - m[3];
             let (start_auto, end_auto) = if lr { (ma[3], ma[1]) } else { (ma[1], ma[3]) };

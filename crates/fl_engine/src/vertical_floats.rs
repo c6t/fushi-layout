@@ -58,7 +58,11 @@ impl LayoutContext<'_> {
     /// 浮动在竖排中的行内尺寸（物理高度）：内容高度与外边距盒高度。auto 时按收缩包裹
     /// `min(max-content, max(min-content, 可用空间))`（CSS 2.1 §10.3.5 的逻辑对应）。
     fn vertical_float_sizes(&mut self, id: NodeId, inline_size: f64) -> (f64, f64) {
-        let s = self.style(id).clone();
+        let mut s = self.style(id).clone();
+        if s.writing_mode.is_vertical() {
+            s.resolve_box_percentages(inline_size);
+            self.resolve_inline_keywords(id, &mut s, Some(inline_size));
+        }
         let [mt, _, mb, _] = s.margin;
         let vp = s.padding[0] + s.padding[2] + s.border_width[0] + s.border_width[2];
         let content = match self.resolve_length_raw(s.height, Some(inline_size)) {

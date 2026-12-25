@@ -626,7 +626,7 @@ impl LayoutContext<'_> {
             let (min_c, max_c) = self.flex_item_intrinsic(id, it);
             match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_main), explicit_height);
                     let specified = self
                         .resolve_length_raw(s.width, Some(inner_main))
                         .map(|v| Self::to_content_size(v, hp, s.box_sizing));
@@ -783,7 +783,9 @@ impl LayoutContext<'_> {
                 let stretch_elem = match items[idx].kind {
                     FlexItemKind::Element(c)
                         if align == CrossAlign::Stretch
-                            && matches!(self.style(c).height, LengthOrAuto::Auto) =>
+                            && matches!(self.style(c).height, LengthOrAuto::Auto)
+                            && (!self.style(c).writing_mode.is_vertical()
+                                || self.style(c).height_keyword.is_none()) =>
                     {
                         Some(c)
                     }
@@ -792,17 +794,22 @@ impl LayoutContext<'_> {
                 if let Some(c) = stretch_elem {
                     // CSS Flexbox 1 §9.4 第 11 步：拉伸后的交叉尺寸是行交叉尺寸减外边距（受 min/max 约束），
                     // 单行且容器交叉尺寸确定时行可以比项目矮，项目随之变矮、内容溢出。
-                    let cs = self.style(c).clone();
+                    let cs = self.item_sizing_style(c, Some(inner_main), Some(cross));
                     let target_border_h = snap_layout_unit((cross - m[0] - m[2]).max(0.));
-                    let target_content_h =
-                        self.clamp_content_height((target_border_h - vp).max(0.0), &cs, None, vp);
+                    let target_content_h = self.clamp_content_height(
+                        (target_border_h - vp).max(0.0),
+                        &cs,
+                        Some(cross),
+                        vp,
+                    );
                     let final_h = snap_layout_unit(target_content_h + vp);
                     let space = cross - final_h - m[0] - m[2];
                     border_y =
                         line_y + cross_offset(align, space, safe, wrap_reverse, (true, 0.0)) + m[0];
                     // 拉伸改变 `<button>` 或嵌套 flex 容器高度时，以新高度重排以保持内部居中 / 对齐。
                     if (final_h - h).abs() > 1e-6
-                        && (self.dom.tag_name(c) == Some("button")
+                        && (cs.writing_mode.is_vertical()
+                            || self.dom.tag_name(c) == Some("button")
                             || matches!(cs.display, Display::Flex | Display::InlineFlex))
                     {
                         self.display_items.discard(items[idx].paint_range.clone());
@@ -929,7 +936,7 @@ impl LayoutContext<'_> {
             let fills = !multi && align == CrossAlign::Stretch;
             let content_w = match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_cross), explicit_height);
                     let raw = match self.resolve_length_raw(s.width, Some(inner_cross)) {
                         Some(v) => Self::to_content_size(v, hp, s.box_sizing),
                         None if fills => avail,
@@ -975,7 +982,7 @@ impl LayoutContext<'_> {
             let natural = (h - vp).max(0.0);
             match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_cross), explicit_height);
                     // 内容尺寸取内在块尺寸（Blink `IntrinsicBlockSize`：不受项目自身
                     // `height` / min / max 影响），供 `flex-basis: content` 与内容尺寸建议使用。
                     // 列主轴与竖排子项的行内轴平行。试排高度是 fit-content，
@@ -1139,7 +1146,7 @@ impl LayoutContext<'_> {
                 let border_y = content_y + offs[k];
                 // 多行容器中的拉伸项目：以行交叉尺寸重新排版（主尺寸已定）。
                 if let FlexItemKind::Element(c) = items[idx].kind {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_cross), Some(inner_main));
                     let final_w =
                         if align == CrossAlign::Stretch && matches!(s.width, LengthOrAuto::Auto) {
                             self.clamp_content_width(
@@ -1693,7 +1700,9 @@ impl LayoutContext<'_> {
                 _ => None,
             };
             let s = match it.kind {
-                FlexItemKind::Element(c) => Some(self.style(c).clone()),
+                FlexItemKind::Element(c) => {
+                    Some(self.item_sizing_style(c, explicit_block, Some(inline_size)))
+                }
                 FlexItemKind::Anonymous(_) => None,
             };
             let specified_h = s.as_ref().and_then(|s| {
@@ -1885,13 +1894,15 @@ impl LayoutContext<'_> {
                     items[idx].paint_range = paint_start..self.display_items.len();
                 }
             } else {
+                // 正交横排项目的宽度是它自己的行内尺寸，交给正交流统一做首选值与
+                // min/max 计算。把未经约束的 width 直接设为覆盖值会跳过这一步。
                 let specified_w = match it.kind {
-                    FlexItemKind::Element(c) => {
+                    FlexItemKind::Element(c) if self.style(c).writing_mode.is_vertical() => {
                         let s = self.style(c);
                         self.resolve_length_raw(s.width, explicit_block)
                             .map(|v| Self::to_content_size(v, hp, s.box_sizing))
                     }
-                    FlexItemKind::Anonymous(_) => None,
+                    _ => None,
                 };
                 let paint_start = self.display_items.len();
                 let r = self.vflex_layout_item(id, &it, specified_w, it.target, inline_size, wm);
@@ -1985,7 +1996,8 @@ impl LayoutContext<'_> {
                 if align == CrossAlign::Stretch {
                     let (auto_cross, s) = match items[idx].kind {
                         FlexItemKind::Element(c) => {
-                            let s = self.style(c).clone();
+                            let s =
+                                self.item_sizing_style(c, Some(content_cross), Some(inline_size));
                             let auto = if is_column {
                                 matches!(s.height, LengthOrAuto::Auto)
                             } else {

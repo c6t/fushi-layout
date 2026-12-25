@@ -52,8 +52,13 @@ impl LayoutContext<'_> {
         let Some(style) = self.styles.get(&id) else {
             return false;
         };
-        if !matches!(style.width, LengthOrAuto::Auto)
-            || style.width_keyword.is_some()
+        let inline = if style.writing_mode.is_vertical() {
+            style.height
+        } else {
+            style.width
+        };
+        if !matches!(inline, LengthOrAuto::Auto)
+            || style.inline_keyword().is_some()
             || style.position.out_of_flow()
             || matches!(
                 style.display,

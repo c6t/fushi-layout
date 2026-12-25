@@ -384,18 +384,12 @@ impl LayoutContext<'_> {
         (column, mergeable)
     }
 
-    /// 表格行内尺寸是否为 `max-content`（Blink `Length::HasMaxContent`）。引擎只为横排的
-    /// `width` 记录固有尺寸关键字（`width_keyword`），竖排的 `height: max-content` 尚未表达。
-    fn width_is_max_content(style: &ComputedStyle, vertical: bool) -> bool {
-        !vertical && style.width_keyword == Some(crate::style::IntrinsicSize::MaxContent)
-    }
-
     /// `TableNode::AllowColumnPercentages`（求内在尺寸时）：表格行内尺寸为 `max-content` 时列百分比
     /// 一律不参与推算最大宽度（排版与求内在尺寸都如此）；表格位于单元格、弹性或网格容器中时，
     /// 求内在尺寸也不用列百分比。
     pub(super) fn allow_column_percentages(&self, id: NodeId) -> bool {
         let style = self.style(id);
-        if Self::width_is_max_content(style, style.writing_mode.is_vertical()) {
+        if style.inline_keyword() == Some(crate::style::IntrinsicSize::MaxContent) {
             return false;
         }
         let mut node = self.dom.node(id).parent;
@@ -572,7 +566,8 @@ impl LayoutContext<'_> {
         plan.columns = columns;
         plan.collapsed_columns = collapsed_columns;
         // 排版时百分比可用，除非表格宽度是 max-content（`AllowColumnPercentages(true)`）。
-        let (min, max) = plan.min_max(!Self::width_is_max_content(&style, vertical));
+        let (min, max) =
+            plan.min_max(style.inline_keyword() != Some(crate::style::IntrinsicSize::MaxContent));
         plan.min = min;
         plan.max = max;
         plan
@@ -604,28 +599,56 @@ impl LayoutContext<'_> {
         caption_min: f64,
     ) -> f64 {
         let vertical = plan.writing_mode.is_vertical();
-        let (length, _, _) = Self::inline_sizes(style, vertical);
+        let (length, min_length, max_length) = Self::inline_sizes(style, vertical);
         let edges = plan.edges[INLINE_START] + plan.edges[INLINE_END];
         let margins = if vertical {
             style.margin[0] + style.margin[2]
         } else {
             style.margin[1] + style.margin[3]
         };
+        // 表格的固有尺寸已经含两侧边框。标题和网格的最小尺寸是强制下限。
         let min = plan.min.max(caption_min);
-        // `width: max-content`：取网格最大尺寸（此时 plan.max 已不含列百分比的推算）。
-        let max_content = (overridden.is_none() && Self::width_is_max_content(style, vertical))
-            .then_some(plan.max);
-        let specified = overridden.map(|w| w + edges).or(max_content).or_else(|| {
-            self.resolve_length_raw(length, Some(available))
-                .map(|v| match style.box_sizing {
-                    BoxSizing::BorderBox => v,
-                    BoxSizing::ContentBox => v + edges,
-                })
-        });
-        match specified {
-            Some(v) => v.max(min),
-            None => (available - margins).min(plan.max).max(min),
-        }
+        let max = plan.max.max(min);
+        let fit = (available - margins).clamp(min, max);
+        let sizes = Some(((min - edges).max(0.), (max - edges).max(0.)));
+        let preferred = match style.inline_keyword() {
+            Some(crate::style::IntrinsicSize::MinContent) => min,
+            Some(crate::style::IntrinsicSize::MaxContent) => max,
+            Some(crate::style::IntrinsicSize::FitContent) => fit,
+            None => self
+                .resolve_length_raw(length, Some(available))
+                .map_or(fit, |v| {
+                    Self::to_content_size(v, edges, style.box_sizing) + edges
+                }),
+        };
+        let lower = self
+            .resolve_min_size_content(
+                min_length,
+                Some(if min_length == MinSize::FitContent {
+                    available - margins
+                } else {
+                    available
+                }),
+                edges,
+                style.box_sizing,
+                sizes,
+            )
+            .unwrap_or(0.);
+        let upper = self
+            .resolve_max_size_content(
+                max_length,
+                Some(if max_length == MaxSize::FitContent {
+                    available - margins
+                } else {
+                    available
+                }),
+                edges,
+                style.box_sizing,
+                sizes,
+            )
+            .unwrap_or(f64::INFINITY);
+        let content = overridden.unwrap_or(preferred - edges);
+        (content.min(upper).max(lower) + edges).max(min)
     }
 
     /// 行高：行的指定高度、单行单元格、基线对齐，再按跨度从小到大分配跨行单元格

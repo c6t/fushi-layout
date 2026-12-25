@@ -393,10 +393,12 @@ struct LayoutContext<'a> {
     grid_subgrid: BTreeMap<NodeId, grid::Subgrid>,
     /// 网格项目的包含块（网格区域）物理高度，供项目自身与后代解析百分比高度（见 grid.rs）。
     grid_area_heights: BTreeMap<NodeId, f64>,
+    /// 正交横排项目以竖排网格分给本项目的区域宽度解析百分比，不能套用整个网格宽度。
+    grid_area_widths: BTreeMap<NodeId, f64>,
     /// 以网格容器为包含块的脱流子元素的网格区域（见 grid_oof.rs）。
     grid_oof_areas: BTreeMap<NodeId, grid::GridOofArea>,
     /// 行内轴 min / max 尺寸使用固有尺寸关键字的元素，其内容区 `(min-content, max-content)`
-    /// 行内尺寸（横排为宽度，竖排为高度）。排版前由 [`Self::prepare_size_keywords`] 求得。
+    /// 行内尺寸（横排为宽度，竖排为高度）。不缓存与可用空间有关的换算结果。
     size_intrinsic: BTreeMap<NodeId, (f64, f64)>,
     /// 当前水平行内格式化上下文收集时记下的折叠空白与空行内元素（见 [`CollapsedMark`]）。
     collapse_log: Option<Vec<CollapsedMark>>,
@@ -1187,6 +1189,7 @@ mod orthogonal_flow;
 mod paint;
 mod ruby_line;
 mod shaping;
+mod size_keywords;
 mod vertical_flow;
 mod vertical_line;
 

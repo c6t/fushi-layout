@@ -50,6 +50,7 @@ impl<'a> LayoutContext<'a> {
             intrinsic_content_heights: BTreeMap::new(),
             grid_subgrid: BTreeMap::new(),
             grid_area_heights: BTreeMap::new(),
+            grid_area_widths: BTreeMap::new(),
             grid_oof_areas: BTreeMap::new(),
             collapse_log: None,
             oof_static: BTreeMap::new(),
@@ -577,6 +578,10 @@ impl<'a> LayoutContext<'a> {
             MinSize::Cqw(q) => Some(self.container_inline_width * q / 100.0),
             MinSize::MinContent => return intrinsic.map(|(mn, _)| mn),
             MinSize::MaxContent => return intrinsic.map(|(_, mx)| mx),
+            MinSize::FitContent => {
+                return intrinsic
+                    .map(|sizes| Self::fit_inline_size(sizes, percent_base.map(|b| b - pb)))
+            }
         };
         raw.map(|v| Self::to_content_size(v, pb, box_sizing))
     }
@@ -597,45 +602,12 @@ impl<'a> LayoutContext<'a> {
             MaxSize::Cqw(q) => Some(self.container_inline_width * q / 100.0),
             MaxSize::MinContent => return intrinsic.map(|(mn, _)| mn),
             MaxSize::MaxContent => return intrinsic.map(|(_, mx)| mx),
-            // 可用空间取包含块扣除边框与内边距后的内容区；未知时按 max-content。
             MaxSize::FitContent => {
                 return intrinsic
-                    .map(|(mn, mx)| percent_base.map_or(mx, |b| mx.min(mn.max((b - pb).max(0.0)))))
+                    .map(|sizes| Self::fit_inline_size(sizes, percent_base.map(|b| b - pb)))
             }
         };
         raw.map(|v| Self::to_content_size(v, pb, box_sizing))
-    }
-
-    /// CSS Sizing 3 §3.2：行内轴 min / max 尺寸的固有尺寸关键字按元素自身内容区的
-    /// min-content / max-content 解析。排版前先求一次并缓存，避免约束阶段再次排版。
-    pub(super) fn prepare_size_keywords(&mut self, id: NodeId) {
-        if self.size_intrinsic.contains_key(&id) {
-            return;
-        }
-        let style = self.style(id);
-        let keyword_max = |m: MaxSize| {
-            matches!(
-                m,
-                MaxSize::MinContent | MaxSize::MaxContent | MaxSize::FitContent
-            )
-        };
-        let keyword_min = |m: MinSize| matches!(m, MinSize::MinContent | MinSize::MaxContent);
-        let vertical = style.writing_mode.is_vertical();
-        let (max_s, min_s) = if vertical {
-            (style.max_height, style.min_height)
-        } else {
-            (style.max_width, style.min_width)
-        };
-        // 块容器里 `width: auto` 的表单控件按 fit-content 取宽，同样需要内容的固有宽度。
-        if !keyword_max(max_s) && !keyword_min(min_s) && !self.control_fits_content(id) {
-            return;
-        }
-        let sizes = if vertical {
-            self.vertical_intrinsic_heights(id)
-        } else {
-            self.intrinsic_widths(id)
-        };
-        self.size_intrinsic.insert(id, sizes);
     }
 
     /// 将内容区宽度应用 `max-width` 与 `min-width` 约束（CSS 2.1 §10.4：min 优先于 max）。

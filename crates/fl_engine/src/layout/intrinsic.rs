@@ -559,39 +559,28 @@ impl<'a> LayoutContext<'a> {
         let res = if crate::images::is_replaced(self.dom.tag_name(elem)) {
             self.layout_block(elem, 0., mt, avail_width, true)
         } else {
-            let raw = if let Some(kw) = style.width_keyword {
-                let (min_c, max_c) = self.intrinsic_widths(elem);
-                match kw {
-                    crate::style::IntrinsicSize::MinContent => min_c,
-                    crate::style::IntrinsicSize::MaxContent => max_c,
-                    crate::style::IntrinsicSize::FitContent => {
+            if !style.writing_mode.is_vertical() {
+                self.resolve_inline_keywords(elem, &mut style, Some(avail_width));
+            }
+            let raw = match self.resolve_length_raw(style.width, Some(avail_width)) {
+                Some(v) => Self::to_content_size(v, hp, style.box_sizing),
+                None => match self.aspect_auto_width(
+                    elem,
+                    &style,
+                    InlineSpace::fit_content(avail_width),
+                ) {
+                    Some(w) => w,
+                    None => {
+                        let (min_c, max_c) = self.intrinsic_widths(elem);
                         let avail_content = (avail_width - ml - mr - hp).max(0.0);
                         max_c.min(avail_content.max(min_c))
                     }
-                }
-            } else {
-                match self.resolve_length_raw(style.width, Some(avail_width)) {
-                    Some(v) => Self::to_content_size(v, hp, style.box_sizing),
-                    None => match self.aspect_auto_width(
-                        elem,
-                        &style,
-                        InlineSpace::fit_content(avail_width),
-                    ) {
-                        Some(w) => w,
-                        None => {
-                            let (min_c, max_c) = self.intrinsic_widths(elem);
-                            let avail_content = (avail_width - ml - mr - hp).max(0.0);
-                            max_c.min(avail_content.max(min_c))
-                        }
-                    },
-                }
+                },
             };
-            self.prepare_size_keywords(elem);
             let intrinsic = self.size_intrinsic.get(&elem).copied();
             let content_w = self.clamp_content_width_with(raw, &style, avail_width, hp, intrinsic);
             // 竖排行内块的物理宽度是块尺寸：width 为 auto 时须由列内容决定，不能预先覆盖。
             let set_width_override = !style.writing_mode.is_vertical()
-                || style.width_keyword.is_some()
                 || self
                     .resolve_length_raw(style.width, Some(avail_width))
                     .is_some();
@@ -825,26 +814,21 @@ impl<'a> LayoutContext<'a> {
         }
         let hp = cs.padding[1] + cs.padding[3] + cs.border_width[1] + cs.border_width[3];
         let mbp = cs.margin[1] + cs.margin[3] + hp;
-        let (mut mn, mut mx) = if let Some(kw) = cs.width_keyword {
-            let (min_c, max_c) = self.intrinsic_widths(c);
-            match kw {
-                crate::style::IntrinsicSize::MinContent => (min_c, min_c),
-                crate::style::IntrinsicSize::MaxContent => (max_c, max_c),
-                crate::style::IntrinsicSize::FitContent => (min_c, max_c),
+        if !cs.writing_mode.is_vertical() && cs.has_inline_keywords() {
+            let (min, max) = self.keyword_contribution(c, &cs, hp);
+            return (min + mbp, max + mbp);
+        }
+        let (mut mn, mut mx) = match self.resolve_length_raw(cs.width, None) {
+            Some(v) => {
+                let w = Self::to_content_size(v, hp, cs.box_sizing);
+                (w, w)
             }
-        } else {
-            match self.resolve_length_raw(cs.width, None) {
-                Some(v) => {
-                    let w = Self::to_content_size(v, hp, cs.box_sizing);
-                    (w, w)
-                }
-                None if self.is_orthogonal_vertical_auto_width(c) => {
-                    // 正交盒试排得到边框盒，先换回内容尺寸，再统一应用最小 / 最大宽度。
-                    let w = (self.measure_orthogonal_block(c).width - hp).max(0.0);
-                    (w, w)
-                }
-                None => self.aspect_contribution_widths(c),
+            None if self.is_orthogonal_vertical_auto_width(c) => {
+                // 正交盒试排得到边框盒，先换回内容尺寸，再统一应用最小 / 最大宽度。
+                let w = (self.measure_orthogonal_block(c).width - hp).max(0.0);
+                (w, w)
             }
+            None => self.aspect_contribution_widths(c),
         };
         if let Some(max_w) =
             self.resolve_max_size_content(cs.max_width, None, hp, cs.box_sizing, None)

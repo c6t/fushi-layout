@@ -536,6 +536,7 @@ pub enum MinSize {
     Cqw(f64),
     MinContent,
     MaxContent,
+    FitContent,
 }
 
 /// CSS Sizing 3 `max-width` / `max-height`。
@@ -970,6 +971,7 @@ pub struct ComputedStyle {
     pub width: LengthOrAuto,
     pub(crate) width_keyword: Option<IntrinsicSize>,
     pub height: LengthOrAuto,
+    pub(crate) height_keyword: Option<IntrinsicSize>,
     pub min_width: MinSize,
     pub max_width: MaxSize,
     pub min_height: MinSize,
@@ -1057,6 +1059,31 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    pub(crate) fn inline_keyword(&self) -> Option<IntrinsicSize> {
+        if self.writing_mode.is_vertical() {
+            self.height_keyword
+        } else {
+            self.width_keyword
+        }
+    }
+
+    pub(crate) fn has_inline_keywords(&self) -> bool {
+        let (min, max) = if self.writing_mode.is_vertical() {
+            (self.min_height, self.max_height)
+        } else {
+            (self.min_width, self.max_width)
+        };
+        self.inline_keyword().is_some()
+            || matches!(
+                min,
+                MinSize::MinContent | MinSize::MaxContent | MinSize::FitContent
+            )
+            || matches!(
+                max,
+                MaxSize::MinContent | MaxSize::MaxContent | MaxSize::FitContent
+            )
+    }
+
     fn root_default(base_font_size: f64, base_line_height: LineHeight) -> Self {
         Self {
             display: Display::Block,
@@ -1156,6 +1183,7 @@ impl ComputedStyle {
             text_line_through: false,
             width: LengthOrAuto::Auto,
             width_keyword: None,
+            height_keyword: None,
             height: LengthOrAuto::Auto,
             min_width: MinSize::Auto,
             max_width: MaxSize::None,
@@ -1340,6 +1368,7 @@ impl ComputedStyle {
             text_line_through: false,
             width: LengthOrAuto::Auto,
             width_keyword: None,
+            height_keyword: None,
             height: LengthOrAuto::Auto,
             min_width: MinSize::Auto,
             max_width: MaxSize::None,
@@ -3371,7 +3400,7 @@ fn apply_declaration(
         || position_style::apply(style, parent, key, val, ctx)
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
-        || apply_sizing_declaration(style, key, val, ctx)
+        || apply_sizing_declaration(style, parent, key, val, ctx)
         || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
@@ -4520,108 +4549,114 @@ fn apply_color_declaration(
     true
 }
 
-/// 尺寸与最小 / 最大尺寸，含逻辑属性（CSS Sizing 3、CSS Logical 1）。返回 `key` 是否属于本类。
+/// 每条尺寸声明在当前盒与父盒上对应的物理轴。CSS Logical 1 §4：继承逻辑属性时
+/// 取父盒的同名逻辑属性，父子正交时两者所指的物理轴不同。
+fn size_height_axes(
+    name: &str,
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> Option<(bool, bool)> {
+    let vertical = style.writing_mode.is_vertical();
+    let parent_vertical = parent.writing_mode.is_vertical();
+    match name {
+        "width" => Some((false, false)),
+        "height" => Some((true, true)),
+        "inline-size" => Some((vertical, parent_vertical)),
+        "block-size" => Some((!vertical, !parent_vertical)),
+        _ => None,
+    }
+}
+
+fn preferred_size(val: &str, ctx: LengthContext) -> Option<(LengthOrAuto, Option<IntrinsicSize>)> {
+    if let Some(kw) = IntrinsicSize::parse(val) {
+        // CSS Sizing 3 §3.2：块轴的固有尺寸关键字按 auto 使用。保留关键字供后代
+        // 显式继承，只由行内轴读取，不能把块轴上的旧长度留在样式里。
+        Some((LengthOrAuto::Auto, Some(kw)))
+    } else {
+        parse_length_or_auto(val, ctx).map(|length| (length, None))
+    }
+}
+
+/// 尺寸与最小 / 最大尺寸，含逻辑属性（CSS Sizing 3、CSS Logical 1）。
+/// 物理和逻辑声明映射到同一组字段，无效声明不改写原值。
 fn apply_sizing_declaration(
     style: &mut ComputedStyle,
+    parent: &ComputedStyle,
     key: &str,
     val: &str,
     ctx: LengthContext,
 ) -> bool {
-    match key {
-        "width" => {
-            if let Some(kw) = IntrinsicSize::parse(val) {
-                style.width = LengthOrAuto::Auto;
-                style.width_keyword = Some(kw);
-            } else if let Some(l) = parse_length_or_auto(val, ctx) {
-                style.width_keyword = None;
-                style.width = l;
+    let (limit, name) = if let Some(name) = key.strip_prefix("min-") {
+        ("min", name)
+    } else if let Some(name) = key.strip_prefix("max-") {
+        ("max", name)
+    } else {
+        ("", key)
+    };
+    let Some((height, from_height)) = size_height_axes(name, style, parent) else {
+        return false;
+    };
+    let (size, keyword, min, max) = if height {
+        (
+            &mut style.height,
+            &mut style.height_keyword,
+            &mut style.min_height,
+            &mut style.max_height,
+        )
+    } else {
+        (
+            &mut style.width,
+            &mut style.width_keyword,
+            &mut style.min_width,
+            &mut style.max_width,
+        )
+    };
+    let inherit = val.eq_ignore_ascii_case("inherit");
+    let initial = val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset");
+    match limit {
+        "min" if inherit => {
+            *min = if from_height {
+                parent.min_height
+            } else {
+                parent.min_width
             }
         }
-        "height" => {
-            if let Some(l) = parse_length_or_auto(val, ctx) {
-                style.height = l;
+        "max" if inherit => {
+            *max = if from_height {
+                parent.max_height
+            } else {
+                parent.max_width
             }
         }
-        "inline-size" => {
-            if style.writing_mode == WritingMode::HorizontalTb {
-                if let Some(kw) = IntrinsicSize::parse(val) {
-                    style.width = LengthOrAuto::Auto;
-                    style.width_keyword = Some(kw);
-                } else if let Some(l) = parse_length_or_auto(val, ctx) {
-                    style.width_keyword = None;
-                    style.width = l;
-                }
-            } else if let Some(l) = parse_length_or_auto(val, ctx) {
-                style.height = l;
+        "min" if initial => *min = MinSize::Auto,
+        "max" if initial => *max = MaxSize::None,
+        "min" => {
+            if let Some(value) = parse_min_size(val, ctx) {
+                *min = value;
             }
         }
-        "block-size" => {
-            if let Some(l) = parse_length_or_auto(val, ctx) {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.height = l;
+        "max" => {
+            if let Some(value) = parse_max_size(val, ctx) {
+                *max = value;
+            }
+        }
+        _ => {
+            let value = if inherit {
+                if from_height {
+                    Some((parent.height, parent.height_keyword))
                 } else {
-                    style.width_keyword = None;
-                    style.width = l;
+                    Some((parent.width, parent.width_keyword))
                 }
+            } else if initial {
+                Some((LengthOrAuto::Auto, None))
+            } else {
+                preferred_size(val, ctx)
+            };
+            if let Some((length, kw)) = value {
+                *size = length;
+                *keyword = kw;
             }
         }
-        "min-width" => {
-            if let Some(l) = parse_min_size(val, ctx) {
-                style.min_width = l;
-            }
-        }
-        "max-width" => {
-            if let Some(l) = parse_max_size(val, ctx) {
-                style.max_width = l;
-            }
-        }
-        "min-height" => {
-            if let Some(l) = parse_min_size(val, ctx) {
-                style.min_height = l;
-            }
-        }
-        "max-height" => {
-            if let Some(l) = parse_max_size(val, ctx) {
-                style.max_height = l;
-            }
-        }
-        "min-inline-size" => {
-            if let Some(l) = parse_min_size(val, ctx) {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.min_width = l;
-                } else {
-                    style.min_height = l;
-                }
-            }
-        }
-        "max-inline-size" => {
-            if let Some(l) = parse_max_size(val, ctx) {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.max_width = l;
-                } else {
-                    style.max_height = l;
-                }
-            }
-        }
-        "min-block-size" => {
-            if let Some(l) = parse_min_size(val, ctx) {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.min_height = l;
-                } else {
-                    style.min_width = l;
-                }
-            }
-        }
-        "max-block-size" => {
-            if let Some(l) = parse_max_size(val, ctx) {
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    style.max_height = l;
-                } else {
-                    style.max_width = l;
-                }
-            }
-        }
-        _ => return false,
     }
     true
 }
@@ -5680,6 +5715,7 @@ fn parse_min_size(raw: &str, ctx: LengthContext) -> Option<MinSize> {
         "auto" => return Some(MinSize::Auto),
         "min-content" => return Some(MinSize::MinContent),
         "max-content" => return Some(MinSize::MaxContent),
+        "fit-content" => return Some(MinSize::FitContent),
         _ => {}
     }
     if let Some(cqw) = parse_cqw(val) {
