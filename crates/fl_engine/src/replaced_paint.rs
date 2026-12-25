@@ -247,6 +247,15 @@ fn tile_parameters(rule: RepeatStyle, dst: f64, tile: f64) -> Option<(f64, f64, 
     }
 }
 
+// 零宽切片没有缩放比例，交给对边或默认缩放处理。
+fn border_slice_ratio(dst: f64, src: f64) -> Option<f64> {
+    if dst > 0. && src > 0. {
+        Some(dst / src)
+    } else {
+        None
+    }
+}
+
 /// 绘制 border-image。返回 true 表示已绘制，调用方不再画普通边框。
 ///
 /// 九宫格照 Blink `NinePieceImageGrid` 在缩放后的局部布局单位（CSS px × 设备缩放）里计算：
@@ -384,9 +393,8 @@ pub(crate) fn paint_border_image(
     ];
     // 中间块的缩放：水平取上边（缺失时取下边）的比例，垂直取左边（缺失时取右边）的比例；
     // 都没有时 Blink 用 zoom（每个图片局部单位放大 zoom 倍），换算到本地单位再乘 local。
-    let factor = |dst: f64, src: f64| (dst > 0. && src > 0.).then(|| dst / src);
-    let middle_x = factor(wt, st).or_else(|| factor(wb, sb));
-    let middle_y = factor(wl, sl).or_else(|| factor(wr, sr));
+    let middle_x = border_slice_ratio(wt, st).or_else(|| border_slice_ratio(wb, sb));
+    let middle_y = border_slice_ratio(wl, sl).or_else(|| border_slice_ratio(wr, sr));
     let rendering = style.image.rendering;
     for row in 0..3 {
         for col in 0..3 {
@@ -459,6 +467,15 @@ pub(crate) fn paint_border_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_image_needs_two_positive_lengths_for_scaling() {
+        assert_eq!(border_slice_ratio(9., 6.), Some(1.5));
+        for absent in [0., -2., f64::NAN] {
+            assert_eq!(border_slice_ratio(absent, 6.), None);
+            assert_eq!(border_slice_ratio(9., absent), None);
+        }
+    }
 
     #[test]
     fn border_image_grid_rounding_follows_nine_piece_image_grid() {
