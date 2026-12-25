@@ -3220,11 +3220,7 @@ fn load_font_face_rule(
         // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
         if let Some(package) = &root.package_fonts {
             let path = resolve_local_path(css_dir, &url);
-            if let Some(bytes) = root.bytes(
-                crate::local_resource::ResourceKind::Font,
-                &path,
-                crate::local_resource::MAX_FONT_BYTES,
-            ) {
+            if let Some(bytes) = root.package_font(&path) {
                 if fonts
                     .load_package_face(package, &path, &fam, bytes, &ranges, caps)
                     .is_ok()
@@ -6071,6 +6067,76 @@ fn unquote(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_font_keeps_authorized_bytes_through_recording_tree_and_replay() {
+        use crate::local_resource::{ResourceKind, ResourceProvider, ResourceRoot, StaticLoad};
+        use std::sync::{Arc, Mutex};
+        type Reply = Option<Arc<Vec<u8>>>;
+        #[derive(Default)]
+        struct Provider(Mutex<Vec<Reply>>);
+        impl ResourceProvider for Provider {
+            fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+                assert_eq!(kind, ResourceKind::Font);
+                self.read_shared_font(key, limit).map(Arc::unwrap_or_clone)
+            }
+            fn read_shared_font(&self, key: &str, limit: u64) -> Option<Arc<Vec<u8>>> {
+                assert_eq!(key, "fonts/a.ttf");
+                assert_eq!(limit, crate::local_resource::MAX_FONT_BYTES);
+                self.0.lock().unwrap().pop().expect("不应再次读取")
+            }
+        }
+        fn load(root: &ResourceRoot) -> Option<crate::fonts::LoadedFont> {
+            let mut fonts = FontRegistry::new();
+            load_font_face_rule(
+                "font-family: test; src:url(./a.ttf)",
+                Path::new("fonts"),
+                root,
+                &mut Default::default(),
+                &mut fonts,
+            );
+            fonts.get("test").cloned()
+        }
+        let input = include_bytes!("../tests/corpus/assets/ahem.woff2");
+        let mut raw = crate::woff::decode_font_container(input.to_vec()).unwrap();
+        let original = Arc::new(raw.clone());
+        raw[8] ^= 1;
+        let revised = Arc::new(raw.into_boxed_slice().into_vec());
+        let provider = Arc::new(Provider::default());
+        provider.0.lock().unwrap().extend([
+            None,
+            Some(revised.clone()),
+            Some(revised.clone()),
+            Some(original.clone()),
+            Some(original.clone()),
+            Some(original.clone()),
+        ]);
+        let root = ResourceRoot::package(provider.clone());
+        let first = load(&root).unwrap();
+        assert!(Arc::ptr_eq(&first.data, &original));
+        let StaticLoad::Render(record) = root.check_static(None) else {
+            panic!()
+        };
+        let recorded = load(record.root()).unwrap();
+        assert!(Arc::ptr_eq(&recorded.data, &original));
+        let history = record.finish().unwrap();
+        assert!(matches!(
+            root.check_static(Some(&history)),
+            StaticLoad::Unchanged
+        ));
+        let StaticLoad::Render(changed) = root.check_static(Some(&history)) else {
+            panic!()
+        };
+        let next = load(changed.root()).unwrap();
+        assert!(Arc::ptr_eq(&next.data, &revised));
+        assert_ne!(next.data, first.data);
+        assert!(changed.finish().is_some());
+        let tree = root.clone().share_tree_fonts();
+        assert!(Arc::ptr_eq(&load(&tree).unwrap().data, &revised));
+        assert!(Arc::ptr_eq(&load(&tree).unwrap().data, &revised));
+        assert!(load(&root).is_none());
+        assert!(provider.0.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn text_combine_uses_effective_decorations_up_to_atomic_boxes() {

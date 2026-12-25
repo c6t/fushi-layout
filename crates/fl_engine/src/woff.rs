@@ -22,12 +22,21 @@ const TAG_MAXP: [u8; 4] = *b"maxp";
 
 /// 把 WOFF 1.0（`wOFF`）或 WOFF 2.0（`wOF2`）容器还原成 SFNT；其他载荷原样返回。
 pub fn decode_font_container(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    Ok(decompress(&bytes)?.unwrap_or(bytes))
+}
+
+/// 只有压缩容器才产生新的载荷。未压缩时由调用方继续使用原分配。
+pub(crate) fn decompress(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     if bytes.starts_with(b"wOFF") {
-        decode_woff1(&bytes).map_err(|e| format!("WOFF 1.0 解码失败：{e}"))
+        decode_woff1(bytes)
+            .map(Some)
+            .map_err(|e| format!("WOFF 1.0 解码失败：{e}"))
     } else if bytes.starts_with(b"wOF2") {
-        decode_woff2(&bytes).map_err(|e| format!("WOFF 2.0 解码失败：{e}"))
+        decode_woff2(bytes)
+            .map(Some)
+            .map_err(|e| format!("WOFF 2.0 解码失败：{e}"))
     } else {
-        Ok(bytes)
+        Ok(None)
     }
 }
 

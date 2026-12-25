@@ -140,6 +140,10 @@ impl ResourceProvider for TreeProvider {
         let _active = self.access()?;
         self.source.read(kind, key, max)
     }
+
+    fn read_shared_font(&self, key: &str, max_bytes: u64) -> Option<Arc<Vec<u8>>> {
+        self.font(key, max_bytes)
+    }
 }
 
 /// 仅由发起脚本调用的宿主持有。释放后，超时退出中的脚本不能再读取包。
@@ -297,6 +301,17 @@ impl ResourceRoot {
         }
         (!key.as_os_str().is_empty()).then_some(key).or_else(|| {
             denied();
+            None
+        })
+    }
+
+    /// 包内的 @font-face 经由与普通读取相同的路径和大小检查。保留提供方本次
+    /// 授权的不可变字节，避免为了传给字面注册表而复制完整的 SFNT。
+    pub(crate) fn package_font(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
+        let provider = self.provider.as_deref()?;
+        let key = self.key(path, MAX_FONT_BYTES)?;
+        font_snapshot(provider, &key.to_str()?.replace('\\', "/"), MAX_FONT_BYTES).or_else(|| {
+            resource_error();
             None
         })
     }

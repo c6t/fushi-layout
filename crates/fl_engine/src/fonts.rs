@@ -172,22 +172,25 @@ struct PackageFace {
 }
 
 impl PackageFonts {
-    fn acquire(&self, path: &Path, bytes: Vec<u8>) -> Result<SharedFile, String> {
+    fn acquire(&self, path: &Path, bytes: Arc<Vec<u8>>) -> Result<SharedFile, String> {
         // 字体校验、解压和宿主读取均在锁外完成。文件路径只用来找到待比较的对象。
-        let bytes = decode_checked(bytes)?;
+        let data = crate::woff::decompress(&bytes)?
+            .map(Arc::new)
+            .unwrap_or(bytes);
+        validate_font(&data)?;
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = entries.get(path) {
-            if let (Some(data), Some(caches)) = (previous.data.upgrade(), previous.caches.upgrade())
+            if let (Some(saved), Some(caches)) =
+                (previous.data.upgrade(), previous.caches.upgrade())
             {
-                if *data == bytes {
-                    return Ok((data, caches));
+                if Arc::ptr_eq(&saved, &data) || saved == data {
+                    return Ok((saved, caches));
                 }
             }
         }
-        let data = Arc::new(bytes);
         let caches = Arc::default();
         if path.as_os_str().len() <= 4096 {
             if entries.len() >= 64 {
@@ -293,8 +296,13 @@ fn lexical_absolute(path: &Path) -> PathBuf {
 /// 解开 WOFF / WOFF2 容器并确认是合法的 TrueType / OpenType。
 fn decode_checked(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let bytes = crate::woff::decode_font_container(bytes)?;
-    Face::from_slice(&bytes, 0).ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+    validate_font(&bytes)?;
     Ok(bytes)
+}
+
+fn validate_font(bytes: &[u8]) -> Result<(), String> {
+    Face::from_slice(bytes, 0).ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+    Ok(())
 }
 
 /// 连笔附着探测（见 [`LoadedFont::advance_probe_face`]）的整形输入。探测结果只由这些输入
@@ -701,7 +709,7 @@ impl FontRegistry {
         package: &PackageFonts,
         path: &Path,
         family: &str,
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
         ranges: &[(u32, u32)],
         caps: FontCapabilities,
     ) -> Result<(), String> {
@@ -1734,21 +1742,47 @@ mod tests {
     }
 
     #[test]
+    fn compressed_package_faces_validate_the_decoded_sfnt_before_reuse() {
+        let package = PackageFonts::default();
+        let name = Path::new("typeface");
+        for source in [
+            include_bytes!("../tests/corpus/assets/ahem.woff").as_slice(),
+            include_bytes!("../tests/corpus/assets/ahem.woff2").as_slice(),
+        ] {
+            let compressed = Arc::new(source.to_vec());
+            let expected = decode_checked(source.to_vec()).unwrap();
+            let (decoded, caches) = package.acquire(name, compressed.clone()).unwrap();
+            assert_eq!(*decoded, expected);
+            assert!(!Arc::ptr_eq(&compressed, &decoded));
+            assert!(package
+                .acquire(name, Arc::new(source[..16].to_vec()))
+                .is_err());
+            let (same, shared) = package.acquire(name, Arc::new(expected)).unwrap();
+            assert!(Arc::ptr_eq(&same, &decoded));
+            assert!(Arc::ptr_eq(&shared, &caches));
+        }
+    }
+
+    #[test]
     fn live_package_faces_require_equal_bytes_and_do_not_keep_the_font_alive() {
         let package = PackageFonts::default();
         let name = Path::new("a.ttf");
         let font =
             decode_checked(include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec()).unwrap();
-        let (data, caches) = package.acquire(name, font.clone()).unwrap();
-        let (same, other) = package.acquire(name, font.clone()).unwrap();
+        let (data, caches) = package.acquire(name, Arc::new(font.clone())).unwrap();
+        let (same, other) = package.acquire(name, Arc::new(font.clone())).unwrap();
         assert!(Arc::ptr_eq(&same, &data) && Arc::ptr_eq(&other, &caches));
-        assert!(package.acquire(name, vec![0; font.len()]).is_err());
-        let isolated = PackageFonts::default().acquire(name, font.clone()).unwrap();
+        assert!(package
+            .acquire(name, Arc::new(vec![0; font.len()]))
+            .is_err());
+        let isolated = PackageFonts::default()
+            .acquire(name, Arc::new(font.clone()))
+            .unwrap();
         assert!(!Arc::ptr_eq(&data, &isolated.0));
         let mut modified = font;
         // 使用等长且同样可读的字体，不能把文件名和长度当成内容身份。
         modified[8] ^= 1;
-        let (changed, fresh) = package.acquire(name, modified).unwrap();
+        let (changed, fresh) = package.acquire(name, Arc::new(modified)).unwrap();
         assert!(!Arc::ptr_eq(&changed, &data) && !Arc::ptr_eq(&fresh, &caches));
         let weak = (Arc::downgrade(&changed), Arc::downgrade(&fresh));
         drop((changed, fresh));

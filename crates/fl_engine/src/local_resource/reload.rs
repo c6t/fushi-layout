@@ -191,6 +191,27 @@ impl Recorder {
             limit,
         )
     }
+
+    fn record_asset(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Arc<Vec<u8>>> {
+        let data = self.read_asset(kind, key, limit);
+        // 子文档有独立的转储与文档身份，不能只更新顶层编号后复用。
+        if kind == ResourceKind::Frame {
+            self.discard();
+            return data;
+        }
+        let len = data.as_ref().map_or(0, |d| d.len());
+        if let Ok(mut state) = self.state.lock() {
+            state.remember(key.len().saturating_add(len), || {
+                Read::Asset(Asset {
+                    kind,
+                    key: key.to_owned(),
+                    limit,
+                    data: data.clone(),
+                })
+            });
+        }
+        data
+    }
 }
 
 impl ResourceProvider for Recorder {
@@ -216,24 +237,12 @@ impl ResourceProvider for Recorder {
     }
 
     fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
-        let data = self.read_asset(kind, key, limit);
-        // 子文档有独立的转储与文档身份，不能只更新顶层编号后复用。
-        if kind == ResourceKind::Frame {
-            self.discard();
-            return data.map(Arc::unwrap_or_clone);
-        }
-        let len = data.as_ref().map_or(0, |d| d.len());
-        if let Ok(mut state) = self.state.lock() {
-            state.remember(key.len().saturating_add(len), || {
-                Read::Asset(Asset {
-                    kind,
-                    key: key.to_owned(),
-                    limit,
-                    data: data.clone(),
-                })
-            });
-        }
-        data.map(Arc::unwrap_or_clone)
+        self.record_asset(kind, key, limit)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    fn read_shared_font(&self, key: &str, max_bytes: u64) -> Option<Arc<Vec<u8>>> {
+        self.record_asset(ResourceKind::Font, key, max_bytes)
     }
 }
 
