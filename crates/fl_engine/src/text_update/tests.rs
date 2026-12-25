@@ -177,6 +177,42 @@ fn changing_frames_and_unsupported_paint_keep_full_rasterization() {
     });
 }
 
+fn oriented_glyph(gid: u16, x: f64, y: f64, turn: bool) -> Command {
+    let mut item = glyph(gid, x, y, 184);
+    let Command::GlyphRun {
+        linear,
+        glyphs,
+        font_size,
+        ..
+    } = &mut item
+    else {
+        unreachable!()
+    };
+    *font_size = 19.375;
+    if turn {
+        *linear = [0., 1., -1., 0.];
+        glyphs[0].x_advance = 0.;
+        glyphs[0].y_advance = *font_size;
+    }
+    item
+}
+
+fn check_subpixel_phases(base: &Frame, fonts: &FontRegistry, gid: u16, name: &str) {
+    for turn in [false, true] {
+        for (x, y) in [(0.125, 9.875), (38.5, 46.625), (117.875, 75.25)] {
+            let mut old = base.clone();
+            old.commands.push(glyph(gid, x - 4., y, 211));
+            let mut next = old.clone();
+            next.commands.push(oriented_glyph(gid, x, y, turn));
+            let changed = check(&old, &next, fonts);
+            assert_eq!(check(&next, &old, fonts), changed);
+            if x == 38.5 {
+                assert!(changed, "{name} {} {turn}", base.dpr);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
 fn clipping_and_subpixel_phases_agree_with_real_multilingual_outlines() {
@@ -205,34 +241,7 @@ fn clipping_and_subpixel_phases_agree_with_real_multilingual_outlines() {
             let (mut base, fonts, gid) = text_frame(fonts, ch);
             for dpr in [1., 1.25, 1.5, 2., 3.] {
                 base.dpr = dpr;
-                for turn in [false, true] {
-                    for (x, y) in [(0.125, 9.875), (38.5, 46.625), (117.875, 75.25)] {
-                        let mut old = base.clone();
-                        old.commands.push(glyph(gid, x - 4., y, 211));
-                        let mut next = old.clone();
-                        let mut item = glyph(gid, x, y, 184);
-                        if let Command::GlyphRun {
-                            linear,
-                            glyphs,
-                            font_size,
-                            ..
-                        } = &mut item
-                        {
-                            *font_size = 19.375;
-                            if turn {
-                                *linear = [0., 1., -1., 0.];
-                                glyphs[0].x_advance = 0.;
-                                glyphs[0].y_advance = 19.375;
-                            }
-                        }
-                        next.commands.push(item);
-                        let changed = check(&old, &next, &fonts);
-                        assert_eq!(check(&next, &old, &fonts), changed);
-                        if x == 38.5 {
-                            assert!(changed, "{name} {dpr} {turn}");
-                        }
-                    }
-                }
+                check_subpixel_phases(&base, &fonts, gid, name);
             }
         }
     });
