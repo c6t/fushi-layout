@@ -850,7 +850,7 @@ impl<'a> LayoutContext<'a> {
             };
             let bases = cuts(&base);
             let readings = cuts(&ann);
-            let secondary = rtc_sub.as_ref().map(&cuts).unwrap_or_else(|| vec![(0, 0.)]);
+            let secondary = rtc_sub.as_ref().map(cuts).unwrap_or_else(|| vec![(0, 0.)]);
             // 三轨最大宽度的最小值等于各轨最短合法前缀中的最大值。
             // 只枚举达到最小溢出的前缀，避免长双轨注音遍历整段的笛卡尔积。
             let shortest = |cuts: &[(usize, f64)]| cuts.iter().map(|c| c.1).reduce(f64::min);
