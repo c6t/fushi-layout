@@ -982,6 +982,7 @@ impl<'a> LayoutContext<'a> {
             .map(|&a| (a, self.outer_intrinsic_contribution(a)))
             .collect();
 
+        let clones = self.clone_widths(container_id, &items, false);
         let widest = |ctx: &mut Self, use_min: bool| -> f64 {
             for &(a, (mn, mx)) in &contributions {
                 ctx.atomic_boxes.insert(
@@ -1005,8 +1006,14 @@ impl<'a> LayoutContext<'a> {
             );
             let mut w: f64 = 0.0;
             for line in &lines {
-                let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let indent = line_indent(&container_style, limit, line.range.start == 0);
+                let (end, opening, edges) = ctx.intrinsic_space_end(
+                    &items,
+                    line.range.start,
+                    line.range.end,
+                    use_min,
+                    &clones,
+                );
+                let indent = line_indent(&container_style, limit, line.range.start == 0) + opening;
                 // `min-content` 每行独立折断，行尾 `<ruby>` 不得向下一行文本探出而低估最小宽度。
                 let para = if use_min {
                     ParagraphContext {
@@ -1023,7 +1030,7 @@ impl<'a> LayoutContext<'a> {
                     para,
                     line.trim_start,
                 );
-                lw += indent;
+                lw += indent + edges;
                 if let Some(o) = line.hyphen_owner {
                     lw += ctx.hyphen_advance(o);
                 }

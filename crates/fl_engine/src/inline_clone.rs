@@ -30,14 +30,36 @@ pub(super) fn logical_edges(
     [edge(sides[0], true), edge(sides[1], false)]
 }
 
+impl InlineEdge {
+    /// 负外边距可以抵消盒边的前进宽度，但不会让边框或内边距消失。
+    pub(super) fn blocks_hanging(&self, style: &ComputedStyle) -> bool {
+        style.border_width[self.side] != 0. || style.padding[self.side] != 0.
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FragmentEdges {
+    widths: [f64; 2],
+    // 外边距单独占位，不能用总宽度判断是否允许行尾悬挂。
+    blocks_hanging: bool,
+}
+
+impl FragmentEdges {
+    fn add(&mut self, style: &ComputedStyle, [first, last]: [InlineEdge; 2]) {
+        self.widths[0] += first.advance;
+        self.widths[1] += last.advance;
+        self.blocks_hanging |= last.blocks_hanging(style);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CloneWidths {
     // 每项之前的普通断点及项内（注音柱）的断点分别占一格。
-    widths: Vec<[f64; 2]>,
+    widths: Vec<FragmentEdges>,
 }
 
 impl CloneWidths {
-    fn sides(&self, at: usize, inner: bool) -> [f64; 2] {
+    fn sides(&self, at: usize, inner: bool) -> FragmentEdges {
         self.widths
             .get(2 * at + usize::from(inner))
             .copied()
@@ -45,25 +67,20 @@ impl CloneWidths {
     }
 
     pub(super) fn opening(&self, at: usize, inner: bool) -> f64 {
-        self.sides(at, inner)[0]
+        self.sides(at, inner).widths[0]
     }
 
     pub(super) fn closing(&self, at: usize, inner: bool) -> f64 {
-        self.sides(at, inner)[1]
+        self.sides(at, inner).widths[1]
+    }
+
+    pub(super) fn blocks_hanging(&self, at: usize) -> bool {
+        self.sides(at, false).blocks_hanging
     }
 
     // 行尾空白可以折叠或悬挂，附在这些项上的真实盒边仍然占位。
     pub(super) fn ending(&self, items: &[InlineItem], fit: usize, at: usize, inner: bool) -> f64 {
-        let natural = if fit < at {
-            items[fit..at]
-                .iter()
-                .flat_map(|item| &item.edges)
-                .map(|e| e.advance)
-                .sum()
-        } else {
-            0.
-        };
-        self.closing(at, inner) + natural
+        self.closing(at, inner) + super::trailing_spaces::hanging_edges(items, fit, at)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -89,20 +106,20 @@ impl LayoutContext<'_> {
         }
         let mut widths = Vec::with_capacity(items.len() * 2);
         let mut prev: Option<&InlineItem> = None;
-        let mut inner = [0.; 2];
+        let mut inner = FragmentEdges::default();
         for item in items {
             if prev.is_some_and(|it| it.owner_elem == item.owner_elem) {
                 widths.extend([inner, inner]);
             } else {
-                let mut open = [0.; 2];
-                inner = [0.; 2];
+                let mut open = FragmentEdges::default();
+                inner = FragmentEdges::default();
                 for e in self.cloned_inline_ancestors(item.owner_elem, container) {
                     let active = prev.is_some_and(|it| self.item_inside(it, e, container));
-                    for (i, edge) in logical_edges(e, self.style(e), vertical).iter().enumerate() {
-                        inner[i] += edge.advance;
-                        if active {
-                            open[i] += edge.advance;
-                        }
+                    let style = self.style(e);
+                    let edges = logical_edges(e, style, vertical);
+                    inner.add(style, edges);
+                    if active {
+                        open.add(style, edges);
                     }
                 }
                 widths.extend([open, inner]);

@@ -1194,6 +1194,7 @@ mod orthogonal_flow;
 mod paint;
 mod ruby_line;
 mod shaping;
+mod trailing_spaces;
 mod vertical_flow;
 mod vertical_line;
 

@@ -617,7 +617,7 @@ impl<'a> LayoutContext<'a> {
                 } else {
                     lines.get(i + 1).map_or(line.end, |l| l.range.end)
                 };
-                let end = trim_trailing_spaces(items, at + 1, bound);
+                let end = self.space_fit_end(items, at + 1, bound, &clones);
                 let suffix = self.measure_line_inline_size(
                     &items[at + 1..end],
                     vertical,
@@ -632,7 +632,7 @@ impl<'a> LayoutContext<'a> {
             let mut split: Option<(usize, InlineItem, InlineItem)> = None;
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
             if is_ruby(&items[line.start]) {
-                let end = trim_trailing_spaces(items, line.start, line.end);
+                let end = self.space_fit_end(items, line.start, line.end, &clones);
                 let used = self.measure_line_inline_size(
                     &items[line.start..end],
                     vertical,

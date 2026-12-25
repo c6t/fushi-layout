@@ -57,6 +57,7 @@ impl<'a> LayoutContext<'a> {
         max_width: f64,
         line_width: f64,
         is_last_line: bool,
+        trim_start: bool,
         has_hyphen: bool,
         item_advance: impl Fn(usize) -> f64,
     ) -> (f64, f64, usize, usize) {
@@ -93,11 +94,28 @@ impl<'a> LayoutContext<'a> {
         };
         let hang_first_idx = (hang_first > 0.).then_some(0usize);
         let body = usize::from(hang_first_idx.is_some());
-        let no_end = (hang_first, 0., body, line_items.len());
+        let spaces = self.space_hang(
+            line_items,
+            is_para_end,
+            line_width,
+            max_width + hang_first,
+            |end| {
+                self.measure_line_inline_size_at(
+                    &line_items[..end],
+                    false,
+                    ParagraphContext {
+                        after: &line_items[end..],
+                        ..para
+                    },
+                    trim_start,
+                )
+            },
+        );
+        let no_end = (hang_first, spaces.advance, body, line_items.len());
         if has_hyphen || !(hang.last || hang.force_end || hang.allow_end) {
             return no_end;
         }
-        let Some(last) = line_items
+        let Some(last) = line_items[..spaces.end]
             .iter()
             .rposition(|it| !it.is_forced_break())
             .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
@@ -110,13 +128,15 @@ impl<'a> LayoutContext<'a> {
         let stop = crate::text::cjk_spacing::is_hanging_stop_or_comma(ch);
         let close = crate::text::cjk_spacing::is_hanging_close_punct(ch);
         let should_hang = ((is_para_end && hang.last) || hang.force_end) && (close || stop)
-            || hang.allow_end && (line_width - hang_first).max(0.) > max_width && stop;
+            || hang.allow_end
+                && (line_width - hang_first - spaces.advance).max(0.) > max_width
+                && stop;
         if !should_hang {
             return no_end;
         }
         let advance = item_advance(last);
         if advance > 0. && advance <= hang_end_clear + 0.5 {
-            (hang_first, advance, body, last)
+            (hang_first, spaces.advance + advance, body, last)
         } else {
             no_end
         }
@@ -705,6 +725,7 @@ impl<'a> LayoutContext<'a> {
             max_width,
             line_width,
             is_last_line,
+            trim_start,
             hyphen.is_some(),
             item_advance,
         );

@@ -283,6 +283,7 @@ impl<'a> LayoutContext<'a> {
                 _ => {}
             }
         }
+        let clones = self.clone_widths(container_id, &items, true);
         let mut tallest = |use_min: bool| -> f64 {
             for &(id, (mn, mx)) in &contributions {
                 self.atomic_boxes.insert(
@@ -306,16 +307,22 @@ impl<'a> LayoutContext<'a> {
             );
             let mut h: f64 = 0.0;
             for line in &lines {
-                let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let indent = line_indent(&container_style, limit, line.range.start == 0);
+                let (end, opening, edges) = self.intrinsic_space_end(
+                    &items,
+                    line.range.start,
+                    line.range.end,
+                    use_min,
+                    &clones,
+                );
+                let indent = line_indent(&container_style, limit, line.range.start == 0) + opening;
                 let para = if use_min {
                     ParagraphContext {
                         before: &[],
                         after: &[],
-                        tab_origin: 0.0,
+                        tab_origin: opening,
                     }
                 } else {
-                    ParagraphContext::around(&items, line.range.start, end)
+                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(opening)
                 };
                 let mut lh = self.measure_line_inline_size_at(
                     &items[line.range.start..end],
@@ -323,7 +330,7 @@ impl<'a> LayoutContext<'a> {
                     para,
                     line.trim_start,
                 );
-                lh += indent;
+                lh += indent + edges;
                 if let Some(o) = line.hyphen_owner {
                     lh += self.hyphen_advance(o);
                 }

@@ -1448,7 +1448,7 @@ impl LayoutContext<'_> {
         let Origin { start, from, .. } = row.node;
         let (boundary, _, until) = graph.points[row.j];
         let to = boundary + usize::from(until.is_some());
-        let fit = self.candidate_fit_end(para.items, para.text, start, to, row.forced);
+        let fit = self.candidate_fit_end(para.items, para.text, start, to, row.forced, para.clones);
         let edge = Fragment {
             start,
             fit,

@@ -67,6 +67,7 @@ impl<'a> LayoutContext<'a> {
                 max_width,
                 line_width,
                 is_last_line,
+                trim_start,
                 hyphen.is_some(),
                 |i| {
                     self.shape_ruby_run_with_trim(&line_items[i..=i], false, trim_start && i == 0)

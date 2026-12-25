@@ -645,16 +645,34 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
-            let mut hang_end = 0.0_f64;
+            let spaces = self.space_hang(
+                col_items,
+                is_last,
+                col_height,
+                max_height + hang_first,
+                |end| {
+                    self.measure_line_inline_size_at(
+                        &col_items[..end],
+                        true,
+                        ParagraphContext {
+                            after: &col_items[end..],
+                            ..col_para
+                        },
+                        line.trim_start,
+                    )
+                },
+            );
+            let mut hang_end = spaces.advance;
             let mut hang_end_idx: Option<usize> = None;
             if hang.last || hang.force_end || hang.allow_end {
-                if let Some(last_li) = col_items
+                if let Some(last_li) = col_items[..spaces.end]
                     .iter()
                     .rposition(|it| !it.is_forced_break())
                     .filter(|&idx| col_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
                 {
                     if let Some(ch) = col_items[last_li].shaped_text.chars().next() {
-                        let height_without_first = (col_height - hang_first).max(0.0);
+                        let height_without_first =
+                            (col_height - hang_first - spaces.advance).max(0.0);
                         let should_hang = if is_last
                             && hang.last
                             && (crate::text::cjk_spacing::is_hanging_close_punct(ch)
@@ -672,7 +690,7 @@ impl<'a> LayoutContext<'a> {
                         if should_hang {
                             let adv = measure_vertical_item_advance(last_li, compress_end);
                             if adv > 0.0 && adv <= hang_end_clear + 0.5 {
-                                hang_end = adv;
+                                hang_end += adv;
                                 hang_end_idx = Some(last_li);
                             }
                         }
@@ -722,10 +740,13 @@ impl<'a> LayoutContext<'a> {
                 justify_extra
             };
             let justify_space = plan.unwrap_or(justify_space);
-            let visual_hang_top = if container_style.direction == Direction::Rtl {
-                hang_end
+            // 竖排分隔符的前进量仍是字体的原始精度。RTL 从视觉列顶摆放行尾空格，
+            // 先对齐正文原点，再逆移空格的实际宽度。若连空格一起取整，紧随其后的
+            // 正文字素会偏离基准，向外包围的选区矩形可能因此多占一个布局单位。
+            let (visual_hang_top, leading_spaces) = if container_style.direction == Direction::Rtl {
+                (hang_end - spaces.advance, spaces.advance)
             } else {
-                hang_first
+                (hang_first, 0.)
             };
             let col_y = if align == TextAlign::Start && container_style.direction == Direction::Ltr
             {
@@ -740,7 +761,7 @@ impl<'a> LayoutContext<'a> {
                         align,
                         container_style.direction,
                     ) - visual_hang_top,
-                )
+                ) - leading_spaces
             };
             let paint_start = self.display_items.len();
             let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();

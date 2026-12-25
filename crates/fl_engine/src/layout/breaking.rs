@@ -234,7 +234,7 @@ impl<'a> LayoutContext<'a> {
                     let para_end = ends
                         .get(ends.partition_point(|&(i, _)| i < next_start))
                         .map_or(items.len(), |&(_, end)| end);
-                    let tail_end = trim_trailing_spaces(items, next_start, para_end);
+                    let tail_end = self.space_fit_end(items, next_start, para_end, &clones);
                     if next_start >= tail_end {
                         return false;
                     }
@@ -532,7 +532,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             let compute_fit_end = |next_idx: usize, forced: bool| -> usize {
-                self.candidate_fit_end(items, logical_buf, line_start, next_idx, forced)
+                self.candidate_fit_end(items, logical_buf, line_start, next_idx, forced, &clones)
             };
             let evaluate_candidate =
                 |next_idx: usize, forced: bool, hyphen: Option<NodeId>| -> bool {
@@ -661,7 +661,8 @@ impl<'a> LayoutContext<'a> {
                             || soft_break_after(scan);
                         if is_break {
                             let fit_end = compute_fit_end(next_idx, false);
-                            let est = sd.prefix_adv[fit_end] - sd.prefix_adv[line_start];
+                            let est = sd.prefix_adv[fit_end] - sd.prefix_adv[line_start]
+                                + clones.ending(items, fit_end, next_idx, false);
                             let owner_slack = (sd.owner_change_prefix[fit_end]
                                 - sd.owner_change_prefix[line_start]
                                 + 1) as f64
@@ -923,7 +924,11 @@ impl<'a> LayoutContext<'a> {
         line_start: usize,
         next_idx: usize,
         forced: bool,
+        clones: &inline_clone::CloneWidths,
     ) -> usize {
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            return self.space_fit_end(items, line_start, next_idx, clones);
+        }
         let mut fit_end = hang_trailing_white_space(items, logical_buf, line_start, next_idx);
         // CSS Text §4.1.3：pre-wrap 软折行时，行尾保留的空格悬挂；
         // 它们仍然在当前行生成矩形，break-spaces 则必须占用可用宽度。
