@@ -815,6 +815,12 @@ impl<'a> LayoutContext<'a> {
         };
         let justify_space = plan.unwrap_or(justify_space);
         let aligned_width = effective_line_width + total_justify_extra;
+        let effective_align = alignment_after_justification(
+            container_style,
+            effective_align,
+            max_width,
+            aligned_width,
+        );
         let visual_hang_left = if container_style.direction == Direction::Rtl {
             hang_end
         } else {

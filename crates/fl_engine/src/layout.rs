@@ -1583,6 +1583,28 @@ fn line_indent(style: &ComputedStyle, inline_size: f64, first: bool) -> f64 {
     (value * 64.).trunc() / 64.
 }
 
+/// CSS Text 3 §6.4.3。实际扩展后仍未填满的行（含没有可用机会的行）
+/// 按末行规则放置。末行也指定两端对齐时改用居中，不能再次分配间距。
+fn alignment_after_justification(
+    style: &ComputedStyle,
+    align: TextAlign,
+    available: f64,
+    used: f64,
+) -> TextAlign {
+    if align != TextAlign::Justify
+        || !available.is_finite()
+        || ceil_layout_unit(used) >= available
+        || crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
+    {
+        return align;
+    }
+    match style.text_align_last {
+        Some(TextAlign::Justify) => TextAlign::Center,
+        Some(other) => other,
+        None => TextAlign::Start,
+    }
+}
+
 fn compute_horizontal_start_x(
     origin_x: f64,
     max_width: f64,

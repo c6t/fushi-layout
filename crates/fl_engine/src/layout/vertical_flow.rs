@@ -720,6 +720,12 @@ impl<'a> LayoutContext<'a> {
                 justify_extra
             };
             let justify_space = plan.unwrap_or(justify_space);
+            let align = alignment_after_justification(
+                container_style,
+                align,
+                max_height,
+                effective_col_height + justify_extra,
+            );
             let visual_hang_top = if container_style.direction == Direction::Rtl {
                 hang_end
             } else {

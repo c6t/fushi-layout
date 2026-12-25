@@ -267,6 +267,9 @@ impl<'a> LayoutContext<'a> {
             let cloned =
                 self.clone_line_edges(container_id, &items, line.range.clone(), merged.as_ref());
             let line_items = cloned.as_deref().unwrap_or(merged.as_ref());
+            // CSS Text 3 §6.3。强制换行前也应用末行对齐，但分页仍须知道下一行存在。
+            let align_as_last =
+                is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
             if line_items.is_empty() {
                 line_edges.push((origin_x, origin_x));
                 continue;
@@ -350,7 +353,7 @@ impl<'a> LayoutContext<'a> {
                     origin_x,
                     geoms[line_idx],
                     max_width,
-                    is_last_line,
+                    align_as_last,
                     line.trim_start,
                     line.hyphen_owner,
                     &mut inline_elem_bounds,
@@ -369,7 +372,7 @@ impl<'a> LayoutContext<'a> {
                     origin_x,
                     geoms[line_idx],
                     max_width,
-                    is_last_line,
+                    align_as_last,
                     line.trim_start,
                     line.hyphen_owner,
                     &mut inline_elem_bounds,

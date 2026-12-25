@@ -80,6 +80,7 @@ impl<'a> LayoutContext<'a> {
                 )
             });
         line_width += spacing.iter().map(|(a, b)| a + b).sum::<f64>();
+        let align = alignment_after_justification(container_style, align, max_width, line_width);
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
