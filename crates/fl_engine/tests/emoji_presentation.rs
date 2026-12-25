@@ -232,3 +232,97 @@ fn only_the_eligible_base_in_a_joined_sequence_is_affected() {
     let ids: Vec<_> = glyphs(&out).into_iter().filter(|&v| v != 0).collect();
     assert_eq!(ids, [4, 2, 3]);
 }
+
+fn emoji_positions(mode: &str, character: &str, preference: &str, method: &str) -> Vec<f64> {
+    let css = format!(
+        "p{{margin:0;inline-size:160px;writing-mode:{mode};text-orientation:upright;text-spacing:none;
+        font-variant-emoji:{preference};text-align:justify;text-align-last:justify;text-justify:{method}}}"
+    );
+    let out = render(&css, &format!("<p>A{character}A</p>"));
+    let positions: Vec<_> = out
+        .display_list
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => glyphs.as_slice(),
+            _ => &[],
+        })
+        .map(|g| if mode == "horizontal-tb" { g.x } else { g.y })
+        .collect();
+    assert!(
+        positions.len() >= 3,
+        "{mode} {character} {preference} {method} {positions:?}"
+    );
+    // 无机会的末行允许整体居中。比较相对笔位，区分行对齐和字素间的扩展。
+    positions.iter().map(|x| x - positions[0]).collect()
+}
+
+#[test]
+fn emoji_justification_uses_the_presented_unit_in_all_writing_modes() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for (text, how, expand) in [
+            ("❤\u{fe0f}", "normal", true),
+            ("❤\u{fe0f}", "text", true),
+            ("❤\u{fe0e}", "emoji", false),
+            ("❤", "emoji", true),
+            ("❤", "unicode", false),
+            ("❤", "normal", false),
+            ("⌚", "unicode", true),
+            ("⌚", "text", false),
+            ("⌚\u{fe0e}", "normal", false),
+            ("#\u{fe0f}\u{20e3}", "normal", true),
+            ("✍🏿", "normal", true),
+            ("🏳️‍🌈", "normal", true),
+            ("❤️‍🔥", "normal", true),
+            ("😀", "text", true),
+            ("🇨🇳", "normal", true),
+            ("*️⃣", "normal", true),
+            ("1️⃣", "normal", true),
+            (
+                "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                "normal",
+                true,
+            ),
+            ("A🏿", "emoji", false),
+            ("A", "emoji", false),
+        ] {
+            let natural = emoji_positions(mode, text, how, "none");
+            let auto = emoji_positions(mode, text, how, "auto");
+            let words = emoji_positions(mode, text, how, "inter-word");
+            assert_eq!(natural, words, "{mode} {text} {how}");
+            if expand {
+                assert_eq!(natural.len(), auto.len());
+                let last = auto.len() - 1;
+                let gap = (auto[last] - natural[last]) / 2.;
+                assert!(gap > 15., "{mode} {text} {how} {natural:?} {auto:?}");
+                for i in 1..last {
+                    assert!(
+                        (auto[i] - natural[i] - gap).abs() <= 1. / 64.,
+                        "{mode} {text} {how} {i} {natural:?} {auto:?}"
+                    );
+                }
+            } else {
+                assert_eq!(natural, auto, "{mode} {text} {how}");
+            }
+        }
+    }
+}
+
+#[test]
+fn emoji_justification_does_not_lose_the_edge_after_a_split_sequence() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for (whole, split) in [
+            ("❤\u{fe0f}", "❤<span>\u{fe0f}</span>"),
+            ("⌚\u{fe0e}", "⌚<span>\u{fe0e}</span>"),
+            ("✍🏿", "✍<span>🏿</span>"),
+            ("🇨🇳", "🇨<span>🇳</span>"),
+            ("#️⃣", "#<span>\u{fe0f}</span>\u{20e3}"),
+            ("👩🏽‍🚒", "👩<span>🏽</span>\u{200d}<span>🚒</span>"),
+            ("❤️‍🔥", "❤<span>️‍</span>🔥"),
+        ] {
+            let reference = emoji_positions(mode, whole, "normal", "auto");
+            let actual = emoji_positions(mode, split, "normal", "auto");
+            assert_eq!(actual, reference, "{mode} {whole} {split}");
+        }
+    }
+}

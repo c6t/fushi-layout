@@ -22,6 +22,67 @@ use crate::text::cjk_spacing::{
 };
 use crate::text::{shape_run, ShapeOptions, ShapedRun};
 
+type JustifyEntry = (usize, char, TextJustify);
+
+/// 与音节保护共用同一份行文字。一个扩展字素可以由多个行内项共同提供。
+struct JustifyText {
+    text: String,
+    ends: Vec<usize>,
+    graphemes: Vec<usize>,
+}
+
+impl JustifyText {
+    fn new(items: &[InlineItem], entries: &[JustifyEntry]) -> Self {
+        let mut text = String::new();
+        let mut ends = Vec::with_capacity(entries.len());
+        for &(unit, ch, _) in entries {
+            if let Some(item) = items.get(unit).filter(|it| it.is_plain_text()) {
+                text.push_str(&item.shaped_text);
+            } else {
+                text.push(ch);
+            }
+            ends.push(text.len());
+        }
+        let graphemes = crate::grapheme::grapheme_boundaries(&text);
+        Self {
+            text,
+            ends,
+            graphemes,
+        }
+    }
+
+    /// 只合并完整的连续文字项。行内原子、换行和分词边界不能成为修饰符的基字。
+    fn cluster(
+        &self,
+        items: &[InlineItem],
+        entries: &[JustifyEntry],
+        idx: usize,
+        boundaries: &mut &[usize],
+    ) -> (usize, Option<char>) {
+        let first = entries[idx].0;
+        let Some(item) = items.get(first).filter(|it| it.is_plain_text()) else {
+            return (idx, None);
+        };
+        let start = self.ends[idx] - item.shaped_text.len();
+        let mut last = idx;
+        // 用整行的边界判定跨节点字素，包括依赖前文的区域指示符配对。
+        // 两个游标只往前走，避免每个行内项都重新分割整段后缀。
+        while let Some(&(unit, _, _)) = entries.get(last + 1) {
+            while boundaries.first().is_some_and(|&b| b < self.ends[last]) {
+                *boundaries = &boundaries[1..];
+            }
+            if boundaries.first() == Some(&self.ends[last])
+                || unit != entries[last].0 + 1
+                || !items.get(unit).is_some_and(InlineItem::is_plain_text)
+            {
+                break;
+            }
+            last += 1;
+        }
+        (last, self.text[start..self.ends[last]].chars().nth(1))
+    }
+}
+
 /// 判定字符是否属于 SEALREQ 东南亚无空格文字（泰/老挝/高棉/缅甸），返回对应脚本。
 #[inline]
 fn sea_script(ch: char) -> Option<icu_properties::Script> {
@@ -598,6 +659,63 @@ impl LayoutContext<'_> {
         class
     }
 
+    fn character_slots(
+        &self,
+        items: &[InlineItem],
+        entries: &[JustifyEntry],
+        input: Option<&JustifyText>,
+        exact: bool,
+    ) -> Vec<JustifySlot> {
+        let mut ctx = JustificationContext::line_start();
+        let mut slots = Vec::new();
+        let mut boundaries = input.map_or(&[][..], |t| t.graphemes.as_slice());
+        let mut idx = 0;
+        while let Some(&(unit, ch, method)) = entries.get(idx) {
+            let (last, next) = input.map_or((idx, None), |t| {
+                t.cluster(items, entries, idx, &mut boundaries)
+            });
+            let emoji = if exact {
+                method == TextJustify::Auto
+                    && items.get(unit).is_some_and(|item| {
+                        item.is_plain_text()
+                            && self
+                                .style(item.owner_elem)
+                                .font_emoji
+                                .presents_emoji(ch, next)
+                    })
+            } else {
+                // 归档后端保持原先基于单个码位的度量，便于复查历史对照。
+                icu_properties::sets::emoji_presentation().contains(ch)
+                    || icu_properties::sets::emoji_modifier_base().contains(ch)
+            };
+            let prev_ch = ctx.previous_char();
+            let (before, after) = ctx.check(method, ch, emoji);
+            if before {
+                slots.push(JustifySlot {
+                    unit,
+                    before: true,
+                    priority: cjk_spacing::justify_boundary_priority(prev_ch, Some(ch)),
+                });
+            }
+            idx = last + 1;
+            if after {
+                let next_ch = entries[idx..]
+                    .iter()
+                    .map(|&(_, c, _)| c)
+                    .find(|&c| !cjk_spacing::is_default_ignorable(c));
+                slots.push(JustifySlot {
+                    unit: entries[last].0,
+                    before: false,
+                    priority: cjk_spacing::justify_boundary_priority(Some(ch), next_ch),
+                });
+            }
+        }
+        if ctx.is_after_opportunity() {
+            slots.pop();
+        }
+        slots
+    }
+
     /// 一行（列）的两端对齐扩展机会，按逻辑顺序（Blink `SetupJustificationOpportunity` +
     /// JLREQ §3.8 优先级分级与 `cl-08` 不可分割对保护）。
     ///
@@ -610,7 +728,7 @@ impl LayoutContext<'_> {
         items: &[InlineItem],
         hyphen: bool,
     ) -> Vec<JustifySlot> {
-        let mut entries: Vec<(usize, char, TextJustify)> = Vec::with_capacity(items.len() + 1);
+        let mut entries: Vec<JustifyEntry> = Vec::with_capacity(items.len() + 1);
         let mut last_method = TextJustify::Auto;
         for (unit, it) in items.iter().enumerate() {
             let ch = match it.payload {
@@ -635,51 +753,24 @@ impl LayoutContext<'_> {
         if hyphen {
             entries.push((usize::MAX, '\u{2010}', last_method));
         }
-        let mut ctx = JustificationContext::line_start();
-        let mut slots: Vec<JustifySlot> = Vec::new();
-        for (idx, &(unit, ch, method)) in entries.iter().enumerate() {
-            let prev_ch = ctx.previous_char();
-            let (before, after) = ctx.check(method, ch);
-            if before {
-                slots.push(JustifySlot {
-                    unit,
-                    before: true,
-                    priority: cjk_spacing::justify_boundary_priority(prev_ch, Some(ch)),
-                });
-            }
-            if after {
-                let next_ch = entries[idx + 1..]
-                    .iter()
-                    .map(|&(_, c, _)| c)
-                    .find(|&c| !cjk_spacing::is_default_ignorable(c));
-                slots.push(JustifySlot {
-                    unit,
-                    before: false,
-                    priority: cjk_spacing::justify_boundary_priority(Some(ch), next_ch),
-                });
-            }
-        }
-        if ctx.is_after_opportunity() {
-            slots.pop();
-        }
-        // 扩展与断行共享音节和连接符保护。先删除不合法的前、后置机会，
-        // 再给东南亚文字补充音节间的低权重机会，避免反复遍历整个槽表。
-        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
-            && entries
-                .iter()
-                .any(|&(_, ch, _)| !ch.is_ascii() || ch.is_ascii_digit())
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        let input = (exact
+            && entries.iter().any(|&(unit, ch, _)| {
+                !ch.is_ascii()
+                    || ch.is_ascii_digit()
+                    || matches!(ch, '#' | '*') && items[unit].shaped_text.len() > 1
+            }))
+        .then(|| JustifyText::new(items, &entries));
+        let mut slots = self.character_slots(items, &entries, input.as_ref(), exact);
+        // 字素内部不生成机会。跨字素的音节、数字和其他禁止扩展的边界仍与断行共用。
+        if let Some(JustifyText {
+            text,
+            ends,
+            graphemes,
+        }) = input
         {
-            let mut text = String::new();
-            let mut ends = Vec::with_capacity(entries.len());
-            for &(unit, ch, _) in &entries {
-                if unit < items.len() && items[unit].is_plain_text() {
-                    text.push_str(&items[unit].shaped_text);
-                } else {
-                    text.push(ch);
-                }
-                ends.push(text.len());
-            }
-            let bounds = crate::akshara::akshara_boundaries(&text);
+            let bounds = crate::akshara::merge_graphemes(&text, graphemes);
             let mut occupied = vec![[false; 2]; items.len()];
             let mut blocked = vec![[false; 2]; items.len()];
             for slot in &slots {

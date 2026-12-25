@@ -573,7 +573,11 @@ fn should_merge_akshara(text: &str, prev_start: usize, split: usize, next_end: u
 /// 且保证是 [`crate::grapheme::grapheme_boundaries`] 的子集。
 /// 对拉丁、汉字、假名、谚文、阿拉伯文等无需跨字素簇合并的文字，边界与扩展字素簇完全一致。
 pub fn akshara_boundaries(text: &str) -> Vec<usize> {
-    let raw = crate::grapheme::grapheme_boundaries(text);
+    merge_graphemes(text, crate::grapheme::grapheme_boundaries(text))
+}
+
+/// 已先按整行字素收集两端对齐机会时，直接使用同一份边界。
+pub(crate) fn merge_graphemes(text: &str, raw: Vec<usize>) -> Vec<usize> {
     if raw.len() <= 2 {
         return raw;
     }

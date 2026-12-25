@@ -23,19 +23,58 @@ fn requested(
     })
 }
 
+fn in_ranges(cp: char, data: &[(u32, u32)]) -> bool {
+    let cp = u32::from(cp);
+    let i = data.partition_point(|&(_, end)| end < cp);
+    data.get(i).is_some_and(|&(start, _)| start <= cp)
+}
+
+fn variant_default(base: char) -> Option<bool> {
+    let cp = u32::from(base);
+    let i = ranges::RANGES.partition_point(|&(_, end, _)| end < cp);
+    let &(start, _, emoji) = ranges::RANGES.get(i)?;
+    (start <= cp).then_some(emoji)
+}
+
 impl EmojiPreference {
+    /// 在已登记基字上，原文没有指定选择符时是否需要补上选择符。
+    fn requested_emoji(self, default: bool) -> Option<bool> {
+        match self {
+            Self::Normal => None,
+            Self::Text => Some(false),
+            Self::Emoji => Some(true),
+            Self::Unicode => Some(default),
+        }
+    }
+
+    /// CSS Fonts 4 §9.3 与 UTS #51。选择符只影响登记过的基字。
+    /// UAX #29 已划出整个字素，只需判断起首基字的实际呈现方式。
+    pub(crate) fn presents_emoji(self, base: char, next: Option<char>) -> bool {
+        if base.is_ascii_alphabetic() {
+            return false;
+        }
+        if let Some(emoji) = variant_default(base) {
+            match next {
+                Some('\u{fe0e}') => return false,
+                Some('\u{fe0f}') => return true,
+                _ => {}
+            }
+            if let Some(requested) = self.requested_emoji(emoji) {
+                return requested;
+            }
+        }
+        in_ranges(base, ranges::DEFAULT_EMOJI)
+            || (next.is_some_and(|ch| in_ranges(ch, ranges::MODIFIER))
+                && in_ranges(base, ranges::MODIFIER_BASE))
+    }
+
     fn selector(self, base: char) -> Option<char> {
         if self == Self::Normal {
             return None;
         }
-        let cp = u32::from(base);
-        let i = ranges::RANGES.partition_point(|&(_, end, _)| end < cp);
-        let &(start, _, emoji) = ranges::RANGES.get(i)?;
-        if cp < start {
-            return None;
-        }
+        let emoji = self.requested_emoji(variant_default(base)?)?;
         Some(
-            if self == Self::Emoji || (self == Self::Unicode && emoji) {
+            if emoji {
                 EmojiPresentation::Emoji
             } else {
                 EmojiPresentation::Text
@@ -212,7 +251,7 @@ impl Projection {
 
 #[cfg(test)]
 mod tests {
-    use super::{ranges, EmojiPreference, Feature, Projection};
+    use super::{in_ranges, ranges, EmojiPreference, Feature, Projection};
     use rustybuzz::ttf_parser::Tag;
     #[test]
     fn unicode_17_variants_are_disjoint_and_fully_mapped() {
@@ -231,6 +270,12 @@ mod tests {
                 assert_eq!(EmojiPreference::Emoji.selector(base), Some('\u{fe0f}'));
                 let expected = if color { '\u{fe0f}' } else { '\u{fe0e}' };
                 assert_eq!(EmojiPreference::Unicode.selector(base), Some(expected));
+                assert_eq!(EmojiPreference::Normal.presents_emoji(base, None), color);
+                assert_eq!(EmojiPreference::Unicode.presents_emoji(base, None), color);
+                assert!(EmojiPreference::Emoji.presents_emoji(base, None));
+                assert!(!EmojiPreference::Text.presents_emoji(base, None));
+                assert!(EmojiPreference::Text.presents_emoji(base, Some('\u{fe0f}')));
+                assert!(!EmojiPreference::Emoji.presents_emoji(base, Some('\u{fe0e}')));
             }
         }
         // 从两份锁定的 Unicode 文件分别统计文本和表情两组的数量及码点总和。
@@ -247,6 +292,33 @@ mod tests {
             assert_eq!(EmojiPreference::Emoji.selector(ch), None);
         }
     }
+    #[test]
+    fn unicode_17_emoji_properties_cover_the_registered_sets() {
+        for (data, expected) in [
+            (ranges::DEFAULT_EMOJI, (1_219, 149_622_629_u64)),
+            (ranges::MODIFIER, (5, 639_985)),
+            (ranges::MODIFIER_BASE, (134, 16_544_374)),
+        ] {
+            let mut previous = 0;
+            let mut totals = (0, 0);
+            for &(lo, hi) in data {
+                assert!(previous < lo && lo <= hi);
+                previous = hi;
+                for cp in lo..=hi {
+                    totals.0 += 1;
+                    totals.1 += u64::from(cp);
+                    assert!(in_ranges(char::from_u32(cp).unwrap(), data));
+                }
+            }
+            assert_eq!(totals, expected);
+        }
+        let normal = EmojiPreference::Normal;
+        assert!(normal.presents_emoji('✍', Some('🏿')));
+        assert!(!normal.presents_emoji('✍', None));
+        assert!(!normal.presents_emoji('A', Some('🏿')));
+        assert!(normal.presents_emoji('😀', Some('\u{fe0e}')));
+    }
+
     #[test]
     fn projected_features_and_reverse_clusters_keep_utf8_offsets() {
         let src = "A❤🛳#\u{fe0e}Z";

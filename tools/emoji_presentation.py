@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把两个本地 Unicode 17.0 数据文件转换为 CSS Fonts 4 §9.3 所需的区间。
+"""把两个本地 Unicode 17.0 数据文件转换为 CSS Fonts 4 §9.3 和自动对齐所需的区间。
 用法：python3 tools/emoji_presentation.py <UCD 的 emoji 目录> [--check]
 原始文件：https://www.unicode.org/Public/17.0.0/ucd/emoji/
 """
@@ -41,17 +41,35 @@ def participants(root: Path) -> set[int]:
     return selectors["FE0E"]
 
 
-def default_emoji(root: Path) -> set[int]:
+def property_values(root: Path, name: str) -> set[int]:
     result = set()
     for key, kind in rows(root, "emoji-data.txt"):
-        if kind == "Emoji_Presentation":
+        if kind == name:
             bounds = key.split("..")
             result.update(range(int(bounds[0], 16), int(bounds[-1], 16) + 1))
     return result
 
 
+def property_table(name: str, values: set[int]) -> list[str]:
+    blocks: list[tuple[int, int]] = []
+    for cp in sorted(values):
+        if blocks and blocks[-1][1] + 1 == cp:
+            blocks[-1] = (blocks[-1][0], cp)
+        else:
+            blocks.append((cp, cp))
+    prefix = f"pub(super) const {name}: &[(u32, u32)] = &["
+    if len(blocks) == 1:
+        start, end = blocks[0]
+        return [f"{prefix}(0x{start:04X}, 0x{end:04X})];"]
+    return [
+        prefix,
+        *(f"    (0x{a:04X}, 0x{b:04X})," for a, b in blocks),
+        "];",
+    ]
+
+
 def table(root: Path) -> str:
-    default = default_emoji(root)
+    default = property_values(root, "Emoji_Presentation")
     runs = []
     for cp in sorted(participants(root)):
         emoji = cp in default
@@ -67,7 +85,17 @@ def table(root: Path) -> str:
     ]
     for start, end, emoji in runs:
         lines.append(f"    (0x{start:04X}, 0x{end:04X}, {str(emoji).lower()}),")
-    return "\n".join([*lines, "];", ""])
+    # 修饰序列看基字与紧随的修饰符。仅出现基字不能说明该字以表情呈现。
+    modifiers = property_values(root, "Emoji_Modifier")
+    bases = property_values(root, "Emoji_Modifier_Base")
+    if (len(default), len(bases), len(modifiers)) != (1219, 134, 5):
+        raise ValueError("Unicode 17.0 的表情及修饰序列属性不完整")
+    return "\n".join([
+        *lines, "];", "",
+        *property_table("DEFAULT_EMOJI", default), "",
+        *property_table("MODIFIER_BASE", bases), "",
+        *property_table("MODIFIER", modifiers), "",
+    ])
 
 
 def main() -> None:

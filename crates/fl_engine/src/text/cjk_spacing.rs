@@ -709,11 +709,9 @@ const CJK_IDEOGRAPH_OR_SYMBOL_RANGES: &[(u32, u32)] = &[
     (0x1FAC9, 0x1FACC),
 ];
 
-/// Blink `unicode::IsCjkIdeographOrSymbol`：数组与区间两张表，外加 `Emoji_Presentation` 字符。
-///
-/// Blink 另把 RGI ZWJ / 修饰序列里出现的 Extended_Pictographic 码位也计入；ICU4X 1.5 不提供
-/// 序列集合，这里以 `Emoji_Modifier_Base` 近似这部分（两者在常用表情上重合）。
-pub(crate) fn is_cjk_ideograph_or_symbol(ch: char) -> bool {
+/// 仅判定表意文字和传统符号。表情按完整的排印单元判定，
+/// 不能把可能带肤色修饰符的裸字符一律当成表情。
+fn is_cjk_ideograph_or_symbol(ch: char) -> bool {
     let cp = ch as u32;
     if cp < 0x2C7 {
         return false;
@@ -722,8 +720,6 @@ pub(crate) fn is_cjk_ideograph_or_symbol(ch: char) -> bool {
         || CJK_IDEOGRAPH_OR_SYMBOL_RANGES
             .iter()
             .any(|&(lo, hi)| (lo..=hi).contains(&cp))
-        || sets::emoji_presentation().contains(ch)
-        || sets::emoji_modifier_base().contains(ch)
 }
 
 /// 两端对齐机会的上一字符类型（Blink `JustificationContext::Type`）。
@@ -779,7 +775,7 @@ impl JustificationContext {
     ///
     /// 当两个相同的 `Cl08Inseparable` 相邻（如 `——`、`――`、`……`、`‥‥`）时，
     /// 绝不在它们中间产生扩展机会，确保破折号和省略号永远连贯。
-    pub(crate) fn check(&mut self, method: TextJustify, ch: char) -> (bool, bool) {
+    pub(crate) fn check(&mut self, method: TextJustify, ch: char, emoji: bool) -> (bool, bool) {
         if is_default_ignorable(ch) {
             return (false, false);
         }
@@ -839,13 +835,14 @@ impl JustificationContext {
                     self.is_after_opportunity = true;
                     return (false, true);
                 }
+                let expand = emoji || is_cjk_ideograph_or_symbol(ch);
                 if same_inseparable {
-                    self.pending_inseparable_after = is_cjk_ideograph_or_symbol(ch);
+                    self.pending_inseparable_after = expand;
                     self.is_after_opportunity = false;
                     return (false, false);
                 }
                 // Blink 对 8 位（Latin-1）字符串直接返回；Latin-1 范围内不会有 CJK 表意 / 符号。
-                if !is_cjk_ideograph_or_symbol(ch) {
+                if !expand {
                     self.is_after_opportunity = false;
                     return (pending_after, false);
                 }
@@ -1095,7 +1092,7 @@ mod tests {
         let mut ctx = JustificationContext::line_start();
         let ops: Vec<(bool, bool)> = "ab漢字 c"
             .chars()
-            .map(|c| ctx.check(TextJustify::Auto, c))
+            .map(|c| ctx.check(TextJustify::Auto, c, false))
             .collect();
         assert_eq!(
             ops,
@@ -1227,7 +1224,8 @@ mod tests {
             for method in [TextJustify::Auto, TextJustify::InterCharacter] {
                 let text = format!("あ{pair}い");
                 let mut ctx = JustificationContext::line_start();
-                let ops: Vec<(bool, bool)> = text.chars().map(|c| ctx.check(method, c)).collect();
+                let ops: Vec<(bool, bool)> =
+                    text.chars().map(|c| ctx.check(method, c, false)).collect();
                 // 字符下标：0='あ'，1=首破折/省略号，2=次破折/省略号，3='い'。
                 // 1 之后与 2 之前不得出现任何扩展机会。
                 assert!(
@@ -1243,7 +1241,7 @@ mod tests {
         let mut ctx = JustificationContext::line_start();
         let ops: Vec<(bool, bool)> = "——"
             .chars()
-            .map(|c| ctx.check(TextJustify::InterCharacter, c))
+            .map(|c| ctx.check(TextJustify::InterCharacter, c, false))
             .collect();
         assert_eq!(ops, vec![(false, false), (false, false)]);
     }
@@ -1355,7 +1353,7 @@ mod tests {
         let mut ctx = JustificationContext::line_start();
         let ops: Vec<(bool, bool)> = "سلام عليكم"
             .chars()
-            .map(|c| ctx.check(TextJustify::Kashida, c))
+            .map(|c| ctx.check(TextJustify::Kashida, c, false))
             .collect();
         // 仅空格处产生后置扩展机会，阿拉伯连写词内绝不插入字间断口。
         let space_idx = "سلام عليكم".chars().position(|c| c == ' ').unwrap();

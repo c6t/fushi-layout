@@ -29,6 +29,51 @@ struct PlacedVisualPiece {
     total_advance: f64,
 }
 
+/// 在视觉顺序中按行内项消费两侧的间距。一个项可能有多个字形，
+/// 也可能被前项的连字覆盖。后者的间距必须带到下一个有字形的项。
+struct GlyphSpacing<'a> {
+    remaining: &'a [(usize, f64)],
+    spaces: &'a [(f64, f64)],
+}
+
+impl GlyphSpacing<'_> {
+    fn before(&mut self, item: usize) -> f64 {
+        let mut gap = 0.;
+        while let Some((&(li, _), rest)) = self.remaining.split_first() {
+            self.remaining = rest;
+            let (before, after) = self.spaces[li];
+            gap += before;
+            if li == item {
+                break;
+            }
+            gap += after;
+        }
+        gap
+    }
+
+    fn apply(&mut self, glyph: &mut PositionedGlyph, item: usize, first: bool, last: bool) {
+        // 前置间距移动整个字素，后置间距只在最后一个字形之后生效。
+        if first {
+            let before = self.before(item);
+            glyph.x += before;
+            glyph.x_advance += before;
+        }
+        if last {
+            glyph.x_advance += self.spaces[item].1;
+        }
+    }
+
+    fn trailing(self) -> f64 {
+        self.remaining
+            .iter()
+            .map(|&(li, _)| {
+                let (before, after) = self.spaces[li];
+                before + after
+            })
+            .sum()
+    }
+}
+
 type VisualPiece = (bool, bool, PlacedVisualPiece);
 
 struct PreparedLine {
@@ -1197,6 +1242,11 @@ impl<'a> LayoutContext<'a> {
             let mut unit_pens: Vec<(f64, f64, usize)> = Vec::with_capacity(glyphs.len());
             // 本片段中需补绘的阿拉伯语 Kashida 接缝 `(target_li, seam_x, kashida_w)`。
             let mut kashida_seams: Vec<(usize, f64, f64)> = Vec::new();
+            let mut expansion =
+                (exact_backend && total_justify_extra != 0.).then_some(GlyphSpacing {
+                    remaining: &piece.cluster_advances,
+                    spaces: &justify_space,
+                });
             for (k, ((glyph, ch), &cluster)) in glyphs.iter().zip(&clusters).enumerate() {
                 let mut g = glyph.clone();
                 let space = *ch == ' ';
@@ -1204,21 +1254,23 @@ impl<'a> LayoutContext<'a> {
                     gx = ceil_layout_unit(gx - piece_start_x) + piece_start_x;
                     indent = false;
                 }
-                // 字形笔尖和 DOM 字素簇使用相同的两端对齐分配，不能等到段尾再补。
-                // Blink `ApplySpacingOrExpansion`：扩展加在字素簇边界那个字形上，前置扩展
-                // 同时作为该字形的偏移。
                 let li = glyph_items[k];
+                let first = k == 0 || glyph_items[k - 1] != li;
                 // RTL 视觉从左到右扫描时，在首次进入目标右侧字母字素簇之前插入 Kashida 接缝，
                 // 使该簇的全部基字形与附标整体右移 `kashida_w`、左侧后继字母留在原位。
                 if kashida_before[li] > 0.0
-                    && (k == 0 || glyph_items[k - 1] != li)
+                    && first
                     && !kashida_seams.iter().any(|&(used_li, _, _)| used_li == li)
                 {
                     let kw = kashida_before[li];
                     kashida_seams.push((li, gx, kw));
                     gx += kw;
                 }
-                if glyph_items.get(k + 1) != Some(&li) {
+                let last = glyph_items.get(k + 1) != Some(&li);
+                if let Some(spacing) = &mut expansion {
+                    spacing.apply(&mut g, li, first, last);
+                } else if last && !exact_backend {
+                    // 归档度量保留 Blink 在末字形一次施加两侧扩展的做法。
                     let (before, after) = justify_space[li];
                     g.x += before;
                     g.x_advance += before + after;
@@ -1239,6 +1291,9 @@ impl<'a> LayoutContext<'a> {
                 abs_glyphs.push(g);
             }
 
+            if let Some(spacing) = expansion {
+                gx += spacing.trailing();
+            }
             let mut local_x = piece_start_x;
             // pre-wrap 保留的行首缩进、正文、软断行的行尾空格分别形成文本片段。
             let preserve = self.style(owner).white_space == WhiteSpace::PreWrap;
