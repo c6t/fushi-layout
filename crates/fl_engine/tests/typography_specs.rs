@@ -29,6 +29,9 @@ use fl_tree::{BoxNode, Cluster};
 use rustybuzz::ttf_parser::GlyphId;
 use std::path::{Path, PathBuf};
 
+#[path = "typography_specs/justification_ancestry.rs"]
+mod justification_ancestry;
+
 fn base_options(case_id: &str) -> RenderOptions {
     RenderOptions {
         case_id: case_id.to_owned(),

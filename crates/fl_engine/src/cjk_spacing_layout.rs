@@ -24,6 +24,29 @@ use crate::text::{shape_run, ShapeOptions, ShapedRun};
 
 type JustifyEntry = (usize, char, TextJustify);
 
+#[derive(Clone, Copy)]
+struct JustifyUnit {
+    first: usize,
+    last: usize,
+    owner: Option<NodeId>,
+    ch: char,
+    method: TextJustify,
+    emoji: bool,
+}
+
+impl JustifyUnit {
+    fn method_at(self, common: TextJustify) -> TextJustify {
+        // 字间机会取两侧的共同祖先。词间分隔符自身的机会由它的父元素决定。
+        if !cjk_spacing::treat_as_space(self.ch) || common == TextJustify::InterCharacter {
+            return common;
+        }
+        match self.method {
+            TextJustify::InterCharacter => TextJustify::None,
+            method => method,
+        }
+    }
+}
+
 /// 与音节保护共用同一份行文字。一个扩展字素可以由多个行内项共同提供。
 struct JustifyText {
     text: String,
@@ -659,6 +682,78 @@ impl LayoutContext<'_> {
         class
     }
 
+    /// CSS Text 3 §6.4.1。沿两个排印单元的 DOM 祖先链各走一遍，
+    /// 路径长度之差由交换起点抵消。无盒元素也能控制子项之间的机会。
+    fn shared_justify_owner(&self, left: NodeId, right: NodeId) -> Option<NodeId> {
+        let mut a = Some(left);
+        let mut b = Some(right);
+        let next = |owner: Option<NodeId>, other| match owner {
+            Some(id) => self.dom.node(id).parent,
+            None => Some(other),
+        };
+        while a != b {
+            a = next(a, right);
+            b = next(b, left);
+        }
+        a
+    }
+
+    fn justify_owner(&self, items: &[InlineItem], first: usize, last: usize) -> Option<NodeId> {
+        let mut owner = items.get(first)?.owner_elem;
+        for index in first..last {
+            owner = self.shared_justify_owner(owner, items[index + 1].owner_elem)?;
+        }
+        Some(owner)
+    }
+
+    /// 样式交界只重算这一对，不让祖先的选择改变下一对的上下文。
+    fn boundary_opportunities(
+        &self,
+        left: JustifyUnit,
+        right: JustifyUnit,
+        ordinary: (bool, bool),
+    ) -> (bool, bool) {
+        let (Some(l), Some(r)) = (left.owner, right.owner) else {
+            return ordinary;
+        };
+        if l == r && left.method == right.method {
+            return ordinary;
+        }
+        let Some(owner) = self.shared_justify_owner(l, r) else {
+            return ordinary;
+        };
+        let method = self.style(owner).text_justify;
+        if method == left.method && method == right.method {
+            return ordinary;
+        }
+        let mut ctx = JustificationContext::line_start();
+        let (_, after) = ctx.check(left.method_at(method), left.ch, left.emoji);
+        let (before, _) = ctx.check(right.method_at(method), right.ch, right.emoji);
+        (after, before)
+    }
+
+    fn justify_emoji(
+        &self,
+        item: Option<&InlineItem>,
+        ch: char,
+        next: Option<char>,
+        exact: bool,
+    ) -> bool {
+        if exact {
+            item.is_some_and(|item| {
+                item.is_plain_text()
+                    && self
+                        .style(item.owner_elem)
+                        .font_emoji
+                        .presents_emoji(ch, next)
+            })
+        } else {
+            // 归档后端保留单码位的机会判定。
+            icu_properties::sets::emoji_presentation().contains(ch)
+                || icu_properties::sets::emoji_modifier_base().contains(ch)
+        }
+    }
+
     fn character_slots(
         &self,
         items: &[InlineItem],
@@ -669,49 +764,50 @@ impl LayoutContext<'_> {
         let mut ctx = JustificationContext::line_start();
         let mut slots = Vec::new();
         let mut boundaries = input.map_or(&[][..], |t| t.graphemes.as_slice());
+        let mut previous: Option<JustifyUnit> = None;
         let mut idx = 0;
         while let Some(&(unit, ch, method)) = entries.get(idx) {
             let (last, next) = input.map_or((idx, None), |t| {
                 t.cluster(items, entries, idx, &mut boundaries)
             });
-            let emoji = if exact {
-                method == TextJustify::Auto
-                    && items.get(unit).is_some_and(|item| {
-                        item.is_plain_text()
-                            && self
-                                .style(item.owner_elem)
-                                .font_emoji
-                                .presents_emoji(ch, next)
-                    })
-            } else {
-                // 归档后端保持原先基于单个码位的度量，便于复查历史对照。
-                icu_properties::sets::emoji_presentation().contains(ch)
-                    || icu_properties::sets::emoji_modifier_base().contains(ch)
-            };
-            let prev_ch = ctx.previous_char();
-            let (before, after) = ctx.check(method, ch, emoji);
-            if before {
-                slots.push(JustifySlot {
-                    unit,
-                    before: true,
-                    priority: cjk_spacing::justify_boundary_priority(prev_ch, Some(ch)),
-                });
-            }
             idx = last + 1;
-            if after {
-                let next_ch = entries[idx..]
-                    .iter()
-                    .map(|&(_, c, _)| c)
-                    .find(|&c| !cjk_spacing::is_default_ignorable(c));
-                slots.push(JustifySlot {
-                    unit: entries[last].0,
-                    before: false,
-                    priority: cjk_spacing::justify_boundary_priority(Some(ch), next_ch),
-                });
+            if cjk_spacing::is_default_ignorable(ch) {
+                continue;
             }
-        }
-        if ctx.is_after_opportunity() {
-            slots.pop();
+            let last = entries[last].0;
+            let owner = if exact {
+                self.justify_owner(items, unit, last)
+            } else {
+                None
+            };
+            // 选择符或附标落在兄弟元素时，首码位的父元素并不包含整个字素。
+            let method = if unit == last {
+                method
+            } else {
+                owner.map_or(method, |id| self.style(id).text_justify)
+            };
+            let current = JustifyUnit {
+                first: unit,
+                last,
+                owner,
+                ch,
+                method,
+                emoji: self.justify_emoji(items.get(unit), ch, next, exact),
+            };
+            let adjacent = ctx.previous_char();
+            let after = ctx.is_after_opportunity();
+            let (before, _) = ctx.check(method, ch, current.emoji);
+            // 延迟到有右邻时再写入，行末以及纯忽略字符前不会留下多余的机会。
+            if let Some(left) = previous.replace(current) {
+                let (after, before) = self.boundary_opportunities(left, current, (after, before));
+                if after || before {
+                    slots.push(JustifySlot {
+                        unit: if after { left.last } else { current.first },
+                        before: !after,
+                        priority: cjk_spacing::justify_boundary_priority(adjacent, Some(ch)),
+                    });
+                }
+            }
         }
         slots
     }
@@ -810,9 +906,13 @@ impl LayoutContext<'_> {
                     continue;
                 }
                 let allows = |m| matches!(m, TextJustify::Auto | TextJustify::InterCharacter);
-                if allows(lm)
-                    && allows(rm)
-                    && sea_script(lc).is_some_and(|sc| Some(sc) == sea_script(rc))
+                if sea_script(lc).is_some_and(|sc| Some(sc) == sea_script(rc))
+                    && self
+                        .shared_justify_owner(items[left].owner_elem, items[right].owner_elem)
+                        .map_or_else(
+                            || allows(lm) && allows(rm),
+                            |id| allows(self.style(id).text_justify),
+                        )
                     && !occupied[left][0]
                     && !occupied[right][1]
                 {
