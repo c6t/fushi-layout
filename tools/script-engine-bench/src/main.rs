@@ -30,7 +30,8 @@ use boa_engine::{
     js_string, Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
 };
 use fl_script::dom::{DomError, NodeId, ScriptDom};
-use fl_script::{ScriptConfig, ScriptSession};
+use fl_script::runtime::engine_bench;
+use fl_script::{ConsoleReport, ScriptConfig, ScriptSession};
 use peak_alloc::PeakAlloc;
 use serde::Serialize;
 
@@ -51,21 +52,6 @@ fn reset_peak() -> usize {
     GLOBAL.current_usage()
 }
 
-// 与 fl_script 运行时（`runtime.rs` 的 `DOM_SHIM_JS`）一致：web_shim.js 定义的 `installWebApis` 与
-// 垫片初始化函数处在同一个外层闭包里；整体以函数表达式求值，不写入全局作用域。
-const DOM_SHIM_JS: &str = concat!(
-    "(function () {\n",
-    include_str!("../../../crates/fl_script/src/web_shim.js"),
-    "\nreturn (",
-    include_str!("../../../crates/fl_script/src/dom_shim.js"),
-    "\n);\n})()"
-);
-// 与 fl_script 运行时（`runtime.rs` 的 `ANIM_SHIM_JS`）一致：在 DOM 垫片之后、任何页面脚本之前初始化。
-const ANIM_SHIM_JS: &str = concat!(
-    "(",
-    include_str!("../../../crates/fl_script/src/anim_shim.js"),
-    "\n)"
-);
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
 
 const HTML: &str = r#"<!DOCTYPE html>
@@ -158,6 +144,8 @@ fn bench_qjs(jq: &str) -> Sample {
 /// Boa 侧共享状态：同一个 Rust DOM + 虚拟时钟定时器。
 struct BoaState {
     dom: ScriptDom,
+    console: ConsoleReport,
+    animations: engine_bench::Animations,
     now_ms: u64,
     next_timer: u64,
     timers: BTreeMap<u64, (u64, u64, bool)>,
@@ -232,7 +220,37 @@ fn syntax_err(e: String) -> boa_engine::JsError {
 
 type BoaFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
-fn boa_bridge(ctx: &mut Context) -> JsObject {
+fn boa_get_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a_node(args, 0, ctx)?;
+    let name = a_str(args, 1, ctx)?;
+    if name == "style" && args.get_or_undefined(2).to_boolean() {
+        return Ok(json_val(&engine_bench::declarations(
+            &st().borrow().dom,
+            id,
+        )));
+    }
+    Ok(st()
+        .borrow()
+        .dom
+        .attr(id, &name)
+        .map_or_else(JsValue::null, s_val))
+}
+
+fn boa_set_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a_node(args, 0, ctx)?;
+    let (n, v) = (a_str(args, 1, ctx)?, a_str(args, 2, ctx)?);
+    let saved = if n == "style" && args.len() > 3 {
+        Some(a_str(args, 3, ctx)?)
+    } else {
+        None
+    };
+    let result =
+        engine_bench::set_attribute(&mut st().borrow_mut().dom, id, &n, &v, saved.as_deref())
+            .map_err(|_| JsNativeError::typ().with_message("无效的 CSSOM 声明"))?;
+    Ok(unit_or_err(result))
+}
+
+fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
     let functions: &[(&str, BoaFn)] = &[
         ("getNodeInfoJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
@@ -269,20 +287,8 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
         ("createFragment", |_, _, _| {
             Ok(id_or_err(st().borrow_mut().dom.create_fragment()))
         }),
-        ("getAttr", |_, a, c| {
-            let id = a_node(a, 0, c)?;
-            let name = a_str(a, 1, c)?;
-            Ok(st()
-                .borrow()
-                .dom
-                .attr(id, &name)
-                .map_or_else(JsValue::null, s_val))
-        }),
-        ("setAttr", |_, a, c| {
-            let id = a_node(a, 0, c)?;
-            let (n, v) = (a_str(a, 1, c)?, a_str(a, 2, c)?);
-            Ok(unit_or_err(st().borrow_mut().dom.set_attr(id, &n, &v)))
-        }),
+        ("getAttr", boa_get_attr),
+        ("setAttr", boa_set_attr),
         ("removeAttr", |_, a, c| {
             let id = a_node(a, 0, c)?;
             let n = a_str(a, 1, c)?;
@@ -416,6 +422,48 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
         }),
         // 与 fl_script 无布局提供者时（`layout_bridge::computed_style_from_snapshot(None, ..)`）相同：
         // `{values, longhands}`，简化级联的长属性打底，解析 `currentcolor`，再由长属性序列化简写。
+        ("inlineStyleDisabled", |_, a, c| {
+            let id = a_node(a, 0, c)?;
+            let value = a.get_or_undefined(1).as_boolean();
+            let was = engine_bench::inline_style_disabled(&mut st().borrow_mut().dom, id, value);
+            Ok(was.map_or_else(JsValue::null, JsValue::from))
+        }),
+        ("elementsAtJson", |_, a, c| {
+            let point = [a_num(a, 0, c)?, a_num(a, 1, c)?];
+            let first = a.get_or_undefined(2).to_boolean();
+            Ok(json_val(&engine_bench::elements_at(
+                &st().borrow().dom,
+                point,
+                first,
+            )))
+        }),
+        ("consoleMessage", |_, a, c| {
+            let level = a_str(a, 0, c)?;
+            let depth = a_num(a, 1, c)? as usize;
+            let elapsed = a_num(a, 2, c)? as u64;
+            engine_bench::console_message(&mut st().borrow_mut().console, &level, depth, elapsed);
+            Ok(JsValue::undefined())
+        }),
+        ("inlineParts", |_, a, c| {
+            Ok(json_val(&engine_bench::inline_parts(
+                &a_str(a, 0, c)?,
+                &a_str(a, 1, c)?,
+            )))
+        }),
+        ("inlineText", |_, a, c| {
+            if a.len() == 2 {
+                let text = engine_bench::boundary_text(&a_str(a, 0, c)?, &a_str(a, 1, c)?);
+                return Ok(s_val(text.as_deref().unwrap_or_default()));
+            }
+            let text = engine_bench::transition_text([
+                &a_str(a, 0, c)?,
+                &a_str(a, 1, c)?,
+                &a_str(a, 2, c)?,
+                &a_str(a, 3, c)?,
+                &a_str(a, 4, c)?,
+            ]);
+            Ok(s_val(text.as_deref().unwrap_or_default()))
+        }),
         ("getComputedStyleJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
             let mut values = st().borrow().dom.computed_longhand_map(id);
@@ -499,12 +547,17 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
                 &html,
             )))
         }),
-        // 样式变更事件。`anim` 模块在 fl_script 内部不公开；本基准的 HTML 不声明任何 CSS 动画 / 过渡，
-        // 级联结果恒为「没有动画、没有新过渡、没有需取消的过渡」，直接回空报告。
-        ("animSyncJson", |_, _, _| {
-            Ok(s_val(
-                r#"{"unchanged":false,"elements":[],"transitions":[],"hidden":[]}"#,
-            ))
+        ("animSyncJson", |_, a, c| {
+            let times = if a.is_empty() {
+                String::new()
+            } else {
+                a_str(a, 0, c)?
+            };
+            let state = st();
+            let BoaState {
+                dom, animations, ..
+            } = &mut *state.borrow_mut();
+            Ok(json_val(&animations.sync(dom, &times)))
         }),
         ("getRectJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
@@ -600,7 +653,7 @@ fn boa_bridge(ctx: &mut Context) -> JsObject {
     // 垫片对原生桥的调用是惰性的，缺函数只会在某个被包装的内建第一次被调用时报
     // 「not a callable function」。这里在建桥时对照垫片源码里出现的每个 `native.<名字>`，
     // 缺了就直接列出名字（fl_script 新增桥函数后本基准需同步补齐）。
-    let missing: Vec<&str> = shim_native_names()
+    let missing: Vec<&str> = shim_native_names(sources)
         .into_iter()
         .filter(|n| !functions.iter().any(|(name, _)| name == n))
         .collect();
@@ -657,9 +710,9 @@ fn parse_html_document(dom: &mut ScriptDom, html: &str) -> Result<NodeId, DomErr
 }
 
 /// 垫片源码（DOM 垫片与动画垫片）中以 `native.<标识符>` 形式引用的原生桥函数名（去重）。
-fn shim_native_names() -> Vec<&'static str> {
+fn shim_native_names(sources: [&'static str; 2]) -> Vec<&'static str> {
     let mut names = Vec::new();
-    for src in [DOM_SHIM_JS, ANIM_SHIM_JS] {
+    for src in sources {
         for (pos, _) in src.match_indices("native.") {
             // 前一个字符是标识符字符时不是 `native` 这个变量（如 `isNative.`）。
             let prev = src[..pos].chars().next_back();
@@ -717,34 +770,28 @@ fn boa_settle(entry: &JsObject, ctx: &mut Context) {
     }
 }
 
-fn bench_boa(jq: &str) -> Sample {
-    let mut s = Sample::default();
-    let t = Instant::now();
-    let bare = Context::default();
-    s.cold_engine = t.elapsed();
-    drop(bare);
-
-    let base = reset_peak();
-    let t = Instant::now();
-    let mut ctx = Context::default();
+fn install_boa(ctx: &mut Context) -> (Rc<RefCell<BoaState>>, JsObject) {
     let state = Rc::new(RefCell::new(BoaState {
         dom: ScriptDom::parse_document(HTML),
+        console: ConsoleReport::default(),
+        animations: engine_bench::Animations::default(),
         now_ms: VIRTUAL_EPOCH_MS,
         next_timer: 1,
         timers: BTreeMap::new(),
     }));
     BOA_STATE.with(|s| *s.borrow_mut() = Some(Rc::clone(&state)));
-    let bridge = boa_bridge(&mut ctx);
+    let config = ScriptConfig::default();
+    let (dom, anim) = engine_bench::sources(&config);
+    let bridge = boa_bridge(ctx, [dom, anim]);
     let init = ctx
-        .eval(Source::from_bytes(DOM_SHIM_JS.as_bytes()))
+        .eval(Source::from_bytes(dom.as_bytes()))
         .expect("Boa 垫片");
     let init = init.as_callable().expect("垫片初始化函数");
     // 选项与 fl_script `install_shim` 相同（取 `ScriptConfig` 默认值）。
-    let config = ScriptConfig::default();
     BOA_RANDOM.with(|r| r.set(config.random_seed));
     let document = state.borrow().dom.document;
     let attr = boa_engine::property::Attribute::all();
-    let options = ObjectInitializer::new(&mut ctx)
+    let options = ObjectInitializer::new(ctx)
         .property(js_string!("virtualEpoch"), VIRTUAL_EPOCH_MS as f64, attr)
         .property(
             js_string!("maxErrorChars"),
@@ -764,25 +811,39 @@ fn bench_boa(jq: &str) -> Sample {
         .call(
             &JsValue::undefined(),
             &[global.clone().into(), bridge.clone().into(), options.into()],
-            &mut ctx,
+            ctx,
         )
         .expect("Boa 垫片初始化");
     let entry = entry.as_object().expect("宿主入口");
     // 动画垫片：以 (globalThis, 原生桥, DOM 垫片交出的 animationHooks) 初始化（fl_script 的顺序）。
     let hooks = entry
-        .get(js_string!("animationHooks"), &mut ctx)
+        .get(js_string!("animationHooks"), ctx)
         .expect("animationHooks");
     let anim_init = ctx
-        .eval(Source::from_bytes(ANIM_SHIM_JS.as_bytes()))
+        .eval(Source::from_bytes(anim.as_bytes()))
         .expect("Boa 动画垫片");
     let anim_init = anim_init.as_callable().expect("动画垫片初始化函数");
     anim_init
         .call(
             &JsValue::undefined(),
             &[global.into(), bridge.into(), hooks],
-            &mut ctx,
+            ctx,
         )
         .expect("Boa 动画垫片初始化");
+    (state, entry)
+}
+
+fn bench_boa(jq: &str) -> Sample {
+    let mut s = Sample::default();
+    let t = Instant::now();
+    let bare = Context::default();
+    s.cold_engine = t.elapsed();
+    drop(bare);
+
+    let base = reset_peak();
+    let t = Instant::now();
+    let mut ctx = Context::default();
+    let (state, entry) = install_boa(&mut ctx);
     s.init = t.elapsed();
 
     let t = Instant::now();
@@ -1047,6 +1108,63 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 两端在相同的无布局配置下执行同一脚本，同时核对可观察值与控制台报告。
+    #[test]
+    fn engines_share_document_and_style_semantics() {
+        let probe = r#"(() => {
+            const sheet = document.querySelector('style');
+            const detached = document.createElement('style');
+            const button = document.getElementById('btn');
+            const check = (ok, name) => { if (!ok) throw new Error(name); };
+            check(!sheet.disabled, 'enabled');
+            sheet.disabled = true;
+            check(sheet.disabled && !sheet.hasAttribute('disabled'), 'sheet');
+            sheet.disabled = false;
+            detached.disabled = true;
+            check(!sheet.disabled && !detached.disabled, 'detached');
+            button.disabled = true;
+            check(button.hasAttribute('disabled'), 'reflected');
+            check(document.elementFromPoint(1, 1) === null, 'no layout');
+            check(document.elementsFromPoint(1, 1).length === 0, 'no hit list');
+            const walker = document.createTreeWalker(document.body, 1);
+            check(walker.firstChild() === document.querySelector('.dict-entry'), 'traversal');
+            console.group('outer');
+            console.warn('message');
+            console.groupEnd();
+
+            const style = button.style;
+            style.setProperty('transition', 'opacity 2s linear 1s');
+            check(style.getPropertyValue('transition-property') === 'opacity', 'property');
+            check(style.getPropertyValue('transition-delay') === '1s', 'delay');
+            check(style.getPropertyValue('transition').includes('linear'), 'transition');
+            style.setProperty('transition-property', 'opacity, color');
+            style.setProperty('color', 'red');
+            check(style.getPropertyValue('transition-property') === 'opacity, color', 'list');
+            check(style.getPropertyValue('transition-duration') === '2s', 'duration');
+            style.removeProperty('transition');
+            check(style.getPropertyValue('transition-property') === '', 'remove');
+
+            style.setProperty('overscroll-behavior', 'contain none');
+            check(style.getPropertyValue('overscroll-behavior-x') === 'contain', 'x');
+            check(style.getPropertyValue('overscroll-behavior-y') === 'none', 'y');
+            check(style.getPropertyValue('overscroll-behavior') === 'contain none', 'boundary');
+
+            return button.id;
+        })()"#;
+        let mut session = ScriptSession::new(HTML, bench_config()).expect("QuickJS 会话");
+        let value = session.eval_script(probe).expect("QuickJS DOM");
+        let report = session.take_console_report().expect("QuickJS 控制台");
+        assert_eq!(value, "btn");
+        assert_eq!(report.messages.get("warn"), Some(&1));
+        assert_eq!(report.max_group_depth, 1);
+        let mut ctx = Context::default();
+        let (state, _entry) = install_boa(&mut ctx);
+        let actual = ctx.eval(Source::from_bytes(probe)).expect("Boa DOM");
+        assert_eq!(actual, s_val(&value));
+        assert_eq!(state.borrow().console, report);
+        BOA_STATE.with(|s| s.borrow_mut().take());
+    }
 
     /// 两个引擎各完整跑一遍「垫片初始化 → 加载 jQuery → ready → 点击」，并校验面板切换生效。
     /// Boa 侧建桥时会对照垫片里用到的每个 `native.<名字>`：fl_script 新增桥函数而本基准没跟上时，

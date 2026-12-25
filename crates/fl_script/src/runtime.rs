@@ -57,6 +57,9 @@ use crate::dom::{DomError, DomLimits, DomPool, NodeHandle, NodeId, ScriptDom};
 use crate::interrupt;
 use crate::steps::Step;
 
+#[cfg(feature = "script-engine-bench")]
+pub mod engine_bench;
+
 // 与排版引擎联动的几何 / 计算样式与 DOMParser（原生桥扩展，见 web_api.rs 与 web_shim.js）。
 mod web_api;
 
@@ -4795,11 +4798,7 @@ fn native_navigate<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
 }
 
 /// Console 与未捕获异常分开统计。将键锁定为常量，避免不同页面标签累积到宿主堆中。
-fn native_console_message<'js>(
-    ctx: &Ctx<'js>,
-    sh: &Shared,
-    args: &[Value<'js>],
-) -> JsResult<Value<'js>> {
+fn record_console(report: &mut ConsoleReport, level: &str, depth: usize, elapsed: u64) {
     const LEVELS: &[&str] = &[
         "assert",
         "clear",
@@ -4819,18 +4818,25 @@ fn native_console_message<'js>(
         "timeLog",
         "timeEnd",
     ];
+    if let Some(&key) = LEVELS.iter().find(|&&item| item == level) {
+        let entry = report.messages.entry(key).or_default();
+        *entry = entry.saturating_add(1);
+        report.max_group_depth = report.max_group_depth.max(depth);
+        report.max_timer_ms = report.max_timer_ms.max(elapsed);
+    }
+}
+
+fn native_console_message<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
     let level = arg_str(ctx, args, 0)?;
     let depth = arg_num(ctx, args, 1)? as usize;
     let elapsed = arg_num(ctx, args, 2)? as u64;
-    if let Some(&key) = LEVELS.iter().find(|&&item| item == level) {
-        with_inner(ctx, sh, |inner| {
-            let report = &mut inner.console;
-            let entry = report.messages.entry(key).or_default();
-            *entry = entry.saturating_add(1);
-            report.max_group_depth = report.max_group_depth.max(depth);
-            report.max_timer_ms = report.max_timer_ms.max(elapsed);
-        })?;
-    }
+    with_inner(ctx, sh, |inner| {
+        record_console(&mut inner.console, &level, depth, elapsed);
+    })?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 
