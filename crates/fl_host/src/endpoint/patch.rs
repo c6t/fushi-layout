@@ -53,10 +53,10 @@ impl Patch {
             let Some(part) = plan.strip(frame, self.strip) else {
                 return Ok(None);
             };
-            plan.rasterize(&part, &s.fonts, self.position)
-                .map_err(Error::Render)?
-                .encode_png()
-                .map_err(|e| Error::Render(e.to_string()))?
+            let image = plan
+                .rasterize(&part, &s.fonts, self.position)
+                .map_err(Error::Render)?;
+            crate::patch_png::encode(&image)?
         };
         let scale = |v: f64| v * frame.dpr;
         metadata["reuse"] = json!({"index": self.index,"delta":self.delta.map(scale),"strip":self.strip.map(scale)});

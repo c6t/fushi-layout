@@ -114,3 +114,64 @@ fn a_wrong_hint_or_different_page_shape_never_changes_the_full_response() {
         assert!(plain.png == full.png && !plain.png.is_empty());
     }
 }
+
+#[test]
+fn scroll_strips_match_the_same_pixels_of_the_full_frame() {
+    use png::{ColorType, Decoder};
+    use tiny_skia::IntRect;
+
+    for (mode, x, y) in [
+        ("horizontal-tb", 0, 16),
+        ("vertical-rl", -16, 0),
+        ("vertical-lr", 16, 0),
+    ] {
+        for (css, kind) in [
+            (
+                "html,body{background:#fff;color:#111}",
+                ColorType::Grayscale,
+            ),
+            (
+                "html,body{background:#f4ecd8;color:#3b2f1e}",
+                ColorType::Indexed,
+            ),
+        ] {
+            let (mut host, first) = load(mode, css, 64, 2.);
+            let preview = call(
+                &mut host,
+                json!({"op":"preview_scroll","version":version(&first),"x":x,"y":y}),
+            )
+            .unwrap();
+            let actual = call(
+                &mut host,
+                json!({"op":"scroll","version":version(&first),"x":x,"y":y,
+                    "retained":{"generation":first.metadata["generation"],"offsets":[[0,0]]}
+                }),
+            )
+            .unwrap();
+            assert_eq!(preview.png, actual.png);
+            let region =
+                serde_json::from_value::<[f64; 4]>(actual.metadata["reuse"]["strip"].clone())
+                    .unwrap();
+            let [left, top, w, h] = region.map(|v| v as u32);
+            let direct = call(&mut host, json!({"op":"frame","version":version(&actual)})).unwrap();
+            let png_kind =
+                |bytes: &[u8]| Decoder::new(bytes).read_info().unwrap().info().color_type;
+            assert_eq!(png_kind(&first.png), ColorType::Rgba);
+            assert_eq!(png_kind(&direct.png), ColorType::Rgba);
+            assert_eq!(png_kind(&actual.png), kind, "{mode} {css}");
+            let image = Pixmap::decode_png(&direct.png).unwrap();
+            let part = image
+                .clone_rect(IntRect::from_xywh(left as i32, top as i32, w, h).unwrap())
+                .unwrap();
+            assert_eq!(
+                Pixmap::decode_png(&actual.png).unwrap(),
+                part,
+                "{mode} {css}"
+            );
+            assert!(
+                actual.png.len() < part.encode_png().unwrap().len(),
+                "{mode} {css}"
+            );
+        }
+    }
+}
