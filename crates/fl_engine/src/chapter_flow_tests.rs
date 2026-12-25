@@ -65,6 +65,55 @@ fn pages(
     output
 }
 
+fn scroll(flow: &ChapterFlow, html: &str, opts: &RenderOptions, y: f64, expected: usize) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let root = ResourceRoot::new(&dir).with_chapter_flow(flow.clone());
+    let mut parsed = DomTree::parse_document_scripting(html, false);
+    parsed.set_viewport_scroll([0., y]).unwrap();
+    HITS.set(0);
+    let frame = render_host_tree_with_pointers(
+        parsed,
+        &dir,
+        opts,
+        &Axes::default(),
+        root,
+        None,
+        Pointers::file_input(),
+    )
+    .unwrap();
+    assert_eq!(frame.layout.script_geometry.viewport_scroll, [0., y]);
+    assert_eq!(HITS.get(), expected, "视口位置 {y}");
+}
+
+#[test]
+fn fractional_scroll_restores_flow_before_snapping_and_keeps_pagination_input() {
+    let flow = ChapterFlow::default();
+    let html = book(&"<p>abc de fgh ijk lmn opq rst uvw xyz</p>".repeat(16));
+    let opts = options();
+    open(&flow, &html, &opts);
+    for y in [23.25, 69.4, 0.125, 19.0078125, 0.] {
+        scroll(&flow, &html, &opts, y, 1);
+    }
+    let first = pages(&flow, &html, &opts, &PageOptions::default(), 1);
+    assert!(first.paint.pages().len() > 1);
+    pages(&flow, &html, &opts, &PageOptions::default(), 0);
+}
+
+#[test]
+fn scroll_rechecks_text_viewport_and_author_attributes() {
+    let flow = ChapterFlow::default();
+    let html = book(&"<p>abc de fgh ijk lmn opq rst uvw xyz</p>".repeat(16));
+    let mut opts = options();
+    open(&flow, &html, &opts);
+    let changed = html.replace("xyz", "123");
+    scroll(&flow, &changed, &opts, 77.25, 0);
+    opts.viewport_width += 1.;
+    scroll(&flow, &changed, &opts, 77.25, 0);
+    let changed = changed.replace("data-fl-flow", "data-note");
+    scroll(&flow, &changed, &opts, 77.25, 0);
+    scroll(&flow, &changed, &opts, 42.5, 1);
+}
+
 #[test]
 fn exactly_one_use_after_the_same_cascade_and_geometry() {
     let flow = ChapterFlow::default();

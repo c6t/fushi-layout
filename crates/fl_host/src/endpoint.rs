@@ -324,7 +324,7 @@ impl Snapshot {
         let png = pixels
             .encode_png()
             .map_err(|e| Error::Render(e.to_string()))?;
-        if self.chapter_flow.is_some()
+        if self.is_chapter
             && self.scroll_plan.is_some()
             && self.layout.script_geometry.viewport_scroll == [0., 0.]
         {

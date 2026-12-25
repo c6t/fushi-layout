@@ -131,6 +131,7 @@ pub struct Snapshot {
     scroll_context: fl_script::scroll_view::Context,
     scroll_plan: Option<fl_engine::ScrollPlan>,
     layout_revision: u64,
+    is_chapter: bool,
     chapter_flow: Option<fl_engine::layout::ChapterFlow>,
     page_origin: page_origin::Origin,
     rasters: fl_engine::RasterCache,
@@ -320,6 +321,11 @@ impl View {
     }
 }
 
+struct Retained {
+    rasters: fl_engine::RasterCache,
+    chapter_flow: Option<fl_engine::layout::ChapterFlow>,
+}
+
 fn render(
     parsed: &ParsedDocument,
     root: &Resources,
@@ -329,6 +335,22 @@ fn render(
     rasters: fl_engine::RasterCache,
     reads: Option<&ScriptReads>,
 ) -> Result<Snapshot, Error> {
+    let retained = Retained {
+        rasters,
+        chapter_flow: root.chapter.then(Default::default),
+    };
+    render_retained(parsed, root, view, version, scroll, retained, reads)
+}
+
+fn render_retained(
+    parsed: &ParsedDocument,
+    root: &Resources,
+    view: View,
+    version: Version,
+    scroll: [f64; 2],
+    retained: Retained,
+    reads: Option<&ScriptReads>,
+) -> Result<Snapshot, Error> {
     let (opts, axes) = view.layout_options(version.document);
     let mut document = view.prepare_document(parsed);
     if scroll != [0., 0.] {
@@ -336,8 +358,10 @@ fn render(
             .set_viewport_scroll(scroll)
             .map_err(Error::Render)?;
     }
-    let chapter_flow =
-        (root.chapter && scroll == [0., 0.]).then(fl_engine::layout::ChapterFlow::default);
+    let Retained {
+        rasters,
+        chapter_flow,
+    } = retained;
     let HostFrame {
         scroll_plan,
         layout,
@@ -357,6 +381,7 @@ fn render(
     let mut snapshot = Snapshot {
         scroll_context: Default::default(),
         layout_revision: version.revision,
+        is_chapter: root.chapter,
         chapter_flow,
         page_origin: Default::default(),
         rasters,
@@ -583,15 +608,21 @@ impl Session {
                 return Ok(result);
             }
         }
-        let snapshot = render(
-            &doc.parsed,
-            &doc.root,
-            view,
-            next,
-            scroll,
-            doc.snapshot.rasters.clone(),
-            None,
-        )?;
+        // 小数偏移可能跨过行原点或设备像素边界。沿用吸附前的排版，
+        // 按新位置重新生成所有绘制和交互几何。普通静态文档只在投影失败时保留。
+        let same_view = doc.snapshot.view == view;
+        let keep_flow = doc.root.chapter
+            || (same_view && doc.snapshot.scroll_plan.is_some() && scroll != [0., 0.]);
+        let chapter_flow = if same_view && keep_flow {
+            Some(doc.snapshot.chapter_flow.clone().unwrap_or_default())
+        } else {
+            doc.root.chapter.then(Default::default)
+        };
+        let retained = Retained {
+            rasters: doc.snapshot.rasters.clone(),
+            chapter_flow,
+        };
+        let snapshot = render_retained(&doc.parsed, &doc.root, view, next, scroll, retained, None)?;
         let reply = prepare(&snapshot)?;
         let active = self.document.as_mut().ok_or(Error::Empty)?;
         if active.snapshot.view != snapshot.view {
@@ -905,6 +936,59 @@ mod tests {
         assert_projected_matches_layout(&html, "horizontal-tb", [0., 113.]);
         assert_projected_matches_layout(&html, "vertical-rl", [-103., 0.]);
         assert_projected_matches_layout(&html, "vertical-lr", [103., 0.]);
+    }
+
+    #[test]
+    fn fractional_projection_is_transactional_and_plain_views_never_offer_page_origins() {
+        let mut session = Session::default();
+        let view = View {
+            width: 160.,
+            height: 120.,
+            dpr: 1.5,
+            ..View::default()
+        };
+        let html =
+            "<!doctype html><body style='height:800px;margin:0;background:#eef'>hello</body>";
+        let mut version = session.load(html, Path::new("."), view).unwrap();
+        assert!(session.snapshot(version).unwrap().chapter_flow.is_none());
+        for y in [3., 4.] {
+            version = session.scroll_to(version, [0., y]).unwrap();
+            let current = session.snapshot(version).unwrap();
+            assert!(current.chapter_flow.is_some());
+            assert_eq!(current.layout_revision, version.revision);
+        }
+        let original = session.snapshot(version).unwrap().metadata();
+        let pixels = session.snapshot(version).unwrap().png().unwrap();
+        session.enqueue(version, TAP).unwrap();
+        let rejected = session.scroll_with(version, [0., 8.125], |_| {
+            Err::<(), _>(Error::Render("模拟出帧失败".into()))
+        });
+        assert!(matches!(rejected, Err(Error::Render(_))));
+        assert_eq!(session.next_input(version), Ok(Some(TAP)));
+        let current = session.snapshot(version).unwrap();
+        assert_eq!(original, current.metadata());
+        assert!(pixels == current.png().unwrap());
+        let back = session.scroll_to(version, [0., 0.]).unwrap();
+        let origin = session.snapshot(back).unwrap();
+        assert_eq!(origin.layout_revision, version.revision);
+        origin.png().unwrap();
+        assert!(origin.metadata().get("page_origin").is_none());
+    }
+
+    #[test]
+    fn fractional_viewport_reuses_layout_but_paints_at_the_new_phase() {
+        let content = "<p>Before <a href='#word'>text</a> and the end.</p>".repeat(18);
+        for extra in ["", "background:#def;border:1px solid #375"] {
+            let html = format!(
+                r#"<!doctype html><html data-fl-flow="neutral">
+                <style>@font-face{{font-family:T;src:url(files/NotoSerif.ttf)}}
+                body{{margin:8px;font:17.25px/1.46 T}}p{{margin:1.5em 0;{extra}}}</style>
+                <body>{content}"#
+            );
+            assert_projected_matches_layout(&html, "horizontal-tb", [0., 117.4]);
+            assert_projected_matches_layout(&html, "vertical-rl", [-83.25, 0.]);
+            assert_projected_matches_layout(&html, "vertical-lr", [96.875, 0.]);
+        }
     }
 
     #[test]

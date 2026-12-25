@@ -149,7 +149,7 @@ impl std::fmt::Debug for ResourceRoot {
 }
 
 impl ResourceRoot {
-    /// 将静态章节的连续排版和随后一次原生分页配对。两次仍分别读取、授权资源。
+    /// 复用滚动前的连续排版，供同一视口后续滚动与首次整章分页使用。每次仍独立读取、授权资源。
     pub fn with_chapter_flow(mut self, flow: crate::layout::ChapterFlow) -> Self {
         self.chapter_flow = Some(flow);
         self
