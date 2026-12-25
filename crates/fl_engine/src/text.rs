@@ -2209,7 +2209,8 @@ mod tests {
 
     #[test]
     fn opentype_script_and_lang_tags_map_expected_values() {
-        use super::{opentype_lang_tag, opentype_script_tag, script, Tag};
+        use super::{opentype_lang_tag, script, Tag};
+        use crate::font_features::language::opentype_script_tag;
         assert_eq!(opentype_script_tag(script::LATIN), Tag::from_bytes(b"latn"));
         assert_eq!(
             opentype_script_tag(script::HIRAGANA),
@@ -4096,12 +4097,6 @@ fn shape_script_with_face(
                 }
             }
         }
-        // font-language-override 只替换交给 HarfBuzz 的语言（Blink
-        // `GetLanguageFromFontDescription`）；默认脚本推断与 HanKerning 仍用内容语言。
-        if let Some(hb_lang) = opts.font.variant.override_language() {
-            buffer.set_language(hb_lang);
-        }
-
         if let Some(ch) = previous {
             // 只借用 script，不能把前文塞进待绘字串或改变 cluster 的字节偏移。
             let mut context = UnicodeBuffer::new();
@@ -4110,10 +4105,17 @@ fn shape_script_with_face(
             buffer.set_script(context.script());
         }
         buffer.guess_segment_properties();
-        buffer
+        // CSS Fonts 4 §6.13。等前文与段落推断完文字系统，再查当前字体的语言记录。
+        // 只改变整形语言。内容语言仍负责选择标点脚本和汉字标点挤压。
+        let matched = opts.font.variant.matching_override(face, buffer.script());
+        let tag = matched.map(|(tag, language)| {
+            buffer.set_language(language);
+            tag
+        });
+        (buffer, tag)
     };
 
-    let buffer = make_buffer();
+    let (buffer, language_override) = make_buffer();
     let shaped_script = buffer.script();
     let output = rustybuzz::shape(face, features, buffer);
     let infos = output.glyph_infos();
@@ -4144,7 +4146,7 @@ fn shape_script_with_face(
                     .collect(),
             };
             font.advance_rewrites(key, |probe_face| {
-                let probe = rustybuzz::shape(&probe_face, features, make_buffer());
+                let probe = rustybuzz::shape(&probe_face, features, make_buffer().0);
                 let probe = probe.glyph_positions();
                 if probe.len() == positions.len() {
                     probe
@@ -4167,7 +4169,7 @@ fn shape_script_with_face(
         face,
         infos,
         shaped_script,
-        opts.lang,
+        || language_override.or_else(|| opts.lang.and_then(opentype_lang_tag)),
         opts.vertical,
         gpos_order_is_backward(shaped_script, text, opts.rtl, opts.vertical),
         features,
@@ -4413,7 +4415,7 @@ fn variable_font_advance_residuals(
     face: &rustybuzz::Face<'_>,
     infos: &[rustybuzz::GlyphInfo],
     shaped_script: Script,
-    lang: Option<&str>,
+    lang: impl FnOnce() -> Option<Tag>,
     vertical: bool,
     backward: bool,
     features: &[Feature],
@@ -4434,7 +4436,7 @@ fn variable_font_advance_residuals(
         face,
         &logical,
         shaped_script,
-        lang,
+        lang(),
         vertical,
         features,
         &mut residuals,
@@ -4533,7 +4535,7 @@ fn add_gpos_kern_variation_residuals(
     face: &rustybuzz::Face<'_>,
     glyphs: &[(usize, rustybuzz::ttf_parser::GlyphId)],
     shaped_script: Script,
-    lang: Option<&str>,
+    lang: Option<Tag>,
     vertical: bool,
     features: &[Feature],
     residuals: &mut [f64],
@@ -4762,21 +4764,13 @@ fn raw_pair_format1_devices(
 fn collect_gpos_feature_lookups(
     gpos: rustybuzz::ttf_parser::opentype_layout::LayoutTable<'_>,
     shaped_script: Script,
-    lang: Option<&str>,
+    lang: Option<Tag>,
     feature_tag: Tag,
 ) -> Vec<u16> {
-    let script_tag = opentype_script_tag(shaped_script);
-    let script = gpos
-        .scripts
-        .find(script_tag)
-        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"DFLT")))
-        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"dflt")))
-        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"latn")));
-    let Some(script) = script else {
+    let Some(script) = crate::font_features::language::select_script(gpos, shaped_script) else {
         return Vec::new();
     };
     let lang_sys = lang
-        .and_then(opentype_lang_tag)
         .and_then(|tag| script.languages.find(tag))
         .or(script.default_language);
     let Some(lang_sys) = lang_sys else {
@@ -4829,16 +4823,6 @@ fn is_empty_value_record(rec: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>) -> 
         && rec.y_placement_device.is_none()
         && rec.x_advance_device.is_none()
         && rec.y_advance_device.is_none()
-}
-
-fn opentype_script_tag(shaped_script: Script) -> Tag {
-    let bytes = shaped_script.tag().to_bytes();
-    match &bytes {
-        b"Hira" | b"Kana" => Tag::from_bytes(b"kana"),
-        b"Hani" => Tag::from_bytes(b"hani"),
-        b"Zyyy" | b"Zinh" | b"Zzzz" => Tag::from_bytes(b"DFLT"),
-        _ => Tag::from_bytes(&bytes.map(|b| b.to_ascii_lowercase())),
-    }
 }
 
 fn opentype_lang_tag(lang: &str) -> Option<Tag> {

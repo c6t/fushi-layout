@@ -1,33 +1,20 @@
 //! CSS Fonts / Values：字体最终选定后解析依赖字形度量的单位。
 //! 仅查询实际加载的字体，不回退到平台字体；未提供度量时采用 CSS 规定的后备比例。
 
-use super::{split_top_level, split_top_level_ws, ComputedStyle, FontRegistry, FontSizeAdjust};
+use super::{ComputedStyle, FontRegistry, FontSizeAdjust};
 
 /// 轴标签为区分大小写的四个可打印 ASCII 字符，重复轴最后出现的值优先。
 /// 外层 None 表示声明无效，内层 None 代表没有 wght 覆盖。
 pub(super) fn weight_axis(value: &str) -> Option<Option<u16>> {
-    if value.eq_ignore_ascii_case("normal") || value.eq_ignore_ascii_case("initial") {
+    if value.eq_ignore_ascii_case("initial") {
         return Some(None);
     }
-    let mut weight = None;
-    for part in split_top_level(value, b',') {
-        let tokens = split_top_level_ws(part);
-        let [tag, number] = tokens.as_slice() else {
-            return None;
-        };
-        let tag = tag
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| tag.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))?;
-        if tag.len() != 4 || !tag.bytes().all(|c| (32..=126).contains(&c)) {
-            return None;
-        }
-        let n = number.parse::<f64>().ok().filter(|v| v.is_finite())?;
-        if tag == "wght" {
-            weight = Some(n.round().clamp(1., 1000.) as u16);
-        }
-    }
-    Some(weight)
+    let axes = crate::fonts::font_match::parse_variation_settings(value)?;
+    Some(
+        axes.into_iter()
+            .rfind(|(tag, _)| tag == b"wght")
+            .map(|(_, n)| n.round().clamp(1., 1000.) as u16),
+    )
 }
 
 pub(super) struct FontUnits {
@@ -216,6 +203,10 @@ mod tests {
             Some(Some(906))
         );
         assert_eq!(weight_axis("'WGHT' 54"), Some(None));
+        assert_eq!(weight_axis(r#"'a,bc' 8, 'w\67 ht' 625"#), Some(Some(625)));
+        assert_eq!(weight_axis("'wght' 600, 'wdth' 4."), None);
+        assert_eq!(weight_axis(r#"'wght' 200, 'w\67 ht' 625"#), Some(Some(625)));
+        assert_eq!(weight_axis("'wght' 1e, 'wght' 500"), None);
         assert_eq!(weight_axis("'wght' 32, garbage"), None);
     }
 }

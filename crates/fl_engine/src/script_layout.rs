@@ -698,22 +698,6 @@ fn font_family(s: &ComputedStyle) -> String {
     if s.font_family.is_empty() {
         return "serif".to_owned();
     }
-    const GENERIC: &[&str] = &[
-        "serif",
-        "sans-serif",
-        "monospace",
-        "cursive",
-        "fantasy",
-        "system-ui",
-        "math",
-        "emoji",
-        "fangsong",
-        "ui-serif",
-        "ui-sans-serif",
-        "ui-monospace",
-        "ui-rounded",
-        "-webkit-body",
-    ];
     s.font_family
         .iter()
         .enumerate()
@@ -722,7 +706,7 @@ fn font_family(s: &ComputedStyle) -> String {
                 .family_strings
                 .as_ref()
                 .is_some_and(|q| q.get(i) == Some(&true));
-            let generic = GENERIC.iter().any(|name| f.eq_ignore_ascii_case(name));
+            let generic = crate::fonts::is_generic_family(f);
             let ident = !f.is_empty()
                 && !f.starts_with(|c: char| {
                     c.is_ascii_digit()

@@ -647,25 +647,8 @@ fn parse_font_style(value: &str) -> Option<(f32, bool)> {
 /// `font-variation-settings`：`normal` 或逗号分隔的 `<string> <number>`。
 /// 标签必须是四个可打印 ASCII 字符（区分大小写）。
 pub fn parse_variation_settings(value: &str) -> Option<Vec<([u8; 4], f32)>> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for part in value.split(',') {
-        let part = part.trim();
-        let quote = part.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let rest = &part[1..];
-        let end = rest.find(quote)?;
-        let tag = &rest.as_bytes()[..end];
-        let number = rest[end + 1..].trim();
-        if tag.len() != 4 || !tag.iter().all(|c| (0x20..=0x7e).contains(c)) || number.is_empty() {
-            return None;
-        }
-        let v = number.parse::<f32>().ok().filter(|v| v.is_finite())?;
-        out.push(([tag[0], tag[1], tag[2], tag[3]], v));
-    }
-    Some(out)
+    use crate::style::font_tokens;
+    font_tokens::settings(value, font_tokens::axis_value)
 }
 
 /// 处理只影响字体匹配的声明。返回 `true` 表示属性完全由本模块负责；
@@ -749,7 +732,7 @@ pub fn apply_declaration(
             } else if initial {
                 style.variations.clear();
             } else if let Some(list) = parse_variation_settings(value) {
-                style.variations = list;
+                style.variations = crate::style::font_tokens::computed_settings(list);
             }
             false
         }

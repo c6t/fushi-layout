@@ -5876,6 +5876,8 @@ pub(crate) fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
 
 #[path = "css_url.rs"]
 mod css_url;
+#[path = "font_tokens.rs"]
+pub(crate) mod font_tokens;
 
 #[path = "css_comments.rs"]
 mod css_comments;

@@ -141,3 +141,55 @@ fn width_alias_and_font_variants_participate_in_the_cascade() {
     "#).unwrap();
     assert_eq!(out,"75%/75%/small-caps tabular-nums jis04 emoji/emoji|130%/130%/normal/normal|100%/100%/normal/normal");
 }
+
+#[test]
+fn opentype_tags_roundtrip_in_stylesheets_supports_and_computed_style() {
+    let mut s = session(
+        r#"
+        body {
+            font-feature-settings: 'kern' 2, 'a,bc', '\6b ern' off;
+            font-variation-settings: 'w\67 ht' 200, 'a,bc' -.5, 'wght' 6.25e2, 'a\'bc' +2;
+            font-language-override: '\54 RK';
+            font-variant: small-caps styleset(\31 old,Pi\,a,Pi\)b,a\:b,left\;right);
+        }
+        h2 { font: inherit; font-language-override: 'TRK extra'; font-feature-settings: 'kern' 9, 'bad'; }
+        @supports (font-feature-settings: 'say\'' on) { h2 { line-height: 21px; } }
+        @supports (font-variation-settings: 'wght' 4.) { h2 { line-height: 88px; } }
+    "#,
+    );
+    let result = s
+        .eval_script(
+            r#"
+        var h=document.getElementById('h'), c=getComputedStyle(h);
+        [c.fontFeatureSettings,c.fontVariationSettings,c.fontLanguageOverride,
+            c.fontVariantCaps,c.fontVariantAlternates,c.lineHeight].join('|')
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        r#""a,bc", "kern" 0|"a'bc" 2, "a,bc" -0.5, "wght" 625|"TRK"|small-caps|styleset(\31 old, Pi\,a, Pi\)b, a\:b, left\;right)|21px"#
+    );
+}
+
+#[test]
+fn escaped_feature_names_survive_variable_substitution_and_computed_reassignment() {
+    let mut s = session(
+        r#"
+        h2 {
+            --alt: styleset(S\,T)stylistic(a\ b);
+            font-variant: small-caps var(--alt);
+            font-feature-settings: "k\65 rn" off, "say\"" \6f n;
+        }
+    "#,
+    );
+    let result = s.eval_script(r#"
+        var h=document.getElementById('h'), c=getComputedStyle(h);
+        function values(){return c.fontVariantAlternates+'|'+c.fontFeatureSettings;}
+        var initial=values();
+        h.style.cssText='font-variant-alternates:'+c.fontVariantAlternates+';font-feature-settings:'+c.fontFeatureSettings;
+        initial+';'+values()
+    "#).unwrap();
+    let expected = r#"stylistic(a\ b) styleset(S\,T)|"kern" 0, "say\"""#;
+    assert_eq!(result, format!("{expected};{expected}"));
+}

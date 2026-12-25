@@ -21,16 +21,17 @@
 
 pub(crate) mod css;
 mod emoji;
+pub(crate) mod language;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::str::FromStr;
 
 use rustybuzz::ttf_parser::{self, Tag};
 use rustybuzz::{Feature, Language, Script};
 use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
 
 use crate::fonts::LoadedFont;
+use crate::style::font_tokens::{self, Variant};
 
 /// `font-kerning`（Blink `FontDescription::Kerning`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -234,7 +235,7 @@ impl Alternates {
         if let Some(values) = values {
             for alias in &self.styleset {
                 for &entry in values.styleset.get(alias).map_or(&[][..], Vec::as_slice) {
-                    if entry <= MAX_NUMBERED_TAG {
+                    if (1..=MAX_NUMBERED_TAG).contains(&entry) {
                         out.push(global(numbered_tag(*b"ss\0\0", entry), 1));
                     }
                 }
@@ -247,7 +248,7 @@ impl Alternates {
                     continue;
                 }
                 let value = resolved.get(1).copied().unwrap_or(1);
-                if resolved[0] <= MAX_NUMBERED_TAG {
+                if (1..=MAX_NUMBERED_TAG).contains(&resolved[0]) {
                     out.push(global(numbered_tag(*b"cv\0\0", resolved[0]), value));
                 }
             }
@@ -279,7 +280,7 @@ pub struct FontVariantStyle {
     pub east_asian: EastAsian,
     pub position: VariantPosition,
     pub alternates: Alternates,
-    /// `font-feature-settings`，按声明顺序保留（`normal` 为空）。
+    /// `font-feature-settings`，按标签存放最终值（`normal` 为空）。
     pub feature_settings: Vec<([u8; 4], u32)>,
     /// `font-language-override` 字符串（`normal` 为 `None`）。
     pub language_override: Option<String>,
@@ -413,28 +414,6 @@ impl FontVariantStyle {
         }
         out
     }
-
-    /// `font-language-override` 换成 HarfBuzz 语言（Blink `GetLanguageFromFontDescription`：
-    /// `hb_ot_tag_to_language(hb_tag_from_string(..))`）。`dflt` 与空串退回内容语言。
-    ///
-    /// rustybuzz 认得 `x-hbot<tag>` 私用子标签并原样取用该 OpenType 语言系统标签，
-    /// 与 HarfBuzz 先查表再反查得到的标签一致（标签字母按 HarfBuzz 的 `-hbot` 规则转大写）。
-    pub(crate) fn override_language(&self) -> Option<Language> {
-        let raw = self.language_override.as_deref()?;
-        let tag = hb_tag_from_string(raw)?;
-        if &tag == b"dflt" {
-            return None;
-        }
-        let letters: String = tag
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .map(|&b| char::from(b))
-            .collect();
-        if letters.is_empty() {
-            return None;
-        }
-        Language::from_str(&format!("x-hbot{letters}")).ok()
-    }
 }
 
 /// 整形时随 `ShapeOptions` 传入的字体特性上下文。
@@ -560,26 +539,12 @@ fn global(tag: [u8; 4], value: u32) -> Feature {
 
 const MAX_NUMBERED_TAG: u32 = 99;
 
-/// Blink `NumberedTag`：超出 99 时保留未编号的基础标签。
+/// CSS Fonts 4 §6.9.2。只为实际存在的两位编号生成标签。
 fn numbered_tag(mut base: [u8; 4], number: u32) -> [u8; 4] {
-    if number <= MAX_NUMBERED_TAG {
-        base[2] = b'0' + (number / 10) as u8;
-        base[3] = b'0' + (number % 10) as u8;
-    }
+    debug_assert!((1..=MAX_NUMBERED_TAG).contains(&number));
+    base[2] = b'0' + (number / 10) as u8;
+    base[3] = b'0' + (number % 10) as u8;
     base
-}
-
-/// `hb_tag_from_string`：取前 4 个字节，不足用空格补齐；空串为 `None`。
-fn hb_tag_from_string(s: &str) -> Option<[u8; 4]> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut tag = [b' '; 4];
-    for (slot, &b) in tag.iter_mut().zip(bytes) {
-        *slot = b;
-    }
-    Some(tag)
 }
 
 // ---------------------------------------------------------------------------
@@ -603,25 +568,11 @@ pub type FeatureValuesMap = BTreeMap<String, FeatureValues>;
 /// 解析 `@font-feature-values <family-name>#{ ... }` 并合并进 `map`。
 /// 同名值后出现者覆盖先出现者；值数量不符合各块要求的条目整条忽略。
 pub(crate) fn parse_feature_values_rule(prelude: &str, body: &str, map: &mut FeatureValuesMap) {
-    let families: Vec<String> = split_commas(prelude)
-        .into_iter()
-        .map(crate::fonts::normalize_family)
-        .filter(|f| !f.is_empty())
-        .collect();
-    if families.is_empty() {
+    let Some(families) = font_tokens::families(prelude) else {
         return;
-    }
+    };
     let mut parsed = FeatureValues::default();
-    let mut rest = body;
-    while let Some(at) = rest.find('@') {
-        let after = &rest[at + 1..];
-        let Some(open) = after.find('{') else { break };
-        let name = after[..open].trim().to_ascii_lowercase();
-        let Some(close) = after[open + 1..].find('}') else {
-            break;
-        };
-        let block = &after[open + 1..open + 1 + close];
-        rest = &after[open + 1 + close + 1..];
+    for (name, block) in font_tokens::blocks(body) {
         let (target, min, max) = match name.as_str() {
             "stylistic" => (&mut parsed.stylistic, 1, 1),
             "styleset" => (&mut parsed.styleset, 1, usize::MAX),
@@ -631,27 +582,11 @@ pub(crate) fn parse_feature_values_rule(prelude: &str, body: &str, map: &mut Fea
             "annotation" => (&mut parsed.annotation, 1, 1),
             _ => continue,
         };
-        for decl in block.split(';') {
-            let Some((key, value)) = decl.split_once(':') else {
-                continue;
-            };
-            let key = key.trim();
-            if !is_ident(key) {
-                continue;
+        for (key, numbers) in font_tokens::definitions(block) {
+            // 编号是否可用只影响应用。越界编号仍会覆盖同名旧值。
+            if (min..=max).contains(&numbers.len()) {
+                target.insert(key, numbers);
             }
-            let numbers: Option<Vec<u32>> = value
-                .split_ascii_whitespace()
-                .map(|n| n.parse::<u32>().ok())
-                .collect();
-            let Some(numbers) = numbers else { continue };
-            // 规范对 styleset 的值不设上限，但单个值超过 99 时在解析期作废。
-            if numbers.len() < min || numbers.len() > max {
-                continue;
-            }
-            if name == "character-variant" && numbers[0] > MAX_NUMBERED_TAG {
-                continue;
-            }
-            target.insert(key.to_owned(), numbers);
         }
     }
     for family in families {
@@ -964,13 +899,7 @@ fn supports_gsub_feature(face: &ttf_parser::Face<'_>, script: Script, tag: Tag) 
     let Some(gsub) = face.tables().gsub else {
         return false;
     };
-    let mut candidates = ot_script_tags(script);
-    candidates.extend([
-        Tag::from_bytes(b"DFLT"),
-        Tag::from_bytes(b"dflt"),
-        Tag::from_bytes(b"latn"),
-    ]);
-    let Some(selected) = candidates.iter().find_map(|t| gsub.scripts.find(*t)) else {
+    let Some(selected) = language::select_script(gsub, script) else {
         return false;
     };
     let Some(lang) = selected.default_language else {
@@ -980,34 +909,6 @@ fn supports_gsub_feature(face: &ttf_parser::Face<'_>, script: Script, tag: Tag) 
         .into_iter()
         .filter_map(|i| gsub.features.get(i))
         .any(|f| f.tag == tag)
-}
-
-/// `hb_ot_tags_from_script_and_language` 的文字部分：先新式印度系标签，再旧式标签。
-fn ot_script_tags(script: Script) -> Vec<Tag> {
-    let iso = script.tag().to_bytes();
-    let new_style: Option<&[u8; 4]> = match &iso {
-        b"Beng" => Some(b"bng2"),
-        b"Deva" => Some(b"dev2"),
-        b"Gujr" => Some(b"gjr2"),
-        b"Guru" => Some(b"gur2"),
-        b"Knda" => Some(b"knd2"),
-        b"Mlym" => Some(b"mlm2"),
-        b"Orya" => Some(b"ory2"),
-        b"Taml" => Some(b"tml2"),
-        b"Telu" => Some(b"tel2"),
-        b"Mymr" => Some(b"mym2"),
-        _ => None,
-    };
-    let old = match &iso {
-        b"Hira" | b"Kana" => Tag::from_bytes(b"kana"),
-        b"Zyyy" | b"Zinh" | b"Zzzz" => return Vec::new(),
-        _ => Tag::from_bytes(&iso.map(|b| b.to_ascii_lowercase())),
-    };
-    new_style
-        .map(Tag::from_bytes)
-        .into_iter()
-        .chain([old])
-        .collect()
 }
 
 /// 按字号把字形序列切成相邻的段；`sizes[i]` 为 `None` 时用 `base`。空输入返回空列表。
@@ -1055,7 +956,7 @@ pub(crate) fn apply(
     ) {
         return false;
     }
-    let lower = val.trim().to_ascii_lowercase();
+    let lower = font_tokens::keywords(val);
     let wide = match lower.as_str() {
         "inherit" | "unset" | "revert" | "revert-layer" => Some(true),
         "initial" => Some(false),
@@ -1180,7 +1081,7 @@ pub(crate) fn apply(
 
 /// `@supports (prop: value)`：本模块的属性返回 `Some(是否合法)`，其他属性返回 `None`。
 pub(crate) fn supports(key: &str, value: &str) -> Option<bool> {
-    let lower = value.trim().to_ascii_lowercase();
+    let lower = font_tokens::keywords(value);
     // 全局关键字只对本模块认领的属性成立；不认识的属性名交给调用方（返回 `None`）。
     let global = matches!(
         lower.as_str(),
@@ -1383,18 +1284,14 @@ fn parse_east_asian(v: &str) -> Option<EastAsian> {
 }
 
 /// 解析一个 alternates 组成部分；`seen` 记录各项是否已出现。
-fn alternates_component(t: &str, out: &mut Alternates, seen: &mut [bool; 7]) -> Option<()> {
-    if t.eq_ignore_ascii_case("historical-forms") {
+fn alternates_component(t: Variant, out: &mut Alternates, seen: &mut [bool; 7]) -> Option<()> {
+    if t.keyword() == Some("historical-forms") {
         out.historical_forms = true;
         return (!std::mem::replace(&mut seen[0], true)).then_some(());
     }
-    let open = t.find('(')?;
-    let inner = t[open + 1..].strip_suffix(')')?;
-    let name = t[..open].to_ascii_lowercase();
-    let args: Vec<String> = inner.split(',').map(|a| a.trim().to_owned()).collect();
-    if args.iter().any(|a| !is_ident(a)) {
+    let Variant::Function(name, args) = t else {
         return None;
-    }
+    };
     let one = || (args.len() == 1).then(|| args[0].clone());
     let slot = match name.as_str() {
         "stylistic" => {
@@ -1427,15 +1324,12 @@ fn alternates_component(t: &str, out: &mut Alternates, seen: &mut [bool; 7]) -> 
 }
 
 fn parse_alternates(v: &str) -> Option<Alternates> {
-    if v.eq_ignore_ascii_case("normal") {
+    let tokens = font_tokens::variants(v)?;
+    if tokens.len() == 1 && tokens[0].keyword() == Some("normal") {
         return Some(Alternates::NORMAL);
     }
     let mut out = Alternates::NORMAL;
     let mut seen = [false; 7];
-    let tokens = split_ws_top_level(v)?;
-    if tokens.is_empty() {
-        return None;
-    }
     for t in tokens {
         alternates_component(t, &mut out, &mut seen)?;
     }
@@ -1446,18 +1340,16 @@ fn parse_alternates(v: &str) -> Option<Alternates> {
 fn parse_font_variant(v: &str) -> Option<(FontVariantStyle, css::EmojiPreference)> {
     let mut out = FontVariantStyle::NORMAL;
     let mut emoji = css::EmojiPreference::Normal;
-    let lower = v.to_ascii_lowercase();
-    match lower.as_str() {
-        "normal" => return Some((out, emoji)),
-        "none" => {
-            out.ligatures = Ligatures::NONE;
-            return Some((out, emoji));
+    let tokens = font_tokens::variants(v)?;
+    if tokens.len() == 1 {
+        match tokens[0].keyword() {
+            Some("normal") => return Some((out, emoji)),
+            Some("none") => {
+                out.ligatures = Ligatures::NONE;
+                return Some((out, emoji));
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    let tokens = split_ws_top_level(v)?;
-    if tokens.is_empty() {
-        return None;
     }
     let mut lig_seen = [false; 4];
     let mut num_seen = [false; 5];
@@ -1467,8 +1359,8 @@ fn parse_font_variant(v: &str) -> Option<(FontVariantStyle, css::EmojiPreference
     let mut pos_seen = false;
 
     for t in tokens {
-        let tl = t.to_ascii_lowercase();
-        if let Some((slot, state)) = ligature_keyword(&tl) {
+        let tl = t.keyword().unwrap_or_default();
+        if let Some((slot, state)) = ligature_keyword(tl) {
             if std::mem::replace(&mut lig_seen[slot], true) {
                 return None;
             }
@@ -1478,25 +1370,25 @@ fn parse_font_variant(v: &str) -> Option<(FontVariantStyle, css::EmojiPreference
                 2 => out.ligatures.historical = state,
                 _ => out.ligatures.contextual = state,
             }
-        } else if let Some(caps) = parse_caps(&tl).filter(|c| *c != Caps::Normal) {
+        } else if let Some(caps) = parse_caps(tl).filter(|c| *c != Caps::Normal) {
             if std::mem::replace(&mut caps_seen, true) {
                 return None;
             }
             out.caps = caps;
-        } else if let Some(pos) = parse_position(&tl).filter(|p| *p != VariantPosition::Normal) {
+        } else if let Some(pos) = parse_position(tl).filter(|p| *p != VariantPosition::Normal) {
             if std::mem::replace(&mut pos_seen, true) {
                 return None;
             }
             out.position = pos;
         } else if let Some(pref) =
-            css::EmojiPreference::parse(&tl).filter(|v| *v != css::EmojiPreference::Normal)
+            css::EmojiPreference::parse(tl).filter(|v| *v != css::EmojiPreference::Normal)
         {
             if emoji != css::EmojiPreference::Normal {
                 return None;
             }
             emoji = pref;
-        } else if numeric_keyword(&tl, &mut out.numeric, &mut num_seen).is_none()
-            && east_asian_keyword(&tl, &mut out.east_asian, &mut ea_seen).is_none()
+        } else if numeric_keyword(tl, &mut out.numeric, &mut num_seen).is_none()
+            && east_asian_keyword(tl, &mut out.east_asian, &mut ea_seen).is_none()
         {
             alternates_component(t, &mut out.alternates, &mut alt_seen)?;
         }
@@ -1505,135 +1397,17 @@ fn parse_font_variant(v: &str) -> Option<(FontVariantStyle, css::EmojiPreference
 }
 
 /// `font-feature-settings: normal | [<string> [<integer [0,∞]> | on | off]?]#`。
-/// 标签须恰为 4 个 U+0020–U+007E 字符；按声明顺序保留，后出现者在 HarfBuzz 里覆盖前者。
 fn parse_feature_settings(v: &str) -> Option<Vec<([u8; 4], u32)>> {
-    if v.eq_ignore_ascii_case("normal") {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for item in split_commas(v) {
-        let item = item.trim();
-        let (tag, rest) = take_string(item)?;
-        let bytes = tag.as_bytes();
-        if bytes.len() != 4 || !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
-            return None;
-        }
-        let rest = rest.trim();
-        let value = match rest.to_ascii_lowercase().as_str() {
-            "" | "on" => 1,
-            "off" => 0,
-            n => {
-                let parsed = n.parse::<i64>().ok()?;
-                if parsed < 0 {
-                    return None;
-                }
-                parsed.min(i64::from(i32::MAX)) as u32
-            }
-        };
-        out.push(([bytes[0], bytes[1], bytes[2], bytes[3]], value));
-    }
-    (!out.is_empty()).then_some(out)
+    font_tokens::settings(v, font_tokens::feature_value).map(font_tokens::computed_settings)
 }
 
-/// `font-language-override: normal | <string>`；外层 `None` 表示非法。
+/// `font-language-override: normal | <string>`。外层 None 表示非法。
 fn parse_language_override(v: &str) -> Option<Option<String>> {
-    if v.eq_ignore_ascii_case("normal") {
-        return Some(None);
-    }
-    let (s, rest) = take_string(v)?;
-    if !rest.trim().is_empty() {
-        return None;
-    }
-    Some(Some(s.to_owned()))
+    font_tokens::language(v)
 }
 
-/// 读取开头的 CSS 字符串（单 / 双引号，不处理转义），返回内容与剩余部分。
-fn take_string(s: &str) -> Option<(&str, &str)> {
-    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let body = &s[1..];
-    let end = body.find(quote)?;
-    Some((&body[..end], &body[end + 1..]))
-}
-
-/// 粗略的 CSS 标识符校验：非空，不以数字开头，只含字母数字、`-`、`_` 与非 ASCII。
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first.is_ascii_digit() {
-        return false;
-    }
-    if first == '-' && s[1..].starts_with(|c: char| c.is_ascii_digit()) {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
-}
-
-/// 顶层逗号切分（忽略括号与引号内的逗号）。
-fn split_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => depth -= 1,
-            (None, ',') if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&s[start..]);
-    out
-}
-
-/// 顶层空白切分；括号不配对时返回 `None`。
-fn split_ws_top_level(s: &str) -> Option<Vec<&str>> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start: Option<usize> = None;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => {
-                depth += 1;
-                if start.is_none() {
-                    start = Some(i);
-                }
-            }
-            ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-            c if c.is_ascii_whitespace() && depth == 0 => {
-                if let Some(st) = start.take() {
-                    out.push(&s[st..i]);
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(i);
-                }
-            }
-        }
-    }
-    if depth != 0 {
-        return None;
-    }
-    if let Some(st) = start {
-        out.push(&s[st..]);
-    }
-    Some(out)
-}
+#[cfg(test)]
+mod syntax_tests;
 
 #[cfg(test)]
 mod tests {

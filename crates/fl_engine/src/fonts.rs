@@ -1527,6 +1527,27 @@ pub(crate) fn unquote_family(family: &str) -> &str {
     family.trim().trim_matches('"').trim_matches('\'').trim()
 }
 
+/// CSS 通用字族按关键字比较。带引号的同名具体字族由调用方区分。
+pub(crate) fn is_generic_family(family: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "math",
+        "emoji",
+        "fangsong",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+        "-webkit-body",
+    ];
+    GENERIC.iter().any(|name| family.eq_ignore_ascii_case(name))
+}
+
 /// 字族名的规范形：去引号、去空白、ASCII 小写。注册表、`@font-feature-values` 等
 /// 按族查找的地方都用它。
 pub(crate) fn normalize_family(family: &str) -> String {

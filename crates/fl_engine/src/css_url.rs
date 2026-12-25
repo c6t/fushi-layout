@@ -42,6 +42,8 @@ fn escaped(chars: &mut Chars<'_>) -> Option<char> {
 
 /// 属性名允许转义和 CSS 全局关键字。只读开头的 ident，余下的类型单独验证。
 pub(super) fn leading_ident(value: &str) -> Option<(String, &str)> {
+    // 字面负号不能单独作名称或直接后接数字。转义出的负号是普通名称字符。
+    let started = |name: &str| !(name.is_empty() || name == "-" && value.starts_with('-'));
     let mut chars = value.chars();
     let mut out = String::new();
     while let Some(c) = chars.clone().next() {
@@ -54,14 +56,14 @@ pub(super) fn leading_ident(value: &str) -> Option<(String, &str)> {
         } else if c.is_ascii_alphabetic()
             || matches!(c, '-' | '_')
             || !c.is_ascii()
-            || c.is_ascii_digit() && !out.is_empty() && out != "-"
+            || c.is_ascii_digit() && started(&out)
         {
             out.push(chars.next()?);
         } else {
             break;
         }
     }
-    (!out.is_empty() && out != "-").then_some((out, chars.as_str()))
+    started(&out).then_some((out, chars.as_str()))
 }
 
 /// 读开头的一个 CSS 字符串，返回内容和未消费的后缀。

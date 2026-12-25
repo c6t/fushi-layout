@@ -129,10 +129,35 @@ fn east_asian(v: EastAsian) -> String {
     ])
 }
 
+/// CSSOM §2.1。展开简写后的标识符必须仍是同一个记号，包括开头的数字、逗号和括号。
+fn identifier(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (i, c) in value.char_indices() {
+        if c == '\0' {
+            out.push(char::REPLACEMENT_CHARACTER);
+        } else if c.is_ascii_control()
+            || (c.is_ascii_digit() && (i == 0 || (i == 1 && value.starts_with('-'))))
+        {
+            write!(out, "\\{:x} ", u32::from(c)).expect("写入字符串");
+        } else if !c.is_ascii()
+            || c.is_ascii_alphanumeric()
+            || c == '_'
+            || (c == '-' && value != "-")
+        {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn alternates(v: &Alternates) -> String {
     let mut list = Vec::new();
     if let Some(word) = &v.stylistic {
-        list.push(format!("stylistic({word})"));
+        list.push(format!("stylistic({})", identifier(word)));
     }
     if v.historical_forms {
         list.push("historical-forms".to_owned());
@@ -143,7 +168,7 @@ fn alternates(v: &Alternates) -> String {
         ("annotation", &v.annotation),
     ] {
         if let Some(word) = arg {
-            list.push(format!("{name}({word})"));
+            list.push(format!("{name}({})", identifier(word)));
         }
     }
     for (name, args) in [
@@ -151,7 +176,13 @@ fn alternates(v: &Alternates) -> String {
         ("character-variant", &v.character_variant),
     ] {
         if !args.is_empty() {
-            list.push(format!("{name}({})", args.join(", ")));
+            list.push(format!(
+                "{name}({})",
+                args.iter()
+                    .map(|key| identifier(key))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
     }
     if list.is_empty() {

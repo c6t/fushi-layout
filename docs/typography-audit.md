@@ -64,6 +64,19 @@
 
 [回归用例](../crates/fl_engine/tests/typography_specs.rs) 采用 17em 行宽，十个词依次宽 6、3、3、4、5、3、7、2、7、3em。独立枚举 512 种词间切分后，原解在第 2、5、8、10 词后断行，含白带的总分为 351.5。新解在第 3、5、8、10 词后断行，总分为 347.75。两条路径在第 5 词后相遇，在此处只留当前最低分会错过新解。测试还覆盖双向重排、竖排、末行对齐、作者关闭扩展及追加 70 行后的首段断点。
 
+### 字体特性、变化轴与语言覆盖
+
+[CSS Fonts 4 §6.8、§6.9](https://www.w3.org/TR/css-fonts-4/#font-variant-alternates-prop) 规定特性别名按字体族解析。族名与别名都先按 CSS 记号解码，别名区分大小写。编号与声明有效性分别判断。例如 `@styleset { title: 3; title: 110; }` 的第二条会覆盖第一条，但不启用任何 `ssNN`。嵌套在未知规则里的定义不能进入外层映射。
+
+[§6.12](https://www.w3.org/TR/css-fonts-4/#font-feature-settings-prop) 和 [§8.2](https://www.w3.org/TR/css-fonts-4/#font-variation-settings-def) 中的四字节标签允许可打印 ASCII。字符串内部的逗号、引号和空格保留在标签中。指定值保留变化轴的声明顺序，计算值对解码后的相同标签采用最后一项。非法项使整条声明无效。特性值要求非负整数，变化轴允许小数与指数。解析、字体度量、简写展开、`@supports` 和计算样式的往返测试见 [font_cascade.rs](../crates/fl_engine/tests/font_cascade.rs)。
+
+[§6.13](https://www.w3.org/TR/css-fonts-4/#font-language-override-prop) 的语言覆盖只替换整形语言。按当前文字系统在 GSUB 和 GPOS 中查找区分大小写的语言标签，不能把 `srb` 或 `SRB!` 截断、转大写后当成 `SRB`。未知标签保留内容语言。锁定字体 Noto Serif 的塞尔维亚语和俄语「б」对应不同字形，可用以下命令核对实际字形编号。
+
+```sh
+cargo test -p fl_engine --lib font_features::syntax_tests -- --include-ignored
+cargo test -p fl_engine --test font_cascade
+```
+
 ## 逐条核对
 
 | 条款 | 代码证据及审计结论 |
