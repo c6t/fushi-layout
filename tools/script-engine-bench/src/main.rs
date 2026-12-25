@@ -220,6 +220,36 @@ fn syntax_err(e: String) -> boa_engine::JsError {
 
 type BoaFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+fn boa_get_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a_node(args, 0, ctx)?;
+    let name = a_str(args, 1, ctx)?;
+    if name == "style" && args.get_or_undefined(2).to_boolean() {
+        return Ok(json_val(&engine_bench::declarations(
+            &st().borrow().dom,
+            id,
+        )));
+    }
+    Ok(st()
+        .borrow()
+        .dom
+        .attr(id, &name)
+        .map_or_else(JsValue::null, s_val))
+}
+
+fn boa_set_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a_node(args, 0, ctx)?;
+    let (n, v) = (a_str(args, 1, ctx)?, a_str(args, 2, ctx)?);
+    let saved = if n == "style" && args.len() > 3 {
+        Some(a_str(args, 3, ctx)?)
+    } else {
+        None
+    };
+    let result =
+        engine_bench::set_attribute(&mut st().borrow_mut().dom, id, &n, &v, saved.as_deref())
+            .map_err(|_| JsNativeError::typ().with_message("无效的 CSSOM 声明"))?;
+    Ok(unit_or_err(result))
+}
+
 fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
     let functions: &[(&str, BoaFn)] = &[
         ("getNodeInfoJson", |_, a, c| {
@@ -257,39 +287,8 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
         ("createFragment", |_, _, _| {
             Ok(id_or_err(st().borrow_mut().dom.create_fragment()))
         }),
-        ("getAttr", |_, a, c| {
-            let id = a_node(a, 0, c)?;
-            let name = a_str(a, 1, c)?;
-            if name == "style" && a.get_or_undefined(2).to_boolean() {
-                return Ok(json_val(&engine_bench::declarations(
-                    &st().borrow().dom,
-                    id,
-                )));
-            }
-            Ok(st()
-                .borrow()
-                .dom
-                .attr(id, &name)
-                .map_or_else(JsValue::null, s_val))
-        }),
-        ("setAttr", |_, a, c| {
-            let id = a_node(a, 0, c)?;
-            let (n, v) = (a_str(a, 1, c)?, a_str(a, 2, c)?);
-            let saved = if n == "style" && a.len() > 3 {
-                Some(a_str(a, 3, c)?)
-            } else {
-                None
-            };
-            let result = engine_bench::set_attribute(
-                &mut st().borrow_mut().dom,
-                id,
-                &n,
-                &v,
-                saved.as_deref(),
-            )
-            .map_err(|_| JsNativeError::typ().with_message("无效的 CSSOM 声明"))?;
-            Ok(unit_or_err(result))
-        }),
+        ("getAttr", boa_get_attr),
+        ("setAttr", boa_set_attr),
         ("removeAttr", |_, a, c| {
             let id = a_node(a, 0, c)?;
             let n = a_str(a, 1, c)?;
