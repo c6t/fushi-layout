@@ -13,7 +13,7 @@ description = "一次性选型基准（Issue #18）：QuickJS（fl_script 生产
 
 [dependencies]
 boa_engine = "0.21"
-fl_script = { path = "../../crates/fl_script" }
+fl_script = { path = "../../crates/fl_script", features = ["script-engine-bench"] }
 peak_alloc = "0.2"
 rquickjs = { version = "0.11", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
