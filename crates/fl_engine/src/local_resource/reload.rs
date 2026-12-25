@@ -15,7 +15,31 @@ struct Asset {
     kind: ResourceKind,
     key: String,
     limit: u64,
-    data: Option<Vec<u8>>,
+    data: Option<Arc<Vec<u8>>>,
+}
+
+// 这里的作用域与 source 来自同一个 ScriptReads。字体仍由本轮资源根
+// 检查关闭状态、用途和上限。文件、拒绝及其他资源不改变原有读取顺序。
+fn snapshot(
+    source: &dyn ResourceProvider,
+    scope: Option<&super::TreeProvider>,
+    kind: ResourceKind,
+    key: &str,
+    limit: u64,
+) -> Option<Arc<Vec<u8>>> {
+    if kind == ResourceKind::Font {
+        return match scope {
+            Some(tree) => tree.font(key, limit),
+            None => super::font_snapshot(source, key, limit),
+        };
+    }
+    source.read(kind, key, limit).map(|data| {
+        if data.len() <= MAX_BYTES {
+            super::retained_bytes(data)
+        } else {
+            Arc::new(data)
+        }
+    })
 }
 
 enum Read {
@@ -57,12 +81,16 @@ enum Pending {
 impl ReadHistory {
     /// 同一输入和完全相同的读取前缀会产生相同的下一个请求。遇到首个变化即停，
     /// 此后应读哪些资源由新内容决定，例如新样式表可能已经移除了旧的导入。
-    fn changed(&self, source: &dyn ResourceProvider) -> Option<Prefix> {
+    fn changed(
+        &self,
+        source: &dyn ResourceProvider,
+        scope: Option<&super::TreeProvider>,
+    ) -> Option<Prefix> {
         let mut prefix = Prefix::default();
         for call in &self.calls {
             let equal = match call {
                 Read::Asset(old) => {
-                    let data = source.read(old.kind, &old.key, old.limit);
+                    let data = snapshot(source, scope, old.kind, &old.key, old.limit);
                     let equal = old.data == data;
                     prefix.calls.push_back(Pending::Asset(Asset {
                         kind: old.kind,
@@ -147,7 +175,7 @@ impl Recorder {
         }
     }
 
-    fn read_asset(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+    fn read_asset(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Arc<Vec<u8>>> {
         match self.pending() {
             Some(Pending::Asset(a)) if a.kind == kind && a.key == key && a.limit == limit => {
                 return a.data;
@@ -155,7 +183,13 @@ impl Recorder {
             Some(_) => self.discard(),
             None => {}
         }
-        self.source.read(kind, key, limit)
+        snapshot(
+            self.source.as_ref(),
+            self.scope.as_deref(),
+            kind,
+            key,
+            limit,
+        )
     }
 }
 
@@ -186,9 +220,9 @@ impl ResourceProvider for Recorder {
         // 子文档有独立的转储与文档身份，不能只更新顶层编号后复用。
         if kind == ResourceKind::Frame {
             self.discard();
-            return data;
+            return data.map(Arc::unwrap_or_clone);
         }
-        let len = data.as_ref().map_or(0, Vec::len);
+        let len = data.as_ref().map_or(0, |d| d.len());
         if let Ok(mut state) = self.state.lock() {
             state.remember(key.len().saturating_add(len), || {
                 Read::Asset(Asset {
@@ -199,7 +233,7 @@ impl ResourceProvider for Recorder {
                 })
             });
         }
-        data
+        data.map(Arc::unwrap_or_clone)
     }
 }
 
@@ -262,7 +296,7 @@ impl ResourceRoot {
                     && old.tree_cache == self.tree_cache
                     && old.source.ptr_eq(&owner) =>
             {
-                let Some(prefix) = old.changed(source.as_ref()) else {
+                let Some(prefix) = old.changed(source.as_ref(), scope.map(Arc::as_ref)) else {
                     return StaticLoad::Unchanged;
                 };
                 prefix
@@ -536,5 +570,190 @@ mod tests {
         assert_eq!(read(last.root()), Some(vec![3]));
         assert!(last.finish().is_some());
         assert_eq!(source.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn shared_fonts_reauthorize_and_keep_the_same_allocation_in_both_paths() {
+        struct Shared {
+            reads: Mutex<usize>,
+            bytes: Arc<Vec<u8>>,
+        }
+        impl ResourceProvider for Shared {
+            fn read(&self, kind: ResourceKind, key: &str, limit: u64) -> Option<Vec<u8>> {
+                assert_eq!(kind, ResourceKind::Font);
+                self.read_shared_font(key, limit).map(Arc::unwrap_or_clone)
+            }
+            fn read_shared_font(&self, key: &str, limit: u64) -> Option<Arc<Vec<u8>>> {
+                assert_eq!(key, "a");
+                let mut n = self.reads.lock().unwrap();
+                *n += 1;
+                (*n < 3 && limit >= self.bytes.len() as u64).then(|| self.bytes.clone())
+            }
+        }
+        for script in [false, true] {
+            let source = Arc::new(Shared {
+                reads: Mutex::new(0),
+                bytes: Arc::new(vec![7; 131072]),
+            });
+            let root = ResourceRoot::package(source.clone());
+            let check = |prior: Option<&ReadHistory>| {
+                let scope = script.then(|| root.script_resources().unwrap().1);
+                let load = match &scope {
+                    Some(reads) => reads.check_result(prior),
+                    None => root.check_static(prior),
+                };
+                (scope, load)
+            };
+            let (_first, StaticLoad::Render(record)) = check(None) else {
+                panic!("首次需读取")
+            };
+            let api = record.root().provider.as_ref().unwrap();
+            let mut copy = api.read(ResourceKind::Font, "a", 200000).unwrap();
+            copy[0] = 99;
+            let history = record.finish().unwrap();
+            let Read::Asset(asset) = &history.calls[0] else {
+                panic!("字体记录")
+            };
+            assert!(Arc::ptr_eq(asset.data.as_ref().unwrap(), &source.bytes));
+            assert_eq!(source.bytes[0], 7);
+            assert!(matches!(check(Some(&history)).1, StaticLoad::Unchanged));
+            let (_third, StaticLoad::Render(changed)) = check(Some(&history)) else {
+                panic!("已撤销授权")
+            };
+            assert_eq!(
+                changed
+                    .root()
+                    .provider
+                    .as_ref()
+                    .unwrap()
+                    .read(ResourceKind::Font, "a", 200000),
+                None
+            );
+            assert_eq!(*source.reads.lock().unwrap(), 3);
+        }
+    }
+
+    #[test]
+    fn history_and_tree_keep_one_font_allocation_after_each_authorization() {
+        let source = Arc::new(Source::default());
+        let root = ResourceRoot::package(source.clone());
+        let mut previous = None;
+        for value in [1, 2] {
+            let data = vec![value; 128 * 1024];
+            let original = data.as_ptr();
+            source.next.lock().unwrap().push_back(Some(data));
+            let (_, reads) = root.script_resources().unwrap();
+            let StaticLoad::Render(record) = reads.check_result(previous.as_ref()) else {
+                panic!("字体已变化")
+            };
+            let api = record.root().provider.as_ref().unwrap();
+            let first = api.read(ResourceKind::Font, "a", 200_000).unwrap();
+            assert_eq!(first[0], value);
+            assert_eq!(api.read(ResourceKind::Font, "a", 8), None);
+            let mut repeated = api.read(ResourceKind::Font, "a", 200_000).unwrap();
+            repeated[0] = 0;
+            assert_eq!(first[0], value);
+            let history = record.finish().unwrap();
+            let fonts = reads.provider.fonts.lock().unwrap();
+            let stored = &fonts.entries["a"];
+            assert_eq!(stored[0], value);
+            assert_eq!(stored.as_ptr(), original, "保留宿主已交付的字节");
+            for i in [0, 2] {
+                let Read::Asset(asset) = &history.calls[i] else {
+                    panic!("预期字体")
+                };
+                assert_eq!(
+                    asset.data.as_ref().unwrap().as_ptr(),
+                    stored.as_ptr(),
+                    "历史和本次命令共用只读字节"
+                );
+            }
+            previous = Some(history);
+        }
+        assert_eq!(source.calls.lock().unwrap().len(), 2);
+        source
+            .next
+            .lock()
+            .unwrap()
+            .push_back(Some(vec![2; 128 * 1024]));
+        let (_, third) = root.script_resources().unwrap();
+        assert!(matches!(
+            third.check_result(previous.as_ref()),
+            StaticLoad::Unchanged
+        ));
+        assert_eq!(source.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn spare_capacity_does_not_escape_into_history_or_reduce_the_budget() {
+        let source = Arc::new(Source::default());
+        let root = ResourceRoot::package(source.clone());
+        let (_, reads) = root.script_resources().unwrap();
+        let StaticLoad::Render(record) = reads.check_result(None) else {
+            panic!("首次排版")
+        };
+        for kind in [ResourceKind::Stylesheet, ResourceKind::Font] {
+            let mut bytes = Vec::with_capacity(2 * MAX_BYTES + 1);
+            bytes.extend_from_slice(b"abc");
+            source.next.lock().unwrap().push_back(Some(bytes));
+            let api = record.root().provider.as_ref().unwrap();
+            assert_eq!(api.read(kind, "a", 3).as_deref(), Some(b"abc".as_slice()));
+        }
+        let history = record.finish().unwrap();
+        assert_eq!(history.bytes, 8);
+        for call in history.calls {
+            let Read::Asset(asset) = call else {
+                panic!("应记录资源")
+            };
+            let bytes = asset.data.unwrap();
+            assert_eq!(bytes.capacity(), 3);
+        }
+        let fonts = reads.provider.fonts.lock().unwrap();
+        assert_eq!(fonts.used, 3);
+        assert_eq!(fonts.entries["a"].capacity(), 3);
+    }
+
+    #[test]
+    fn denied_and_empty_font_probes_remain_distinct_and_cannot_revive_on_close() {
+        let source = Arc::new(Source::default());
+        let root = ResourceRoot::package(source.clone());
+        *source.next.lock().unwrap() = [
+            None,
+            Some(vec![]),
+            Some(vec![4]),
+            None,
+            Some(vec![]),
+            Some(vec![5]),
+        ]
+        .into();
+        let (_, one) = root.script_resources().unwrap();
+        let StaticLoad::Render(record) = one.check_result(None) else {
+            panic!("首次排版")
+        };
+        let read = |root: &ResourceRoot| {
+            root.provider
+                .as_ref()
+                .unwrap()
+                .read(ResourceKind::Font, "a", 8)
+        };
+        assert_eq!(read(record.root()), None);
+        assert_eq!(read(record.root()), Some(vec![]));
+        assert_eq!(read(record.root()), Some(vec![4]));
+        let old = record.finish().unwrap();
+        drop(one);
+        let (_, two) = root.script_resources().unwrap();
+        let StaticLoad::Render(next) = two.check_result(Some(&old)) else {
+            panic!("字节变化")
+        };
+        assert_eq!(read(next.root()), None);
+        assert_eq!(read(next.root()), Some(vec![]));
+        assert_eq!(
+            two.provider.fonts.lock().unwrap().entries["a"].as_slice(),
+            [5]
+        );
+        drop(two);
+        assert_eq!(read(next.root()), None);
+        assert!(next.finish().is_none());
+        assert_eq!(source.calls.lock().unwrap().len(), 6);
     }
 }

@@ -3,7 +3,7 @@
 //! 约束：
 //! - 全部导出函数使用固定宽度整数与显式 `#[repr(C)]` 结构，不直接暴露 Rust 的 `Output` / `Part`；
 //! - 所有入口均在 `catch_unwind` 内执行，禁止 Rust panic 展开穿越 `extern "C"` 边界；
-//! - 输入指针仅在当次调用期间借用并立即复制，输出由库内缓冲句柄持有、经 `fl_session_read` 分段复制并由
+//! - 输入指针仅在当次调用期间借用。数据逐字节相同可沿用已有的 Rust 副本，否则立即复制。输出由库内缓冲句柄持有、经 `fl_session_read` 分段复制并由
 //!   `fl_session_release` 释放，不发生跨分配器释放；
 //! - 仅本模块的必要指针/切片转换与跨线程 C 回调适配处局部允许 `unsafe`，其余代码继续受工作区
 //!   `unsafe_code = "deny"` 约束。
@@ -18,7 +18,7 @@ use std::{
     ptr, slice,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, Weak,
     },
 };
 
@@ -76,10 +76,44 @@ pub struct FlResourceCallbacks {
     pub drop_data: Option<FlDropUserDataFn>,
 }
 
+#[derive(Default)]
+struct FontCopies(Mutex<std::collections::BTreeMap<String, Weak<Vec<u8>>>>);
+
+impl FontCopies {
+    // 只存弱引用。历史和命令均释放后不再常驻字节，也不跨会话传递。
+    fn previous(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.0.lock().ok()?.get(key)?.upgrade()
+    }
+
+    fn remember(&self, key: &str, data: &Arc<Vec<u8>>) {
+        if key.len() > 4096 || data.is_empty() {
+            return;
+        }
+        let Ok(mut slots) = self.0.lock() else {
+            return;
+        };
+        slots.retain(|_, v| v.strong_count() != 0);
+        if slots.len() < 64 || slots.contains_key(key) {
+            slots.insert(key.to_owned(), Arc::downgrade(data));
+        }
+    }
+}
+
 struct WriteState {
     max_bytes: u64,
-    out: Option<Vec<u8>>,
-    called: bool,
+    previous: Option<Arc<Vec<u8>>>,
+    out: Option<Arc<Vec<u8>>>,
+}
+
+impl WriteState {
+    fn copy_bytes(&mut self, bytes: &[u8]) {
+        self.out = Some(
+            self.previous
+                .take()
+                .filter(|old| old.as_slice() == bytes)
+                .unwrap_or_else(|| Arc::new(bytes.to_vec())),
+        );
+    }
 }
 
 #[allow(unsafe_code)]
@@ -88,28 +122,26 @@ unsafe extern "C" fn write_bytes(writer_ctx: *mut c_void, data: *const u8, len: 
         if writer_ctx.is_null() {
             return false;
         }
-        // SAFETY: `writer_ctx` 仅由 `CProvider::read` 同步传入，指向其栈上独占的 `WriteState`，
+        // SAFETY: `writer_ctx` 仅由 `CProvider::request` 同步传入，指向其栈上独占的 `WriteState`，
         // 生命周期覆盖整个 `read_fn` 调用且工作线程串行执行，不存在别名或并发访问。
         let state = unsafe { &mut *writer_ctx.cast::<WriteState>() };
-        if state.called {
+        if state.out.is_some() {
             return false;
         }
         if (len as u64) > state.max_bytes {
             return false;
         }
         if len == 0 {
-            state.out = Some(Vec::new());
-            state.called = true;
+            state.copy_bytes(&[]);
             return true;
         }
         if data.is_null() || len > isize::MAX as usize {
             return false;
         }
         // SAFETY: 调用方遵守 `FlWriteBytesFn` 契约，在本次同步调用期间保证 `data` 指向至少
-        // `len` 字节可读内存；我们立即复制到 Rust 自有 `Vec<u8>`，不保留指针。
-        let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
-        state.out = Some(bytes);
-        state.called = true;
+        // `len` 字节可读内存。同步比较或复制，返回前结束借用，不保留指针。
+        let bytes = unsafe { slice::from_raw_parts(data, len) };
+        state.copy_bytes(bytes);
         true
     }));
     u32::from(ok.unwrap_or(false))
@@ -120,9 +152,10 @@ struct CProvider {
     read: Option<FlReadResourceFn>,
     drop_data: Option<FlDropUserDataFn>,
     armed: AtomicBool,
+    fonts: FontCopies,
 }
 
-// SAFETY: `fl_ffi` 的会话架构保证 `CProvider::read` 只在该会话唯一的工作线程上串行调用，
+// SAFETY: `fl_ffi` 的会话架构保证 `CProvider::request` 只在该会话唯一的工作线程上串行调用，
 // `drop_data` 仅在工作线程退出、所有读取结束后最多调用一次；调用方按 `FlResourceCallbacks`
 // 契约保证 `user_data` 可移交至会话工作线程并在 `drop_data` 前保持有效。
 #[allow(unsafe_code)]
@@ -137,6 +170,7 @@ impl CProvider {
             read: None,
             drop_data: None,
             armed: AtomicBool::new(false),
+            fonts: Default::default(),
         }
     }
 
@@ -146,17 +180,22 @@ impl CProvider {
             read: cb.read,
             drop_data: cb.drop_data,
             armed: AtomicBool::new(false),
+            fonts: Default::default(),
         }
     }
 
     fn arm(&self) {
         self.armed.store(true, Ordering::Release);
     }
-}
 
-impl ResourceProvider for CProvider {
     #[allow(unsafe_code)]
-    fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    fn request(
+        &self,
+        kind: ResourceKind,
+        key: &str,
+        max_bytes: u64,
+        previous: Option<Arc<Vec<u8>>>,
+    ) -> Option<Arc<Vec<u8>>> {
         let read_fn = self.read?;
         let kind_code = match kind {
             ResourceKind::Stylesheet => FL_RESOURCE_STYLESHEET,
@@ -170,7 +209,7 @@ impl ResourceProvider for CProvider {
         let mut state = WriteState {
             max_bytes,
             out: None,
-            called: false,
+            previous,
         };
         // SAFETY: `key_bytes.as_ptr()` 在本次同步调用期间指向 `key_bytes.len()` 字节有效 UTF-8；
         // `writer_ctx` 指向栈上 `state`；`read_fn` 与 `user_data` 由调用方在 `fl_session_open`
@@ -191,6 +230,21 @@ impl ResourceProvider for CProvider {
         } else {
             None
         }
+    }
+}
+
+impl ResourceProvider for CProvider {
+    fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>> {
+        self.request(kind, key, max_bytes, None)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    fn read_shared_font(&self, key: &str, max_bytes: u64) -> Option<Arc<Vec<u8>>> {
+        let prior = self.fonts.previous(key);
+        // 每次都调用宿主。上次的字节仅用于比较，不能代替本次授权。
+        let bytes = self.request(ResourceKind::Font, key, max_bytes, prior)?;
+        self.fonts.remember(key, &bytes);
+        Some(bytes)
     }
 }
 
@@ -382,4 +436,56 @@ pub extern "C" fn fl_session_release(session: u32, handle: u64) -> u32 {
 #[no_mangle]
 pub extern "C" fn fl_session_destroy(session: u32) -> u32 {
     c_boundary(|| destroy(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(previous: Option<Arc<Vec<u8>>>, input: &[u8]) -> Arc<Vec<u8>> {
+        let mut state = WriteState {
+            previous,
+            max_bytes: input.len() as u64,
+            out: None,
+        };
+        state.copy_bytes(input);
+        state.out.unwrap()
+    }
+
+    #[test]
+    fn only_an_identical_new_delivery_reuses_owned_font_bytes() {
+        let mut host = vec![1; 131072];
+        let first = write(None, &host);
+        let next = write(Some(first.clone()), &host);
+        assert!(Arc::ptr_eq(&first, &next));
+        *host.last_mut().unwrap() = 2;
+        let changed = write(Some(next), &host);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(first.last(), Some(&1));
+        assert_eq!(changed.last(), Some(&2));
+        assert!(write(Some(changed), &[]).is_empty());
+    }
+
+    #[test]
+    fn font_copies_are_scoped_to_keys_and_do_not_extend_history_lifetimes() {
+        let copies = FontCopies::default();
+        let bytes = write(None, &[1]);
+        copies.remember("b", &bytes);
+        assert!(Arc::ptr_eq(&bytes, &copies.previous("b").unwrap()));
+        assert!(copies.previous("a").is_none());
+        assert!(FontCopies::default().previous("b").is_none());
+        drop(bytes);
+        assert!(copies.previous("b").is_none());
+        let mut retained = Vec::new();
+        for k in 0..100 {
+            let fresh = write(None, &[k]);
+            copies.remember(&k.to_string(), &fresh);
+            retained.push(fresh);
+        }
+        assert_eq!(copies.0.lock().unwrap().len(), 64);
+        retained.clear();
+        let latest = write(None, &[5]);
+        copies.remember("again", &latest);
+        assert_eq!(copies.0.lock().unwrap().len(), 1);
+    }
 }

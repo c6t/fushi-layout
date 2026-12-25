@@ -52,7 +52,7 @@ static uint32_t host_read(
         ctx->reenter_session = 0;
         ctx->reenter_rc = fl_session_destroy(target);
     }
-    if (kind != FL_RESOURCE_FONT || !key) {
+    if (kind != FL_RESOURCE_FONT || !key || !ctx->font_bytes) {
         return 0;
     }
     if (key_len == 6 && memcmp(key, "a.woff", 6) == 0 && (uint64_t)ctx->font_len <= max_bytes) {
@@ -201,7 +201,7 @@ int main(int argc, char **argv) {
     CHECK(fl_session_read(s1, out.handle, FL_PART_PNG, 0, png, (size_t)out.png_len) == FL_OK);
     const uint8_t png_sig[8] = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
     CHECK(memcmp(png, png_sig, 8) == 0);
-    free(png);
+    const uint64_t original_len = out.png_len;
 
     char *meta = (char *)malloc((size_t)out.metadata_len + 1);
     CHECK(meta != NULL);
@@ -221,6 +221,27 @@ int main(int argc, char **argv) {
     CHECK(fl_session_release(s1, out.handle) == FL_OK);
     CHECK(fl_session_release(s1, out.handle) == FL_ERR_INVALID_BUFFER);
     CHECK(fl_session_read(s1, out.handle, FL_PART_PNG, 0, NULL, 0) == FL_ERR_INVALID_BUFFER);
+
+    /* 内容相同也必须复核授权。同地址同长度替换、拒绝、恢复后逐帧核对。 */
+    CHECK(font_len > 0u);
+    const uint8_t signature = font_bytes[0];
+    for (int step = 0; step < 5; ++step) {
+        const uint32_t reads = ctx.read_calls;
+        font_bytes[0] = step == 1 ? 0u : signature;
+        ctx.font_bytes = step == 3 ? NULL : font_bytes;
+        CHECK(fl_session_send(s1, FL_PROTOCOL_VERSION, (const uint8_t *)LOAD_STATIC_REQ,
+                              static_len, &out) == FL_OK);
+        CHECK(ctx.read_calls > reads);
+        CHECK(out.png_len > 8u);
+        uint8_t *fresh = (uint8_t *)malloc((size_t)out.png_len);
+        CHECK(fresh != NULL);
+        CHECK(fl_session_read(s1, out.handle, FL_PART_PNG, 0, fresh, (size_t)out.png_len) == FL_OK);
+        const int same = out.png_len == original_len && memcmp(png, fresh, (size_t)original_len) == 0;
+        CHECK(same == (step != 1 && step != 3));
+        free(fresh);
+        CHECK(fl_session_release(s1, out.handle) == FL_OK);
+    }
+    free(png);
 
     /* 销毁与重复销毁，确认 drop_data 仅触发一次 */
     CHECK(fl_session_destroy(s1) == FL_OK);
