@@ -367,7 +367,11 @@ fn apply(m: &Projective, x: f64, y: f64) -> [f64; 3] {
 /// 映射一点；落在投影中心后方（w ≤ 0）时返回 `None`。
 pub fn projective_map_point(m: &Projective, x: f64, y: f64) -> Option<[f64; 2]> {
     let [px, py, w] = apply(m, x, y);
-    (w > 0.).then(|| [px / w, py / w])
+    if w > 0. {
+        Some([px / w, py / w])
+    } else {
+        None
+    }
 }
 
 /// 与 cc 的 `MathUtil` 相同，先在齐次空间里把多边形裁到 w ≥ ε 一侧，再做透视除法。
@@ -561,6 +565,18 @@ impl HitMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_requires_a_point_in_front_of_the_center() {
+        let project = |w| {
+            let m = [1., 0., 0., 0., 1., 0., 0., 0., w];
+            projective_map_point(&m, 6., 4.)
+        };
+        assert_eq!(project(2.), Some([3., 2.]));
+        for w in [0., -0., -1., f64::NAN] {
+            assert_eq!(project(w), None);
+        }
+    }
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
         Rect {
