@@ -77,6 +77,7 @@ fn item_key(item: &InlineItem) -> (u8, NodeId, usize) {
         InlinePayload::ForcedBreak { elem_id, .. } => (3, *elem_id, 0),
         InlinePayload::Atomic { elem_id } => (4, *elem_id, 0),
         InlinePayload::ListMarker { .. } => (5, 0, 0),
+        InlinePayload::WordBreakOpportunity { elem_id } => (6, *elem_id, 0),
     }
 }
 

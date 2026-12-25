@@ -44,6 +44,34 @@ struct PreparedLine {
     kashida_before: Vec<f64>,
 }
 
+/// 同一排版片段的字体回退和零宽断点都不重置字形笔尖。各源节点的绘制
+/// 所有权仍分开，不能把前一段的取整余量加到断点后的字素命中矩形上。
+fn continues_fragment(
+    items: &[InlineItem],
+    left: &PlacedVisualPiece,
+    right: &PlacedVisualPiece,
+) -> bool {
+    let (Some(&(l, _)), Some(&(r, _))) =
+        (left.cluster_advances.last(), right.cluster_advances.first())
+    else {
+        return false;
+    };
+    let a = &items[l];
+    let b = &items[r];
+    let tab = tab_stops::is_preserved_tab;
+    if a.paint_owner() == b.paint_owner() {
+        return tab(a) == tab(b);
+    }
+    let opportunity =
+        |it: &InlineItem| matches!(it.payload, InlinePayload::WordBreakOpportunity { .. });
+    a.owner_elem == b.owner_elem
+        && (opportunity(a) || opportunity(b))
+        && !tab(a)
+        && !tab(b)
+        && left.edges[1] == 0.
+        && right.edges[0] == 0.
+}
+
 impl<'a> LayoutContext<'a> {
     /// 普通行与含注音行共用悬挂判定和可扩展正文范围，避免柱外标点改变对齐宽度。
     #[allow(clippy::too_many_arguments)]
@@ -606,15 +634,10 @@ impl<'a> LayoutContext<'a> {
                     // 同一元素内的两个文本节点也会被折叠为空的 span 分隔。
                     // 保持整形连续，但各自持有独立的行内片段原点。
                     // 制表符是独立的文本项（Blink `kControl`），前后各自取整。
-                    let text_node = |part: &PlacedVisualPiece| {
-                        part.cluster_advances.first().map(|&(li, _)| {
-                            (
-                                line_items[li].paint_owner(),
-                                tab_stops::is_preserved_tab(&line_items[li]),
-                            )
-                        })
-                    };
-                    if run_pieces.peek().and_then(text_node) != text_node(&p) {
+                    if !run_pieces
+                        .peek()
+                        .is_some_and(|next| continues_fragment(line_items, &p, next))
+                    {
                         ends_fragment = true;
                         p.total_advance += ceil_layout_unit(fragment_width) - fragment_width;
                         fragment_width = 0.0;

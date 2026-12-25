@@ -205,6 +205,8 @@ enum InlinePayload {
         root: NodeId,
         children: Vec<InlineItem>,
     },
+    /// HTML `<wbr>` 在断行与双向缓冲区里是零宽空格，不属于任何文本节点。
+    WordBreakOpportunity { elem_id: NodeId },
     /// `<br>` 强制断行。
     ForcedBreak {
         elem_id: NodeId,
@@ -298,6 +300,7 @@ impl InlineItem {
     fn paint_owner(&self) -> NodeId {
         match self.payload {
             InlinePayload::Text { text_node_id, .. } => text_node_id,
+            InlinePayload::WordBreakOpportunity { elem_id } => elem_id,
             _ => self.owner_elem,
         }
     }
@@ -333,6 +336,13 @@ impl InlineItem {
                 ..
             }
         )
+    }
+
+    /// `<wbr>` 与同一文本中的 U+200B 一样随两侧字符一起整形。提前拆成三段
+    /// 会截断连写、改变字偶距，并在每段末尾分别取整。
+    #[inline]
+    fn is_shape_text(&self) -> bool {
+        self.is_plain_text() || matches!(self.payload, InlinePayload::WordBreakOpportunity { .. })
     }
 
     #[inline]
@@ -1644,7 +1654,7 @@ fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
 // HarfBuzz 缓冲区前后文各最多保留的字符数，与整形缓存键的截断共用一个上限。
 use crate::text::SHAPE_CONTEXT_CHARS;
 
-/// 非文本项在 Blink 文本内容里的占位字符：`<br>` 为换行，其余原子项为 U+FFFC。
+/// 非文本项上下文与断行缓冲区一致。显式机会与强制换行分别处理。
 fn context_placeholder(item: &InlineItem) -> char {
     match item.payload {
         InlinePayload::ForcedBreak { .. } => '\n',
@@ -1694,7 +1704,8 @@ impl<'a> ParagraphContext<'a> {
 /// 对齐 Blink：`HarfBuzzShaper` 持有整个行内格式化上下文的文本内容，分段整形时段外字符
 /// 仍是 pre/post context，所以连写文字在不能合并整形的元素边界两侧照常取连接形。
 /// 行内项取完后接着取 `para` 里行外的项，行首 / 行尾因此与段中位置一致。
-/// 遇到非文本项时只放入它在文本内容里的占位字符并停止（占位字符不参与连写）。
+/// 非文本对象和强制换行只取占位字符，随后停止。可选断点对应的 U+200B
+/// 在阿拉伯连写中透明，不能挡住另一侧参与连写的字母（CSS Text 3 §7.3）。
 fn line_shape_context(
     items: &[InlineItem],
     first: usize,
@@ -1704,7 +1715,7 @@ fn line_shape_context(
     let mut before: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
     let line_before = items[..first.min(items.len())].iter().rev();
     'before: for item in line_before.chain(para.before.iter().rev()) {
-        if !item.is_plain_text() {
+        if !item.is_shape_text() {
             before.push(context_placeholder(item));
             break;
         }
@@ -1720,7 +1731,7 @@ fn line_shape_context(
     let mut after: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
     let line_after = items.get(end..).unwrap_or(&[]).iter();
     'after: for item in line_after.chain(para.after.iter()) {
-        if !item.is_plain_text() {
+        if !item.is_shape_text() {
             after.push(context_placeholder(item));
             break;
         }

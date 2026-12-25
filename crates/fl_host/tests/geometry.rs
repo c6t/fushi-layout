@@ -260,3 +260,45 @@ fn split_akshara_hit_uses_the_whole_syllable_on_each_track() {
         }
     }
 }
+
+#[test]
+fn optional_break_keeps_search_and_dom_offsets_contiguous() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus");
+    let mut s = Session::default();
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let html = format!(
+            r#"<!doctype html><style>
+        @font-face{{font-family:Probe;src:url(assets/ahem.woff)}}
+        body{{margin:0;font:16px/20px Probe}}
+        p{{margin:0;inline-size:32px;writing-mode:{mode}}}
+        </style><p>AA<wbr>BB</p>"#
+        );
+        let v = s.load(&html, &root, View::default()).unwrap();
+        let text = &s.snapshot(v).unwrap().text.body;
+        assert_eq!(text.value, "AABB", "{mode}");
+        assert_eq!(text.find_ranges("AB"), vec![1..3]);
+        assert_eq!(text.spans.len(), 4);
+        for (i, span) in text.spans.iter().enumerate() {
+            assert_eq!(span.range, i..i + 1);
+            assert_eq!(span.source.node_index, if i < 2 { 0 } else { 2 });
+            assert_eq!(span.source.offset, (i % 2) as u32);
+            assert_eq!(text.offset(&span.source), Some(i));
+            let r = &span.rects[0];
+            let hit = s
+                .hit(v, r.x + r.width / 2., r.y + r.height / 2.)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.position, Some(&span.source), "{mode} {i}");
+        }
+        let a = &text.spans[1].rects[0];
+        let b = &text.spans[2].rects[0];
+        assert_eq!(
+            if mode == "horizontal-tb" {
+                (b.y - a.y).abs()
+            } else {
+                (b.x - a.x).abs()
+            },
+            20.
+        );
+    }
+}

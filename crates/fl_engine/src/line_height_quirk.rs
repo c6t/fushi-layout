@@ -141,7 +141,9 @@ impl LayoutContext<'_> {
         let source = match &it.payload {
             // Ruby 列的文字在 `<ruby>` 盒内，由下面的基文循环计入。
             InlinePayload::Atomic { .. } | InlinePayload::RubyColumn { .. } => StrutSource::Atomic,
-            InlinePayload::ForcedBreak { .. } => StrutSource::Control,
+            InlinePayload::ForcedBreak { .. } | InlinePayload::WordBreakOpportunity { .. } => {
+                StrutSource::Control
+            }
             _ => StrutSource::Text,
         };
         if let InlinePayload::Atomic { elem_id } = &it.payload {

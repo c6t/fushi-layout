@@ -79,7 +79,7 @@ impl<'a> LayoutContext<'a> {
         while k < order.len() {
             let (i, run_idx) = order[k];
             let rtl = visual.runs[run_idx].rtl;
-            let single = (!col_items[i].is_plain_text()).then_some(i);
+            let single = (!col_items[i].is_shape_text()).then_some(i);
             if let Some(si) = single {
                 cursor_y = self.vertical_inline_edges(
                     &col_items[si],
@@ -90,12 +90,12 @@ impl<'a> LayoutContext<'a> {
                 );
             }
             match &col_items[i].payload {
-                InlinePayload::Text { .. } => {
+                InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
                     // 同一视觉段内连续的文字项一起整形；RTL 段的整形输入仍按逻辑顺序。
                     let start = k;
                     while k < order.len()
                         && order[k].1 == run_idx
-                        && col_items[order[k].0].is_plain_text()
+                        && col_items[order[k].0].is_shape_text()
                     {
                         k += 1;
                     }

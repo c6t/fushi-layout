@@ -9,8 +9,12 @@ impl<'a> LayoutContext<'a> {
     }
 
     pub(super) fn item_allows_wrap(&self, item: &InlineItem) -> bool {
+        let owner = match item.payload {
+            InlinePayload::WordBreakOpportunity { elem_id } => elem_id,
+            _ => item.owner_elem,
+        };
         !matches!(
-            self.style(item.owner_elem).white_space,
+            self.style(owner).white_space,
             WhiteSpace::Nowrap | WhiteSpace::Pre
         )
     }
@@ -1063,7 +1067,9 @@ impl<'a> LayoutContext<'a> {
             InlinePayload::ListMarker { width: marker } => {
                 width = *marker;
             }
-            InlinePayload::ForcedBreak { .. } | InlinePayload::Text { .. } => {}
+            InlinePayload::WordBreakOpportunity { .. }
+            | InlinePayload::ForcedBreak { .. }
+            | InlinePayload::Text { .. } => {}
         }
         (width, borrows)
     }
@@ -1101,7 +1107,7 @@ impl<'a> LayoutContext<'a> {
                 i += 1;
                 continue;
             }
-            if !items[i].is_plain_text() {
+            if !items[i].is_shape_text() {
                 flush_positions(&mut open, &mut runs);
                 (item_adv[i], unsafe_items[i]) = self.measure_shape_object(
                     items,
@@ -1115,7 +1121,7 @@ impl<'a> LayoutContext<'a> {
             }
             let start = i;
             while i < items.len()
-                && items[i].is_plain_text()
+                && items[i].is_shape_text()
                 && (vertical || !tab_stops::is_preserved_tab(&items[i]))
             {
                 let st = self.style(items[i].owner_elem);

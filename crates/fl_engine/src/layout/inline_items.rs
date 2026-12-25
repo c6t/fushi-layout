@@ -90,6 +90,7 @@ impl<'a> LayoutContext<'a> {
             NodeKind::Text(text) => text.chars().next_back(),
             NodeKind::Element { .. } if self.style(id).display == Display::None => None,
             NodeKind::Element { tag, .. } if tag == "br" => Some('\n'),
+            NodeKind::Element { tag, .. } if tag == "wbr" => Some('\u{200b}'),
             NodeKind::Element { .. } => node
                 .children
                 .iter()
@@ -197,6 +198,20 @@ impl<'a> LayoutContext<'a> {
                             buf,
                             prev_was_space,
                         );
+                    } else if tag == "wbr" {
+                        // HTML §4.5 与 CSS Text 3 §5.2。保留 LB7、LB8 的上下文，
+                        // 标记本身不产生字形、前进量或可复制的 U+200B。
+                        self.box_rects.insert(child, zero_rect());
+                        let buf_start = buf.len();
+                        buf.push('\u{200b}');
+                        items.push(InlineItem {
+                            edges: Vec::new(),
+                            owner_elem: elem_id,
+                            shaped_text: String::from("\u{200b}"),
+                            buf_start,
+                            buf_end: buf.len(),
+                            payload: InlinePayload::WordBreakOpportunity { elem_id: child },
+                        });
                     } else if is_br {
                         // 强制断行前可折叠的空格没有字宽，整个尾串映射到行末。
                         // 保留带边缘的行内项，避免丢失盒的边距和装饰。
@@ -684,7 +699,7 @@ impl<'a> LayoutContext<'a> {
             .chain(rt_items)
             .chain(rtc_items)
             .all(|it| {
-                it.is_plain_text() || exact && matches!(it.payload, InlinePayload::Atomic { .. })
+                it.is_shape_text() || exact && matches!(it.payload, InlinePayload::Atomic { .. })
             })
         {
             return None;
@@ -1656,26 +1671,17 @@ impl<'a> LayoutContext<'a> {
                             }
                             flush_group(std::mem::take(&mut group), &mut raw_cols);
                         }
-                        // 直接位于 `<ruby>` 下的流内块同 `<rb>` 里的块，按原子行内盒处理。
+                        // 匿名基文和显式 `<rb>` 共用行内收集器。必须访问元素本身，
+                        // 只访问子节点会吞掉 `<wbr>` 这类无子节点的断行控制项。
                         self.ruby_base_depth += 1;
-                        if !vertical && self.is_block_box(child) {
-                            self.collect_inline_children_raw(
-                                ruby_id,
-                                std::slice::from_ref(&child),
-                                vertical,
-                                &mut cur_base,
-                                &mut base_buf,
-                                &mut base_prev_ws,
-                            );
-                        } else {
-                            self.collect_inline_items_raw(
-                                child,
-                                vertical,
-                                &mut cur_base,
-                                &mut base_buf,
-                                &mut base_prev_ws,
-                            );
-                        }
+                        self.collect_inline_children_raw(
+                            ruby_id,
+                            std::slice::from_ref(&child),
+                            vertical,
+                            &mut cur_base,
+                            &mut base_buf,
+                            &mut base_prev_ws,
+                        );
                         self.ruby_base_depth -= 1;
                     }
                 }

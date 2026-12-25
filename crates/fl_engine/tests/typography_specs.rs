@@ -4409,3 +4409,6 @@ fn first_line_inherits_empty_inline_edges_without_losing_the_source_at_a_float()
         }
     }
 }
+
+#[path = "typography_specs/word_break_opportunity.rs"]
+mod word_break_opportunity;

@@ -155,10 +155,10 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             match &line_items[i].payload {
-                InlinePayload::Text { .. } => {
+                InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
                     let start = i;
                     while i < line_items.len()
-                        && line_items[i].is_plain_text()
+                        && line_items[i].is_shape_text()
                         && (vertical || !tab_stops::is_preserved_tab(&line_items[i]))
                     {
                         i += 1;

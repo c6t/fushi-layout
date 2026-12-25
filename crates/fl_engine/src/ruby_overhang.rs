@@ -49,7 +49,7 @@ pub(super) struct RubyOverhangQuery<'a> {
 
 /// Blink 控制项（`kControl`）：制表符与零宽空格。
 fn is_control(it: &InlineItem) -> bool {
-    it.is_plain_text()
+    it.is_shape_text()
         && !it.shaped_text.is_empty()
         && it
             .shaped_text

@@ -29,6 +29,14 @@
 - `서울대학교에서부터` 在窄栏中原先从复合助词中间断开。横排 92px、竖排 100px 的断言均要求「교」和「에서부터」同排。`서울대학교<span>에서</span>부터는` 增加一层辅助词并跨元素，另检查分解字母形式及显式逐字换行。
 - `１２３４` 在日文默认断行中原有字节偏移 3、6、9、12 四个断点，修复后只有末尾 12。混合宽度的数字和数字内标点也要保持。横竖排另检查极窄栏的 `overflow-wrap:anywhere`，两端对齐逐字比较 `１，２３４．５６` 相对首位数字的偏移。
 
+### 作者指定的可选断点
+
+[HTML 的 wbr 元素](https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-wbr-element)与 [CSS Text 3 §5.2](https://www.w3.org/TR/css-text-3/#word-break-property) 允许作者在 `keep-all` 的连续文字中指定可折行的位置。原实现只遍历 `wbr` 的子节点，导致标记在收集行内项时消失。用 16 px 等宽字排 `AA<wbr>BB`，最小内容宽度由错误的 64 px 恢复为 32 px，最大内容宽度仍为 64 px。
+
+- 断行和双向排序的逻辑缓冲区按 [UAX #14 LB7、LB8](https://www.unicode.org/reports/tr14/#LB8) 保留 U+200B，沿用段落的候选与代价。保留强制换行与可选断点的区别。按 [CSS Text 3 §3](https://www.w3.org/TR/css-text-3/#white-space-property) 尊重 `nowrap` 和 `pre`，行内声明可重新开启折行。HTML 的 `nobr` 默认禁止自动折行，内部的 `wbr` 默认恢复折行。
+- 整形按 [CSS Text 3 §7.3](https://www.w3.org/TR/css-text-3/#boundary-shaping) 读取断点两侧实际文字。未换行时不为标记单独量化片段宽度。标记没有可复制字符，选区、搜索和命中沿用原文本节点及 UTF-16 偏移。
+- [引擎回归](../crates/fl_engine/tests/typography_specs/word_break_opportunity.rs) 对照显式零宽空格，逐项比较横排、左右竖排、窄栏与宽栏的字形及矩形。另测 80 行、首行样式、匿名基文及双侧注音、固有宽度和字距。[宿主回归](../crates/fl_host/tests/geometry.rs) 核对断点两侧的文字、节点与坐标。
+
 ### 断字限制与行内样式
 
 - [CSS Text 4 §6.3.5](https://www.w3.org/TR/css-text-4/#hyphenation-line-limits) 将连续断字和末行限制应用于块容器。原先行内 `span` 可以在段落禁止断字时恢复断字，也能反向禁用段落允许的断字。精确模式下，顺序断行、全段求解和分页记录都取块容器的限制。词典、断字位置与连字符字形仍按文字样式选择。
